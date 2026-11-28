@@ -187,6 +187,7 @@ class PollableDelegationService(Protocol):
         initial_taint_state: TurnTaintState | None = None,
         source_turn_id: str | None = None,
         model_selection: ResolvedModelSelection | None = None,
+        review_trigger: TriggerReviewInput | None = None,
     ) -> RemoteSubmission:
         """Submit without a client-supplied task id; the remote assigns one.
 
@@ -202,6 +203,9 @@ class PollableDelegationService(Protocol):
         an implementation that audits a decision on that turn's behalf.
         ``model_selection`` is the tier envelope frozen with the run, for an
         implementation whose models are selectable; ``None`` is its default.
+        ``review_trigger`` is the run's review trigger, carrying the human
+        request it answers, for an implementation that reviews the submission
+        here; it is local authorization context and never crosses to a remote.
         """
         ...
 
@@ -408,6 +412,19 @@ class ObservableDelegationService(Protocol):
         ...
 
 
+@runtime_checkable
+class PeekableDelegationService(Protocol):
+    """A pollable target whose run in progress can be looked into."""
+
+    async def peek_async(self, remote_task_id: str) -> str:
+        """A short account of what the run has done so far, for a person.
+
+        Raises the delegation error taxonomy. Nothing is persisted, and the run
+        is not disturbed.
+        """
+        ...
+
+
 @dataclass(frozen=True)
 class CollectedOutputs:
     """Files a finished remote run produced, registered as attachments."""
@@ -436,8 +453,12 @@ class OutputCollectingDelegationService(Protocol):
         conversation_id: str,
         taint_state: TurnTaintState,
         db_context: Database,
+        submitted_at: datetime | None,
     ) -> CollectedOutputs:
         """Register the run's output files as attachments owned by its user.
+
+        ``submitted_at`` is when this application submitted the run, which
+        bounds what the run itself wrote when the provider reports no start.
 
         Raises the delegation error taxonomy: a
         :class:`DelegationTransientError` leaves the run to be read again.

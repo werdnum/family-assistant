@@ -34,6 +34,7 @@ from family_assistant.actions import (
     resolve_home_target,
     threads_enabled,
 )
+from family_assistant.llm.call_context import Workload, running_as
 from family_assistant.llm.messages import (
     AssistantMessage,
     MessageAttachmentMetadata,
@@ -83,7 +84,10 @@ from family_assistant.security.definition_resolution import (
     ScheduleAutomationRef,
     resolve_definition_closure,
 )
-from family_assistant.security.script_closure import resolve_script_closure
+from family_assistant.security.script_closure import (
+    ScriptClosure,
+    resolve_script_closure,
+)
 from family_assistant.security.taint import (
     InMemoryTurnTaintTracker,
     SourceTrustTier,
@@ -115,7 +119,13 @@ from family_assistant.tools.services import (
 from family_assistant.tools.types import CalendarConfig, EventSourcesById
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Mapping,
+    )
     from zoneinfo import ZoneInfo
 
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -123,6 +133,7 @@ if TYPE_CHECKING:
     from family_assistant.embeddings import EmbeddingGenerator
     from family_assistant.events.indexing_source import IndexingSource
     from family_assistant.interfaces import ChatInterface
+    from family_assistant.llm import LLMStreamEvent
     from family_assistant.llm.content_parts import ContentPartDict
     from family_assistant.processing.types import (
         RequestConfirmationCallback,
@@ -133,20 +144,25 @@ if TYPE_CHECKING:
         ConfirmationResultWaiterRegistry,
     )
     from family_assistant.services.notifier import Notifier
+    from family_assistant.storage.artifact_review_status import ArtifactKind
     from family_assistant.storage.repositories.confirmation_requests import (
         ConfirmationRequestRow,
     )
     from family_assistant.storage.repositories.delegation_runs import DelegationRunDict
     from family_assistant.storage.repositories.scripts import ScriptRow
+    from family_assistant.storage.repositories.tasks import TasksRepository
     from family_assistant.storage.types import (
         MessageHistoryRow,
         TaskDict,
     )
     from family_assistant.telegram.protocols import ConfirmationUIManager
-    from family_assistant.threads.turns import ThreadTurnRunner
+    from family_assistant.threads.turns import StartedThreadTurn, ThreadTurnRunner
     from family_assistant.tools.authenticated_sites import AuthenticatedRunSettlement
     from family_assistant.tools.infrastructure import ToolsProvider
-    from family_assistant.web.conversation_stream_hub import ConversationStreamHub
+    from family_assistant.web.conversation_stream_hub import (
+        ConversationStreamHub,
+        TurnStatus,
+    )
 
     # A handler may return a note recorded on the task when it finishes, for a
     # run that succeeded but hit problems worth surfacing in its history.
@@ -158,18 +174,41 @@ from family_assistant.indexing.tasks import (
     emit_document_ready_event,
 )
 from family_assistant.interfaces import ChatDeliveryError, HistoryBackedChatInterface
+from family_assistant.processing.background_turns import BackgroundTurnRunner
 from family_assistant.processing.quiet_turn import QUIET_END_TRIGGER_HINT
-from family_assistant.processing.types import ChatInteractionStatus
+from family_assistant.processing.types import ChatInteractionStatus, MidTurnUserInput
 from family_assistant.processing.utils import get_file_extension_from_mime_type
 from family_assistant.services.confirmation_service import ConfirmationService
 from family_assistant.services.deferred_tool_confirmation import (
+    ConfirmationDeliveryTarget,
     build_deferred_confirmation_callback,
+)
+from family_assistant.services.delegated_run_resumption import (
+    DELEGATED_RUN_RESUMER,
+    ResumedDelegatedTurn,
+)
+from family_assistant.services.delegation_delivery import (
+    DELEGATION_WAKE_RESUMER,
+    DelegationDeliveryPayload,
+    queue_delegation_delivery,
 )
 from family_assistant.services.notification_targets import notify_conversation
 from family_assistant.services.notifier import MESSAGE_CATEGORY, NotificationMetadata
+from family_assistant.services.review_rejection_notice import (
+    announce_review_rejection,
+    post_review_rejection_notice,
+)
 from family_assistant.services.tool_call_review import (
     TriggerReviewInput,
     build_delegation_review_trigger,
+    earlier_requests_from_json,
+)
+from family_assistant.services.turn_resumption import (
+    MAX_RESUME_ATTEMPTS,
+    TurnLease,
+    TurnLeaseRegistry,
+    TurnResumePayload,
+    resumed_model_selection,
 )
 from family_assistant.services.user_identity import UserIdentityResolver
 from family_assistant.storage.database import (
@@ -177,8 +216,10 @@ from family_assistant.storage.database import (
     DatabaseExecutor,
     DatabaseTransaction,
 )
+from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.message_history import message_history_table
 from family_assistant.storage.tasks import (
+    STALE_TASK_TIMEOUT_MINUTES,
     TaskAttempt,
     TaskPriority,
     notify_other_workers,
@@ -194,7 +235,6 @@ from family_assistant.threads.wakes import (
 from family_assistant.tools.authenticated_site_results import authenticated_site_result
 from family_assistant.tools.authenticated_sites import prepare_authenticated_run
 from family_assistant.tools.computer_use_names import COMPUTER_USE_FUNCTION_NAMES
-from family_assistant.tools.confirmation import render_tool_confirmation
 from family_assistant.tools.infrastructure import (
     TaintTrackingToolsProvider,
     find_provider_by_type,
@@ -203,12 +243,19 @@ from family_assistant.tools.stored_scripts import AUTOMATION_RUNTIME_GLOBALS
 from family_assistant.tools.types import (
     ConfirmationOutcome,
     RequestConfirmationCallback,
+    ToolArguments,
     ToolCallReviewAuthorization,
     ToolConfirmationAuthorization,
     ToolExecutionContext,
     ToolResult,
 )
 from family_assistant.utils.clock import Clock, SystemClock
+from family_assistant.web.conversation_stream_hub import (
+    ConversationTurnRunningError,
+    TurnAlreadyExistsError,
+)
+from family_assistant.web.turn_producer import HubTurnEventPublisher
+from family_assistant.web.web_mid_turn_controller import WebMidTurnController
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -225,12 +272,12 @@ async def _delegation_run_review_trigger(
     """Build a delegation run's review trigger from the turn that delegated.
 
     The request text was composed by the delegating turn's model and so carries
-    that turn's persisted taint. The human message behind it is read back from
-    the delegating turn's stored rows, where its own provenance decides whether
-    the reviewer may read it -- a run delegated off an email-intake turn
-    propagates nothing, because that turn's user row is not trusted, and one
-    delegated off another unattended turn propagates nothing either, because
-    that turn's rows hold composed text rather than a human request.
+    that turn's persisted taint. The human request behind it was recorded on
+    the run when it was created -- including one the delegating turn inherited
+    from further up a chain -- and its own provenance decides whether the
+    reviewer may read it: a run delegated off an email-intake turn propagates
+    nothing, because that turn's user row is not trusted. A run with no
+    recorded request falls back to reading the delegating turn's stored rows.
     """
     return await build_delegation_review_trigger(
         exec_context.db_context,
@@ -240,6 +287,10 @@ async def _delegation_run_review_trigger(
         definition_taint_metadata=run["taint_state_json"],
         payload_present=payload_present,
         source_turn_id=run["source_turn_id"],
+        recorded_request=_recorded_originating_request(run),
+        # Recorded with the run; a run created before they were recorded has
+        # none, rather than re-reading a conversation that has moved on.
+        earlier_requests=earlier_requests_from_json(run["earlier_requests_json"]),
         # A subconversation turn holds a composed goal rather than a human
         # message. The delegating turn's other unattended shapes are excluded by
         # the visible-rows read: a completion wake's result data is an internal
@@ -250,6 +301,17 @@ async def _delegation_run_review_trigger(
         # turn as it stood when it was created.
         source_rows_before=run["created_at"],
     )
+
+
+def _recorded_originating_request(
+    run: DelegationRunDict,
+) -> tuple[str, TaintMetadata] | None:
+    """The human request the run recorded when it was created, if any."""
+    text = run["originating_request"]
+    metadata = run["originating_request_taint_json"]
+    if text is None or metadata is None:
+        return None
+    return text, metadata
 
 
 def _taint_sources_from_delegation_run(
@@ -325,6 +387,28 @@ def _delegation_continuation_text(children: list[DelegationRunDict]) -> str:
         "yours still running is your final answer, returned to whoever asked "
         "you."
     )
+
+
+def _carry_remote_start(
+    observation: RemoteObservation, run: DelegationRunDict
+) -> RemoteObservation:
+    """Keep the provider's start time an earlier reading of the run reported.
+
+    An Antigravity interaction reports when it was created while it is in
+    progress, but not once it has completed -- so the terminal reading, the
+    one that is stored last and that output collection works from, would
+    otherwise erase the start an earlier poll saw.
+    """
+    if observation.remote_created_at is not None:
+        return observation
+    previous = (run["remote_observation_json"] or {}).get("remote_created_at")
+    if not previous:
+        return observation
+    try:
+        started = datetime.fromisoformat(previous)
+    except ValueError:
+        return observation
+    return replace(observation, remote_created_at=started)
 
 
 def _taint_state_from_delegation_run(run: DelegationRunDict) -> TurnTaintState:
@@ -436,6 +520,74 @@ def _turn_id_for_delegation_wake(
     return str(uuid.uuid5(_DELEGATION_WAKE_TURN_NAMESPACE, f"{name}:{stage}"))
 
 
+class _SuspendableTurnController:
+    """Lets a shutdown suspend a background turn at its next loop boundary.
+
+    A background turn takes no steering input; this exists so the turn stops
+    where a resume can pick it up, rather than being cancelled mid-tool.
+    """
+
+    def __init__(self) -> None:
+        self._suspend_requested = False
+
+    def request_suspend(self) -> None:
+        self._suspend_requested = True
+
+    @property
+    def suspend_requested(self) -> bool:
+        return self._suspend_requested
+
+    async def drain_pending_mid_turn_inputs(self) -> list[MidTurnUserInput]:
+        return []
+
+    def should_interrupt(self) -> bool:
+        return self._suspend_requested
+
+
+@dataclass
+class _WakeTurnHost:
+    """Where a delegation wake turn runs, and what can stop it.
+
+    See ``TaskWorker._host_wake_turn``. ``end_turn`` closes the turn where it
+    is hosted, once: as soon as the turn has its reply, so a Stop that lands
+    while the reply is being delivered finds the turn already over.
+    """
+
+    controller: _SuspendableTurnController | WebMidTurnController
+    budget_seconds: float | None
+    on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None
+    end_turn: Callable[[TurnStatus], Awaitable[None]] | None = None
+    _ended: bool = False
+
+    @property
+    def stopped(self) -> bool:
+        """Whether the user stopped the turn, as opposed to a shutdown suspending it."""
+        return (
+            self.controller.should_interrupt() and not self.controller.suspend_requested
+        )
+
+    async def end(self, status: TurnStatus) -> None:
+        if self._ended or self.end_turn is None:
+            return
+        self._ended = True
+        await self.end_turn(status)
+
+
+@dataclass
+class _SubconversationTurnHost:
+    """Publishes a delegated subconversation turn's live events to the stream hub."""
+
+    on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None
+    end_turn: Callable[[TurnStatus, str | None], Awaitable[None]] | None = None
+    _ended: bool = False
+
+    async def end(self, status: TurnStatus, error: str | None = None) -> None:
+        if self._ended or self.end_turn is None:
+            return
+        self._ended = True
+        await self.end_turn(status, error)
+
+
 _NEXT_NOTIFY_STAGE: dict[DelegationNotifyStage, DelegationNotifyStage] = {
     "initial": "failed_forward",
     "failed_forward": "canned_pending",
@@ -514,15 +666,21 @@ class LlmCallbackPayload(TypedDict, total=False):
     created_by_user_id: str
     # Profile the woken turn should run under. Event-triggered wakes (an event
     # listener's wake_llm, or wake_llm() from an event listener's script) carry
-    # the restricted "event_handler" profile (untrusted trigger); schedule,
-    # scheduled-script and future-callback wakes carry their originating profile. Absent for reminders
-    # (which switch to the "reminder" profile) and legacy tasks (run as default).
+    # the restricted "event_handler" profile (untrusted trigger) unless the
+    # listener watches a trusted event source or trusted_events MCP server;
+    # schedule, scheduled-script and future-callback wakes carry their
+    # originating profile. Absent for reminders (which switch to the "reminder"
+    # profile) and legacy tasks (run as default).
     processing_profile_id: str
     # Reviewer-only trigger metadata. Kept separate from callback_context so an
     # external event payload can never be mistaken for an automation definition.
     tool_call_review_trigger_type: str
     tool_call_review_trigger_definition: str | None
     tool_call_review_trigger_payload_present: bool
+    # Set when the payload comes from a source the operator declared trusted
+    # (an event source or MCP server with trusted_events), so it adds no taint
+    # to the turn.
+    tool_call_review_trigger_payload_trusted: bool
     # A one-shot callback has no durable definition table, so its definition
     # record rides the payload beside the definition it describes. Absent for
     # legacy tasks queued before this field existed, which resolve fail-closed.
@@ -561,6 +719,10 @@ class ScriptExecutionPayload(TypedDict, total=False):
     # user) that created the automation, so validation and execution agree.
     processing_profile_id: str
     created_by_user_id: str
+    # Set when the triggering event comes from a source or MCP server configured
+    # with trusted_events, so the script firing adds no trigger taint and any
+    # wake_llm() it calls wakes under its creating profile instead of event_handler.
+    tool_call_review_trigger_payload_trusted: bool
     # A one-shot script action has no durable definition table, so its record
     # rides the payload beside the action config it describes. A firing from a
     # durable automation or listener carries one too and resolution ignores it:
@@ -656,14 +818,14 @@ def _llm_callback_definition_refs(
     if listener_id is not None:
         try:
             return (EventListenerRef(listener_id=int(listener_id)),)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return ()
 
     automation_id = payload.get("automation_id")
     if automation_id is not None and payload.get("automation_type") == "schedule":
         try:
             return (ScheduleAutomationRef(automation_id=int(automation_id)),)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return ()
 
     record = payload.get("tool_call_review_definition_record")
@@ -710,12 +872,12 @@ def _script_execution_definition_refs(
     if listener_id is not None:
         try:
             refs.append(EventListenerRef(listener_id=int(listener_id)))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return ()
     elif automation_id is not None and payload.get("automation_type") == "schedule":
         try:
             refs.append(ScheduleAutomationRef(automation_id=int(automation_id)))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return ()
     else:
         record = payload.get("tool_call_review_definition_record")
@@ -730,6 +892,91 @@ def _script_execution_definition_refs(
     if stored_script is not None:
         refs.append(LoadedScriptRef(script=stored_script))
     return tuple(refs)
+
+
+def _script_firing_artifact_refs(
+    payload: ScriptExecutionPayload,
+    *,
+    stored_script: ScriptRow | None,
+    script_closure: ScriptClosure,
+) -> list[tuple[ArtifactKind, int]]:
+    """The reviewable artifacts a script firing executes, invoking definition first.
+
+    The same closure ``_script_execution_definition_refs`` resolves, keyed as
+    the artifact review page keys it. A one-shot action's own record rides its
+    task and has no review page, so only its stored scripts appear.
+    """
+    refs: list[tuple[ArtifactKind, int]] = []
+    listener_id = payload.get("listener_id")
+    automation_id = payload.get("automation_id")
+    try:
+        if listener_id is not None:
+            refs.append(("event", int(listener_id)))
+        elif automation_id is not None and payload.get("automation_type") == "schedule":
+            refs.append(("schedule", int(automation_id)))
+    except TypeError, ValueError:
+        pass
+    if stored_script is not None:
+        refs.append(("script", stored_script.id))
+    refs.extend(("script", artifact.script.id) for artifact in script_closure.artifacts)
+    return refs
+
+
+async def _post_firing_rejection_notice(
+    exec_context: ToolExecutionContext,
+    payload: ScriptExecutionPayload,
+    *,
+    artifact_refs: list[tuple[ArtifactKind, int]],
+    source: str,
+    reason: str,
+) -> None:
+    """Show the automation's owner that review refused this firing, and what to review.
+
+    Lands where the script's own wakes and failure notices land. Posting is a
+    courtesy on a firing that has already been refused, so a failure to post
+    is logged rather than raised: raising would retry a refusal into a second
+    review of the same program.
+    """
+    conversation_id = payload.get("conversation_id")
+    interface_type = payload.get("interface_type")
+    if not conversation_id or not interface_type:
+        logger.warning(
+            "Review refused a script firing with no conversation to tell: %s", reason
+        )
+        return
+    processing_service = exec_context.processing_service
+    state = (
+        exec_context.taint_tracker.snapshot()
+        if exec_context.taint_tracker is not None
+        else TurnTaintState.empty()
+    )
+    try:
+        posted = await post_review_rejection_notice(
+            exec_context.db_context,
+            processing_service.app_config if processing_service is not None else None,
+            stage="firing",
+            interface_type=interface_type,
+            conversation_id=conversation_id,
+            home_owner_user_id=home_owner_for(
+                payload.get("config") or {}, payload.get("created_by_user_id")
+            ),
+            artifact_refs=artifact_refs,
+            fallback_name=payload.get("task_name")
+            or payload.get("script_name")
+            or "An automation",
+            source=source,
+            reason=reason,
+            taint_metadata=state.to_metadata(),
+            now=(exec_context.clock or SystemClock()).now(),
+        )
+        if posted is not None:
+            await announce_review_rejection(
+                posted,
+                chat_interfaces=exec_context.chat_interfaces,
+                chat_interface=exec_context.chat_interface,
+            )
+    except Exception:
+        logger.exception("Failed to post the review rejection notice")
 
 
 def _callback_owes_user_reply(
@@ -853,7 +1100,10 @@ def _unattended_trigger_taint_sources(
         and is_externally_authored(definition_state.max_tier)
         else ()
     )
-    if definition_is_resolved and not trigger.payload_present:
+    payload_untrusted = trigger.payload_present and (
+        payload.get("tool_call_review_trigger_payload_trusted") is not True
+    )
+    if definition_is_resolved and not payload_untrusted:
         return definition_sources
 
     if definition_is_resolved:
@@ -978,6 +1228,12 @@ class DelegatedProfileRunPayload(TypedDict):
     # itself have all finished: the turn it runs is triggered by their results
     # rather than by the run's original request.
     continuation: NotRequired[bool]
+    # Set on the task that continues a turn cut off by its process going away
+    # (see ``delegated_run_resumption``).
+    resume: NotRequired[ResumedDelegatedTurn]
+
+
+DelegatedTurnKind = Literal["request", "continuation"]
 
 
 class DelegationRunCleanupPayload(TypedDict, total=False):
@@ -1137,8 +1393,20 @@ class ConfirmationNotificationError(RuntimeError):
     """Raised when a confirmation result notification cannot be delivered."""
 
 
-THREAD_TURN_DEFER_SECONDS = 5.0
-"""How long a thread run waits before trying again when its thread is busy."""
+class DelegationWakeTimedOutError(Exception):
+    """Raised when a delegation wake turn runs out of its budget.
+
+    The turn had started, so the result is already in the conversation as the
+    data behind its trigger, along with whatever the turn did with it. What is
+    left to deliver is a short notice, not the result again.
+    """
+
+    def __init__(self, delegation_id: str, budget_seconds: float) -> None:
+        super().__init__(
+            f"Wake turn for delegation {delegation_id} ran out of its "
+            f"{budget_seconds:.0f} s budget."
+        )
+        self.budget_seconds = budget_seconds
 
 
 class DelegationNotificationError(RuntimeError):
@@ -1255,81 +1523,54 @@ async def _schedule_reminder_follow_up(
 # --- Constants ---
 TASK_POLLING_INTERVAL = 5  # Seconds to wait between polling for tasks
 TASK_HANDLER_TIMEOUT = 300  # Seconds to wait for task handler execution (5 minutes)
+# How often a worker refreshes its claim on the task it is running, so a handler
+# allowed to run longer than the stale-claim cutoff is not reclaimed by a
+# sibling while it is still running.
+TASK_CLAIM_RENEW_SECONDS = 60.0
+# How far past its own handler timeout a task may run before the health monitor
+# treats its worker as stuck. The handler timeout fires first in any worker whose
+# event loop is still serving it, so this only catches one that is not.
+WORKER_STUCK_GRACE_SECONDS = 60.0
+# How long an idle worker may go without completing a poll before the health
+# monitor treats it as stuck.
+WORKER_IDLE_STUCK_SECONDS = 600.0
 CONFIRMATION_CANCELLATION_CLEANUP_TIMEOUT = 5.0
+# How long a delegated run waits before trying again for a background turn slot.
+BACKGROUND_TURN_DEFER_SECONDS = 15.0
 
 
-@dataclass(frozen=True)
-class TaskHandlerBudget:
-    """What a task type needs beyond the default handler budget.
+# How often a wake turn waiting for a conversation's running turn checks again,
+# should it miss the hub's wake-up when that turn ends.
+_WAKE_TURN_BUSY_RECHECK_SECONDS = 30.0
 
-    ``parks_on_queued_work`` marks a handler that can spend most of its budget
-    waiting for another task on the same queue to run. Such a handler needs the
-    longer timeout *because* it parks, so the two facts are declared together:
-    the timeout override and the reserved workers' exclusion are both derived
-    from this table, and a future parking handler gets them both at once.
-    """
+# A delegated run's turn may take this long before the run is failed as timed
+# out: deep-tier work such as an engineer investigation routinely runs well past
+# ten minutes. The turn runs on the background turn runner, not in a task
+# handler, so no handler timeout applies to it. The wake turn that delivers a
+# delegation's result to the profile that asked for it gets the same budget: it
+# is a whole turn of that profile, and a deep-tier one picking up an
+# investigation's findings is as long as the investigation's own.
+DELEGATED_RUN_TURN_BUDGET_SECONDS = 1800.0
 
-    timeout: float
-    parks_on_queued_work: bool = False
-
+# Task types whose handler is itself one LLM turn. A worker that claims one hands
+# the whole task -- handler, completion, retries -- to the background turn
+# runner and goes back to the queue, so a slow model holds a turn slot rather
+# than a worker. The task's claim stays renewed while it runs, and a retry of
+# the task resumes its turn from what it persisted (both handlers checkpoint).
+BACKGROUND_TURN_TASK_TYPES: frozenset[str] = frozenset({
+    "llm_callback",
+    MEMORY_REVIEW_TASK_TYPE,
+})
 
 # Task types whose handler needs more than ``handler_timeout`` (TASK_HANDLER_TIMEOUT).
-# A delegated profile run can park waiting on a human confirmation far longer than
-# 300s; raising its timeout is safe because a pool of workers keeps servicing the
-# queue (the confirmation approval enqueues a separate task that a sibling worker
-# runs), so the parked run is unblocked rather than starving other background work.
-#
-# Note: ``delegated_profile_run`` is registered on a feature branch and may not exist
-# on every deployment yet. Listing it here is forward-compatible and harmless: the
-# entry only applies when a task of that type is actually processed.
-#
-# A delegated run's turn gets ``DELEGATED_RUN_TURN_BUDGET_SECONDS``: deep-tier
-# work such as an engineer investigation routinely runs well past ten minutes.
-# The handler budget adds ``DELEGATED_RUN_SETTLE_SECONDS`` on top, so the run's
-# own deadline expires first and the run is failed as timed out, rather than the
-# worker cancelling it mid-turn and leaving it ``running`` for a retry to fail as
-# interrupted.
 #
 # A memory review runs up to two curator turns -- the review and one re-run
 # against a store somebody changed under it -- each of which may take several
-# tool-calling iterations. It parks on nothing, so the budget is model latency
-# rather than waiting, but two turns can outlast the 300s default on a slow
+# tool-calling iterations. Two turns can outlast the 300s default on a slow
 # provider, and a review cut off midway leaves its conversation due for ever.
-DELEGATED_RUN_TURN_BUDGET_SECONDS = 1800.0
-DELEGATED_RUN_SETTLE_SECONDS = 120.0
-DEFAULT_TASK_HANDLER_BUDGETS: dict[str, TaskHandlerBudget] = {
-    "delegated_profile_run": TaskHandlerBudget(
-        timeout=DELEGATED_RUN_TURN_BUDGET_SECONDS + DELEGATED_RUN_SETTLE_SECONDS,
-        parks_on_queued_work=True,
-    ),
-    MEMORY_REVIEW_TASK_TYPE: TaskHandlerBudget(timeout=600),
+DEFAULT_TASK_HANDLER_TIMEOUT_OVERRIDES: dict[str, float] = {
+    MEMORY_REVIEW_TASK_TYPE: 600,
 }
-
-
-def handler_timeouts_from_budgets(
-    budgets: Mapping[str, TaskHandlerBudget],
-) -> dict[str, float]:
-    """Per-task-type handler timeouts declared by ``budgets``."""
-    return {task_type: budget.timeout for task_type, budget in budgets.items()}
-
-
-def parking_task_types_from_budgets(
-    budgets: Mapping[str, TaskHandlerBudget],
-) -> frozenset[str]:
-    """Task types whose handler can park on another task of the same queue."""
-    return frozenset(
-        task_type
-        for task_type, budget in budgets.items()
-        if budget.parks_on_queued_work
-    )
-
-
-DEFAULT_TASK_HANDLER_TIMEOUT_OVERRIDES: dict[str, float] = (
-    handler_timeouts_from_budgets(DEFAULT_TASK_HANDLER_BUDGETS)
-)
-PARKING_TASK_TYPES: frozenset[str] = parking_task_types_from_budgets(
-    DEFAULT_TASK_HANDLER_BUDGETS
-)
 
 # --- Events for coordination (can remain module-level) ---
 # Note: shutdown_event removed - each TaskWorker instance now has its own
@@ -1366,6 +1607,19 @@ def _attachment_ids_from_row(row: MessageHistoryRow) -> list[str]:
         for attachment in attachments
         if (attachment_id := attachment.get("attachment_id"))
     ]
+
+
+def _result_from_terminal_row(row: MessageHistoryRow) -> ChatInteractionResult:
+    """The result a turn returned, rebuilt from the terminal row it saved."""
+    if row["is_internal"]:
+        return ChatInteractionResult.quiet(
+            assistant_message_internal_id=row["internal_id"]
+        )
+    return ChatInteractionResult.success(
+        text_reply=row["content"] or "",
+        assistant_message_internal_id=row["internal_id"],
+        attachment_ids=_attachment_ids_from_row(row) or None,
+    )
 
 
 async def _send_llm_callback_reply(
@@ -2024,6 +2278,10 @@ class TaskWorker:
         stream_hub: ConversationStreamHub | None = None,
         min_priority: TaskPriority | None = None,
         thread_turn_runner: ThreadTurnRunner | None = None,
+        turn_lease_registry: TurnLeaseRegistry | None = None,
+        claim_renew_seconds: float = TASK_CLAIM_RENEW_SECONDS,
+        background_turns: BackgroundTurnRunner | None = None,
+        delegated_turn_budget: float = DELEGATED_RUN_TURN_BUDGET_SECONDS,
     ) -> None:
         """Initializes the TaskWorker with its dependencies.
 
@@ -2042,6 +2300,17 @@ class TaskWorker:
         self.notification_dispatcher = notification_dispatcher
         self.stream_hub = stream_hub
         self.thread_turn_runner = thread_turn_runner
+        # Leases the delegation wake turns this worker runs, so one cut off by
+        # its process going away is resumed elsewhere.
+        self.turn_lease_registry = turn_lease_registry
+        # Runs background turns outside this worker's handlers; shared by the
+        # whole pool so its concurrency bound is the process's.
+        self.background_turns = (
+            background_turns
+            if background_turns is not None
+            else BackgroundTurnRunner(lease_registry=turn_lease_registry)
+        )
+        self.delegated_turn_budget = delegated_turn_budget
         # Strong references to in-flight stream-hub publish tasks scheduled from
         # on_commit hooks, so the event loop doesn't garbage-collect them mid-flight.
         self._hub_publish_tasks: set[asyncio.Task[object]] = set()
@@ -2065,8 +2334,7 @@ class TaskWorker:
         self.engine = engine  # Store the engine for database operations
         self.handler_timeout = handler_timeout  # Store timeout per instance
         # Per-task-type timeout overrides; falls back to handler_timeout when a
-        # task type is not present. Defaults give confirmation-gated delegated runs
-        # a longer budget (see DEFAULT_TASK_HANDLER_TIMEOUT_OVERRIDES).
+        # task type is not present (see DEFAULT_TASK_HANDLER_TIMEOUT_OVERRIDES).
         self.handler_timeout_overrides: dict[str, float] = (
             dict(DEFAULT_TASK_HANDLER_TIMEOUT_OVERRIDES)
             if handler_timeout_overrides is None
@@ -2075,14 +2343,119 @@ class TaskWorker:
         # Initialize handlers - specific handlers are registered externally
         # Update handler signature type hint
         self.task_handlers: dict[str, TaskHandler] = {}
+        # Which task types are work nobody is waiting on, so the LLM calls they
+        # make may queue for discounted capacity (docs/design/flex-inference.md).
+        self.task_workloads: dict[str, Workload] = {}
         self.worker_id = f"worker-{uuid.uuid4()}"
+        if claim_renew_seconds * 3 > STALE_TASK_TIMEOUT_MINUTES * 60:
+            raise ValueError(
+                f"claim_renew_seconds ({claim_renew_seconds}) must leave the "
+                f"{STALE_TASK_TIMEOUT_MINUTES}-minute stale-claim cutoff room "
+                "for missed renewals"
+            )
+        self.claim_renew_seconds = claim_renew_seconds
         self.last_activity: datetime | None = None  # Track last activity time
         self._update_last_activity()  # Set initial activity
+        # The task this worker is running and when its handler timeout expires,
+        # which is what the health monitor judges a busy worker against.
+        self.current_task_id: str | None = None
+        self.current_task_deadline: datetime | None = None
         logger.info(f"TaskWorker instance {self.worker_id} created.")
 
     def _update_last_activity(self) -> None:
         """Updates the last activity timestamp."""
         self.last_activity = self.clock.now()
+
+    def stuck_reason(self) -> str | None:
+        """Why this worker looks stuck, or None if it does not.
+
+        A busy worker is judged against its current task's own handler
+        timeout, so a handler allowed to run for half an hour is not taken for
+        a stuck one ten minutes in. An idle worker is stuck once it has stopped
+        completing polls.
+        """
+        now = self.clock.now()
+        if self.current_task_deadline is not None:
+            overdue = (now - self.current_task_deadline).total_seconds()
+            if overdue > WORKER_STUCK_GRACE_SECONDS:
+                return (
+                    f"task {self.current_task_id} is {overdue:.0f}s past its "
+                    "handler timeout"
+                )
+            return None
+        if self.last_activity is None:
+            return None
+        idle = (now - self.last_activity).total_seconds()
+        if idle > WORKER_IDLE_STUCK_SECONDS:
+            return f"no activity for {idle:.0f}s"
+        return None
+
+    def _launch_turn_task(self, task: TaskDict, wake_up_event: asyncio.Event) -> None:
+        """Process a claimed task whose handler is an LLM turn as a background turn.
+
+        Everything after the claim runs there exactly as it would here --
+        handler timeout, completion, recurrence, retries -- while this worker
+        goes back to the queue.
+        """
+        assert self.engine is not None
+        engine = self.engine
+
+        async def process() -> None:
+            renewer = asyncio.create_task(
+                self._renew_claim_while_running(task["task_id"])
+            )
+            try:
+                advance_request = await self._process_task(
+                    Database(engine=engine), task, wake_up_event
+                )
+            except asyncio.CancelledError:
+                # Stopped by shutdown: hand the task back now rather than
+                # leaving its claim to go stale. Its retry resumes the turn.
+                await Database(engine=engine).tasks.release_claim(
+                    task["task_id"], self.clock.now(), locked_by=self.worker_id
+                )
+                raise
+            finally:
+                renewer.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renewer
+            if advance_request is not None:
+                await self._flush_schedule_automation_advance_outbox(
+                    Database(engine=engine), advance_request.source_task_id
+                )
+
+        self.background_turns.launch(
+            f"task-turn:{task['task_id']}",
+            process(),
+            # The task's claim is this turn's liveness: renewed while it runs,
+            # reclaimed and retried if its process goes away.
+            lease=None,
+            database=Database(engine=engine),
+            request_suspend=lambda: None,
+        )
+
+    async def _renew_claim_while_running(self, task_id: str) -> None:
+        """Refresh this worker's claim on ``task_id`` until cancelled."""
+        assert self.engine is not None
+        tasks = Database(engine=self.engine).tasks
+        while True:
+            await asyncio.sleep(self.claim_renew_seconds)
+            try:
+                renewed = await tasks.renew_claim(
+                    task_id, self.clock.now(), locked_by=self.worker_id
+                )
+            except Exception:
+                # A missed renewal is absorbed by the stale-claim margin.
+                logger.exception("Failed to renew the claim on task %s", task_id)
+                continue
+            if not renewed:
+                logger.warning(
+                    "Worker %s no longer holds the claim on task %s; "
+                    "stopped renewing it.",
+                    self.worker_id,
+                    task_id,
+                )
+                return
 
     def _timeout_for_task_type(self, task_type: str) -> float:
         """Resolve the handler timeout for a task type.
@@ -2093,13 +2466,8 @@ class TaskWorker:
         return self.handler_timeout_overrides.get(task_type, self.handler_timeout)
 
     def _delegated_turn_budget(self) -> float:
-        """How long a delegated run's turn may take before it is failed as timed out.
-
-        The handler timeout less a margin for recording the failure, so a
-        worker given a shorter handler timeout gets a shorter turn budget too.
-        """
-        handler_timeout = self._timeout_for_task_type(DELEGATED_PROFILE_RUN_TASK_TYPE)
-        return handler_timeout - min(DELEGATED_RUN_SETTLE_SECONDS, handler_timeout / 4)
+        """How long a delegated run's turn may take before it is failed as timed out."""
+        return self.delegated_turn_budget
 
     async def _fail_timed_out_delegation_run(
         self,
@@ -2126,9 +2494,17 @@ class TaskWorker:
         task_type: str,
         # Update handler signature type hint
         handler: TaskHandler,
+        *,
+        workload: Workload = Workload.INTERACTIVE,
     ) -> None:
-        """Register a task handler function for a specific task type."""
+        """Register a task handler function for a specific task type.
+
+        ``workload`` says whether anybody waits on the task's result. It is
+        interactive unless the registration says otherwise, so a task type
+        nobody classified pays full price rather than making a person wait.
+        """
         self.task_handlers[task_type] = handler
+        self.task_workloads[task_type] = workload
         logger.info(
             f"Worker {self.worker_id}: Registered handler for task type: {task_type}"
         )
@@ -2141,17 +2517,17 @@ class TaskWorker:
         return self.task_handlers
 
     def dequeued_task_types(self) -> list[str]:
-        """The task types this worker claims from the queue.
+        """The task types this worker claims from the queue right now.
 
-        The registered handlers, minus the ones that park on queued work when
-        this worker is reserved.
+        Task types that run as background turns are left in the queue while
+        the turn runner is full.
         """
-        if self.min_priority is None:
+        if self.background_turns.has_capacity():
             return list(self.task_handlers)
         return [
             task_type
             for task_type in self.task_handlers
-            if task_type not in PARKING_TASK_TYPES
+            if task_type not in BACKGROUND_TURN_TASK_TYPES
         ]
 
     async def handle_delegated_profile_run(
@@ -2164,7 +2540,6 @@ class TaskWorker:
         if not delegation_id:
             raise ValueError("delegated_profile_run payload missing delegation_id")
 
-        clock = exec_context.clock or self.clock
         run = await exec_context.db_context.delegation_runs.get_by_delegation_id(
             delegation_id
         )
@@ -2172,10 +2547,11 @@ class TaskWorker:
             raise ValueError(f"Delegation run '{delegation_id}' not found")
 
         if run["status"] in TERMINAL_DELEGATION_STATUSES:
-            # A terminal run is re-entered only when a prior attempt's
-            # notification delivery failed; retry it (keyed on notified_at).
+            # A terminal run is re-entered only when a prior attempt did not
+            # get as far as queuing its delivery; queue it (keyed on
+            # notified_at).
             if run["notified_at"] is None:
-                await self._deliver_terminal_delegation(exec_context, run, force=False)
+                await self._queue_delegation_delivery(exec_context, run, force=False)
             else:
                 logger.info(
                     "Delegation run %s already terminal (%s) and notified.",
@@ -2184,23 +2560,13 @@ class TaskWorker:
                 )
             return
 
-        if run["status"] == "running":
-            # A previous attempt marked the run running but did not finish (crash
-            # or handler timeout). The delegated turn has non-idempotent external
-            # side effects, so fail it rather than re-execute.
-            logger.warning(
-                "Delegation run %s was already running on entry; a prior attempt "
-                "was interrupted. Failing without re-executing to avoid duplicate "
-                "side effects.",
+        resume = payload.get("resume")
+        if run["status"] == "running" and resume is None:
+            # The run's turn holds a lease, which resumes it if it was cut off;
+            # this task is a stray retry of the one that launched it.
+            logger.info(
+                "Delegation run %s is already running; its turn lease owns it.",
                 delegation_id,
-            )
-            await self._fail_delegation_run(
-                exec_context,
-                delegation_id=delegation_id,
-                error=(
-                    "The delegated run was interrupted before completion and "
-                    "cannot be safely retried."
-                ),
             )
             return
 
@@ -2274,22 +2640,34 @@ class TaskWorker:
                 )
             return
 
-        if (
-            run["run_kind"] == "thread"
-            and not payload.get("continuation")
-            and self.thread_turn_runner is not None
-            and self.thread_turn_runner.handles(run)
-        ):
-            await self._run_thread_first_turn(
-                exec_context, run, cast("ProcessingService", target_service)
+        local_target = cast("ProcessingService", target_service)
+        if resume is not None:
+            await self._resume_delegated_turn(
+                exec_context, payload, run, local_target, resume
+            )
+            return
+        if not self.background_turns.has_capacity():
+            await self._defer_delegated_run(exec_context, payload, run)
+            return
+        if not payload.get("continuation") and self._runs_on_thread_surface(run):
+            await self._start_thread_first_turn(
+                exec_context, payload, run, local_target, resumed=None
             )
             return
 
-        started = await exec_context.db_context.delegation_runs.mark_running(
-            delegation_id,
-            clock.now(),
+        kind: DelegatedTurnKind = (
+            "continuation" if payload.get("continuation") else "request"
         )
-        if started is None:
+        # A thread run's request was written into the thread under its own turn.
+        turn_id = (
+            run["turn_id"]
+            if kind == "request" and run["turn_id"] is not None
+            else str(uuid.uuid4())
+        )
+        claimed = await self._claim_delegated_run(
+            exec_context, run, local_target, turn_id, kind
+        )
+        if claimed is None:
             # The conditional mark_running matched no row: the run is no longer
             # queued — the stale-run reaper failed it, or a sibling worker
             # claimed it first — so do not (re-)execute the delegated turn here.
@@ -2299,57 +2677,419 @@ class TaskWorker:
                 delegation_id,
             )
             return
+        started, lease = claimed
+        self._launch_delegated_turn(
+            exec_context,
+            started,
+            local_target,
+            turn_id=turn_id,
+            kind=kind,
+            lease=lease,
+            resume=False,
+        )
 
-        local_target = cast("ProcessingService", target_service)
-        confirmation_sources: set[int] = set()
-        if payload.get("continuation"):
-            turn = self._run_delegation_continuation(
-                exec_context, started, local_target, confirmation_sources
+    async def _claim_delegated_run(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        local_target: ProcessingService,
+        turn_id: str,
+        kind: DelegatedTurnKind,
+    ) -> tuple[DelegationRunDict, TurnLease | None] | None:
+        """Mark a queued run running and arm its turn's lease, together.
+
+        None when the run was no longer queued.
+        """
+        clock = exec_context.clock or self.clock
+
+        async def _claim(
+            txn: DatabaseTransaction,
+        ) -> tuple[DelegationRunDict, TurnLease | None] | None:
+            started = await txn.delegation_runs.mark_running(
+                run["delegation_id"], clock.now()
             )
-        else:
-            turn = self._run_delegated_request(
-                exec_context, run, local_target, confirmation_sources
+            if started is None:
+                return None
+            lease = await self._arm_delegated_turn_lease(
+                txn.tasks, started, local_target, turn_id, kind, attempt=0
             )
-        turn_budget = self._delegated_turn_budget()
-        deadline = asyncio.timeout(turn_budget)
+            return started, lease
+
+        return await exec_context.db_context.atomic(_claim)
+
+    def _runs_on_thread_surface(self, run: DelegationRunDict) -> bool:
+        """Whether ``run``'s first turn runs live in its thread."""
+        return (
+            run["run_kind"] == "thread"
+            and self.thread_turn_runner is not None
+            and self.thread_turn_runner.handles(run)
+        )
+
+    async def _arm_delegated_turn_lease(
+        self,
+        tasks: TasksRepository,
+        run: DelegationRunDict,
+        local_target: ProcessingService,
+        turn_id: str,
+        kind: DelegatedTurnKind,
+        *,
+        attempt: int,
+    ) -> TurnLease | None:
+        """Arm the lease that resumes a delegated turn if its process goes away."""
+        registry = self.background_turns.lease_registry
+        if registry is None:
+            return None
+        return await registry.arm(
+            tasks,
+            TurnResumePayload(
+                resumer=DELEGATED_RUN_RESUMER,
+                interface_type=run["interface_type"],
+                conversation_id=run["conversation_id"],
+                turn_id=turn_id,
+                user_id=run["user_id"] or "",
+                user_name=run["user_name"] or "",
+                processing_profile_id=local_target.service_config.id,
+                attempt=attempt,
+                delegation_id=run["delegation_id"],
+                delegated_turn=kind,
+            ),
+        )
+
+    def _launch_delegated_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        local_target: ProcessingService,
+        *,
+        turn_id: str,
+        kind: DelegatedTurnKind,
+        lease: TurnLease | None,
+        resume: bool,
+    ) -> None:
+        """Hand a claimed run's turn to the background turn runner."""
+        controller = _SuspendableTurnController()
+        self.background_turns.launch(
+            f"delegated-turn:{run['delegation_id']}:{turn_id}",
+            self._drive_delegated_turn(
+                exec_context,
+                run,
+                local_target,
+                turn_id=turn_id,
+                kind=kind,
+                controller=controller,
+                resume=resume,
+            ),
+            lease=lease,
+            database=exec_context.db_context,
+            request_suspend=controller.request_suspend,
+        )
+
+    def _remaining_turn_budget(self, run: DelegationRunDict, now: datetime) -> float:
+        """What is left of the run's turn budget, counted from when it started.
+
+        A resumed turn carries on against the budget its run started with
+        rather than getting a fresh one.
+        """
+        started_at = normalize_datetime(run["started_at"])
+        elapsed = (now - started_at).total_seconds() if started_at else 0.0
+        return self._delegated_turn_budget() - elapsed
+
+    @contextlib.asynccontextmanager
+    async def _host_subconversation_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        turn_id: str,
+    ) -> AsyncGenerator[_SubconversationTurnHost]:
+        """Register a delegated subconversation turn on the subconversation hub."""
+        subconversation_id = run["subconversation_id"]
+        if self.stream_hub is None or subconversation_id is None:
+            yield _SubconversationTurnHost()
+            return
+
+        sub_hub = self.stream_hub.subconversations
+        clock = exec_context.clock or self.clock
+        await sub_hub.start_turn(
+            subconversation_id,
+            turn_id=turn_id,
+            user_id=run["user_id"] or "",
+            started_at=clock.now(),
+            reject_if_running=False,
+        )
+        publisher = HubTurnEventPublisher(
+            hub=sub_hub,
+            conversation_id=subconversation_id,
+            turn_id=turn_id,
+            db_context=exec_context.db_context,
+            attachment_registry=exec_context.attachment_registry,
+            acting_user_id=run["user_id"],
+        )
+
+        async def end(status: TurnStatus, error: str | None) -> None:
+            await publisher.flush()
+            await sub_hub.end_turn(
+                subconversation_id,
+                turn_id=turn_id,
+                status=status,
+                error=error,
+            )
+
+        host = _SubconversationTurnHost(
+            on_stream_event=publisher.publish,
+            end_turn=end,
+        )
         try:
-            async with deadline:
-                result = await self._run_stoppable_delegated_turn(
-                    exec_context, delegation_id, local_target, turn
+            yield host
+        except BaseException:
+            await host.end("failed", None)
+            raise
+        await host.end("complete", None)
+
+    async def _notify_subconversation_hub(
+        self, run: DelegationRunDict, *, reason: str
+    ) -> None:
+        """Nudge any live peeker watching ``run['subconversation_id']`` to reload."""
+        subconversation_id = run["subconversation_id"]
+        if self.stream_hub is None or subconversation_id is None:
+            return
+        sub_hub = self.stream_hub.subconversations
+        if sub_hub.subscriber_count(subconversation_id) == 0:
+            return
+        await sub_hub.publish(
+            subconversation_id,
+            "message",
+            turn_id=None,
+            payload={"reason": reason, "status": run["status"]},
+        )
+
+    async def _drive_delegated_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        local_target: ProcessingService,
+        *,
+        turn_id: str,
+        kind: DelegatedTurnKind,
+        controller: _SuspendableTurnController,
+        resume: bool,
+    ) -> None:
+        """Run a delegated turn to its outcome, on the background turn runner.
+
+        Everything the turn can end in is recorded here: its result, a failure,
+        a timeout, or a stop. The one exception is a suspension for shutdown,
+        which leaves the run ``running`` for its lease to resume.
+        """
+        clock = exec_context.clock or self.clock
+        delegation_id = run["delegation_id"]
+        confirmation_sources: set[int] = set()
+        async with self._host_subconversation_turn(
+            exec_context, run, turn_id
+        ) as sub_host:
+            if kind == "continuation":
+                turn = self._run_delegation_continuation(
+                    exec_context,
+                    run,
+                    local_target,
+                    confirmation_sources,
+                    turn_id=turn_id,
+                    controller=controller,
+                    resume=resume,
+                    on_stream_event=sub_host.on_stream_event,
                 )
-        except Exception:
-            if deadline.expired():
-                await self._withdraw_stopped_turn_confirmations(
-                    exec_context, started, confirmation_sources
+            else:
+                turn = self._run_delegated_request(
+                    exec_context,
+                    run,
+                    local_target,
+                    confirmation_sources,
+                    turn_id=turn_id,
+                    controller=controller,
+                    resume=resume,
+                    on_stream_event=sub_host.on_stream_event,
                 )
-                await self._fail_timed_out_delegation_run(
+            turn_budget = self._remaining_turn_budget(run, clock.now())
+            deadline = asyncio.timeout(turn_budget)
+            try:
+                async with deadline:
+                    result = await self._run_stoppable_delegated_turn(
+                        exec_context, delegation_id, local_target, turn
+                    )
+            except Exception:
+                if deadline.expired():
+                    await self._withdraw_stopped_turn_confirmations(
+                        exec_context, run, confirmation_sources
+                    )
+                    await self._fail_timed_out_delegation_run(
+                        exec_context,
+                        delegation_id=delegation_id,
+                        budget_seconds=self._delegated_turn_budget(),
+                    )
+                    await sub_host.end("failed", "timed_out")
+                    return
+                error = traceback.format_exc()
+                logger.exception(
+                    "Delegated profile run %s raised during execution.", delegation_id
+                )
+                await self._fail_delegation_run(
                     exec_context,
                     delegation_id=delegation_id,
-                    budget_seconds=turn_budget,
+                    error=error,
                 )
+                await sub_host.end("failed", error)
                 return
-            # A cancellation from outside (shutdown, or the worker's handler
-            # timeout) is a CancelledError and is intentionally NOT caught here:
-            # it propagates so the task is retried, and the retry's "running"
-            # entry guard fails the run without re-executing. The stale-run
-            # reaper is the backstop if no retry occurs.
-            error = traceback.format_exc()
-            logger.exception(
-                "Delegated profile run %s raised during execution.", delegation_id
+
+            if result is None:
+                if controller.suspend_requested:
+                    logger.info(
+                        "Delegated turn of run %s was suspended for shutdown.",
+                        delegation_id,
+                    )
+                    await sub_host.end("failed", "suspended")
+                    return
+                await self._withdraw_stopped_turn_confirmations(
+                    exec_context, run, confirmation_sources
+                )
+                await sub_host.end("cancelled", "cancelled")
+                return
+            await self._settle_delegated_turn(exec_context, run, result)
+            await sub_host.end(
+                "failed" if result.error_traceback else "complete",
+                result.error_traceback,
             )
+
+    async def _defer_delegated_run(
+        self,
+        exec_context: ToolExecutionContext,
+        payload: DelegatedProfileRunPayload,
+        run: DelegationRunDict,
+    ) -> None:
+        """Try the run again shortly, as a fresh task, while others finish.
+
+        A fresh task rather than a retry: waiting for room is not a failure,
+        and running out of retries would strand the run.
+        """
+        clock = exec_context.clock or self.clock
+        await exec_context.db_context.tasks.enqueue(
+            task_id=f"{DELEGATED_PROFILE_RUN_TASK_TYPE}_{uuid.uuid4().hex}",
+            task_type=DELEGATED_PROFILE_RUN_TASK_TYPE,
+            payload=cast("dict[str, object]", dict(payload)),
+            scheduled_at=clock.now() + timedelta(seconds=BACKGROUND_TURN_DEFER_SECONDS),
+            max_retries_override=1,
+            priority=exec_context.inherited_task_priority(),
+        )
+        logger.info(
+            "Delegation run %s is waiting for a background turn slot (%d running); "
+            "rescheduled.",
+            run["delegation_id"],
+            self.background_turns.running,
+        )
+
+    async def _resume_delegated_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        payload: DelegatedProfileRunPayload,
+        run: DelegationRunDict,
+        local_target: ProcessingService,
+        resumed: ResumedDelegatedTurn,
+    ) -> None:
+        """Continue a delegated turn whose process went away partway through."""
+        clock = exec_context.clock or self.clock
+        delegation_id = run["delegation_id"]
+        turn_id = resumed["turn_id"]
+        if run["status"] != "running":
+            logger.info(
+                "Not resuming turn %s of delegation %s: the run is %s.",
+                turn_id,
+                delegation_id,
+                run["status"],
+            )
+            return
+        if resumed["attempt"] > MAX_RESUME_ATTEMPTS:
             await self._fail_delegation_run(
                 exec_context,
                 delegation_id=delegation_id,
-                error=error,
+                error=(
+                    "The delegated run was interrupted by a restart "
+                    f"{resumed['attempt']} times and was not resumed again. It "
+                    "was not re-run from the start, because that could repeat "
+                    "actions it had already taken."
+                ),
             )
             return
+        if self._remaining_turn_budget(run, clock.now()) <= 0:
+            await self._fail_timed_out_delegation_run(
+                exec_context,
+                delegation_id=delegation_id,
+                budget_seconds=self._delegated_turn_budget(),
+            )
+            return
+        history = exec_context.db_context.message_history
+        if await history.has_terminal_reply_for_turn(turn_id):
+            # The turn finished; only settling the run was cut off.
+            await self._settle_finished_turn(exec_context, run, turn_id)
+            return
+        if not self.background_turns.has_capacity():
+            await self._defer_delegated_run(exec_context, payload, run)
+            return
+        if resumed["kind"] == "request" and self._runs_on_thread_surface(run):
+            await self._start_thread_first_turn(
+                exec_context, payload, run, local_target, resumed=resumed
+            )
+            return
+        # A turn cut off before it saved its input -- a request's prompt, a
+        # continuation's children's results -- has done nothing yet, so it
+        # starts afresh under the same turn id.
+        resume = (
+            await history.get_first_row_by_turn_id(turn_id, role="user") is not None
+        )
+        lease = await self._arm_delegated_turn_lease(
+            exec_context.db_context.tasks,
+            run,
+            local_target,
+            turn_id,
+            resumed["kind"],
+            attempt=resumed["attempt"],
+        )
+        logger.info(
+            "Resuming turn %s of delegation %s (attempt %d).",
+            turn_id,
+            delegation_id,
+            resumed["attempt"],
+        )
+        self._launch_delegated_turn(
+            exec_context,
+            run,
+            local_target,
+            turn_id=turn_id,
+            kind=resumed["kind"],
+            lease=lease,
+            resume=resume,
+        )
 
-        if result is None:
-            await self._withdraw_stopped_turn_confirmations(
-                exec_context, started, confirmation_sources
+    async def _settle_finished_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        turn_id: str,
+    ) -> None:
+        """Settle a run whose turn finished before its process went away."""
+        reply = await exec_context.db_context.message_history.get_undelivered_terminal_reply(
+            turn_id
+        )
+        if reply is None:
+            await self._fail_delegation_run(
+                exec_context,
+                delegation_id=run["delegation_id"],
+                error=(
+                    "The delegated run finished, but the assistant restarted "
+                    "before its result was recorded, and the result could not "
+                    "be recovered."
+                ),
             )
             return
-        await self._settle_delegated_turn(exec_context, started, result)
+        await self._settle_delegated_turn(
+            exec_context, run, _result_from_terminal_row(reply)
+        )
 
     async def _run_stoppable_delegated_turn(
         self,
@@ -2414,9 +3154,8 @@ class TaskWorker:
     ) -> None:
         """Reject what a stopped turn left waiting for approval.
 
-        Approving one would run nothing -- delegated confirmations are
-        decision-only -- but the prompt would sit in the user's list asking
-        about a turn that no longer exists.
+        Approving one would still run the call, on behalf of a turn the user
+        stopped, so what it asked for goes with it.
         """
         user_id = run["user_id"]
         if user_id is None or not confirmation_sources:
@@ -2441,6 +3180,11 @@ class TaskWorker:
         run: DelegationRunDict,
         local_target: ProcessingService,
         confirmation_sources: set[int],
+        *,
+        turn_id: str,
+        controller: _SuspendableTurnController,
+        resume: bool,
+        on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None,
     ) -> ChatInteractionResult:
         """Run a delegation's first turn, on the request it was created with."""
         content_parts = cast(
@@ -2452,7 +3196,7 @@ class TaskWorker:
             run["interface_type"],
         )
         request_confirmation_callback = self._build_delegation_confirmation_callback(
-            exec_context, run, confirmation_sources
+            run, confirmation_sources
         )
         return await local_target.handle_chat_interaction(
             db_context=exec_context.db_context,
@@ -2465,13 +3209,15 @@ class TaskWorker:
             replied_to_interface_id=None,
             chat_interface=chat_interface,
             chat_interfaces=exec_context.chat_interfaces,
-            confirmation_ui_managers=exec_context.confirmation_ui_managers,
+            confirmation_ui_managers=self._confirmation_ui_managers_for(exec_context),
             request_confirmation_callback=request_confirmation_callback,
             subconversation_id=run["subconversation_id"],
             # A thread run's request was written into the thread when it was
             # started, under the turn it runs as.
-            turn_id=run["turn_id"],
+            turn_id=turn_id,
             reuse_existing_user_row=run["run_kind"] == "thread",
+            mid_turn_input_provider=controller,
+            resume=resume,
             initial_taint_sources=_taint_sources_from_delegation_run(run),
             tool_call_review_trigger=await _delegation_run_review_trigger(
                 exec_context,
@@ -2481,61 +3227,112 @@ class TaskWorker:
                 payload_present=False,
             ),
             model_selection=_frozen_model_selection(run, local_target),
+            on_stream_event=on_stream_event,
         )
 
-    async def _run_thread_first_turn(
+    async def _start_thread_first_turn(
         self,
         exec_context: ToolExecutionContext,
+        payload: DelegatedProfileRunPayload,
         run: DelegationRunDict,
         target: ProcessingService,
+        *,
+        resumed: ResumedDelegatedTurn | None,
     ) -> None:
-        """Hand a thread's first turn to the surface its user watches it on.
+        """Start a thread's first turn on the surface its user watches it on.
 
         The run is claimed only once the turn is registered there, so a turn the
         user sent into the thread first -- which absorbs the queued run -- and
-        this one never both run. A turn already in progress in the thread leaves
-        the run queued, and the task retries it.
+        this one never both run. The claim arms the turn's lease, and a
+        background turn waits for the turn and settles the run, so this returns
+        while the turn runs. A turn already in progress in the thread leaves the
+        run as it was, to be tried again shortly.
         """
         assert self.thread_turn_runner is not None
-        clock = exec_context.clock or self.clock
         delegation_id = run["delegation_id"]
+        turn_id = run["turn_id"]
+        if turn_id is None:
+            raise ValueError(f"Thread run {delegation_id} has no turn id to run as.")
         # Filled by claim(), which the runner calls once the turn is visible.
-        claimed: list[DelegationRunDict] = []
+        claimed: list[tuple[DelegationRunDict, TurnLease | None]] = []
 
         async def claim() -> bool:
-            started = await exec_context.db_context.delegation_runs.mark_running(
-                delegation_id, clock.now()
+            if resumed is not None:
+                lease = await self._arm_delegated_turn_lease(
+                    exec_context.db_context.tasks,
+                    run,
+                    target,
+                    turn_id,
+                    "request",
+                    attempt=resumed["attempt"],
+                )
+                claimed.append((run, lease))
+                return True
+            started = await self._claim_delegated_run(
+                exec_context, run, target, turn_id, "request"
             )
             if started is not None:
                 claimed.append(started)
             return started is not None
 
-        review_trigger = await _delegation_run_review_trigger(
-            exec_context,
+        started_turn = await self.thread_turn_runner.start_first_turn(
             run,
-            trigger_type="delegation_request",
-            active_request_role="user",
-            payload_present=False,
+            target=target,
+            model_selection=_frozen_model_selection(run, target),
+            tool_call_review_trigger=await _delegation_run_review_trigger(
+                exec_context,
+                run,
+                trigger_type="delegation_request",
+                active_request_role="user",
+                payload_present=False,
+            ),
+            claim=claim,
+            resume=resumed is not None,
         )
-        turn_budget = self._delegated_turn_budget()
-        deadline = asyncio.timeout(turn_budget)
+        if started_turn is None:
+            current = (
+                await exec_context.db_context.delegation_runs.get_by_delegation_id(
+                    delegation_id
+                )
+            )
+            if resumed is not None or (
+                current is not None and current["status"] == "queued"
+            ):
+                logger.info(
+                    "Thread run %s is waiting for the turn in progress in its "
+                    "conversation.",
+                    delegation_id,
+                )
+                await self._defer_delegated_run(exec_context, payload, run)
+            return
+        claimed_run, lease = claimed[0]
+        self.background_turns.launch(
+            f"thread-first-turn:{delegation_id}",
+            self._settle_thread_first_turn(exec_context, claimed_run, started_turn),
+            lease=lease,
+            database=exec_context.db_context,
+            request_suspend=started_turn.request_suspend,
+        )
+
+    async def _settle_thread_first_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        started_turn: StartedThreadTurn,
+    ) -> None:
+        """Wait for a thread's first turn, then settle its run."""
+        clock = exec_context.clock or self.clock
+        delegation_id = run["delegation_id"]
+        deadline = asyncio.timeout(self._remaining_turn_budget(run, clock.now()))
         try:
             async with deadline:
-                outcome = await self.thread_turn_runner.run_first_turn(
-                    run,
-                    target=target,
-                    model_selection=_frozen_model_selection(run, target),
-                    tool_call_review_trigger=review_trigger,
-                    claim=claim,
-                )
+                outcome = await started_turn.outcome()
         except Exception:
-            if not claimed:
-                raise
             if deadline.expired():
                 await self._fail_timed_out_delegation_run(
                     exec_context,
                     delegation_id=delegation_id,
-                    budget_seconds=turn_budget,
+                    budget_seconds=self._delegated_turn_budget(),
                 )
                 return
             logger.exception("Thread run %s raised during its turn.", delegation_id)
@@ -2544,40 +3341,11 @@ class TaskWorker:
             )
             return
         if outcome is None:
-            if claimed:
-                return
-            current = (
-                await exec_context.db_context.delegation_runs.get_by_delegation_id(
-                    delegation_id
-                )
-            )
-            if current is not None and current["status"] == "queued":
-                # Rescheduled as a fresh task rather than retried: the turn in
-                # the way can outlast the run's bounded retries, and running out
-                # of them would strand the run queued.
-                await exec_context.db_context.tasks.enqueue(
-                    task_id=f"{DELEGATED_PROFILE_RUN_TASK_TYPE}_{uuid.uuid4().hex}",
-                    task_type=DELEGATED_PROFILE_RUN_TASK_TYPE,
-                    payload={
-                        "delegation_id": delegation_id,
-                        "interface_type": run["interface_type"],
-                        "conversation_id": run["conversation_id"],
-                        "user_name": run["user_name"] or "",
-                    },
-                    scheduled_at=clock.now()
-                    + timedelta(seconds=THREAD_TURN_DEFER_SECONDS),
-                    max_retries_override=1,
-                    priority=exec_context.inherited_task_priority(),
-                )
-                logger.info(
-                    "Thread run %s is waiting for the turn in progress in its "
-                    "conversation; rescheduled.",
-                    delegation_id,
-                )
+            # Suspended by a shutdown: the lease hands the turn on.
             return
         await self._settle_delegated_turn(
             exec_context,
-            claimed[0],
+            run,
             ChatInteractionResult(
                 status=ChatInteractionStatus.SUCCESS,
                 text_reply=outcome.reply_text,
@@ -2596,23 +3364,95 @@ class TaskWorker:
         run: DelegationRunDict,
         local_target: ProcessingService,
         confirmation_sources: set[int],
+        *,
+        turn_id: str,
+        controller: _SuspendableTurnController,
+        resume: bool,
+        on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None,
     ) -> ChatInteractionResult:
         """Run the turn that follows a run's own delegations finishing.
 
         Their results go into the run's history as internal data rows and are
         marked delivered in the same transaction, before the turn starts: once
         the rows exist the results have reached the run, and a turn that then
-        fails must not have them delivered a second time somewhere else.
+        fails must not have them delivered a second time somewhere else. A
+        resumed turn finds those rows already written under its turn.
         """
-        clock = exec_context.clock or self.clock
-        children = [
-            child
-            for child in await exec_context.db_context.delegation_runs.list_undelivered_children(
-                run
+        if resume:
+            children: list[DelegationRunDict] = []
+            data_ids = [
+                row["internal_id"]
+                for row in await exec_context.db_context.message_history.get_rows_by_turn_id(
+                    turn_id
+                )
+                if row["role"] == "user" and row["is_internal"]
+            ]
+        else:
+            children = [
+                child
+                for child in await exec_context.db_context.delegation_runs.list_undelivered_children(
+                    run
+                )
+                if child["status"] in TERMINAL_DELEGATION_STATUSES
+            ]
+            data_ids = await self._record_continuation_results(
+                exec_context, run, local_target, children, turn_id
             )
-            if child["status"] in TERMINAL_DELEGATION_STATUSES
+        trigger_attachments = [
+            attachment
+            for child in children
+            for attachment in self._delegation_notification_attachments(child) or []
         ]
-        turn_id = str(uuid.uuid4())
+        return await local_target.handle_chat_interaction(
+            db_context=exec_context.db_context,
+            interface_type=run["interface_type"],
+            conversation_id=run["conversation_id"],
+            trigger_content_parts=[
+                {"type": "text", "text": _delegation_continuation_text(children)}
+            ],
+            trigger_interface_message_id=None,
+            user_name=run["user_name"] or exec_context.user_name,
+            user_id=run["user_id"],
+            replied_to_interface_id=None,
+            chat_interface=self._chat_interface_for_interface(
+                exec_context, run["interface_type"]
+            ),
+            chat_interfaces=exec_context.chat_interfaces,
+            confirmation_ui_managers=self._confirmation_ui_managers_for(exec_context),
+            request_confirmation_callback=self._build_delegation_confirmation_callback(
+                run, confirmation_sources
+            ),
+            trigger_attachments=trigger_attachments or None,
+            subconversation_id=run["subconversation_id"],
+            thread_root_id=data_ids[0] if data_ids else None,
+            trigger_is_internal=True,
+            pinned_history_message_ids=data_ids,
+            trigger_role="system",
+            turn_id=turn_id,
+            mid_turn_input_provider=controller,
+            resume=resume,
+            initial_taint_sources=_taint_sources_from_delegation_run(run),
+            tool_call_review_trigger=await _delegation_run_review_trigger(
+                exec_context,
+                run,
+                trigger_type="delegation_completion",
+                active_request_role="system",
+                payload_present=True,
+            ),
+            model_selection=_frozen_model_selection(run, local_target),
+            on_stream_event=on_stream_event,
+        )
+
+    async def _record_continuation_results(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        local_target: ProcessingService,
+        children: list[DelegationRunDict],
+        turn_id: str,
+    ) -> list[int]:
+        """Write finished children's results into the run's history, delivered."""
+        clock = exec_context.clock or self.clock
         child_taints = [
             await delegation_run_result_taint_metadata(exec_context.db_context, child)
             for child in children
@@ -2652,48 +3492,7 @@ class TaskWorker:
                 data_ids.append(data_id)
             return data_ids
 
-        data_ids = await exec_context.db_context.atomic(_record_results)
-        trigger_attachments = [
-            attachment
-            for child in children
-            for attachment in self._delegation_notification_attachments(child) or []
-        ]
-        return await local_target.handle_chat_interaction(
-            db_context=exec_context.db_context,
-            interface_type=run["interface_type"],
-            conversation_id=run["conversation_id"],
-            trigger_content_parts=[
-                {"type": "text", "text": _delegation_continuation_text(children)}
-            ],
-            trigger_interface_message_id=None,
-            user_name=run["user_name"] or exec_context.user_name,
-            user_id=run["user_id"],
-            replied_to_interface_id=None,
-            chat_interface=self._chat_interface_for_interface(
-                exec_context, run["interface_type"]
-            ),
-            chat_interfaces=exec_context.chat_interfaces,
-            confirmation_ui_managers=exec_context.confirmation_ui_managers,
-            request_confirmation_callback=self._build_delegation_confirmation_callback(
-                exec_context, run, confirmation_sources
-            ),
-            trigger_attachments=trigger_attachments or None,
-            subconversation_id=run["subconversation_id"],
-            thread_root_id=data_ids[0] if data_ids else None,
-            trigger_is_internal=True,
-            pinned_history_message_ids=data_ids,
-            trigger_role="system",
-            turn_id=turn_id,
-            initial_taint_sources=_taint_sources_from_delegation_run(run),
-            tool_call_review_trigger=await _delegation_run_review_trigger(
-                exec_context,
-                run,
-                trigger_type="delegation_completion",
-                active_request_role="system",
-                payload_present=True,
-            ),
-            model_selection=_frozen_model_selection(run, local_target),
-        )
+        return await exec_context.db_context.atomic(_record_results)
 
     async def _settle_delegated_turn(
         self,
@@ -2825,10 +3624,13 @@ class TaskWorker:
         ``on_committed`` runs for the caller that wins that CAS -- the one
         caller that may count the run, since anything recorded by a loser would
         be recorded again by whichever attempt eventually commits. It runs
-        before the notification, which can raise (a transient
-        ``ChatDeliveryError`` is expected here): the run is terminal either
-        way, and the retry exits at the terminal-status guard without another
-        chance to record it, so accounting must not sit behind delivery.
+        before delivery is queued: the run is terminal either way, and a retry
+        exits at the terminal-status guard without another chance to record
+        it, so accounting must not sit behind delivery.
+
+        Delivery is queued as a task of its own rather than run here: it can
+        wake the delegating profile for a whole turn, which must not run in
+        whatever is left of this caller's handler budget.
 
         Returns whether this caller won the CAS.
         """
@@ -2868,8 +3670,11 @@ class TaskWorker:
             await settlement.on_committed()
         if on_committed is not None:
             await on_committed()
+        await self._notify_subconversation_hub(
+            terminal_run, reason="delegation_settled"
+        )
         await self._schedule_delegation_reconcile(exec_context, terminal_run)
-        await self._deliver_terminal_delegation(exec_context, terminal_run, force=False)
+        await self._queue_delegation_delivery(exec_context, terminal_run, force=False)
         return True
 
     async def _submit_pollable_delegation(
@@ -2928,6 +3733,13 @@ class TaskWorker:
                 initial_taint_state=_taint_state_from_delegation_run(run),
                 source_turn_id=run["source_turn_id"],
                 model_selection=_model_selection_from_delegation_run(run),
+                review_trigger=await _delegation_run_review_trigger(
+                    exec_context,
+                    run,
+                    trigger_type="delegation_request",
+                    active_request_role="user",
+                    payload_present=False,
+                ),
             )
         except Exception as exc:
             await self._handle_submit_failure(
@@ -3061,6 +3873,13 @@ class TaskWorker:
                 initial_taint_state=_taint_state_from_delegation_run(run),
                 source_turn_id=run["source_turn_id"],
                 model_selection=_model_selection_from_delegation_run(run),
+                review_trigger=await _delegation_run_review_trigger(
+                    exec_context,
+                    run,
+                    trigger_type="delegation_request",
+                    active_request_role="user",
+                    payload_present=False,
+                ),
             )
         except Exception as exc:
             await self._handle_submit_failure(
@@ -3175,7 +3994,13 @@ class TaskWorker:
         run = await exec_context.db_context.delegation_runs.get_by_delegation_id(
             delegation_id
         )
-        if run is None or run["status"] in TERMINAL_DELEGATION_STATUSES:
+        if run is None:
+            return
+        if run["status"] in TERMINAL_DELEGATION_STATUSES:
+            # A retry of a poll that finalized the run but was cut off before
+            # it queued the delivery.
+            if run["notified_at"] is None:
+                await self._queue_delegation_delivery(exec_context, run, force=False)
             return
         if run["status"] != "awaiting_remote":
             logger.warning(
@@ -3400,7 +4225,9 @@ class TaskWorker:
                 remote_task_id, run["remote_context_id"]
             )
             return result, None, False
-        observation = await target_service.observe_async(remote_task_id)
+        observation = _carry_remote_start(
+            await target_service.observe_async(remote_task_id), run
+        )
         accepted = (
             await exec_context.db_context.delegation_runs.record_remote_observation(
                 run["delegation_id"],
@@ -3454,6 +4281,12 @@ class TaskWorker:
                 conversation_id=run["conversation_id"],
                 taint_state=taint_state,
                 db_context=exec_context.db_context,
+                # SQLite hands timestamps back naive; the filter needs UTC.
+                submitted_at=(
+                    _as_aware_utc(run["started_at"])
+                    if run["started_at"] is not None
+                    else None
+                ),
             )
         except DelegationPermanentError as exc:
             logger.exception(
@@ -3684,18 +4517,65 @@ class TaskWorker:
         exec_context: ToolExecutionContext,
         run: DelegationRunDict,
     ) -> None:
-        """Force-notify a terminal run, isolating per-run delivery failures.
+        """Queue a forced delivery of a terminal run.
 
-        A delivery failure for one run must not abort the rest of a cleanup
-        batch. A transient one leaves the run terminal with ``notified_at``
-        NULL, so the next cleanup pass re-attempts it via
-        ``find_terminal_unnotified`` rather than stranding it (or its siblings).
-        A permanent one advances the run's delivery stage and tries the next
-        thing, because retrying what was just refused for a settled reason only
-        produces the same refusal every hour forever.
+        Queued rather than delivered here, so one run's delivery neither
+        aborts the rest of a cleanup batch nor spends its handler budget. A
+        delivery that keeps failing transiently leaves the run terminal with
+        ``notified_at`` NULL, so a later cleanup pass queues it again via
+        ``find_terminal_unnotified`` rather than stranding it.
         """
-        with contextlib.suppress(DelegationNotificationError):
-            await self._deliver_terminal_delegation(exec_context, run, force=True)
+        await self._queue_delegation_delivery(exec_context, run, force=True)
+
+    async def _queue_delegation_delivery(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        *,
+        force: bool,
+    ) -> None:
+        """Queue the delivery of a terminal run (see ``delegation_delivery``)."""
+        await queue_delegation_delivery(
+            exec_context.db_context.tasks, run["delegation_id"], force=force
+        )
+
+    async def handle_delegation_delivery(
+        self,
+        exec_context: ToolExecutionContext,
+        payload: DelegationDeliveryPayload,
+    ) -> None:
+        """Deliver a terminal run's result, unless it already has been.
+
+        A transient failure raises, so the task retries; once its retries are
+        spent, the hourly cleanup queues the run again. A delivery that wakes
+        the delegating profile launches that turn on the background turn
+        runner and returns; a wake turn cut off by its process going away is
+        resumed by the delivery its lease queues, rather than started again
+        (see :meth:`_wake_source_profile_for_delegation`).
+        """
+        delegation_id = payload["delegation_id"]
+        run = await exec_context.db_context.delegation_runs.get_by_delegation_id(
+            delegation_id
+        )
+        if run is None:
+            raise ValueError(f"Delegation run '{delegation_id}' not found")
+        if run["status"] not in TERMINAL_DELEGATION_STATUSES:
+            logger.warning(
+                "Delivery queued for delegation %s, which is not terminal (%s); "
+                "skipping.",
+                delegation_id,
+                run["status"],
+            )
+            return
+        if run["notified_at"] is not None:
+            logger.info("Delegation %s was already delivered.", delegation_id)
+            return
+        await self._deliver_terminal_delegation(
+            exec_context,
+            run,
+            force=payload["force"],
+            wake_attempt=payload.get("wake_attempt", 0),
+        )
 
     async def _deliver_terminal_delegation(
         self,
@@ -3703,6 +4583,8 @@ class TaskWorker:
         run: DelegationRunDict,
         *,
         force: bool,
+        wake_attempt: int = 0,
+        wake_inline: bool = False,
     ) -> None:
         """Deliver a terminal run, advancing stages while failures are permanent.
 
@@ -3720,6 +4602,11 @@ class TaskWorker:
         thread, where the user reads it, so it is recorded as delivered without
         waking its source. Every path that ends a run comes through here, which
         is what keeps the hourly cleanup from waking Home for one.
+
+        A delivery that has to wake the delegating profile launches the rest of
+        itself on the background turn runner, with ``wake_inline`` set, and
+        returns: the wake turn is a whole LLM turn and does not belong in a task
+        handler. From there a failure is the hourly cleanup's to retry.
         """
         if run["run_kind"] == "thread":
             if run["notified_at"] is None:
@@ -3736,7 +4623,13 @@ class TaskWorker:
             return
         while True:
             try:
-                await self._notify_delegation_if_needed(exec_context, run, force=force)
+                await self._notify_delegation_if_needed(
+                    exec_context,
+                    run,
+                    force=force,
+                    wake_attempt=wake_attempt,
+                    wake_inline=wake_inline,
+                )
                 return
             except DelegationNotificationError as failure:
                 next_run = await self._record_delegation_notify_failure(
@@ -3745,6 +4638,60 @@ class TaskWorker:
                 if next_run is None:
                     raise
                 run = next_run
+
+    def _launch_wake_delivery(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        *,
+        force: bool,
+        wake_attempt: int,
+    ) -> None:
+        """Run a delivery that wakes the delegating profile as a background turn.
+
+        The body is the delivery itself, re-entered with the wake run inline, so
+        a wake that fails falls back and advances stages exactly as it would in
+        the task. A failure that escapes it is left to the hourly cleanup, which
+        queues every unnotified terminal run again.
+
+        One wake per run at a time: a web wake turn has no time limit, so the
+        hourly cleanup can queue a second delivery of a run whose wake is still
+        running. That one leaves the run to the running wake, which marks it
+        notified or, failing, leaves it for a later pass.
+        """
+        name = f"delegation-wake:{run['delegation_id']}"
+        if self.background_turns.is_running(name):
+            logger.info(
+                "Delegation %s is already waking its source profile; not starting "
+                "a second wake.",
+                run["delegation_id"],
+            )
+            return
+
+        async def deliver() -> None:
+            try:
+                await self._deliver_terminal_delegation(
+                    exec_context,
+                    run,
+                    force=force,
+                    wake_attempt=wake_attempt,
+                    wake_inline=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Delivery of delegation %s failed; the hourly cleanup will "
+                    "queue it again.",
+                    run["delegation_id"],
+                )
+
+        # The wake turn arms and tracks its own lease once it starts.
+        self.background_turns.launch(
+            name,
+            deliver(),
+            lease=None,
+            database=exec_context.db_context,
+            request_suspend=lambda: None,
+        )
 
     async def _record_delegation_notify_failure(
         self,
@@ -3863,83 +4810,44 @@ class TaskWorker:
             now - _as_aware_utc(first_failed_at) > DELEGATION_NOTIFY_TRANSIENT_MAX_AGE
         )
 
+    def _confirmation_ui_managers_for(
+        self, exec_context: ToolExecutionContext
+    ) -> dict[str, ConfirmationUIManager] | None:
+        """The confirmation UIs a delegated run shows its deferred requests in."""
+        return exec_context.confirmation_ui_managers or self.confirmation_ui_managers
+
+    @staticmethod
     def _build_delegation_confirmation_callback(
-        self,
-        exec_context: ToolExecutionContext,
         run: DelegationRunDict,
         confirmation_sources: set[int],
-    ) -> RequestConfirmationCallback | None:
-        """Build a confirmation callback for a delegated profile background run.
+    ) -> RequestConfirmationCallback:
+        """Build the confirmation callback for a delegated profile background run.
+
+        Nobody is waiting on a delegated run to answer a prompt, so a
+        confirm-gated call is deferred, as an email action's is: a durable
+        request addressed to the run's owner, shown in the run's conversation,
+        that runs the call once approved while the run carries on. A run with
+        no owner, or a call whose result the run would need, fails closed.
 
         Each confirmation's source message is added to ``confirmation_sources``,
         which is how a stopped turn finds the requests it left pending.
         """
-        confirmation_ui_managers = (
-            exec_context.confirmation_ui_managers or self.confirmation_ui_managers
-        )
-        if confirmation_ui_managers is None:
-            return None
-
-        confirmation_manager = confirmation_ui_managers.get(run["interface_type"])
-        if confirmation_manager is None:
-            logger.info(
-                "Delegation run %s has no confirmation manager for interface %s.",
-                run["delegation_id"],
-                run["interface_type"],
-            )
-            return None
-
-        async def request_confirmation(
-            interface_type: str,
-            conversation_id: str,
-            turn_id: str | None,
-            tool_name: str,
-            call_id: str,
-            # ast-grep-ignore: no-dict-any - confirmation callback protocol carries arbitrary tool arguments
-            tool_args: dict[str, Any],
-            timeout_seconds: float,
-            context: ToolExecutionContext,
-        ) -> ConfirmationOutcome:
-            _ = interface_type
-            _ = conversation_id
-            prompt_text = await render_tool_confirmation(tool_name, tool_args, context)
-
-            display_turn_id = run["source_turn_id"] or turn_id
-            execution_turn_id = turn_id
-            source_message_internal_id = None
-            if execution_turn_id is not None:
-                source_row = (
-                    await context.db_context.message_history.get_user_row_by_turn_id(
-                        execution_turn_id
-                    )
-                )
-                if source_row is not None:
-                    source_message_internal_id = source_row["internal_id"]
-                    confirmation_sources.add(source_message_internal_id)
-
-            taint_state_json = (
-                context.taint_tracker.snapshot().to_metadata()
-                if context.taint_tracker is not None
-                else None
-            )
-            return await confirmation_manager.request_confirmation(
-                conversation_id=run["conversation_id"],
+        deferred = build_deferred_confirmation_callback(
+            target_user_id=run["user_id"],
+            source_prefix="From a background task — approve to run:",
+            missing_owner_message=lambda tool_name: (
+                "This background task has no recorded owner, so the "
+                f"confirm-gated tool '{tool_name}' cannot be approved and "
+                "was not run."
+            ),
+            delivery_target=ConfirmationDeliveryTarget(
                 interface_type=run["interface_type"],
-                turn_id=display_turn_id,
-                prompt_text=prompt_text,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                timeout=timeout_seconds,
-                target_user_id=run["user_id"],
-                tool_call_id=call_id,
-                source_message_internal_id=source_message_internal_id,
-                wait_for_durable_execution=False,
-                taint_state_json=taint_state_json,
-                processing_profile_id=context.processing_profile_id,
-                tool_call_review_authorization=context.tool_call_review_authorization,
-            )
-
-        return request_confirmation
+                conversation_id=run["conversation_id"],
+            ),
+        )
+        return _SourceTrackingDeferredConfirmation(
+            deferred=deferred, sources=confirmation_sources
+        )
 
     async def _fail_delegation_run(
         self,
@@ -3983,8 +4891,9 @@ class TaskWorker:
             await settlement.on_committed()
         if on_committed is not None:
             await on_committed()
+        await self._notify_subconversation_hub(run, reason="delegation_failed")
         await self._schedule_delegation_reconcile(exec_context, run)
-        await self._deliver_terminal_delegation(exec_context, run, force=force_notify)
+        await self._queue_delegation_delivery(exec_context, run, force=force_notify)
         return True
 
     def _observable_target_for(
@@ -4104,7 +5013,9 @@ class TaskWorker:
         )
 
         try:
-            observation = await target_service.observe_async(remote_task_id)
+            observation = _carry_remote_start(
+                await target_service.observe_async(remote_task_id), run
+            )
         except DelegationTaskNotFoundError:
             # The provider no longer knows this run, so there is nothing left
             # to learn from it. Settle rather than spend the remaining reads.
@@ -4290,6 +5201,8 @@ class TaskWorker:
         run: DelegationRunDict,
         *,
         force: bool = False,
+        wake_attempt: int = 0,
+        wake_inline: bool = True,
     ) -> None:
         """Record and deliver a terminal delegation notification when needed.
 
@@ -4325,9 +5238,15 @@ class TaskWorker:
             return
 
         source_service = self._source_service_for_delegation(exec_context, run)
+        wake_timed_out = False
         # At canned_pending the model has already been asked and its answer was
         # refused too, so only the short standard notice is left to try.
         if source_service is not None and stage != "canned_pending":
+            if not wake_inline:
+                self._launch_wake_delivery(
+                    exec_context, run, force=force, wake_attempt=wake_attempt
+                )
+                return
             try:
                 await self._wake_source_profile_for_delegation(
                     exec_context,
@@ -4335,6 +5254,7 @@ class TaskWorker:
                     source_service,
                     clock,
                     stage=stage,
+                    attempt=wake_attempt,
                 )
                 return
             except DelegationNotificationError as wake_failure:
@@ -4355,6 +5275,14 @@ class TaskWorker:
                     run["source_profile_id"],
                     run["delegation_id"],
                 )
+            except DelegationWakeTimedOutError:
+                logger.exception(
+                    "Wake turn of source profile '%s' for completed delegation %s "
+                    "ran out of time; sending a short notice instead of the result.",
+                    run["source_profile_id"],
+                    run["delegation_id"],
+                )
+                wake_timed_out = True
             except Exception:
                 logger.exception(
                     "Failed to wake source profile '%s' for completed delegation %s; "
@@ -4367,12 +5295,17 @@ class TaskWorker:
         # stage reached *because* the result would not fit: it would be refused
         # for the same reason. The last resort is a fixed short line with the
         # attachments left off.
+        #
+        # A wake turn that ran out of time has the result in the conversation
+        # already, and the turn itself was working through it, so sending the
+        # whole result again only repeats it into every later prompt.
         last_resort = stage == "canned_pending"
-        message_text = (
-            self._delegation_undeliverable_notice_text(run)
-            if last_resort
-            else self._delegation_notification_text(run)
-        )
+        if last_resort:
+            message_text = self._delegation_undeliverable_notice_text(run)
+        elif wake_timed_out:
+            message_text = self._delegation_wake_timed_out_notice_text(run)
+        else:
+            message_text = self._delegation_notification_text(run)
         attachments = (
             None if last_resort else self._delegation_notification_attachments(run)
         )
@@ -4477,6 +5410,7 @@ class TaskWorker:
         source_service: ProcessingService,
         clock: Clock,
         stage: DelegationNotifyStage = "initial",
+        attempt: int = 0,
     ) -> int | None:
         """Wake the delegating profile with a terminal delegation result.
 
@@ -4494,7 +5428,6 @@ class TaskWorker:
             if stage == "failed_forward"
             else self._delegation_wakeup_text(run)
         )
-        source_subconversation_id = run["source_subconversation_id"]
         wake_turn_id = _turn_id_for_delegation_wake(run, stage)
 
         # --- Delivery checkpoint ---
@@ -4538,7 +5471,326 @@ class TaskWorker:
                 stage=stage,
             )
 
-        # Phase 1: Commit the wakeup message before the LLM turn.
+        async with self._host_wake_turn(exec_context, run, wake_turn_id) as host:
+            try:
+                return await self._run_wake_turn(
+                    exec_context,
+                    run,
+                    source_service,
+                    clock,
+                    chat_interface,
+                    trigger_text,
+                    wake_turn_id,
+                    host,
+                    stage=stage,
+                    attempt=attempt,
+                )
+            except asyncio.CancelledError:
+                if not host.stopped:
+                    raise
+                # The user stopped it, at whatever point the turn had reached.
+                # That is a cancellation this task asked for, not one that
+                # should end it.
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+                await self._record_stopped_wake_turn(
+                    exec_context, run, source_service, clock, wake_turn_id
+                )
+                await host.end("cancelled")
+                return None
+
+    @contextlib.asynccontextmanager
+    async def _host_wake_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        wake_turn_id: str,
+    ) -> AsyncGenerator[_WakeTurnHost]:
+        """Host a wake turn: in the web conversation's stream, or in the background.
+
+        A web conversation takes one turn at a time: the stream hub refuses a
+        second, which is what keeps two turns from interleaving their rows in
+        history. A web wake turn registers there like a turn the user sent, so
+        it waits for a running user turn to finish before it starts, streams
+        live, and takes Stop and steering. Stop is how a stuck one ends, so it
+        has no time limit of its own.
+
+        Anywhere else nothing can stop a wake turn, so it runs against the
+        delegated turn budget instead.
+        """
+        hub = self.stream_hub
+        if hub is None or run["interface_type"] != "web":
+            yield _WakeTurnHost(
+                controller=_SuspendableTurnController(),
+                budget_seconds=self._delegated_turn_budget(),
+            )
+            return
+
+        conversation_id = run["conversation_id"]
+        controller = WebMidTurnController()
+        await self._register_web_wake_turn(hub, run, wake_turn_id, controller)
+        task = asyncio.current_task()
+        if task is not None:
+            # What the Stop endpoint cancels, after flagging the controller.
+            hub.attach_producer_task(conversation_id, wake_turn_id, task)
+        publisher = HubTurnEventPublisher(
+            hub=hub,
+            conversation_id=conversation_id,
+            turn_id=wake_turn_id,
+            db_context=exec_context.db_context,
+            attachment_registry=exec_context.attachment_registry,
+            acting_user_id=run["user_id"],
+        )
+
+        async def end(status: TurnStatus) -> None:
+            await publisher.flush()
+            await hub.end_turn(conversation_id, turn_id=wake_turn_id, status=status)
+
+        host = _WakeTurnHost(
+            controller=controller,
+            budget_seconds=None,
+            on_stream_event=publisher.publish,
+            end_turn=end,
+        )
+        try:
+            yield host
+        except BaseException:
+            await host.end("failed")
+            raise
+        await host.end("complete")
+
+    async def _register_web_wake_turn(
+        self,
+        hub: ConversationStreamHub,
+        run: DelegationRunDict,
+        wake_turn_id: str,
+        controller: WebMidTurnController,
+    ) -> None:
+        """Register the wake turn in the hub, once no other turn is running."""
+        conversation_id = run["conversation_id"]
+        while True:
+            generation = hub.changes.generation
+            try:
+                await hub.start_turn(
+                    conversation_id,
+                    turn_id=wake_turn_id,
+                    user_id=run["user_id"] or "",
+                    started_at=self.clock.now(),
+                    mid_turn_controller=controller,
+                    reject_if_running=True,
+                )
+                return
+            except TurnAlreadyExistsError as exc:
+                if exc.turn.status != "running":
+                    # This turn's record from an earlier attempt, which ended.
+                    await hub.discard_turn(conversation_id, wake_turn_id)
+                    continue
+            except ConversationTurnRunningError:
+                pass
+            logger.info(
+                "Wake turn %s for delegation %s is waiting for the turn running "
+                "in conversation %s.",
+                wake_turn_id,
+                run["delegation_id"],
+                conversation_id,
+            )
+            await hub.changes.wait_beyond(
+                generation, timeout=_WAKE_TURN_BUSY_RECHECK_SECONDS
+            )
+
+    async def _run_wake_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        source_service: ProcessingService,
+        clock: Clock,
+        chat_interface: ChatInterface | None,
+        trigger_text: str,
+        wake_turn_id: str,
+        host: _WakeTurnHost,
+        *,
+        stage: DelegationNotifyStage,
+        attempt: int,
+    ) -> int | None:
+        """Run the wake turn itself and deliver its response."""
+        source_subconversation_id = run["source_subconversation_id"]
+        # A wake turn already started on an earlier attempt -- cut off by this
+        # task's timeout, or by its process going away -- has its data row and
+        # whatever its tools did in history. Under commit-as-you-go those tool
+        # effects are durable, so the turn continues from them rather than
+        # starting over and repeating them.
+        existing_data_row = (
+            await exec_context.db_context.message_history.get_user_row_by_turn_id(
+                wake_turn_id
+            )
+        )
+        resume = existing_data_row is not None
+        lease = await self._arm_wake_turn_lease(
+            exec_context, run, source_service, wake_turn_id, attempt=attempt
+        )
+        controller = host.controller
+        try:
+            if existing_data_row is not None:
+                logger.info(
+                    "Resuming delegation wake turn %s for %s from the rows an "
+                    "earlier attempt persisted.",
+                    wake_turn_id,
+                    run["delegation_id"],
+                )
+                data_message_internal_id = existing_data_row["internal_id"]
+            else:
+                # Phase 1: Commit the wakeup message before the LLM turn.
+                data_message_internal_id = await self._persist_wake_data_row(
+                    exec_context,
+                    run,
+                    source_service,
+                    clock,
+                    wake_turn_id,
+                )
+
+            model_selection = (
+                await resumed_model_selection(exec_context.db_context, lease.payload)
+                if lease is not None and resume
+                else None
+            )
+            self._track_wake_turn_lease(exec_context, lease, controller)
+
+            # Phase 2: Run the LLM turn untransacted.
+            budget_seconds = host.budget_seconds
+            deadline = asyncio.timeout(budget_seconds)
+            try:
+                async with deadline:
+                    result = await source_service.handle_chat_interaction(
+                        db_context=exec_context.db_context,
+                        interface_type=run["interface_type"],
+                        conversation_id=run["conversation_id"],
+                        trigger_content_parts=[{"type": "text", "text": trigger_text}],
+                        trigger_interface_message_id=None,
+                        user_name=run["user_name"] or exec_context.user_name,
+                        user_id=run["user_id"],
+                        replied_to_interface_id=None,
+                        chat_interface=chat_interface,
+                        chat_interfaces=exec_context.chat_interfaces,
+                        confirmation_ui_managers=exec_context.confirmation_ui_managers,
+                        request_confirmation_callback=build_deferred_confirmation_callback(
+                            target_user_id=run["user_id"],
+                            source_prefix=(
+                                "From a completed delegated task — approve to run:"
+                            ),
+                            missing_owner_message=lambda tool_name: (
+                                "This delegated task has no recorded owner, so the "
+                                f"confirm-gated tool '{tool_name}' cannot be approved and "
+                                "was not run."
+                            ),
+                        ),
+                        trigger_attachments=self._delegation_notification_attachments(
+                            run
+                        ),
+                        subconversation_id=source_subconversation_id,
+                        thread_root_id=data_message_internal_id,
+                        trigger_is_internal=True,
+                        pinned_history_message_ids=[data_message_internal_id],
+                        trigger_role="system",
+                        turn_id=wake_turn_id,
+                        mid_turn_input_provider=controller,
+                        model_selection=model_selection,
+                        resume=resume,
+                        on_stream_event=host.on_stream_event,
+                        initial_taint_sources=_taint_sources_from_delegation_run(run),
+                        tool_call_review_trigger=await _delegation_run_review_trigger(
+                            exec_context,
+                            run,
+                            trigger_type="delegation_completion",
+                            active_request_role="system",
+                            payload_present=True,
+                        ),
+                    )
+            except TimeoutError as timeout:
+                if not deadline.expired() or budget_seconds is None:
+                    raise
+                raise DelegationWakeTimedOutError(
+                    run["delegation_id"], budget_seconds
+                ) from timeout
+            await host.end("complete")
+
+            # Phase 3: deliver, then record the delivery and mark notified
+            # atomically.
+            return await self._deliver_delegation_wake_response(
+                exec_context,
+                run,
+                result,
+                chat_interface,
+                clock,
+                wake_turn_id,
+                data_message_internal_id,
+                stage=stage,
+            )
+        finally:
+            if lease is not None and self.turn_lease_registry is not None:
+                await self.turn_lease_registry.release(lease)
+
+    async def _record_stopped_wake_turn(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        source_service: ProcessingService,
+        clock: Clock,
+        wake_turn_id: str,
+    ) -> None:
+        """Close a wake turn the user stopped, and count the result as delivered.
+
+        The user chose to stop working on the result, so nothing more is sent
+        -- and the run is marked notified, or the hourly cleanup would start it
+        again. A turn stopped before its data row was written has no thread to
+        put the stopped reply in, so the reply stands on its own.
+        """
+        data_row = (
+            await exec_context.db_context.message_history.get_user_row_by_turn_id(
+                wake_turn_id
+            )
+        )
+        data_message_internal_id = data_row["internal_id"] if data_row else None
+        stopped_taint_metadata = await delegation_run_result_taint_metadata(
+            exec_context.db_context, run
+        )
+
+        async def record(txn: DatabaseTransaction) -> None:
+            stopped_message_id = await txn.message_history.add_message(
+                AssistantMessage(
+                    content="_Stopped._", taint_metadata=stopped_taint_metadata
+                ),
+                interface_type=run["interface_type"],
+                conversation_id=run["conversation_id"],
+                timestamp=clock.now(),
+                turn_id=wake_turn_id,
+                thread_root_id=data_message_internal_id,
+                processing_profile_id=source_service.service_config.id,
+                user_id=run["user_id"],
+                subconversation_id=run["source_subconversation_id"],
+            )
+            await txn.delegation_runs.mark_notified(
+                delegation_id=run["delegation_id"],
+                result_message_internal_id=stopped_message_id,
+                notified_at=clock.now(),
+            )
+
+        await exec_context.db_context.atomic(record)
+        logger.info(
+            "Wake turn %s for delegation %s was stopped by the user.",
+            wake_turn_id,
+            run["delegation_id"],
+        )
+
+    async def _persist_wake_data_row(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        source_service: ProcessingService,
+        clock: Clock,
+        wake_turn_id: str,
+    ) -> int:
+        """Persist the wake turn's data row: the result, as lower-priority data."""
         wakeup_data_taint_metadata = await delegation_run_result_taint_metadata(
             exec_context.db_context, run
         )
@@ -4560,7 +5812,7 @@ class TaskWorker:
                 processing_profile_id=source_service.service_config.id,
                 user_id=run["user_id"],
                 attachments=self._delegation_notification_attachments(run),
-                subconversation_id=source_subconversation_id,
+                subconversation_id=run["source_subconversation_id"],
                 is_internal=True,
             )
         )
@@ -4568,56 +5820,58 @@ class TaskWorker:
             raise DelegationNotificationError(
                 f"Failed to persist wakeup data for delegation {run['delegation_id']}."
             )
+        return data_message_internal_id
 
-        # Phase 2: Run the LLM turn untransacted.
-        result = await source_service.handle_chat_interaction(
-            db_context=exec_context.db_context,
-            interface_type=run["interface_type"],
-            conversation_id=run["conversation_id"],
-            trigger_content_parts=[{"type": "text", "text": trigger_text}],
-            trigger_interface_message_id=None,
-            user_name=run["user_name"] or exec_context.user_name,
-            user_id=run["user_id"],
-            replied_to_interface_id=None,
-            chat_interface=chat_interface,
-            chat_interfaces=exec_context.chat_interfaces,
-            confirmation_ui_managers=exec_context.confirmation_ui_managers,
-            request_confirmation_callback=build_deferred_confirmation_callback(
-                target_user_id=run["user_id"],
-                source_prefix=("From a completed delegated task — approve to run:"),
-                missing_owner_message=lambda tool_name: (
-                    "This delegated task has no recorded owner, so the "
-                    f"confirm-gated tool '{tool_name}' cannot be approved and "
-                    "was not run."
-                ),
-            ),
-            trigger_attachments=self._delegation_notification_attachments(run),
-            subconversation_id=source_subconversation_id,
-            thread_root_id=data_message_internal_id,
-            trigger_is_internal=True,
-            pinned_history_message_ids=[data_message_internal_id],
-            trigger_role="system",
-            turn_id=wake_turn_id,
-            initial_taint_sources=_taint_sources_from_delegation_run(run),
-            tool_call_review_trigger=await _delegation_run_review_trigger(
-                exec_context,
-                run,
-                trigger_type="delegation_completion",
-                active_request_role="system",
-                payload_present=True,
+    async def _arm_wake_turn_lease(
+        self,
+        exec_context: ToolExecutionContext,
+        run: DelegationRunDict,
+        source_service: ProcessingService,
+        wake_turn_id: str,
+        *,
+        attempt: int,
+    ) -> TurnLease | None:
+        """Arm the lease that resumes this wake turn if its process goes away.
+
+        Armed before the turn writes anything, like every other turn's lease.
+        ``attempt`` counts the interruptions the turn has already had, so one
+        that keeps taking its process down is closed off rather than resumed
+        for ever.
+        """
+        registry = self.turn_lease_registry
+        if registry is None:
+            return None
+        return await registry.arm(
+            exec_context.db_context.tasks,
+            TurnResumePayload(
+                resumer=DELEGATION_WAKE_RESUMER,
+                interface_type=run["interface_type"],
+                conversation_id=run["conversation_id"],
+                turn_id=wake_turn_id,
+                user_id=run["user_id"] or "",
+                user_name=run["user_name"] or exec_context.user_name,
+                processing_profile_id=source_service.service_config.id,
+                attempt=attempt,
+                delegation_id=run["delegation_id"],
             ),
         )
 
-        # Phase 3: deliver, then record the delivery and mark notified atomically.
-        return await self._deliver_delegation_wake_response(
-            exec_context,
-            run,
-            result,
-            chat_interface,
-            clock,
-            wake_turn_id,
-            data_message_internal_id,
-            stage=stage,
+    def _track_wake_turn_lease(
+        self,
+        exec_context: ToolExecutionContext,
+        lease: TurnLease | None,
+        controller: _SuspendableTurnController | WebMidTurnController,
+    ) -> None:
+        """Renew the lease while the turn runs; a shutdown suspends the turn."""
+        registry = self.turn_lease_registry
+        task = asyncio.current_task()
+        if registry is None or lease is None or task is None:
+            return
+        registry.track(
+            lease,
+            task,
+            database=exec_context.db_context,
+            request_suspend=controller.request_suspend,
         )
 
     async def _deliver_delegation_wake_response(
@@ -4981,6 +6235,16 @@ class TaskWorker:
             f"A delegated task ({run['delegation_id']}) finished, but its result "
             "could not be delivered here. Ask me about it and I will send it in "
             "a form this channel accepts."
+        )
+
+    def _delegation_wake_timed_out_notice_text(self, run: DelegationRunDict) -> str:
+        """Build the notice for a wake turn that ran out of time mid-way."""
+        minutes = round(self._delegated_turn_budget() / 60)
+        return (
+            f"A delegated task ({run['delegation_id']}) finished, but I ran out of "
+            f"time (about {minutes} minutes) while working through its result. "
+            "The result is saved in this conversation: ask me to carry on and I "
+            "will pick up from there."
         )
 
     def _delegation_notification_text(self, run: DelegationRunDict) -> str:
@@ -5676,10 +6940,13 @@ class TaskWorker:
                 effective_timeout = self._timeout_for_task_type(task["task_type"])
                 handler_started = time.monotonic()
                 try:
-                    completion_note = await asyncio.wait_for(
-                        handler(exec_context, task["payload"]),
-                        timeout=effective_timeout,
-                    )
+                    with running_as(
+                        self.task_workloads.get(task["task_type"], Workload.INTERACTIVE)
+                    ):
+                        completion_note = await asyncio.wait_for(
+                            handler(exec_context, task["payload"]),
+                            timeout=effective_timeout,
+                        )
                     logger.debug(
                         f"HANDLER SUCCESS: Worker {self.worker_id} completed handler for task {task['task_id']}"
                     )
@@ -6114,8 +7381,7 @@ class TaskWorker:
         """The task-processing loop body, run with a registered wake event."""
         logger.info(f"Task worker {self.worker_id} run loop started.")
         # Get task types dequeued by *this specific instance*
-        task_types_handled = self.dequeued_task_types()
-        if not task_types_handled:
+        if not self.task_handlers:
             logger.warning(
                 f"Task worker {self.worker_id} has no task types to dequeue. Exiting loop."
             )
@@ -6157,7 +7423,7 @@ class TaskWorker:
                 try:  # Inner try for dequeue
                     task = await dequeue_context.tasks.dequeue(
                         worker_id=self.worker_id,
-                        task_types=task_types_handled,
+                        task_types=self.dequeued_task_types(),
                         current_time=self.clock.now(),  # Pass current time from worker's clock
                         min_priority=self.min_priority,
                     )
@@ -6182,9 +7448,23 @@ class TaskWorker:
                         process_context = Database(
                             engine=engine,
                         )
-                        advance_request = await self._process_task(
-                            process_context, task, wake_up_event
+                        self.current_task_id = task["task_id"]
+                        self.current_task_deadline = self.clock.now() + timedelta(
+                            seconds=self._timeout_for_task_type(task["task_type"])
                         )
+                        renewer = asyncio.create_task(
+                            self._renew_claim_while_running(task["task_id"])
+                        )
+                        try:
+                            advance_request = await self._process_task(
+                                process_context, task, wake_up_event
+                            )
+                        finally:
+                            renewer.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await renewer
+                            self.current_task_id = None
+                            self.current_task_deadline = None
                         if advance_request is not None:
                             advance_context = Database(
                                 engine=engine,
@@ -6194,6 +7474,9 @@ class TaskWorker:
                             )
                         self._update_last_activity()  # Update after successful task processing
 
+                    if task["task_type"] in BACKGROUND_TURN_TASK_TYPES:
+                        self._launch_turn_task(task, wake_up_event)
+                        return
                     try:  # Inner try for task processing
                         await process_dequeued_task()
                     except Exception as e:
@@ -6454,6 +7737,8 @@ async def _process_script_wake_llm(
     event_data: dict[str, Any],
     listener_id: str | None,
     home_owner_user_id: str | None,
+    *,
+    payload_trusted: bool = False,
 ) -> None:
     """Process wake_llm calls accumulated during script execution.
 
@@ -6464,7 +7749,9 @@ async def _process_script_wake_llm(
 
     A script fired by an event listener wakes under ``event_handler``, as the
     listener's own wake_llm action would: the wake carries the untrusted event
-    to a turn that reads it. A scheduled script wakes under its own profile.
+    to a turn that reads it. A listener on a ``trusted_events`` source/server
+    (with a recorded creating profile) or a scheduled script wakes under its
+    own profile.
 
     Args:
         exec_context: The execution context with DB access
@@ -6472,6 +7759,8 @@ async def _process_script_wake_llm(
         event_data: The original event data that triggered the script
         listener_id: ID of the event listener that ran the script
         home_owner_user_id: Whose Home the script's own wakes land in, if any
+        payload_trusted: Whether the triggering event came from a trusted event
+            source or MCP server.
     """
 
     # A script running under a confined profile (allow_wake_llm disabled) must
@@ -6479,7 +7768,10 @@ async def _process_script_wake_llm(
     # Refuse here, mirroring the create_automation/execute_action guard.
     assert_wake_llm_allowed(ActionType.WAKE_LLM, exec_context.allow_wake_llm)
     wake_profile_id = (
-        EVENT_HANDLER_PROFILE_ID if listener_id else exec_context.processing_profile_id
+        EVENT_HANDLER_PROFILE_ID
+        if listener_id
+        and not (payload_trusted and exec_context.processing_profile_id is not None)
+        else exec_context.processing_profile_id
     )
 
     to_source = [ctx for ctx in wake_contexts if not ctx.get("new_conversation")]
@@ -6754,6 +8046,53 @@ def _resolve_execution_service(
         )
 
     return cast("ProcessingService", candidate)
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceTrackingDeferredConfirmation:
+    """A deferred confirmation that records each request's source message.
+
+    A delegated turn that is stopped withdraws what it left pending, and finds
+    those requests by their source messages.
+    """
+
+    deferred: RequestConfirmationCallback
+    sources: set[int]
+
+    def is_deferred_confirmation(self) -> bool:
+        """Approval runs the call later; it does not resume this turn."""
+        return True
+
+    async def __call__(
+        self,
+        interface_type: str,
+        conversation_id: str,
+        turn_id: str | None,
+        tool_name: str,
+        call_id: str,
+        tool_args: ToolArguments,
+        timeout_seconds: float,
+        context: ToolExecutionContext,
+    ) -> ConfirmationOutcome:
+        """Note the turn's source message, then defer the call."""
+        if turn_id is not None:
+            source_row = (
+                await context.db_context.message_history.get_user_row_by_turn_id(
+                    turn_id
+                )
+            )
+            if source_row is not None:
+                self.sources.add(source_row["internal_id"])
+        return await self.deferred(
+            interface_type,
+            conversation_id,
+            turn_id,
+            tool_name,
+            call_id,
+            tool_args,
+            timeout_seconds,
+            context,
+        )
 
 
 def build_script_confirmation_callback(
@@ -7049,6 +8388,17 @@ async def handle_script_execution(
                     script_name or "inline",
                     refusal,
                 )
+                await _post_firing_rejection_notice(
+                    exec_context,
+                    payload,
+                    artifact_refs=_script_firing_artifact_refs(
+                        payload,
+                        stored_script=stored_script,
+                        script_closure=script_closure,
+                    ),
+                    source=script_code,
+                    reason=refusal,
+                )
                 return f"Script was not run: {refusal}"
 
     if processing_service is not None:
@@ -7096,6 +8446,9 @@ async def handle_script_execution(
                     listener_id=listener_id,
                     home_owner_user_id=home_owner_for(
                         payload.get("config") or {}, exec_context.user_id
+                    ),
+                    payload_trusted=bool(
+                        payload.get("tool_call_review_trigger_payload_trusted")
                     ),
                 )
 
@@ -7234,11 +8587,12 @@ async def _build_confirmation_execution_context(
     # read processing_profile_id directly (history filtering, automation
     # stamping) see the same profile their provider belongs to.
     processing_profile_id = processing_service.service_config.id
-    subconversation_id = (
-        str(source_row["subconversation_id"])
-        if source_row is not None and source_row.get("subconversation_id") is not None
-        else exec_context.subconversation_id
-    )
+    if source_row is None and request["origin_conversation_id"] is not None:
+        subconversation_id = request["origin_subconversation_id"]
+    elif source_row is not None and source_row.get("subconversation_id") is not None:
+        subconversation_id = str(source_row["subconversation_id"])
+    else:
+        subconversation_id = exec_context.subconversation_id
 
     chat_interface = exec_context.chat_interface
     if exec_context.chat_interfaces is not None:

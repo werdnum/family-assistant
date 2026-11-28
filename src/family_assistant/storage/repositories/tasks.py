@@ -24,6 +24,8 @@ from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.repositories.base import BaseRepository
 from family_assistant.storage.tasks import (
     ACTIVE_TASK_STATUSES,
+    STALE_TASK_TIMEOUT_MINUTES,
+    TaskAlreadyExistsError,
     TaskPriority,
     notify_workers,
     tasks_table,
@@ -35,22 +37,6 @@ logger = logging.getLogger(__name__)
 # Statuses a system task's row can be in when it has finished with the
 # occurrence it holds, and so can be handed the next one.
 TERMINAL_TASK_STATUSES = ("done", "failed")
-
-# How long a task may sit in `processing` before dequeue treats its worker as
-# dead and reclaims it. Must be well above the handler timeout (300s), or a
-# running worker is reclaimed out from under itself.
-STALE_TASK_TIMEOUT_MINUTES = 15
-
-
-class TaskAlreadyExistsError(RuntimeError):
-    """A non-system task id is already in the queue.
-
-    A deterministic task id is how a producer says "one of these at a time",
-    so the collision is information rather than a failure: the work is already
-    in flight. Typed, so a producer that means it can catch this and nothing
-    else; a subclass of RuntimeError, because that is what this has always
-    raised and a caller that catches the general case still does.
-    """
 
 
 def _revive_if_terminal(
@@ -367,6 +353,54 @@ class TasksRepository(BaseRepository):
         )
         return (await self._db.execute(stmt)).rowcount > 0
 
+    async def renew_claim(self, task_id: str, now: datetime, *, locked_by: str) -> bool:
+        """Refresh ``locked_by``'s claim on a task it is still running.
+
+        Keeps a live handler from looking stale to dequeue however long it is
+        allowed to run. Returns False when the worker no longer holds the claim.
+        """
+        if now.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+        stmt = (
+            update(tasks_table)
+            .where(
+                tasks_table.c.task_id == task_id,
+                tasks_table.c.status == "processing",
+                tasks_table.c.locked_by == locked_by,
+            )
+            .values(locked_at=now.astimezone(UTC))
+        )
+        return (await self._db.execute(stmt)).rowcount > 0
+
+    async def release_claim(
+        self, task_id: str, scheduled_at: datetime, *, locked_by: str
+    ) -> bool:
+        """Hand ``locked_by``'s claim on a task back to the queue, due at ``scheduled_at``.
+
+        For a claim whose turn was stopped by its process shutting down, before
+        the stale-claim cutoff would notice. The task did not fail, so the
+        attempt is not counted against its retries. A claim some other worker
+        has taken since is left alone. Returns whether a claimed row was
+        released.
+        """
+        if scheduled_at.tzinfo is None:
+            raise ValueError("scheduled_at must be timezone-aware")
+        stmt = (
+            update(tasks_table)
+            .where(
+                tasks_table.c.task_id == task_id,
+                tasks_table.c.status == "processing",
+                tasks_table.c.locked_by == locked_by,
+            )
+            .values(
+                status="pending",
+                locked_by=None,
+                locked_at=None,
+                scheduled_at=scheduled_at.astimezone(UTC),
+            )
+        )
+        return (await self._db.execute(stmt)).rowcount > 0
+
     async def reschedule_pending(
         self, task_ids: Sequence[str], scheduled_at: datetime
     ) -> int:
@@ -531,26 +565,13 @@ class TasksRepository(BaseRepository):
                     .values(
                         status="processing", locked_by=worker_id, locked_at=current_time
                     )
+                    # The claimed row itself: a worker can hold several claims
+                    # at once (turn tasks run on in the background), so "this
+                    # worker's newest claim" is not necessarily this one.
+                    .returning(tasks_table)
                 )
-
-                result = await txn.execute(update_stmt)
-                if result.rowcount > 0:
-                    # Successfully claimed a task, now fetch it
-                    fetch_stmt = (
-                        select(tasks_table)
-                        .where(
-                            tasks_table.c.locked_by == worker_id,
-                            tasks_table.c.status == "processing",
-                            tasks_table.c.task_type.in_(task_types),
-                        )
-                        .order_by(tasks_table.c.locked_at.desc())
-                        .limit(1)
-                    )
-                    task_row = await txn.fetch_one(fetch_stmt)
-                    if task_row:
-                        return cast("TaskDict", dict(task_row))
-
-                return None
+                task_row = (await txn.execute(update_stmt)).one_or_none()
+                return cast("TaskDict", task_row) if task_row else None
 
         return await self._db.atomic(_claim)
 

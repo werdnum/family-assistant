@@ -109,6 +109,12 @@ class RetryModelConfig(BaseModel):
     # so it applies last and only to this entry.
     # ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
     llm_parameters: dict[str, Any] | None = None
+    # Send this entry's background calls -- the ones nobody is waiting on --
+    # at the provider's discounted Flex price class, degrading to Standard on
+    # the same model when Flex has no capacity. Interactive calls are never
+    # affected. Google and OpenAI-compatible providers only; see
+    # docs/design/flex-inference.md.
+    flex: bool = False
 
 
 class RetryConfig(BaseModel):
@@ -171,6 +177,13 @@ class ModelTierConfig(BaseModel):
     # command are separate commands rather than a combinatorial set, so a
     # message carries one or the other.
     slash_command: str | None = None
+    # Where a turn on this tier runs. Unset is the ordinary loop, calling the
+    # chain's models through their API clients. "claude_code" runs the turn in
+    # a Claude Code session on the primary's model, billed to the Claude
+    # subscription, wherever the deployment provides a subscription token; the
+    # chain still serves the turn without a token, and when a session fails
+    # before it produces anything.
+    runtime: Literal["claude_code"] | None = None
 
     @field_validator("slash_command")
     @classmethod
@@ -196,6 +209,27 @@ class ModelTierConfig(BaseModel):
             msg = "Every model tier chain entry must set 'model'."
             raise ValueError(msg)
         return v
+
+    @model_validator(mode="after")
+    def validate_runtime(self) -> ModelTierConfig:
+        if self.runtime != "claude_code":
+            return self
+        primary = self.chain[0]
+        problem: str | None = None
+        if primary.provider != "anthropic":
+            problem = (
+                f"its primary is on provider '{primary.provider}', and Claude "
+                "Code runs only Anthropic models"
+            )
+        elif primary.flex:
+            problem = "its primary sets flex, a price class Claude Code does not accept"
+        if problem is not None:
+            msg = (
+                f"A model tier with runtime 'claude_code' runs its primary in a "
+                f"Claude Code session, but {problem}."
+            )
+            raise ValueError(msg)
+        return self
 
 
 class JevFilterConfig(BaseModel):
@@ -238,7 +272,8 @@ class TypeSafeConfig(BaseModel):
     Enabled by setting ``api_key`` (``TYPESAFE_API_KEY``). Jev then ranks which
     turns a new message continues at each history compaction event, classifies
     the Auto tier in place of the ``model_routing`` classifier, and filters
-    calendar search, duplicate-check and document search candidates, and judges
+    calendar search, duplicate-check and document search candidates, picks the
+    Home turns "Continue in a thread" suggests bringing along, and judges
     camera frames for the camera search tools. A deployment without it compacts
     oldest-first, keeps its configured Auto classifier, filters calendar events
     by title similarity alone, returns document search's top results by rank
@@ -268,14 +303,25 @@ class TypeSafeConfig(BaseModel):
     )
     """Which events near a new one are the same occurrence. The bar sits above
     an even chance because a match blocks the write until the model retries."""
-    calendar_search: JevFilterConfig = Field(default_factory=JevFilterConfig)
-    """Which events in the searched range match ``search_text``."""
+    calendar_search: JevFilterConfig = Field(
+        default_factory=lambda: JevFilterConfig(mode="active")
+    )
+    """Which events in the searched range match ``search_text``. Active by
+    default because title similarity alone cannot separate a one-word query
+    from unrelated short titles ("birthday" scores about as close to "Labour
+    Day" as to "Mia's birthday party")."""
     document_search: JevFilterConfig = Field(
         default_factory=lambda: JevFilterConfig(timeout_seconds=2.5)
     )
     """Which of ``search_documents``' deeper candidate pool answer the query.
     Thirty candidates take several requests' worth of state, hence the longer
     timeout."""
+    continue_selection: JevFilterConfig = Field(
+        default_factory=lambda: JevFilterConfig(mode="active", timeout_seconds=2.0)
+    )
+    """Which Home turns "Continue in a thread" ticks to bring along with the
+    message being continued. Active by default because the user sees the ticks
+    and confirms them; ``shadow`` only logs the answers and ticks every turn."""
     camera_frames: CameraFrameJudgeConfig = Field(
         default_factory=CameraFrameJudgeConfig
     )
@@ -310,6 +356,38 @@ class ModelRoutingConfig(BaseModel):
     """How many recent messages of the conversation the classifier sees."""
 
 
+class ExperimentConfig(BaseModel):
+    """A live model experiment: the turns it covers are randomly assigned one
+    of the arms, and the assignment is recorded on each reply.
+
+    See docs/design/live-model-experiments.md.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    """Recorded on every enrolled reply. Start a new id rather than editing a
+    running experiment's arms: assignment is re-derived from the id, so
+    changing the arms reshuffles conversations already under way."""
+    profiles: list[str] = Field(min_length=1)
+    tiers: list[str] = Field(default_factory=list)
+    """The tiers whose turns this experiment covers, whoever chose them: an
+    experiment on ``frontier`` splits every Frontier turn between its arms,
+    including turns a person picked Frontier for. Empty covers only the turns
+    nobody chose a tier for."""
+    arms: dict[str, int] = Field(min_length=2)
+    """Model tier id -> relative weight."""
+    enabled: bool = True
+
+    @field_validator("arms")
+    @classmethod
+    def validate_weights_are_positive(cls, v: dict[str, int]) -> dict[str, int]:
+        if any(weight <= 0 for weight in v.values()):
+            msg = "Experiment arm weights must be positive integers."
+            raise ValueError(msg)
+        return v
+
+
 class ConversationSummaryConfig(BaseModel):
     """Generated one-line summaries shown in the web and iOS conversation lists.
 
@@ -331,7 +409,10 @@ class ConversationSummaryConfig(BaseModel):
     keep showing their latest message."""
     batch_size: int = Field(default=10, ge=1)
     """Summaries generated per sweep, bounding the sweep's run time."""
-    timeout_seconds: float = Field(default=20.0, gt=0)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=120)
+    """Per attempt; a timed-out attempt is retried once. Generous because the
+    sweep runs in the background and a timeout costs the summary. Capped so two
+    attempts fit in one sweep's time budget."""
 
 
 class ConversationThreadsConfig(BaseModel):
@@ -369,6 +450,7 @@ class ToolCallReviewConfig(BaseModel):
     escalation: ToolCallReviewEscalationConfig = Field(
         default_factory=ToolCallReviewEscalationConfig
     )
+    browser_brief_review_enabled: bool = True
     guidance: str = ""
 
 
@@ -519,6 +601,22 @@ class AntigravityConfig(BaseModel):
     environment: AntigravityEnvironmentConfig | None = None
 
 
+class ClaudeAgentConfig(BaseModel):
+    """Deployment-wide settings for turns run in Claude Code sessions.
+
+    Which turns run there is decided by the tier: a tier with
+    ``runtime: "claude_code"`` runs its primary model in a Claude Agent SDK
+    session, billed to the Claude subscription whose OAuth token the
+    deployment provides. See docs/design/claude-agent-sdk-profile.md.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The Claude Code executable. Unset means the one bundled with the
+    # claude-agent-sdk package, which is what pins its version to the lockfile.
+    cli_path: str | None = None
+
+
 # The `name` of every context provider the assistant can attach to a profile.
 # Duplicated here rather than imported so config validation does not depend on
 # the provider module; `test_context_provider_names_match_config` keeps the two
@@ -577,12 +675,38 @@ class ProcessingConfig(BaseModel):
     web_history_idle_gap_minutes: float | None = None
     llm_model: str | None = None
     provider: str | None = None  # 'google', 'openai', 'anthropic'
+    # Per-profile request parameters for an inline model (e.g. a computer-use
+    # visual profile that cannot use `model_tier`), overlaid on top-level
+    # `llm_parameters` under this profile's exact model id only.
+    # ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
+    llm_parameters: dict[str, Any] | None = None
     retry_config: RetryConfig | None = None
     # Name of an entry in the top-level `model_tiers` map. A profile names
     # either a tier or an inline model (`provider`/`llm_model`/`retry_config`),
     # never both -- the loader rejects a definition that does both, and a
     # declaration of either kind drops the other when inherited.
     model_tier: str | None = None
+
+    @model_validator(mode="after")
+    def validate_inline_llm_parameters(self) -> ProcessingConfig:
+        if not self.llm_parameters:
+            return self
+        if self.model_tier is not None:
+            msg = (
+                "processing_config.llm_parameters cannot be combined with "
+                f"model_tier '{self.model_tier}': set llm_parameters on the "
+                "tier's chain entry instead."
+            )
+            raise ValueError(msg)
+        if self.retry_config is not None:
+            msg = (
+                "processing_config.llm_parameters cannot be combined with "
+                "retry_config: set llm_parameters on retry_config.primary / "
+                "fallback instead."
+            )
+            raise ValueError(msg)
+        return self
+
     # Whether this profile's tier is fixed by whoever asked (`explicit`) or
     # chosen per request by the Auto classifier (`auto`). Auto never reaches
     # past `auto_model_tiers`, and `model_tier` remains the tier a run lands on
@@ -591,7 +715,6 @@ class ProcessingConfig(BaseModel):
     review_guidance: str = ""
     delegation_security_level: DelegationSecurityLevel = DelegationSecurityLevel.CONFIRM
     allowed_delegation_sources: list[str] | None = None
-    include_system_docs: list[str] | None = None
     # Context providers inject the household's own data -- always-loaded notes,
     # the skills catalog, known users -- into the system prompt. A profile
     # that exists to look at one attachment and answer in text has no use for
@@ -1095,6 +1218,46 @@ class GoogleIntegrationConfig(OAuthIntegrationConfig):
     )
 
 
+class LinkIntegrationConfig(OAuthIntegrationConfig):
+    """Per-user Stripe Link Agent Wallet integration configuration.
+
+    Disabled by default even though ``oauth_client_id`` carries Link CLI's
+    public client id, so an unconfigured deployment stays quietly off until
+    an operator explicitly sets ``enabled: true`` (or ``LINK_INTEGRATION_ENABLED``).
+    """
+
+    enabled: bool = False
+    oauth_client_id: str = "lwlpk_U7Qy7ThG69STZk"
+    oauth_client_secret: SecretStr = SecretStr("")
+    scopes: list[str] = Field(
+        default_factory=lambda: [
+            "payment_methods.agentic",
+            "userinfo:read",
+        ]
+    )
+    require_taint_enforcement: bool = False
+
+
+class ChatGPTPlanConfig(BaseModel):
+    """Running OpenAI models on a ChatGPT plan (Sign in with ChatGPT).
+
+    Once someone signs in from the web app, every direct-OpenAI chat model
+    tries the plan before its API key. See docs/design/chatgpt-plan-usage.md.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Off removes the sign-in from the web app and keeps every OpenAI model on
+    # its API key.
+    enabled: bool = True
+
+    # Fernet key for the stored tokens. Empty uses the Google integration's
+    # key, which CREDENTIAL_ENCRYPTION_KEY sets for both.
+    credential_encryption_key: SecretStr = SecretStr("")
+    # The name the ChatGPT consent screen shows for this app.
+    agent_name: str = "Family Assistant"
+
+
 class GeminiVoiceConfig(BaseModel):
     """Gemini voice settings."""
 
@@ -1212,6 +1375,14 @@ class GeminiLiveToolsConfig(BaseModel):
     docs/design/voice-mode-on-demand-tools.md.
     """
 
+    excluded_tools: list[str] = Field(default_factory=list)
+    """Tools a Live session never offers or runs, though chat may.
+
+    For tools whose output is fine in a chat turn but too large to be heard
+    in voice. Applied by name to the declarations, the on-demand catalog,
+    ``search_tools``, ``call_tool`` and direct calls.
+    """
+
 
 class GeminiLiveConfig(BaseModel):
     """Gemini Live Voice API configuration."""
@@ -1273,9 +1444,13 @@ class AttachmentConfig(BaseModel):
     max_file_size: int = 104857600  # 100MB
     max_multimodal_size: int = 20971520  # 20MB
     storage_path: str = "/tmp/chat_attachments"
-    large_tool_result_threshold_kb: int = (
-        100  # Auto-convert to attachment if > this size (in KiB)
-    )
+    large_tool_result_threshold_kb: int = 48
+    """Tool results at least this size (KiB) reach the chat model as an attachment.
+
+    Inline results replay on every later turn, so a 50 KiB one costs about 40% of
+    the history compaction budget. 48 KiB sits just above the largest user guide
+    (``scripting.md``, about 43 KiB), which the assistant should read inline.
+    """
 
 
 def _normalize_string_set(values: object, label: str) -> set[str]:
@@ -1500,12 +1675,29 @@ class WebhookSourceConfig(BaseModel):
     )
 
 
+class MCPEventSourceConfig(BaseModel):
+    """Polling MCP servers' Events extension for event automations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    # How often enabled listeners are re-read to start and stop subscriptions.
+    reconcile_interval_seconds: float = Field(default=30.0, gt=0)
+    # Used when a server does not suggest an interval; a suggestion below the
+    # minimum is raised to it.
+    default_poll_interval_seconds: float = Field(default=30.0, gt=0)
+    min_poll_interval_seconds: float = Field(default=10.0, gt=0)
+    max_error_backoff_seconds: float = Field(default=300.0, gt=0)
+    request_timeout_seconds: float = Field(default=30.0, gt=0)
+
+
 class EventSourcesConfig(BaseModel):
     """Event sources configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
     webhook: WebhookSourceConfig = Field(default_factory=WebhookSourceConfig)
+    mcp: MCPEventSourceConfig = Field(default_factory=MCPEventSourceConfig)
 
 
 class EventSystemConfig(BaseModel):
@@ -1523,8 +1715,8 @@ class MessageBatchingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    strategy: str = "none"
-    delay_seconds: float = 0.5
+    strategy: str = "default"
+    delay_seconds: float = 5.0
     media_group_quiet_seconds: float = 1.0
     media_group_max_wait_seconds: float = 60.0
 
@@ -1715,6 +1907,12 @@ class MCPServerConfig(BaseModel):
     token: SecretStr | None = None
     user_auth: MCPUserAuthConfig | None = None
     tool_name_prefix: str = Field(default="", pattern=r"^[A-Za-z0-9_-]*$")
+    # Whether this server's events are as trustworthy as its tool output: the
+    # operator's statement that an event's payload carries nothing an outside
+    # party wrote. A wake_llm listener on such an event runs under the profile
+    # that created it, with the payload contributing no taint, instead of the
+    # restricted event_handler profile. Off by default, like every event source.
+    trusted_events: bool = False
 
     @model_validator(mode="after")
     def validate_user_auth(self) -> MCPServerConfig:
@@ -2248,6 +2446,10 @@ class AppConfig(BaseSettings):
     google_integration: GoogleIntegrationConfig = Field(
         default_factory=GoogleIntegrationConfig
     )
+    link_integration: LinkIntegrationConfig = Field(
+        default_factory=LinkIntegrationConfig
+    )
+    chatgpt_plan: ChatGPTPlanConfig = Field(default_factory=ChatGPTPlanConfig)
     gemini_live_config: GeminiLiveConfig = Field(default_factory=GeminiLiveConfig)
     mcp_config: MCPConfig = Field(default_factory=MCPConfig)
     mcp_adapter: MCPAdapterConfig = Field(default_factory=MCPAdapterConfig)
@@ -2261,6 +2463,8 @@ class AppConfig(BaseSettings):
         default_factory=MessageBatchingConfig
     )
     keychute_config: KeychuteConfig = Field(default_factory=KeychuteConfig)
+    # Settings for turns on a `runtime: "claude_code"` tier.
+    claude_code: ClaudeAgentConfig = Field(default_factory=ClaudeAgentConfig)
     browser_handoff_config: BrowserHandoffConfig = Field(
         default_factory=BrowserHandoffConfig
     )
@@ -2287,6 +2491,9 @@ class AppConfig(BaseSettings):
     # `processing_config.model_selection` is `auto`.
     model_routing: ModelRoutingConfig = Field(default_factory=ModelRoutingConfig)
     typesafe: TypeSafeConfig = Field(default_factory=TypeSafeConfig)
+
+    # Live model experiments; see docs/design/live-model-experiments.md.
+    experiments: list[ExperimentConfig] = Field(default_factory=list)
 
     conversation_summaries: ConversationSummaryConfig = Field(
         default_factory=ConversationSummaryConfig
@@ -2381,6 +2588,11 @@ class AppConfig(BaseSettings):
     # confirmation. Set to 0 to run general workers only.
     reserved_task_worker_count: int = Field(default=1, ge=0)
 
+    # How many background LLM turns (delegated runs) may run at once. They run
+    # outside the task workers, so this bounds model and tool load rather than
+    # worker capacity; a run that finds no room waits and tries again shortly.
+    max_background_turns: int = Field(default=4, ge=1)
+
     # Attachment selection thresholds (global)
     attachment_selection_threshold: int = 3  # Trigger selection when > this many
     max_response_attachments: int = 6  # Max attachments per response
@@ -2404,6 +2616,80 @@ class AppConfig(BaseSettings):
             )
             raise ValueError(msg)
         return self
+
+    @model_validator(mode="after")
+    def validate_experiments(self) -> AppConfig:
+        """Arms and tiers name configured tiers, and no turn is in two experiments.
+
+        Whether each named profile exists, and each arm is a tier it can
+        actually run on, is checked when the profiles are built: the loader
+        validates intermediate configs whose ``service_profiles`` is only the
+        operator's list, before it merges in the shipped profiles by id.
+        """
+        ids = [experiment.id for experiment in self.experiments]
+        if len(ids) != len(set(ids)):
+            msg = f"Experiment ids must be unique: {', '.join(ids)}."
+            raise ValueError(msg)
+        # (profile, covered tier) -> experiment; ``None`` is "nobody chose".
+        enrolled: dict[tuple[str, str | None], str] = {}
+        for experiment in self.experiments:
+            unknown_tiers = sorted(
+                (set(experiment.arms) | set(experiment.tiers)) - set(self.model_tiers)
+            )
+            if unknown_tiers:
+                msg = (
+                    f"Experiment '{experiment.id}' names tiers that are not "
+                    f"model tiers: {', '.join(unknown_tiers)}."
+                )
+                raise ValueError(msg)
+            remote = sorted(
+                profile.id
+                for profile in self.service_profiles
+                if profile.remote_a2a and profile.id in experiment.profiles
+            )
+            if remote:
+                msg = (
+                    f"Experiment '{experiment.id}' names remote profiles, whose "
+                    f"turns run elsewhere and cannot be assigned an arm: "
+                    f"{', '.join(remote)}."
+                )
+                raise ValueError(msg)
+            if not experiment.enabled:
+                continue
+            covered: list[str | None] = list(experiment.tiers) or [None]
+            for profile_id in experiment.profiles:
+                for tier in covered:
+                    other = enrolled.setdefault((profile_id, tier), experiment.id)
+                    if other != experiment.id:
+                        scope = f"tier '{tier}'" if tier else "unchosen turns"
+                        msg = (
+                            f"Profile '{profile_id}' has two enabled experiments "
+                            f"on {scope}: '{other}' and '{experiment.id}'."
+                        )
+                        raise ValueError(msg)
+        return self
+
+    def experiments_for_profile(self, profile_id: str) -> list[ExperimentConfig]:
+        """The enabled experiments *profile_id* is enrolled in."""
+        return [
+            experiment
+            for experiment in self.experiments
+            if experiment.enabled and profile_id in experiment.profiles
+        ]
+
+    def experiment_for_turn(
+        self, profile_id: str, *, tier: str | None, chosen: bool
+    ) -> ExperimentConfig | None:
+        """The enabled experiment covering a turn of *profile_id* on *tier*.
+
+        An experiment naming the tier wins over one on unchosen turns, which
+        only sees a turn nobody chose a tier for.
+        """
+        experiments = self.experiments_for_profile(profile_id)
+        named = next((e for e in experiments if tier in e.tiers), None)
+        if named is not None or chosen:
+            return named
+        return next((e for e in experiments if not e.tiers), None)
 
     @model_validator(mode="after")
     def validate_model_tier_slash_commands_are_unique(self) -> AppConfig:

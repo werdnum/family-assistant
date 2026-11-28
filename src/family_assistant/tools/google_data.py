@@ -36,8 +36,13 @@ from family_assistant.services.oauth_credentials import (
     OAuthNoActingUserError,
     OAuthScopeNotGrantedError,
 )
+from family_assistant.tools.model_view import model_view_of
 from family_assistant.tools.taint_helpers import tool_attachment_taint_state
-from family_assistant.tools.types import ToolAttachment, ToolResult
+from family_assistant.tools.types import (
+    ToolAttachment,
+    ToolResult,
+    get_attachment_limits,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -68,12 +73,8 @@ _MESSAGE_BODY_CHAR_LIMIT = 50_000
 _HTML_CONVERSION_CHAR_LIMIT = 400_000
 # Drive files below this size are pulled inline as text; larger go to attachments.
 _DRIVE_INLINE_TEXT_LIMIT = 200 * 1024
-# Hard ceiling on a Drive download. When the metadata already reports a larger
-# ``size`` we refuse without issuing the ``alt=media`` request, so a multi-gigabyte
-# file can never be materialized in memory. This mirrors the backend's own
-# response-body cap (``HttpApiBackend.max_response_bytes``), which is the
-# defense for Google-native exports that report no size.
-_DRIVE_DOWNLOAD_LIMIT = 25 * 1024 * 1024
+# Room for the JSON envelope around a base64url-encoded Gmail attachment body.
+_GMAIL_ATTACHMENT_JSON_OVERHEAD = 64 * 1024
 # Gmail draft writes are limited to the API's non-resumable upload budget;
 # attachments expand inside MIME and the API's base64url JSON.
 _GMAIL_DRAFT_ATTACHMENT_BYTES_LIMIT = 18 * 1024 * 1024
@@ -92,6 +93,8 @@ _GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 _APP_PROPERTY_KEY = "family_assistant"
 _APP_FOLDER_PROPERTY_VALUE = "app_folder_v1"
 _APP_FILE_PROPERTY_VALUE = "app_file_v1"
+_APP_SUBFOLDER_PROPERTY_VALUE = "app_subfolder_v1"
+_APP_SUBFOLDER_MAX_DEPTH = 5
 _APP_FOLDER_DEFAULT_NAME = "Family Assistant"
 
 # Google-native mime types and the export format we fetch them as.
@@ -187,7 +190,8 @@ GOOGLE_DATA_TOOLS_DEFINITION: list[ToolDefinition] = [
                 "mailbox and store it as an attachment you can then attach to your "
                 "reply or read back. Provide the message_id, the attachment_id and "
                 "the part_id from gmail_get_message. The stored file is private to "
-                "the requesting user."
+                "the requesting user. Images (a downscaled copy) and PDFs up to 8 MB "
+                "are also shown to you in the result, so you can look at them directly."
             ),
             "parameters": {
                 "type": "object",
@@ -319,7 +323,9 @@ GOOGLE_DATA_TOOLS_DEFINITION: list[ToolDefinition] = [
                 "drive_search). Google Docs/Sheets/Slides are exported to text; small "
                 "text files are returned inline (truncated with a marker if long); "
                 "binary or large files are stored as a private attachment you can "
-                "attach to your reply or read back."
+                "attach to your reply or read back. Images (a downscaled copy) and "
+                "PDFs up to 8 MB are also shown to you in the result, so you can "
+                "look at them directly."
             ),
             "parameters": {
                 "type": "object",
@@ -339,11 +345,13 @@ GOOGLE_DATA_TOOLS_DEFINITION: list[ToolDefinition] = [
             "name": "drive_write_file",
             "description": (
                 "Create or replace a file only inside the requesting user's "
-                "Family Assistant Drive folder. For authored content, provide "
-                "name and content; native Google Docs are the default, with plain "
-                "text and Markdown also available. To upload an existing owned "
-                "attachment instead, provide attachment_id and optionally name. "
-                "The tool cannot choose another folder or arbitrary Drive file ID."
+                "Family Assistant Drive folder, optionally in a subfolder of it "
+                "(created on demand). For authored content, provide name and "
+                "content; native Google Docs are the default, with plain text and "
+                "Markdown also available. To upload an existing owned attachment "
+                "instead, provide attachment_id and optionally name. The tool "
+                "cannot write outside the Family Assistant folder or to an "
+                "arbitrary Drive file ID."
             ),
             "parameters": {
                 "type": "object",
@@ -375,11 +383,21 @@ GOOGLE_DATA_TOOLS_DEFINITION: list[ToolDefinition] = [
                             "splitting them. Do not provide content at the same time."
                         ),
                     },
+                    "folder": {
+                        "type": "string",
+                        "description": (
+                            "Optional subfolder path inside the Family Assistant "
+                            "folder, with '/' between levels, e.g. 'Receipts/2026'. "
+                            f"At most {_APP_SUBFOLDER_MAX_DEPTH} levels. Missing "
+                            "subfolders are created. Omit to write at the top "
+                            "of the Family Assistant folder."
+                        ),
+                    },
                     "overwrite": {
                         "type": "boolean",
                         "description": (
                             "Replace an existing app-created file of the same name "
-                            "inside the app folder. Defaults to false."
+                            "in the target folder. Defaults to false."
                         ),
                         "default": False,
                     },
@@ -415,12 +433,15 @@ async def _google_request(
     content: bytes | None = None,
     content_type: str | None = None,
     headers: Mapping[str, str] | None = None,
+    max_response_bytes: int | None = None,
 ) -> ApiResponse:
     """Issue an authenticated Google REST request for the tool's acting user.
 
     See :meth:`GoogleUserApi.request` for the retry and error semantics. A turn
     with no acting user resolves through the credential resolver so it fails
-    closed with its actionable message.
+    closed with its actionable message. ``max_response_bytes`` overrides the
+    backend's default body cap; downloads bound for the attachment registry
+    pass the registry's file-size limit.
     """
     resolvers = exec_context.credential_resolvers or {}
     resolver = resolvers.get(GOOGLE_PROVIDER.name)
@@ -439,6 +460,7 @@ async def _google_request(
         content=content,
         content_type=content_type,
         headers=headers,
+        max_response_bytes=max_response_bytes,
     )
 
 
@@ -672,7 +694,7 @@ def _accumulate_text_part(
         return
     try:
         decoded = _decode_base64url(data).decode("utf-8", errors="replace")
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return
     if mime_type == "text/plain":
         plain_parts.append(decoded)
@@ -692,6 +714,7 @@ async def gmail_get_attachment_tool(
     async def _impl() -> ToolResult:
         if exec_context.attachment_registry is None:
             return ToolResult(text="Error: Attachment registry not available.")
+        max_file_size, _ = get_attachment_limits(exec_context)
         payload = (
             await _google_request(
                 exec_context,
@@ -700,6 +723,9 @@ async def gmail_get_attachment_tool(
                     f"{_GMAIL_API_BASE}/users/me/messages/{message_id}/attachments/"
                     f"{attachment_id}"
                 ),
+                # The body is the attachment base64url-encoded inside JSON.
+                max_response_bytes=-(-max_file_size // 3) * 4
+                + _GMAIL_ATTACHMENT_JSON_OVERHEAD,
             )
         ).json()
         content = _decode_attachment_payload(payload)
@@ -825,7 +851,7 @@ def _decode_attachment_payload(payload: GoogleJson) -> bytes | None:
         return None
     try:
         return _decode_base64url(data)
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return None
 
 
@@ -983,7 +1009,8 @@ async def gmail_create_draft_tool(
         )
         if connection is None:
             raise GoogleApiError(
-                "No Google account is connected — connect from Settings."
+                "No Google account is connected — connect one in the web app under "
+                "Settings → Connected Accounts."
             )
 
         if len(body.encode("utf-8")) > _GMAIL_DRAFT_ATTACHMENT_BYTES_LIMIT:
@@ -1096,14 +1123,17 @@ async def _register_attachment(
     except ValueError as exc:
         # The registry rejects disallowed mime types / oversized files.
         return ToolResult(text=f"Error: could not store the file — {exc}")
+    # The registry holds the original; the model is shown a copy sized for it.
+    view = await asyncio.to_thread(model_view_of, content, metadata.mime_type)
+    text = f"Stored {filename} ({len(content)} bytes) as attachment {metadata.attachment_id}."
+    if view is not None and view.note:
+        text += f" {view.note}"
     return ToolResult(
-        text=(
-            f"Stored {filename} ({len(content)} bytes) as attachment"
-            f" {metadata.attachment_id}."
-        ),
+        text=text,
         attachments=[
             ToolAttachment(
-                mime_type=metadata.mime_type,
+                mime_type=view.mime_type if view else metadata.mime_type,
+                content=view.content if view else None,
                 attachment_id=metadata.attachment_id,
                 description=description,
             )
@@ -1210,16 +1240,20 @@ async def drive_get_file_tool(
         if mime_type in _GOOGLE_DOC_EXPORTS:
             return await _drive_export_native(exec_context, file_id, name, mime_type)
         size = _coerce_int(meta.get("size"))
-        # Pre-check on the ``alt=media`` path: the metadata already reports the
-        # byte size for non-native files, so a file over the download limit is
-        # refused before any body is fetched (Google-native exports report no
-        # size and rely on the backend's response-body cap instead).
-        if size is not None and size > _DRIVE_DOWNLOAD_LIMIT:
+        # Non-native files are stored in the attachment registry (or inlined
+        # when small text), so the registry's file-size limit is the download
+        # limit. The metadata already reports the size, so an oversized file is
+        # refused before any body is fetched; the same limit caps the streamed
+        # body in case the metadata was missing or wrong.
+        max_file_size, _ = get_attachment_limits(exec_context)
+        if size is not None and size > max_file_size:
             raise GoogleApiError(
                 f"Drive file {name} is {size} bytes, which exceeds the "
-                f"{_DRIVE_DOWNLOAD_LIMIT}-byte download limit."
+                f"{max_file_size}-byte attachment size limit."
             )
-        return await _drive_fetch_content(exec_context, file_id, name, mime_type, size)
+        return await _drive_fetch_content(
+            exec_context, file_id, name, mime_type, size, max_file_size
+        )
 
     return await _guard(_impl)
 
@@ -1230,6 +1264,7 @@ async def _drive_fetch_content(
     name: str,
     mime_type: str,
     size: int | None,
+    max_file_size: int,
 ) -> ToolResult:
     """Download a non-native Drive file inline (if small text) or into the registry."""
     content = (
@@ -1238,6 +1273,7 @@ async def _drive_fetch_content(
             GoogleScope.DRIVE_READONLY,
             url=f"{_DRIVE_API_BASE}/files/{file_id}",
             params={"alt": "media"},
+            max_response_bytes=max_file_size,
         )
     ).content
 
@@ -1420,10 +1456,81 @@ async def _ensure_app_folder(exec_context: ToolExecutionContext) -> GoogleJson:
     ).json()
 
 
+def _validated_folder_path(folder: str | None) -> list[str]:
+    """Split a subfolder path into validated segments; empty means the app folder."""
+    if folder is None:
+        return []
+    segments = [segment for segment in folder.strip().strip("/").split("/") if segment]
+    if len(segments) > _APP_SUBFOLDER_MAX_DEPTH:
+        raise GoogleApiError(
+            f"Drive folder paths are limited to {_APP_SUBFOLDER_MAX_DEPTH} levels."
+        )
+    return [_validated_drive_name(segment) for segment in segments]
+
+
+async def _ensure_app_subfolder(
+    exec_context: ToolExecutionContext, parent_id: str, name: str
+) -> GoogleJson:
+    """Return the app-marked subfolder ``name`` under ``parent_id``, creating it."""
+    escaped_name = _drive_query_literal(name)
+    escaped_parent = _drive_query_literal(parent_id)
+    key = _drive_query_literal(_APP_PROPERTY_KEY)
+    marker = _drive_query_literal(_APP_SUBFOLDER_PROPERTY_VALUE)
+    listing = (
+        await _google_request(
+            exec_context,
+            GoogleScope.DRIVE_FILE,
+            url=f"{_DRIVE_API_BASE}/files",
+            params={
+                "q": (
+                    f"'{escaped_parent}' in parents and name = '{escaped_name}' "
+                    f"and mimeType = '{_DRIVE_FOLDER_MIME}' "
+                    f"and appProperties has {{ key='{key}' and value='{marker}' }} "
+                    "and trashed = false"
+                ),
+                "pageSize": "2",
+                "fields": "files(id,name,mimeType,webViewLink)",
+            },
+        )
+    ).json()
+    folders = listing.get("files") or []
+    if len(folders) > 1:
+        raise GoogleApiError(
+            f"Multiple app-created Drive folders are named {name!r}; resolve the "
+            "duplicates before writing."
+        )
+    if folders:
+        return folders[0]
+    metadata = {
+        "name": name,
+        "mimeType": _DRIVE_FOLDER_MIME,
+        "parents": [parent_id],
+        "appProperties": {_APP_PROPERTY_KEY: _APP_SUBFOLDER_PROPERTY_VALUE},
+    }
+    return (
+        await _google_request(
+            exec_context,
+            GoogleScope.DRIVE_FILE,
+            method="POST",
+            url=f"{_DRIVE_API_BASE}/files",
+            params={"fields": "id,name,mimeType,webViewLink"},
+            content=json.dumps(metadata).encode("utf-8"),
+            content_type="application/json; charset=UTF-8",
+        )
+    ).json()
+
+
+def _folder_id(folder: GoogleJson) -> str:
+    folder_id = folder.get("id")
+    if not isinstance(folder_id, str) or not folder_id:
+        raise GoogleApiError("Google Drive did not return a folder ID.")
+    return folder_id
+
+
 async def _find_app_file(
     exec_context: ToolExecutionContext, folder_id: str, name: str
 ) -> GoogleJson | None:
-    """Find one app-marked file with ``name`` beneath the app folder."""
+    """Find one app-marked file with ``name`` directly beneath ``folder_id``."""
     escaped_name = _drive_query_literal(name)
     escaped_parent = _drive_query_literal(folder_id)
     key = _drive_query_literal(_APP_PROPERTY_KEY)
@@ -1462,12 +1569,12 @@ async def _drive_write_payload(
     mime_type: str,
     overwrite: bool,
 ) -> tuple[GoogleJson, str]:
-    """Create or replace one app-marked file beneath the dedicated folder."""
+    """Create or replace one app-marked file directly beneath ``folder_id``."""
     existing = await _find_app_file(exec_context, folder_id, name)
     if existing is not None and not overwrite:
         raise GoogleApiError(
-            f"A file named {name!r} already exists in the Family Assistant "
-            "folder; set overwrite=true to replace it."
+            f"A file named {name!r} already exists in the target Drive folder; "
+            "set overwrite=true to replace it."
         )
     if existing is not None and existing.get("mimeType") != mime_type:
         raise GoogleApiError(
@@ -1574,10 +1681,12 @@ async def drive_write_file_tool(
     file_type: str = "google_doc",
     attachment_id: ScriptAttachment | str | None = None,
     overwrite: bool = False,
+    folder: str | None = None,
 ) -> ToolResult:
     """Write authored content or an owned attachment inside the app Drive folder."""
 
     async def _impl() -> ToolResult:
+        folder_path = _validated_folder_path(folder)
         if (content is None) == (attachment_id is None):
             raise GoogleApiError(
                 "Provide exactly one of content or attachment_id when writing to Drive."
@@ -1612,10 +1721,13 @@ async def drive_write_file_tool(
             )
 
         async with _google_user_operation_lock(exec_context, "drive_write"):
-            folder = await _ensure_app_folder(exec_context)
-            folder_id = folder.get("id")
-            if not isinstance(folder_id, str) or not folder_id:
-                raise GoogleApiError("Google Drive did not return an app folder ID.")
+            target = await _ensure_app_folder(exec_context)
+            folder_id = _folder_id(target)
+            path_names = [str(target.get("name") or _APP_FOLDER_DEFAULT_NAME)]
+            for segment in folder_path:
+                target = await _ensure_app_subfolder(exec_context, folder_id, segment)
+                folder_id = _folder_id(target)
+                path_names.append(str(target.get("name") or segment))
             written, status = await _drive_write_payload(
                 exec_context,
                 folder_id=folder_id,
@@ -1632,7 +1744,7 @@ async def drive_write_file_tool(
                 "mime_type": written.get("mimeType", mime_type),
                 "web_view_link": written.get("webViewLink"),
                 "folder_id": folder_id,
-                "folder_name": folder.get("name", _APP_FOLDER_DEFAULT_NAME),
+                "folder_path": "/".join(path_names),
             }
         )
 

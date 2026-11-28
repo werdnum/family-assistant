@@ -7,8 +7,14 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any
 
+from family_assistant.llm.custom_instructions import (
+    CustomInstructionsClient,
+    split_custom_instructions,
+)
+
 if TYPE_CHECKING:
     from family_assistant.llm import LLMInterface
+    from family_assistant.llm.connections import PlanTokenSource, ProviderConnections
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +49,7 @@ class LLMClientFactory:
         cls,
         # ast-grep-ignore: no-dict-any - LLM config dict has varying keys per provider/format
         config: dict[str, Any],
+        connections: "ProviderConnections | None" = None,
     ) -> "LLMInterface":
         """
         Create appropriate LLM client based on configuration.
@@ -59,6 +66,9 @@ class LLMClientFactory:
 
                 Retry format:
                 - retry_config: Dict with 'primary' and optional 'fallback' configs
+            connections: Registry the clients borrow their provider SDK clients
+                from, so clients on one endpoint share a connection pool. Each
+                client builds a private one when omitted.
 
         Returns:
             Instantiated LLM client
@@ -71,14 +81,18 @@ class LLMClientFactory:
             retry_config = config["retry_config"]
 
             # Create primary client
-            primary_client = cls._create_single_client(retry_config["primary"])
+            primary_client = cls._create_single_client(
+                retry_config["primary"], connections
+            )
             primary_model = retry_config["primary"]["model"]
 
             # Create fallback if specified
             fallback_client = None
             fallback_model = None
             if "fallback" in retry_config:
-                fallback_client = cls._create_single_client(retry_config["fallback"])
+                fallback_client = cls._create_single_client(
+                    retry_config["fallback"], connections
+                )
                 fallback_model = retry_config["fallback"]["model"]
 
             # Return retrying wrapper
@@ -94,12 +108,22 @@ class LLMClientFactory:
             )
 
         # Simple configuration - create single client
-        return cls._create_single_client(config)
+        return cls._create_single_client(config, connections)
 
     @classmethod
-    # ast-grep-ignore: no-dict-any - LLM config dict has varying keys per provider/format
-    def _create_single_client(cls, config: dict[str, Any]) -> "LLMInterface":
-        """Create a single LLM client (existing logic)."""
+    def _create_single_client(
+        cls,
+        # ast-grep-ignore: no-dict-any - LLM config dict has varying keys per provider/format
+        config: dict[str, Any],
+        connections: "ProviderConnections | None",
+        *,
+        try_plan: bool = True,
+    ) -> "LLMInterface":
+        """Create a single LLM client.
+
+        A direct-OpenAI model tries the signed-in ChatGPT plan first unless
+        ``try_plan`` is off, which is how its API-key fallback is built.
+        """
         model = config.get("model")
         if not model:
             raise ValueError("Model must be specified in config")
@@ -127,8 +151,14 @@ class LLMClientFactory:
         # Detect OpenRouter models and configure accordingly
         is_openrouter = model.startswith("openrouter/")
 
+        plan_source = (
+            cls._plan_source(config, connections, provider, is_openrouter)
+            if try_plan
+            else None
+        )
+
         # Get API key
-        api_key = config.get("api_key")
+        api_key: str | None = config.get("api_key")
         if not api_key:
             if is_openrouter:
                 api_key = os.getenv("OPENROUTER_API_KEY", "")
@@ -136,6 +166,10 @@ class LLMClientFactory:
                     raise ValueError(
                         "API key not found in environment: OPENROUTER_API_KEY"
                     )
+            elif plan_source is not None:
+                # With a ChatGPT sign-in available the key is only the
+                # fallback, so a deployment without one still runs.
+                api_key = os.getenv("OPENAI_API_KEY") or None
             else:
                 api_key = cls._get_api_key_for_provider(provider)
 
@@ -144,7 +178,7 @@ class LLMClientFactory:
         provider_params = {
             k: v
             for k, v in config.items()
-            if k not in {"model", "provider", "api_key", "model_parameters"}
+            if k not in {"model", "provider", "api_key", "model_parameters", "flex"}
         }
 
         # OpenRouter uses an OpenAI-compatible API at a custom base URL
@@ -155,8 +189,26 @@ class LLMClientFactory:
         if "api_base" in provider_params:
             provider_params["base_url"] = provider_params.pop("api_base")
 
-        # Get model_parameters from llm_parameters config
-        model_parameters = config.get("model_parameters", {})
+        # Custom instructions ride in the llm_parameters map but are not a
+        # request parameter, so the provider client never sees them.
+        custom_instructions, model_parameters = split_custom_instructions(
+            model, config.get("model_parameters") or {}
+        )
+        flex = bool(config.get("flex"))
+        if flex:
+            cls._validate_flex(provider, model, model_parameters, provider_params)
+
+        if plan_source is not None:
+            return cls._plan_first_client(
+                config,
+                connections,
+                plan_source,
+                api_key=api_key,
+                model_parameters=model_parameters,
+                custom_instructions=custom_instructions,
+                provider_params=provider_params,
+            )
+        assert api_key is not None
 
         # Import the provider class dynamically
         client_class_path = cls._provider_classes[provider]
@@ -168,12 +220,148 @@ class LLMClientFactory:
 
         logger.info(f"Creating {class_name} for model: {model}")
 
-        return client_class(
+        client = client_class(
             api_key=api_key,
             model=model,
             model_parameters=model_parameters,
+            connections=connections,
             **provider_params,
         )
+        if custom_instructions:
+            client = CustomInstructionsClient(client, instructions=custom_instructions)
+        if not flex:
+            return client
+        from .flex import FlexClient  # noqa: PLC0415 - flex imports this package
+
+        return FlexClient(client, model=model)
+
+    @staticmethod
+    def _plan_source(
+        # ast-grep-ignore: no-dict-any - LLM config dict has varying keys per provider/format
+        config: dict[str, Any],
+        connections: "ProviderConnections | None",
+        provider: str,
+        is_openrouter: bool,
+    ) -> "PlanTokenSource | None":
+        """The ChatGPT sign-in a model should try first, if it is plan-eligible.
+
+        Direct OpenAI only: OpenRouter and other compatible endpoints are not
+        served by the plan, and neither is a client pointed elsewhere by
+        ``OPENAI_BASE_URL``.
+        """
+        if connections is None or connections.chatgpt_plan is None:
+            return None
+        if provider != "openai" or is_openrouter:
+            return None
+        if "base_url" in config or "api_base" in config or os.getenv("OPENAI_BASE_URL"):
+            return None
+        return connections.chatgpt_plan
+
+    @classmethod
+    def _plan_first_client(
+        cls,
+        # ast-grep-ignore: no-dict-any - LLM config dict has varying keys per provider/format
+        config: dict[str, Any],
+        connections: "ProviderConnections | None",
+        source: "PlanTokenSource",
+        *,
+        api_key: str | None,
+        model_parameters: dict[str, dict[str, object]],
+        custom_instructions: str | None,
+        # ast-grep-ignore: no-dict-any - Provider kwargs have varying types.
+        provider_params: dict[str, Any],
+    ) -> "LLMInterface":
+        """An OpenAI model that tries the ChatGPT plan before its API key."""
+        from .plan_first import PlanFirstClient  # noqa: PLC0415 - provider modules load on demand
+        from .providers.chatgpt_plan_client import (  # noqa: PLC0415 - provider modules load on demand
+            ChatGPTPlanClient,
+        )
+
+        model = config["model"]
+        api = (
+            cls._create_single_client(
+                {**config, "api_key": api_key}, connections, try_plan=False
+            )
+            if api_key
+            else None
+        )
+        try:
+            plan: LLMInterface = ChatGPTPlanClient(
+                api_key="",
+                model=model,
+                model_parameters=model_parameters,
+                connections=connections,
+                **provider_params,
+            )
+        except ValueError as refused:
+            if api is None:
+                raise
+            logger.info("Model %s stays on its API key: %s", model, refused)
+            return api
+        if custom_instructions:
+            plan = CustomInstructionsClient(plan, instructions=custom_instructions)
+        return PlanFirstClient(plan, api, model=model, source=source)
+
+    @classmethod
+    def validate_flex_config(
+        cls,
+        # ast-grep-ignore: no-dict-any - LLM config dict has varying keys per provider/format
+        config: dict[str, Any],
+    ) -> None:
+        """Refuse a single-client config whose ``flex`` it could not honour.
+
+        The same check the factory runs when it builds the client, without
+        building it, so configuration nothing builds yet still fails at startup.
+        """
+        if not config.get("flex"):
+            return
+        model = config.get("model")
+        if not model:
+            raise ValueError("Model must be specified in config")
+        provider = config.get("provider") or cls._determine_provider(model)
+        provider_params = {
+            k: v
+            for k, v in config.items()
+            if k not in {"model", "provider", "api_key", "model_parameters", "flex"}
+        }
+        cls._validate_flex(
+            provider, model, config.get("model_parameters", {}), provider_params
+        )
+
+    @staticmethod
+    def _validate_flex(
+        provider: str,
+        model: str,
+        model_parameters: dict[str, dict[str, object]],
+        # ast-grep-ignore: no-dict-any - Provider kwargs have varying types.
+        provider_params: dict[str, Any],
+    ) -> None:
+        from .flex import FLEX_PROVIDERS  # noqa: PLC0415 - flex imports this package
+        from .providers.google_genai_client import (  # noqa: PLC0415 - provider modules load on demand
+            is_interactions_agent_model,
+        )
+
+        if provider not in FLEX_PROVIDERS:
+            raise ValueError(
+                f"Model '{model}' sets flex, but provider '{provider}' has no Flex "
+                f"price class. Flex is available on: {', '.join(sorted(FLEX_PROVIDERS))}."
+            )
+        if is_interactions_agent_model(model):
+            raise ValueError(
+                f"Model '{model}' sets flex, but it is an Interactions API agent, "
+                "which takes no price class."
+            )
+        configured = {
+            pattern
+            for pattern, params in model_parameters.items()
+            if pattern in model and "service_tier" in params
+        }
+        if configured or "service_tier" in provider_params:
+            raise ValueError(
+                f"Model '{model}' sets flex and also configures service_tier "
+                f"({', '.join(sorted(configured)) or 'directly'}). Flex chooses the "
+                "price class per call; remove the explicit service_tier."
+            )
 
     @classmethod
     def _determine_provider(cls, model: str) -> str:

@@ -80,11 +80,55 @@ async def test_a_budget_event_reduces_older_tool_calls_to_stubs(
     assert "Request 0" in text
     assert "Answer 0" in text
     assert "[Called lookup 3 times" in text
-    assert "get_message_history retrieves" in text
+    assert "get_message_history(turn_id=" in text
     assert "r" * 2_000 not in text
     event = await db.history_compaction.latest(SCOPE)
     assert event is not None
     assert event.reason == "budget"
+
+
+@pytest.mark.asyncio
+async def test_a_compacted_turn_keeps_the_outcome_of_each_state_changing_call(
+    db_engine: AsyncEngine, mock_clock: MockClock
+) -> None:
+    db = Database(db_engine)
+    await seed_turn(
+        db,
+        mock_clock,
+        "Remind me about the plumber",
+        "Reminder set.",
+        tool_calls=1,
+        tool_name="schedule_reminder",
+        tool_result="Reminder task_42 scheduled for Fri 15:00\n" + "detail " * 600,
+    )
+    await seed_turn(
+        db,
+        mock_clock,
+        "Look things up",
+        "Found them.",
+        tool_calls=3,
+        tool_result="r" * 2_000,
+    )
+    recorder = Recorder()
+    tools = [
+        *HISTORY_TOOLS,
+        *(
+            registration
+            for registration in LOCAL_TOOL_REGISTRATIONS
+            if registration.name == "schedule_reminder"
+        ),
+    ]
+    await run_turn(
+        make_service(mock_clock, recorder, budget_chars=8_000, tools=tools),
+        db,
+        "Next",
+    )
+
+    text = texts(recorder.requests[0])
+    assert "Reminder set." in text
+    assert "[Called schedule_reminder (call " in text
+    assert "Reminder task_42 scheduled for Fri 15:00 detail" in text
+    assert "detail " * 600 not in text
 
 
 @pytest.mark.asyncio
@@ -256,6 +300,104 @@ async def test_an_unfinished_turn_is_left_out_of_an_event(
     assert unfinished in event.open_turn_keys
     assert "Unfinished request" in texts(recorder.requests[0])
     assert "Unfinished answer, now finished" in texts(recorder.requests[1])
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_turn_stops_counting_as_open(
+    db_engine: AsyncEngine, mock_clock: MockClock
+) -> None:
+    """A turn that never got a terminal row is held open only while it could
+    still be running; then the next event decides it like any other."""
+    db = Database(db_engine)
+    abandoned = str(uuid.uuid4())
+
+    async def add(message: LLMMessage) -> None:
+        await db.message_history.add_message(
+            message,
+            interface_type="telegram",
+            conversation_id=CONVERSATION_ID,
+            timestamp=mock_clock.now(),
+            turn_id=abandoned,
+            processing_profile_id=PROFILE_ID,
+        )
+
+    await add(user_message("Abandoned request"))
+    await add(
+        AssistantMessage(
+            tool_calls=[
+                ToolCallItem(
+                    id="call",
+                    type="function",
+                    function=ToolCallFunction(name="lookup", arguments="{}"),
+                )
+            ]
+        )
+    )
+    await add(ToolMessage(tool_call_id="call", name="lookup", content="x" * 20_000))
+    mock_clock.advance(timedelta(minutes=1))
+    recorder = Recorder()
+    service = make_service(
+        mock_clock, recorder, budget_chars=8_000, tools=HISTORY_TOOLS
+    )
+    await run_turn(service, db, "Meanwhile")
+    first = await db.history_compaction.latest(SCOPE)
+    assert first is not None
+    assert abandoned in first.open_turn_keys
+
+    mock_clock.advance(timedelta(minutes=45))
+    await run_turn(service, db, "Much later")
+
+    event = await db.history_compaction.latest(SCOPE)
+    assert event is not None
+    assert abandoned not in event.open_turn_keys
+    assert "x" * 20_000 in texts(recorder.requests[0])
+    assert "x" * 20_000 not in texts(recorder.requests[1])
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_quiet_turn_returns_once_it_writes_again(
+    db_engine: AsyncEngine, mock_clock: MockClock
+) -> None:
+    """A turn dropped while it looked abandoned, which then finishes after all,
+    is back in the window rather than held to the drop."""
+    db = Database(db_engine)
+    quiet = str(uuid.uuid4())
+
+    async def add(message: LLMMessage) -> None:
+        await db.message_history.add_message(
+            message,
+            interface_type="telegram",
+            conversation_id=CONVERSATION_ID,
+            timestamp=mock_clock.now(),
+            turn_id=quiet,
+            processing_profile_id=PROFILE_ID,
+        )
+
+    await add(user_message("Slow request"))
+    await add(
+        AssistantMessage(
+            tool_calls=[
+                ToolCallItem(
+                    id="call",
+                    type="function",
+                    function=ToolCallFunction(name="lookup", arguments="{}"),
+                )
+            ]
+        )
+    )
+    await add(ToolMessage(tool_call_id="call", name="lookup", content="x" * 20_000))
+    mock_clock.advance(timedelta(minutes=45))
+    recorder = Recorder()
+    await run_turn(
+        make_service(mock_clock, recorder, budget_chars=8_000, min_turns=0), db, "Hi"
+    )
+    assert "Slow request" not in texts(recorder.requests[0])
+
+    await add(AssistantMessage(content="Slow answer, at last"))
+    mock_clock.advance(timedelta(minutes=1))
+    await run_turn(make_service(mock_clock, recorder, budget_chars=100_000), db, "Ok")
+
+    assert "Slow answer, at last" in texts(recorder.requests[1])
 
 
 class _RejectsOnceIfLong(RuleBasedMockLLMClient):

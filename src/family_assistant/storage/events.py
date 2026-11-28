@@ -47,6 +47,7 @@ class EventSourceType(StrEnum):
 
     home_assistant = "home_assistant"
     indexing = "indexing"
+    mcp = "mcp"
     webhook = "webhook"
 
 
@@ -55,14 +56,6 @@ class EventActionType(StrEnum):
 
     wake_llm = "wake_llm"
     script = "script"
-
-
-class InterfaceType(StrEnum):
-    """Types of interfaces that can receive event notifications."""
-
-    telegram = "telegram"
-    web = "web"
-    email = "email"
 
 
 # Define the event listeners table
@@ -98,7 +91,7 @@ event_listeners_table = Table(
     Column("conversation_id", String(255), nullable=False, index=True),
     Column(
         "interface_type",
-        SQLEnum(InterfaceType),
+        String(50),
         nullable=False,
         server_default="telegram",
     ),

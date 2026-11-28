@@ -1,7 +1,7 @@
 """Type definitions for storage layer return types."""
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from family_assistant.llm.google_types import GeminiProviderMetadata
@@ -178,6 +178,9 @@ class TaintAuditReviewContext(TypedDict, total=False):
     total_source_count: int
     distinct_source_count: int
     omitted_source_count: int
+    browser_scope: str
+    is_resume: bool
+    has_attachments: bool
 
 
 class TaintAuditEventRow(TypedDict):
@@ -229,6 +232,27 @@ class ScheduleExecutionStatsDict(TypedDict):
     recent_executions: list[dict[str, Any]]
 
 
+class ReviewRejectedArtifactDict(TypedDict):
+    """One artifact a review-rejection card links to, keyed as artifact review keys it."""
+
+    kind: str
+    id: int
+    name: str
+
+
+ReviewRejectionStage = Literal["admission", "firing"]
+"""Which review refused: the one judging a definition as it was saved, or as it fired."""
+
+
+class ReviewRejectionNoticeDict(TypedDict):
+    """What a review-rejection card shows: which automation, why, and what to review."""
+
+    stage: ReviewRejectionStage
+    automation_name: str
+    reason: str
+    artifacts: list[ReviewRejectedArtifactDict]
+
+
 class MessageHistoryRow(TypedDict):
     """Type definition for deserialized message history records.
 
@@ -263,6 +287,14 @@ class MessageHistoryRow(TypedDict):
     echoed_from_conversation_id: str | None
     # The thread a Home row's turn was moved into, when it marks a move.
     moved_to_conversation_id: str | None
+    # The thread the user started, when a Home row marks one.
+    started_thread_conversation_id: str | None
+    # What a review-rejection card names, when the row is one.
+    review_rejection: ReviewRejectionNoticeDict | None
+    review_rejection_key: str | None
+    # The cursor of the transaction that last wrote the row (see
+    # storage/sync_tracking.py). Absent on rows built outside a query.
+    sync_cursor: NotRequired[int]
 
 
 class ConversationSummaryRow(TypedDict):

@@ -14,7 +14,6 @@ import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -22,7 +21,7 @@ import pytest
 from sqlalchemy import update
 
 from family_assistant.config_models import BrowserHandoffConfig, RemoteA2AAuthConfig
-from family_assistant.interfaces import ChatInterface
+from family_assistant.embeddings import MockEmbeddingGenerator
 from family_assistant.llm.model_selection import ModelTierEligibility
 from family_assistant.processing.types import ChatInteractionResult
 from family_assistant.storage.database import Database
@@ -44,6 +43,8 @@ from family_assistant.tools.browser_backend import (
 )
 from family_assistant.tools.types import ToolExecutionContext
 from family_assistant.utils.clock import SystemClock
+from tests.helpers import run_delegated_profile_run
+from tests.mocks.recording_chat_interface import RecordingChatInterface
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncEngine
 
+    from family_assistant.interfaces import ChatInterface
     from family_assistant.storage.delegation_runs import (
         AuthenticatedSiteEnvelope,
         DelegationLocalFailureKind,
@@ -288,15 +290,14 @@ async def test_the_envelope_is_published_with_the_terminal_run_row(
         plugins=None,
         attachment_registry=None,
     )
-    chat_interface = cast("ChatInterface", AsyncMock(spec=ChatInterface))
-    cast("AsyncMock", chat_interface.send_message).return_value = "delivered"
+    chat_interface = cast("ChatInterface", RecordingChatInterface())
     exec_context = _context(db, processing_service, chat_interface)
     worker = TaskWorker(
         processing_service=cast("Any", processing_service),
         chat_interface=chat_interface,
         calendar_config={},
         timezone=ZoneInfo("UTC"),
-        embedding_generator=MagicMock(),
+        embedding_generator=MockEmbeddingGenerator(),
         engine=db_engine,
     )
 
@@ -306,7 +307,8 @@ async def test_the_envelope_is_published_with_the_terminal_run_row(
                 exec_context, {"running_timeout_seconds": 60.0}
             )
             return
-        await worker.handle_delegated_profile_run(
+        await run_delegated_profile_run(
+            worker,
             exec_context,
             {
                 "delegation_id": delegation_id,
@@ -317,8 +319,9 @@ async def test_the_envelope_is_published_with_the_terminal_run_row(
         )
 
     if failure in {"session_read", "persistence"}:
-        with pytest.raises((BrowserBackendError, OSError)):
-            await execute()
+        # The turn's settlement raised, so it recorded no outcome: the run
+        # stays running for its lease to come due and settle it again.
+        await execute()
         run = await db.delegation_runs.get_by_delegation_id(delegation_id)
         assert run is not None
         assert run["status"] == "running"
@@ -394,7 +397,7 @@ async def test_unknown_browser_state_cannot_settle_successfully(
             backend=_backend(session_body=session_body),
         ),
     )
-    chat_interface = cast("ChatInterface", AsyncMock(spec=ChatInterface))
+    chat_interface = cast("ChatInterface", RecordingChatInterface())
     processing_service = SimpleNamespace(
         service_config=SimpleNamespace(id="default_assistant"),
         processing_services_registry={},

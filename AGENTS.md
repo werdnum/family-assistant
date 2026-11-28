@@ -286,13 +286,14 @@ supervision requirements based on input trust level:
    execution, self-scheduled check-back callbacks, and inbound delegations are judged by tool-call
    review. Example: "Why isn't my daily brief firing?" Code execution is granted by the tag pair
    `code_execution` + `worker`, which is what execution *outside* the application carries (a
-   deployment's code-execution MCP server, `spawn_worker`); `code_execution` alone — the in-app
-   script tools — stays denied, as does the shared workspace. A sandbox run reproduces a failure or
-   reads a repository without giving the profile anything that writes back, and the
-   `sandbox_network` taint sink gates it whenever the turn carries untrusted content. It runs on the
-   `deep` model tier, with all three tiers selectable per request and Auto in shadow mode, like
-   `default_assistant` below; its routing guidance is more eager, because diagnosis is the work a
-   weaker model loops on without converging.
+   deployment's code-execution MCP server, `spawn_worker`); `code_execution` alone — the
+   stored-script tools — stays denied, as does the shared workspace; `execute_script` comes from
+   `global_tools_policy` and calls only tools the profile already holds. A sandbox run reproduces a
+   failure or reads a repository without giving the profile anything that writes back, and the
+   `sandbox_network` taint sink gates it whenever the turn carries untrusted content. Its model
+   tiers work as on `default_assistant` below: it runs on `standard`, all three tiers are selectable
+   per request, and Auto runs in shadow mode; its routing guidance is more eager to pick `deep`,
+   because diagnosis is the work a weaker model loops on without converging.
 5. **Complex Tasks Profile [BC]**: full tool access on the `deep` model tier, with a higher
    iteration limit (100) for deep multi-step reasoning. Used via `/complex` or delegation from the
    default assistant, which runs the `standard` tier with 50 iterations. Which models a tier names
@@ -328,8 +329,8 @@ supervision requirements based on input trust level:
 7. **Coder Profile [C]**: a coding agent — writes and runs code, works with files, reads the web —
    on Google's Antigravity managed agent (`antigravity-preview-09-2026`), in a Google-hosted
    throwaway sandbox. Its **model tier is the agent's reasoning model**: `gemini_3_8_flash` by
-   default, `gemini_4_argon` when a person or a delegating model asks for it, and every tier it can
-   reach must be exactly one Google model (see
+   default, `gemini_4_hydrogen`, `gemini_4_argon` or `gemini_4_neon` when a person or a delegating
+   model asks for one, and every tier it can reach must be exactly one Google model (see
    [docs/design/antigravity-model-tiers.md](docs/design/antigravity-model-tiers.md)). Used via
    `/coder` or delegation. It acts but reads nothing of the household's: no aggregated context, and
    the agent runs server-side with no FA tool surface, so it works only from the request text. As
@@ -369,15 +370,109 @@ supervision requirements based on input trust level:
    `allow_wake_llm: false`, no slash command). See
    [docs/design/conversation-memory.md](docs/design/conversation-memory.md).
 
+**The Claude Code runtime is a tier property, not a profile.** A model tier with
+`runtime: "claude_code"` (the shipped `deep`, `frontier` and Claude presets) runs a turn in a Claude
+Agent SDK session billed to the Claude subscription (`CLAUDE_CODE_OAUTH_TOKEN`), on whichever
+profile the turn is on, and leaves the profile's Rule of Two class unchanged: Claude Code runs the
+loop, but **every tool it can call is one of ours**, offered over an in-process MCP server and
+executed by `ToolExecutor`, so policy, confirmation, taint and tool-call review apply per call.
+Claude Code gets none of its own built-ins except `ToolSearch` (which replaces on-demand
+activation), no settings, hooks, skills or MCP servers from disk, and `verbatim_prompts` so rendered
+history cannot make it read a local file — it runs in the application's container, so a built-in
+would act with the application's privileges. A session that reports an API key in use is refused; a
+session that fails before producing anything reruns on the tier's API chain. See
+[docs/design/claude-agent-sdk-profile.md](docs/design/claude-agent-sdk-profile.md).
+
 The Rule of Two addresses prompt injection specifically; it complements rather than replaces
 least-privilege access, input validation, and defense in depth.
 
-## Code Review
+## Code Review Rules
 
 Reviewing a pull request, diff or design document, or answering review feedback on your own change,
 follows the `review-guidelines` skill
 ([.agents/skills/review-guidelines/SKILL.md](.agents/skills/review-guidelines/SKILL.md)). Codex
-reviews through native Codex GitHub review (`@codex review`).
+reviews through native Codex GitHub review (`@codex review`). The rules below are the short form of
+that skill for a reviewer that reads only this file; the skill's reference file is the full standard
+and the two must say the same thing (see
+[docs/design/review-guidelines-precision-recall.md](docs/design/review-guidelines-precision-recall.md)
+for why).
+
+### What to post
+
+- A finding names a concrete failure: the input or state that triggers it, who can trigger it, and
+  what goes wrong. No hedged speculation, no "please verify", no questions you cannot answer.
+- Say whether the defect is **introduced by this change or pre-existing**. A pre-existing defect in
+  an uncommon path whose fix needs a migration, new persisted state or new config surface is
+  follow-up work; say so and do not block on it.
+- Before asserting how a library, SDK, runtime, API or tool configuration behaves, check the pinned
+  source or its documentation and cite it. Before reporting a missing file or dangling link, check
+  the base branch, not only the PR head: companion and stacked PRs merge separately.
+- Read the PR description and the design doc first. A point recorded under "Deliberate
+  simplifications", "Not in this PR", a filed issue or a stated merge dependency is already decided;
+  comment only if the recorded rationale is factually wrong.
+- Report a pattern once. The Nth instance of a family (the Nth missed call site, the Nth free-text
+  field, the Nth edge of the same state machine) is reported as the class with a proposed
+  chokepoint, not as instance N+1. Do not re-post a finding on a later commit unless the new head
+  changes it.
+
+### Proportionality
+
+- A scenario that needs **two independent failures, or two concurrent actions by the same user**, is
+  a documented residual, not a finding, unless the outcome is data loss or a crossing of a trust
+  boundary. State the scenario's likelihood and blast radius in the comment.
+- When the code you are flagging was added to satisfy an earlier review comment, first ask whether
+  the mechanism should exist. Prefer deletion, narrowing the stated guarantee, or reuse of an
+  existing chokepoint over another guard, state or lifecycle. Each round that adds machinery for an
+  edge case of the previous round's machinery is a design signal, not progress.
+- **Fail fast has a scope.** Strict rejection applies where a malformed input would advance durable
+  state or be acted on. Tolerant parsing of read-only discovery from a pinned in-house service, and
+  visible failure on operator-authored configuration, are acceptable; do not demand validation of
+  values our own services return without a reachable failure.
+- Eval harnesses, dev CLIs and one-time scripts are reviewed for wrong results and defects in
+  committed data. They are not hardened against their own maintainer, and a one-time script needs no
+  concurrency hardening.
+- Client-side state on a trusted, server-enforced client (a lingering rejected token, a stale badge)
+  is UX debt, not a security finding. See the threat model in the skill.
+
+### Severity
+
+- **P1 / blocking** requires a failure reachable in the shipped configuration that loses or
+  duplicates data, runs a side effect twice, crosses a trust boundary, or breaks startup.
+- Findings reachable only in a mode or configuration the PR does not ship are P3 or omitted.
+- Lint and type-checker suppressions, test hygiene, documentation placement and cosmetic status
+  codes are never above P3, whatever rule they violate.
+
+### Design documents
+
+- Review a design document per revision, not per commit: check its internal consistency once when
+  the author marks the revision complete.
+- A contradiction that a previous fix introduced is answered by restating the rule at higher
+  altitude, not by adding a case. Do not request wire formats, field names, verification-criteria
+  tuning or statistical bands; the implementing PR carries those.
+
+### Recall
+
+- When a change adds an external call, a task-worker handler or a loop over remote data, check what
+  is *absent*: a timeout, a bound or page size, a `LIMIT` placed after the aggregate, and whether a
+  retried task re-runs a side effect.
+- A test whose only evidence for an external contract is the author's own mock proves nothing about
+  the provider. Ask for a recorded cassette, a real call, or a stated reason none is possible.
+- When a change alters how messages, tools or request parameters reach a provider, check the prompt
+  cache prefix survives: history rendered identically on every request, the tool list fixed (an
+  activation appends), no parameter change mid-conversation, no cache write from a one-shot request,
+  and a longer cache lifetime only where a read will repay it. The per-provider prefix-stability
+  property tests are the chokepoint. A broken prefix costs money, not data: never blocking, and
+  posted with an estimated cost.
+
+### Answering review on your own change
+
+- Every review thread gets a disposition before merge: fixed (with the commit), declined (with the
+  reason, recorded in the PR description or design doc when it is an accepted residual), or filed.
+  An unanswered thread is how real findings get lost.
+- Before pushing a fix for a review comment, check the neighbouring failure mode the fix creates
+  (the `finally` that references a name the early path never bound, the count carried through a
+  second merge, the state held open until an age cap). Review-induced defects are the commonest
+  shape of regression in this repository.
 
 ## Development Guidelines
 
@@ -387,9 +482,11 @@ reviews through native Codex GitHub review (`@codex review`).
   approval and proceed.
 - Significant changes should have the plan written to docs/design for approval and future
   documentation.
-- When completing a user-visible feature, update the user documentation and tell the assistant how
-  it works in the system prompt in prompts.yaml or in tool descriptions, since those are the only
-  way the assistant learns that the feature exists. See
+- When completing a user-visible feature, update the user documentation: the assistant answers "how
+  do I…" questions by reading `docs/user/` with `get_user_documentation_content`, so that is how it
+  learns what the apps can do. Change a tool's behaviour notes in its description, and the system
+  prompt in prompts.yaml only for behaviour the assistant needs on every turn. Do not add notes
+  about the web or iOS interface to the prompt: every line there is paid for on every turn. See
   **[Writing User Documentation](#writing-user-documentation)** below for where the change belongs.
 - When solving a problem, consider whether there's a better long term fix and ask the user whether
   they prefer the tactical pragmatic fix or the "proper" one. Look out for design or code smells.
@@ -418,7 +515,9 @@ reviews through native Codex GitHub review (`@codex review`).
   slipping through. Arrange mechanisms so neglect degrades availability (visible failure, gets
   fixed) rather than safety (silent widening, gets exploited), and check that every gate leaves a
   satisfiable path for ordinary use: a gate that blocks normal workflows gets turned off and then
-  protects nothing.
+  protects nothing. A chokepoint is for a class with real exposure; it does not license hardening
+  every instance of a pattern in code only the maintainer runs, or a new mechanism for a scenario
+  the behaviour-altitude principle says gets reasonable behaviour.
 - **Record accepted trade-offs where reviewers will find them.** When you and the user deliberately
   accept a residual risk or simplification, write it down in the change or its design doc (e.g. a
   "Deliberate simplifications" section) with the rationale. A documented, reasoned acceptance closes
@@ -439,7 +538,9 @@ error handling guidelines. Key principles:
   handling them at runtime.
 - **No Silent Failures**: Never silently drop errors or user input. A silent failure at one layer
   often causes a confusing error at another layer (e.g., user sends video → video silently stripped
-  → empty input error shown to user).
+  → empty input error shown to user). This is about errors and input that are acted on or persisted;
+  it does not require rejecting every unexpected field in a read-only response from a service we
+  pin, and it does not make a rare, self-correcting transient a defect.
 - **Fail Fast**: Do not implement "graceful fallbacks" that mask bugs (e.g., returning `None` or
   empty lists when an unexpected error occurs). Errors should look like errors. Let exceptions
   propagate so they can be caught by tests and debugging tools.
@@ -556,7 +657,7 @@ placement, auth, and the error-vs-telemetry reporting lanes.
   from family_assistant.storage.database import Database
 
   db = Database(engine)
-  await db.notes.add_or_update(title, content)   # committed
+  await db.notes.add_or_update(title, content)  # committed
   tasks = await db.tasks.get_pending_tasks()
   ```
 
@@ -581,6 +682,11 @@ placement, auth, and the error-vs-telemetry reporting lanes.
     interfaces, which resolve targets and fetch attachments from their own handle while sending.
   - **No transaction may span an LLM call, a tool dispatch, or a network round trip.** Split the
     work; do not widen the block.
+
+  Writes to the tables clients mirror (message history, threads, read markers, confirmations,
+  delegation runs, turn feedback) are stamped with a commit-ordered `sync_cursor` by the transaction
+  itself, so client sync sees them without the writer doing anything; a raw SQL write would not be
+  seen. See `storage/sync_tracking.py`.
 
   For multi-statement repository methods, use the closure form `await db.atomic(body)` rather than
   the block: it can be replayed after a rollback, which is what makes serialization failures and

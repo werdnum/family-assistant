@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -30,9 +30,11 @@ from family_assistant.llm import LLMOutput
 from family_assistant.llm.messages import UserMessage
 from family_assistant.llm.model_selection import ResolvedModelSelection
 from family_assistant.llm.providers.google_genai_client import (
+    AgentStep,
     GoogleGenAIClient,
     SandboxFile,
     SandboxFileEntry,
+    SandboxFileMissingError,
 )
 from family_assistant.processing import interactions_agent_service
 from family_assistant.processing.interactions_agent_service import (
@@ -41,6 +43,7 @@ from family_assistant.processing.interactions_agent_service import (
 from family_assistant.processing.protocol import (
     MAX_OBSERVATION_ERROR_CHARS,
     PENDING,
+    CollectedOutputs,
     DelegationPermanentError,
     DelegationTransientError,
     RemoteDisposition,
@@ -68,6 +71,7 @@ from family_assistant.services.tool_call_review import (
     ToolCallReviewResponse,
     ToolCallReviewStatus,
     ToolCallReviewVerdict,
+    TriggerReviewInput,
 )
 from family_assistant.storage.database import Database
 from family_assistant.tools.infrastructure import (
@@ -79,9 +83,10 @@ from family_assistant.utils.clock import Clock, MockClock
 from tests.mocks.mock_llm import (  # pylint: disable=no-name-in-module
     RuleBasedMockLLMClient,
 )
+from tests.mocks.recording_async_call import RecordingAsyncCall
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from pydantic import BaseModel
@@ -219,20 +224,114 @@ def _state_from(sources: list[TaintSource]) -> TurnTaintState:
     return state
 
 
-def _google_client() -> GoogleGenAIClient:
-    return GoogleGenAIClient(api_key="test", model="deep-research-preview-04-2026")
+@dataclass(frozen=True)
+class _StartedInteraction:
+    """The arguments of one ``start_agent_interaction`` call."""
+
+    messages: list[LLMMessage]
+    previous_interaction_id: str | None
+    sandbox_files: list[SandboxFile]
 
 
-def _antigravity_client(reasoning_model: str) -> GoogleGenAIClient:
-    client = GoogleGenAIClient(
-        api_key="test",
+class _ScriptedAgentClient(GoogleGenAIClient):
+    """A real GoogleGenAIClient whose Interactions API calls are scripted.
+
+    Starting records the request and returns an interaction with
+    ``started_id``; polling answers with ``respond_to_poll``; cancelling
+    records the id and raises ``cancel_error`` when one is set. The sandbox
+    lists ``sandbox_entries``, and downloading answers with
+    ``respond_to_download`` and records the path in ``downloaded``.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "deep-research-preview-04-2026",
+        antigravity_model: str | None = None,
+        started_id: str = "inter_started",
+    ) -> None:
+        super().__init__(
+            api_key="test", model=model, antigravity_model=antigravity_model
+        )
+        self.started_id = started_id
+        self.started: list[_StartedInteraction] = []
+        self.respond_to_poll: Callable[[str], Interaction] | None = None
+        self.cancel_error: Exception | None = None
+        self.cancelled: list[str] = []
+        self.sandbox_entries: list[SandboxFileEntry] = []
+        # May return the bytes or an awaitable of them, so a test can make a
+        # download stall the way the provider's do.
+        self.respond_to_download: (
+            Callable[[str], bytes] | Callable[[str], Awaitable[bytes]] | None
+        ) = None
+        self.downloaded: list[str] = []
+        self.peek_steps: list[AgentStep] = []
+        self.peeked: list[tuple[str, float]] = []
+
+    def only_start(self) -> _StartedInteraction:
+        assert len(self.started) == 1, f"Expected one start, got {len(self.started)}"
+        return self.started[0]
+
+    def poll_returns(self, interaction: Interaction) -> None:
+        self.respond_to_poll = lambda _interaction_id: interaction
+
+    async def start_agent_interaction(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        previous_interaction_id: str | None = None,
+        sandbox_files: Sequence[SandboxFile] = (),
+    ) -> Interaction:
+        self.started.append(
+            _StartedInteraction(
+                messages=list(messages),
+                previous_interaction_id=previous_interaction_id,
+                sandbox_files=list(sandbox_files),
+            )
+        )
+        return Interaction(id=self.started_id, status="in_progress")
+
+    async def get_agent_interaction(self, interaction_id: str) -> Interaction:
+        assert self.respond_to_poll is not None, "No poll response was scripted"
+        return self.respond_to_poll(interaction_id)
+
+    async def cancel_agent_interaction(self, interaction_id: str) -> None:
+        self.cancelled.append(interaction_id)
+        if self.cancel_error is not None:
+            raise self.cancel_error
+
+    async def list_sandbox_files(
+        self, environment_id: str, directory: str
+    ) -> list[SandboxFileEntry]:
+        _ = environment_id, directory
+        return list(self.sandbox_entries)
+
+    async def download_sandbox_file(self, environment_id: str, path: str) -> bytes:
+        _ = environment_id
+        self.downloaded.append(path)
+        assert self.respond_to_download is not None, "No download was scripted"
+        content = self.respond_to_download(path)
+        if inspect.isawaitable(content):
+            return await content
+        return content
+
+    async def peek_agent_interaction(
+        self, interaction_id: str, *, read_seconds: float
+    ) -> list[AgentStep]:
+        self.peeked.append((interaction_id, read_seconds))
+        return list(self.peek_steps)
+
+
+def _google_client(started_id: str = "inter_started") -> _ScriptedAgentClient:
+    return _ScriptedAgentClient(started_id=started_id)
+
+
+def _antigravity_client(reasoning_model: str) -> _ScriptedAgentClient:
+    return _ScriptedAgentClient(
         model="antigravity-preview-09-2026",
         antigravity_model=reasoning_model,
+        started_id=f"inter_{reasoning_model}",
     )
-    interaction = AsyncMock()
-    interaction.id = f"inter_{reasoning_model}"
-    client.start_agent_interaction = AsyncMock(return_value=interaction)
-    return client
 
 
 @pytest.mark.asyncio
@@ -280,10 +379,7 @@ async def test_submit_async_mounts_attachments_into_the_sandbox(
         user_id="user-1",
     )
 
-    llm_client = _google_client()
-    mock_interaction = AsyncMock()
-    mock_interaction.id = "inter_att"
-    llm_client.start_agent_interaction = AsyncMock(return_value=mock_interaction)
+    llm_client = _google_client("inter_att")
     service = _make_service(llm_client, attachment_registry=registry)
 
     await service.submit_async(
@@ -298,7 +394,8 @@ async def test_submit_async_mounts_attachments_into_the_sandbox(
         acting_user_id="user-1",
     )
 
-    files = llm_client.start_agent_interaction.call_args.kwargs["sandbox_files"]
+    started = llm_client.only_start()
+    files = started.sandbox_files
     assert files == [
         SandboxFile(
             path="/workspace/figures.txt",
@@ -337,10 +434,7 @@ async def test_attachments_sharing_a_filename_get_distinct_mount_targets(
         user_id="user-1",
     )
 
-    llm_client = _google_client()
-    mock_interaction = AsyncMock()
-    mock_interaction.id = "inter_two"
-    llm_client.start_agent_interaction = AsyncMock(return_value=mock_interaction)
+    llm_client = _google_client("inter_two")
     service = _make_service(llm_client, attachment_registry=registry)
 
     await service.submit_async(
@@ -355,7 +449,8 @@ async def test_attachments_sharing_a_filename_get_distinct_mount_targets(
         acting_user_id="user-1",
     )
 
-    files = llm_client.start_agent_interaction.call_args.kwargs["sandbox_files"]
+    started = llm_client.only_start()
+    files = started.sandbox_files
     targets = [file.path for file in files]
     assert targets == ["/workspace/data.txt", "/workspace/data-2.txt"]
 
@@ -394,7 +489,6 @@ async def test_submit_async_refuses_an_attachment_owned_by_another_user(
     )
 
     llm_client = _google_client()
-    llm_client.start_agent_interaction = AsyncMock()
     service = _make_service(llm_client, attachment_registry=registry)
 
     with pytest.raises(DelegationPermanentError, match="belongs to"):
@@ -407,7 +501,7 @@ async def test_submit_async_refuses_an_attachment_owned_by_another_user(
             acting_user_id="someone-else",
         )
 
-    llm_client.start_agent_interaction.assert_not_awaited()
+    assert not llm_client.started
 
 
 @pytest.mark.asyncio
@@ -420,10 +514,7 @@ async def test_submit_async_honours_an_approval_persisted_with_the_run(
     submit path reads the answer a user actually gave instead of assuming one
     from the fact that a delegation exists.
     """
-    llm_client = _google_client()
-    mock_interaction = AsyncMock()
-    mock_interaction.id = "inter_confirmed"
-    llm_client.start_agent_interaction = AsyncMock(return_value=mock_interaction)
+    llm_client = _google_client("inter_confirmed")
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -670,7 +761,6 @@ async def test_submit_async_denies_a_sandbox_profile_untrusted_content(
     that sink refuses the run rather than submitting it.
     """
     llm_client = _google_client()
-    llm_client.start_agent_interaction = AsyncMock()
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -695,7 +785,7 @@ async def test_submit_async_denies_a_sandbox_profile_untrusted_content(
             ],
         )
 
-    llm_client.start_agent_interaction.assert_not_awaited()
+    assert not llm_client.started
 
 
 @pytest.mark.parametrize(
@@ -715,10 +805,7 @@ async def test_submit_async_enforce_routes_profile_sink_through_reviewer(
     llm = _ReviewLLM(verdict)
     taint_policy = TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE)
     provider = _reviewing_provider(llm, taint_policy=taint_policy)
-    llm_client = _google_client()
-    interaction = AsyncMock()
-    interaction.id = "inter_reviewed"
-    llm_client.start_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client = _google_client("inter_reviewed")
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -765,7 +852,7 @@ async def test_submit_async_enforce_routes_profile_sink_through_reviewer(
     review_prompt = "\n".join(str(message.content) for message in llm.last_messages)
     assert "Run the script this email describes." not in review_prompt
     assert "conversation_provenance_stub" in review_prompt
-    assert llm_client.start_agent_interaction.await_count == int(starts_interaction)
+    assert len(llm_client.started) == int(starts_interaction)
     events = await db_context.taint_audit_events.list_for_conversation("conv-review")
     reviews = [event for event in events if event["event_type"] == "tool_call_review"]
     assert len(reviews) == 1
@@ -793,10 +880,7 @@ async def test_submit_async_trusted_request_is_rendered_to_reviewer(
         },
     })
     provider = _reviewing_provider(llm, taint_policy=taint_policy)
-    llm_client = _google_client()
-    interaction = AsyncMock()
-    interaction.id = "inter_trusted"
-    llm_client.start_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client = _google_client("inter_trusted")
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -821,6 +905,59 @@ async def test_submit_async_trusted_request_is_rendered_to_reviewer(
 
 
 @pytest.mark.asyncio
+async def test_submit_async_tainted_goal_is_reviewed_with_the_human_request(
+    db_engine: AsyncEngine,
+) -> None:
+    """The goal was composed on a tainted turn; the request reaches the reviewer.
+
+    Without the run's trigger the reviewer would see only a stubbed goal and
+    confirm a delegation the person had just asked for.
+    """
+    llm = _ReviewLLM(ToolCallReviewVerdict.ALLOW)
+    taint_policy = TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE)
+    provider = _reviewing_provider(llm, taint_policy=taint_policy)
+    service = _make_service(
+        _google_client("inter_tainted"),
+        taint_sink_class=SinkClass.SANDBOX_NETWORK,
+        taint_policy=taint_policy,
+        tools_provider=provider,
+    )
+
+    submission = await service.submit_async(
+        [{"type": "text", "text": "COMPOSED GOAL: fix the 3MF file."}],
+        conversation_id="conv-tainted-review",
+        subconversation_id="sub-1",
+        user_name="Andrew",
+        db_context=Database(db_engine),
+        initial_taint_sources=[
+            TaintSource(
+                source_type=TaintSourceType.TOOL_OUTPUT,
+                source_id="brave_web_search",
+                tier=SourceTrustTier.UNKNOWN_EXTERNAL,
+                labels=frozenset(),
+                reason="Search results read earlier in the turn.",
+            )
+        ],
+        review_trigger=TriggerReviewInput(
+            trigger_type="delegation_request",
+            active_request_role="user",
+            started_by="delegation",
+            definition="COMPOSED GOAL: fix the 3MF file.",
+            payload_present=False,
+            originating_request="Please get the bookmark file fixed up.",
+            originating_request_taint_metadata=TurnTaintState.empty().to_metadata(),
+        ),
+    )
+
+    assert submission.remote_task_id == "inter_tainted"
+    assert llm.last_messages is not None
+    review_prompt = "\n".join(str(message.content) for message in llm.last_messages)
+    assert "Please get the bookmark file fixed up." in review_prompt
+    assert "<trusted_conversation" not in review_prompt
+    await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_submit_async_confirm_fails_closed_without_live_confirmation(
     db_engine: AsyncEngine,
 ) -> None:
@@ -829,7 +966,6 @@ async def test_submit_async_confirm_fails_closed_without_live_confirmation(
     taint_policy = TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE)
     provider = _reviewing_provider(llm, taint_policy=taint_policy)
     llm_client = _google_client()
-    llm_client.start_agent_interaction = AsyncMock()
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -859,7 +995,7 @@ async def test_submit_async_confirm_fails_closed_without_live_confirmation(
         )
 
     assert llm.calls == 1
-    llm_client.start_agent_interaction.assert_not_awaited()
+    assert not llm_client.started
     await provider.close()
 
 
@@ -882,7 +1018,7 @@ async def test_live_llm_loop_profile_confirm_is_decision_only(
         tools_provider=provider,
     )
     manager = _DecisionOnlyConfirmationManager(ConfirmationOutcome(kind="approved"))
-    callback = AsyncMock()
+    callback = RecordingAsyncCall[ConfirmationOutcome]()
 
     result = await service.handle_chat_interaction(
         db_context=Database(db_engine),
@@ -913,7 +1049,7 @@ async def test_live_llm_loop_profile_confirm_is_decision_only(
     assert len(manager.calls) == 1
     assert manager.calls[0]["tool_name"] == "profile:research"
     assert manager.calls[0]["wait_for_durable_execution"] is False
-    callback.assert_not_awaited()
+    assert not callback.calls
     await provider.close()
 
 
@@ -931,10 +1067,7 @@ async def test_submit_async_observe_review_is_detached_and_drained_on_close(
     )
     taint_policy = TaintPolicyConfig(mode=TaintPolicyMode.OBSERVE)
     provider = _reviewing_provider(llm, taint_policy=taint_policy)
-    llm_client = _google_client()
-    interaction = AsyncMock()
-    interaction.id = "inter_shadow"
-    llm_client.start_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client = _google_client("inter_shadow")
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -984,10 +1117,7 @@ async def test_submit_async_allows_a_sandbox_profile_trusted_content(
     db_engine: AsyncEngine,
 ) -> None:
     """The user's own request reaches the agent untouched."""
-    llm_client = _google_client()
-    mock_interaction = AsyncMock()
-    mock_interaction.id = "inter_ok"
-    llm_client.start_agent_interaction = AsyncMock(return_value=mock_interaction)
+    llm_client = _google_client("inter_ok")
     service = _make_service(
         llm_client,
         taint_sink_class=SinkClass.SANDBOX_NETWORK,
@@ -1051,7 +1181,6 @@ async def test_an_untrusted_attachment_denies_the_run_it_was_routed_into(
     )
 
     llm_client = _google_client()
-    llm_client.start_agent_interaction = AsyncMock()
     service = _make_service(
         llm_client,
         attachment_registry=registry,
@@ -1072,7 +1201,7 @@ async def test_an_untrusted_attachment_denies_the_run_it_was_routed_into(
             acting_user_id="user-1",
         )
 
-    llm_client.start_agent_interaction.assert_not_awaited()
+    assert not llm_client.started
 
 
 @pytest.mark.asyncio
@@ -1080,10 +1209,7 @@ async def test_submit_async_renders_prompt_and_starts_interaction(
     db_engine: AsyncEngine,
 ) -> None:
     """submit_async renders the system prompt and forwards content as input."""
-    llm_client = _google_client()
-    mock_interaction = AsyncMock()
-    mock_interaction.id = "inter_new"
-    llm_client.start_agent_interaction = AsyncMock(return_value=mock_interaction)
+    llm_client = _google_client("inter_new")
     service = _make_service(llm_client)
 
     db_context = Database(db_engine)
@@ -1099,8 +1225,8 @@ async def test_submit_async_renders_prompt_and_starts_interaction(
     assert submission.remote_context_id is None
     assert submission.terminal_result is None
 
-    call_args = llm_client.start_agent_interaction.call_args
-    messages = call_args.args[0]
+    started = llm_client.only_start()
+    messages = started.messages
     assert any(
         m.role == "system" and "for Andrew" in (m.content or "") for m in messages
     )
@@ -1108,7 +1234,7 @@ async def test_submit_async_renders_prompt_and_starts_interaction(
         m.role == "user" and "Research quantum computing." in (m.content or "")
         for m in messages
     )
-    assert call_args.kwargs["previous_interaction_id"] is None
+    assert started.previous_interaction_id is None
 
 
 @pytest.mark.asyncio
@@ -1116,10 +1242,7 @@ async def test_submit_async_chains_onto_prior_completed_run(
     db_engine: AsyncEngine,
 ) -> None:
     """A resumed delegation (same subconversation) chains previous_interaction_id."""
-    llm_client = _google_client()
-    mock_interaction = AsyncMock()
-    mock_interaction.id = "inter_followup"
-    llm_client.start_agent_interaction = AsyncMock(return_value=mock_interaction)
+    llm_client = _google_client("inter_followup")
     service = _make_service(llm_client)
 
     db_context = Database(db_engine)
@@ -1153,8 +1276,8 @@ async def test_submit_async_chains_onto_prior_completed_run(
         db_context=db_context,
     )
 
-    call_args = llm_client.start_agent_interaction.call_args
-    assert call_args.kwargs["previous_interaction_id"] == "inter_original"
+    started = llm_client.only_start()
+    assert started.previous_interaction_id == "inter_original"
 
 
 @pytest.mark.asyncio
@@ -1164,8 +1287,7 @@ async def test_poll_async_pending_states() -> None:
     service = _make_service(llm_client)
 
     for status in ("in_progress", "requires_action"):
-        interaction = Interaction(status=status)
-        llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+        llm_client.poll_returns(Interaction(status=status))
         result = await service.poll_async("inter_x", None)
         assert result is PENDING
 
@@ -1180,7 +1302,7 @@ async def test_poll_async_unrecognized_status_stays_pending() -> None:
     """
     llm_client = _google_client()
     interaction = Interaction(status="queued")
-    llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client.poll_returns(interaction)
     service = _make_service(llm_client)
 
     result = await service.poll_async("inter_x", None)
@@ -1199,7 +1321,7 @@ async def test_poll_async_completed_returns_success() -> None:
             ModelOutputStep(content=[TextContent(text="The final research report.")]),
         ],
     )
-    llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client.poll_returns(interaction)
     service = _make_service(llm_client)
 
     result = await service.poll_async("inter_x", None)
@@ -1219,7 +1341,7 @@ async def test_poll_async_terminal_error_states_return_error_result(
     """Terminal non-success statuses become an error ChatInteractionResult."""
     llm_client = _google_client()
     interaction = Interaction(status=cast("InteractionStatus", status))
-    llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client.poll_returns(interaction)
     service = _make_service(llm_client)
 
     result = await service.poll_async("inter_x", None)
@@ -1248,7 +1370,7 @@ async def test_poll_async_terminal_error_captures_interaction_errors(
             Error(message="retry after the running agent completes"),
         ],
     )
-    llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client.poll_returns(interaction)
     service = _make_service(llm_client)
 
     with caplog.at_level(logging.WARNING):
@@ -1272,7 +1394,7 @@ async def test_poll_async_terminal_error_without_errors_leaves_traceback_bare() 
     """No errors payload means no fabricated detail in the traceback."""
     llm_client = _google_client()
     interaction = Interaction(status="cancelled")
-    llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client.poll_returns(interaction)
     service = _make_service(llm_client)
 
     result = await service.poll_async("inter_x", None)
@@ -1288,22 +1410,23 @@ async def test_poll_async_terminal_error_without_errors_leaves_traceback_bare() 
 async def test_cancel_async_calls_through() -> None:
     """cancel_async delegates to the client's cancel primitive."""
     llm_client = _google_client()
-    llm_client.cancel_agent_interaction = AsyncMock(return_value=None)
     service = _make_service(llm_client)
 
     await service.cancel_async("inter_x")
 
-    llm_client.cancel_agent_interaction.assert_called_once_with("inter_x")
+    assert llm_client.cancelled == ["inter_x"]
 
 
 @pytest.mark.asyncio
 async def test_cancel_async_swallows_errors() -> None:
     """A failed cancel is logged, not raised (must never abort the caller)."""
     llm_client = _google_client()
-    llm_client.cancel_agent_interaction = AsyncMock(side_effect=RuntimeError("boom"))
+    llm_client.cancel_error = RuntimeError("boom")
     service = _make_service(llm_client)
 
     await service.cancel_async("inter_x")  # must not raise
+
+    assert llm_client.cancelled == ["inter_x"]
 
 
 @pytest.mark.asyncio
@@ -1313,8 +1436,9 @@ async def test_google_client_type_guard_rejects_non_google_llm_client() -> None:
     Exercised via poll_async (not cancel_async, which deliberately swallows
     every exception as best-effort).
     """
-    fake_client = cast("Any", AsyncMock())
-    service = _make_service(fake_client)
+    service = _make_service(
+        RuleBasedMockLLMClient(rules=[], default_response=LLMOutput(content="ok"))
+    )
 
     with pytest.raises(TypeError, match="GoogleGenAIClient"):
         await service.poll_async("inter_x", None)
@@ -1394,9 +1518,7 @@ async def test_observe_async_classifies_each_status(
     cancellation nobody had confirmed.
     """
     llm_client = _google_client()
-    llm_client.get_agent_interaction = AsyncMock(
-        return_value=Interaction(status=cast("InteractionStatus", status))
-    )
+    llm_client.poll_returns(Interaction(status=cast("InteractionStatus", status)))
     service = _make_service(llm_client)
 
     observation = await service.observe_async("inter_x")
@@ -1418,7 +1540,7 @@ async def test_polling_derives_its_answer_from_the_same_classification() -> None
         status="completed",
         steps=[ModelOutputStep(content=[TextContent(text="The report.")])],
     )
-    llm_client.get_agent_interaction = AsyncMock(return_value=interaction)
+    llm_client.poll_returns(interaction)
     service = _make_service(llm_client)
 
     observation = await service.observe_async("inter_x")
@@ -1440,9 +1562,7 @@ async def test_a_completion_with_nothing_in_it_is_not_a_success() -> None:
     have finished, so it is classified as an empty completion instead.
     """
     llm_client = _google_client()
-    llm_client.get_agent_interaction = AsyncMock(
-        return_value=Interaction(status="completed", steps=[], usage=None)
-    )
+    llm_client.poll_returns(Interaction(status="completed", steps=[], usage=None))
     service = _make_service(llm_client)
 
     observation = await service.observe_async("inter_x")
@@ -1464,8 +1584,8 @@ async def test_a_completion_that_executed_is_a_success_even_without_text() -> No
     runs into failures.
     """
     llm_client = _google_client()
-    llm_client.get_agent_interaction = AsyncMock(
-        return_value=Interaction(
+    llm_client.poll_returns(
+        Interaction(
             status="completed",
             steps=[UserInputStep(content=[TextContent(text="do the thing")])],
         )
@@ -1487,8 +1607,8 @@ async def test_an_observation_persists_no_provider_output() -> None:
     """
     secret = "SENSITIVE-SANDBOX-CONTENT"
     llm_client = _google_client()
-    llm_client.get_agent_interaction = AsyncMock(
-        return_value=Interaction(
+    llm_client.poll_returns(
+        Interaction(
             status="completed",
             steps=[ModelOutputStep(content=[TextContent(text=secret)])],
         )
@@ -1506,8 +1626,8 @@ async def test_an_observation_persists_no_provider_output() -> None:
 async def test_an_observations_error_summary_is_truncated() -> None:
     """A provider error is a diagnostic, and is bounded like one."""
     llm_client = _google_client()
-    llm_client.get_agent_interaction = AsyncMock(
-        return_value=Interaction(
+    llm_client.poll_returns(
+        Interaction(
             status="failed",
             errors=[Error(code="boom", message="x" * 10_000)],
         )
@@ -1534,13 +1654,13 @@ async def test_an_observation_is_stamped_when_the_read_was_issued() -> None:
     clock = MockClock(datetime(2026, 1, 1, tzinfo=UTC))
     llm_client = _google_client()
 
-    async def slow_read(_interaction_id: str) -> Interaction:
+    def slow_read(_interaction_id: str) -> Interaction:
         # Time passes while the provider is answering, as it does for a real
         # read that overlaps another.
         clock.advance(timedelta(seconds=30))
         return Interaction(status="in_progress")
 
-    llm_client.get_agent_interaction = AsyncMock(side_effect=slow_read)
+    llm_client.respond_to_poll = slow_read
     service = _make_service(llm_client, clock=clock)
 
     observation = await service.observe_async("inter_x")
@@ -1563,35 +1683,32 @@ def _client_with_outputs(
     files: dict[str, bytes | BaseException],
     *,
     sizes_listed: bool = True,
-) -> tuple[GoogleGenAIClient, AsyncMock]:
+) -> _ScriptedAgentClient:
     """A client whose finished run left ``files`` under workspace/outputs.
 
-    A file given as an exception fails to download with it. Returned with its
-    download stub, so a test can see what was fetched.
+    A file given as an exception fails to download with it; the client's
+    ``downloaded`` shows what was fetched.
     """
     client = _antigravity_client("gemini-3.8-flash")
-    client.list_sandbox_files = AsyncMock(
-        return_value=[
-            SandboxFileEntry(
-                path=f"workspace/outputs/{name}",
-                size_bytes=len(content)
-                if sizes_listed and isinstance(content, bytes)
-                else None,
-                mime_type="application/octet-stream",
-            )
-            for name, content in files.items()
-        ]
-    )
+    client.sandbox_entries = [
+        SandboxFileEntry(
+            path=f"workspace/outputs/{name}",
+            size_bytes=len(content)
+            if sizes_listed and isinstance(content, bytes)
+            else None,
+            mime_type="application/octet-stream",
+        )
+        for name, content in files.items()
+    ]
 
-    async def fetch(_environment_id: str, path: str) -> bytes:
+    def fetch(path: str) -> bytes:
         content = files[path.removeprefix("workspace/outputs/")]
         if isinstance(content, BaseException):
             raise content
         return content
 
-    download = AsyncMock(side_effect=fetch)
-    client.download_sandbox_file = download
-    return client, download
+    client.respond_to_download = fetch
+    return client
 
 
 @pytest.mark.asyncio
@@ -1606,7 +1723,7 @@ async def test_outputs_past_the_caps_are_named_rather_than_returned(
     registry = AttachmentRegistry(
         storage_path=str(tmp_path), db_engine=db_engine, config=None
     )
-    client, download = _client_with_outputs({
+    client = _client_with_outputs({
         "a.txt": b"aaaa",
         "b.bin": b"b" * 20,
         "c.txt": b"cc",
@@ -1620,12 +1737,12 @@ async def test_outputs_past_the_caps_are_named_rather_than_returned(
         conversation_id="conv-1",
         taint_state=TurnTaintState.empty(),
         db_context=Database(db_engine),
+        submitted_at=None,
     )
 
     assert len(collected.attachment_ids) == 2
     assert [note.split(" ", 1)[0] for note in collected.omitted] == ["b.bin", "d.txt"]
-    downloaded = [call.args[1] for call in download.await_args_list]
-    assert downloaded == ["workspace/outputs/a.txt", "workspace/outputs/c.txt"]
+    assert client.downloaded == ["workspace/outputs/a.txt", "workspace/outputs/c.txt"]
 
 
 @pytest.mark.asyncio
@@ -1636,7 +1753,7 @@ async def test_a_run_with_no_outputs_returns_nothing(
     registry = AttachmentRegistry(
         storage_path=str(tmp_path), db_engine=db_engine, config=None
     )
-    client, _ = _client_with_outputs({})
+    client = _client_with_outputs({})
     service = _make_service(client, attachment_registry=registry)
 
     collected = await service.collect_outputs(
@@ -1645,6 +1762,7 @@ async def test_a_run_with_no_outputs_returns_nothing(
         conversation_id="conv-1",
         taint_state=TurnTaintState.empty(),
         db_context=Database(db_engine),
+        submitted_at=None,
     )
 
     assert collected.attachment_ids == []
@@ -1662,7 +1780,7 @@ async def test_a_run_with_no_outputs_returns_nothing(
 )
 async def test_only_a_sandboxed_submission_is_told_where_to_leave_files(
     db_engine: AsyncEngine,
-    agent_client: Callable[[], GoogleGenAIClient],
+    agent_client: Callable[[], _ScriptedAgentClient],
     told: bool,
 ) -> None:
     """The submit path collects outputs, so only it promises them.
@@ -1671,9 +1789,6 @@ async def test_only_a_sandboxed_submission_is_told_where_to_leave_files(
     into a chat collects nothing, so neither is told files come back.
     """
     client = agent_client()
-    interaction = AsyncMock()
-    interaction.id = "inter_told"
-    client.start_agent_interaction = AsyncMock(return_value=interaction)
     service = _make_service(client)
 
     await service.submit_async(
@@ -1684,8 +1799,7 @@ async def test_only_a_sandboxed_submission_is_told_where_to_leave_files(
         db_context=Database(db_engine),
     )
 
-    messages = client.start_agent_interaction.call_args.args[0]
-    system_prompt = str(messages[0].content)
+    system_prompt = str(client.only_start().messages[0].content)
     assert ("/workspace/outputs" in system_prompt) is told
     assert "You are a research assistant for Andrew." in system_prompt
 
@@ -1701,7 +1815,7 @@ async def test_an_output_over_the_attachment_limit_is_named_and_not_fetched(
         db_engine=db_engine,
         config={"max_file_size": 8},
     )
-    client, download = _client_with_outputs({
+    client = _client_with_outputs({
         "big.glb": b"g" * 20,
         "small.txt": b"ok",
     })
@@ -1713,12 +1827,12 @@ async def test_an_output_over_the_attachment_limit_is_named_and_not_fetched(
         conversation_id="conv-1",
         taint_state=TurnTaintState.empty(),
         db_context=Database(db_engine),
+        submitted_at=None,
     )
 
     assert len(collected.attachment_ids) == 1
     assert collected.omitted == ["big.glb (20 bytes, over the attachment size limit)"]
-    downloaded = [call.args[1] for call in download.await_args_list]
-    assert downloaded == ["workspace/outputs/small.txt"]
+    assert client.downloaded == ["workspace/outputs/small.txt"]
 
 
 @pytest.mark.asyncio
@@ -1734,7 +1848,7 @@ async def test_unlisted_sizes_are_capped_by_what_was_downloaded(
         db_engine=db_engine,
         config={"max_file_size": 8},
     )
-    client, _ = _client_with_outputs(
+    client = _client_with_outputs(
         {"a.txt": b"aaaaaa", "b.txt": b"bbbbbb", "huge.glb": b"g" * 9},
         sizes_listed=False,
     )
@@ -1746,6 +1860,7 @@ async def test_unlisted_sizes_are_capped_by_what_was_downloaded(
         conversation_id="conv-1",
         taint_state=TurnTaintState.empty(),
         db_context=Database(db_engine),
+        submitted_at=None,
     )
 
     assert len(collected.attachment_ids) == 1
@@ -1765,7 +1880,7 @@ async def test_a_retryable_download_failure_registers_nothing(
     registry = AttachmentRegistry(
         storage_path=str(tmp_path), db_engine=db_engine, config=None
     )
-    client, _ = _client_with_outputs({
+    client = _client_with_outputs({
         "a.txt": b"first",
         "b.txt": DelegationTransientError("connection reset"),
     })
@@ -1779,6 +1894,7 @@ async def test_a_retryable_download_failure_registers_nothing(
             conversation_id="conv-1",
             taint_state=TurnTaintState.empty(),
             db_context=db_context,
+            submitted_at=None,
         )
 
     assert await registry.list_attachments(db_context, acting_user_id="user-1") == []
@@ -1795,7 +1911,7 @@ async def test_a_retryable_download_failure_registers_nothing(
 )
 async def test_a_resume_after_a_failed_run_chains_only_a_sandboxed_agent(
     db_engine: AsyncEngine,
-    agent_client: Callable[[], GoogleGenAIClient],
+    agent_client: Callable[[], _ScriptedAgentClient],
     chained_onto: str | None,
 ) -> None:
     """A sandboxed agent's failed run holds its work; Deep Research's does not."""
@@ -1823,9 +1939,6 @@ async def test_a_resume_after_a_failed_run_chains_only_a_sandboxed_agent(
         completed_at=datetime(2026, 10, 21, tzinfo=UTC),
     )
     client = agent_client()
-    interaction = AsyncMock()
-    interaction.id = "inter_resumed"
-    client.start_agent_interaction = AsyncMock(return_value=interaction)
     service = _make_service(client)
 
     await service.submit_async(
@@ -1836,8 +1949,7 @@ async def test_a_resume_after_a_failed_run_chains_only_a_sandboxed_agent(
         db_context=db_context,
     )
 
-    kwargs = client.start_agent_interaction.call_args.kwargs
-    assert kwargs["previous_interaction_id"] == chained_onto
+    assert client.only_start().previous_interaction_id == chained_onto
 
 
 @pytest.mark.asyncio
@@ -1849,26 +1961,24 @@ async def test_a_resumed_run_returns_only_what_it_wrote(
     registry = AttachmentRegistry(
         storage_path=str(tmp_path), db_engine=db_engine, config=None
     )
-    client, download = _client_with_outputs({})
+    client = _client_with_outputs({})
     started = datetime(2026, 10, 21, 5, 41, 8, 600_000, tzinfo=UTC)
-    client.list_sandbox_files = AsyncMock(
-        return_value=[
-            SandboxFileEntry(
-                path=f"workspace/outputs/{name}",
-                size_bytes=1,
-                mime_type="text/plain",
-                modified=modified,
-            )
-            for name, modified in (
-                ("earlier.txt", started - timedelta(minutes=30)),
-                # Whole-second listing time, written in the run's first second.
-                ("first-second.txt", started.replace(microsecond=0)),
-                ("later.txt", started + timedelta(minutes=2)),
-                ("untimed.txt", None),
-            )
-        ]
-    )
-    download.side_effect = lambda _env, _path: b"x"
+    client.sandbox_entries = [
+        SandboxFileEntry(
+            path=f"workspace/outputs/{name}",
+            size_bytes=1,
+            mime_type="text/plain",
+            modified=modified,
+        )
+        for name, modified in (
+            ("earlier.txt", started - timedelta(minutes=30)),
+            # Whole-second listing time, written in the run's first second.
+            ("first-second.txt", started.replace(microsecond=0)),
+            ("later.txt", started + timedelta(minutes=2)),
+            ("untimed.txt", None),
+        )
+    ]
+    client.respond_to_download = lambda _path: b"x"
     service = _make_service(client, attachment_registry=registry)
     observation = replace(
         _finished_with_environment("env_prev"), remote_created_at=started
@@ -1880,13 +1990,349 @@ async def test_a_resumed_run_returns_only_what_it_wrote(
         conversation_id="conv-1",
         taint_state=TurnTaintState.empty(),
         db_context=Database(db_engine),
+        submitted_at=None,
     )
 
-    fetched = [call.args[1] for call in download.await_args_list]
-    assert fetched == [
+    assert client.downloaded == [
         "workspace/outputs/first-second.txt",
         "workspace/outputs/later.txt",
         "workspace/outputs/untimed.txt",
     ]
     assert len(collected.attachment_ids) == 3
     assert collected.omitted == []
+
+
+async def _never_answers() -> bytes:
+    """A download stalled waiting for response headers, as the provider's do."""
+    await asyncio.Event().wait()
+    raise AssertionError("unreachable")
+
+
+def _quick_cutoffs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cut a stalled download off within a test's patience."""
+    monkeypatch.setattr(
+        interactions_agent_service, "OUTPUT_DOWNLOAD_BASE_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        interactions_agent_service, "OUTPUT_DOWNLOAD_MIN_BYTES_PER_SECOND", 10**12
+    )
+
+
+async def _collect(
+    service: InteractionsAgentProcessingService, db_engine: AsyncEngine
+) -> CollectedOutputs:
+    return await service.collect_outputs(
+        _finished_with_environment("env_out"),
+        owner_user_id="user-1",
+        conversation_id="conv-1",
+        taint_state=TurnTaintState.empty(),
+        db_context=Database(db_engine),
+        submitted_at=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_download_is_cut_off_and_retried(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One stall costs a short timeout, not the whole poll (Tuit #97)."""
+    _quick_cutoffs(monkeypatch)
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    client = _client_with_outputs({"model.3mf": b"3mf bytes"})
+    stalls = [True]
+
+    async def fetch(_path: str) -> bytes:
+        if stalls.pop() if stalls else False:
+            return await _never_answers()
+        return b"3mf bytes"
+
+    client.respond_to_download = fetch
+    service = _make_service(client, attachment_registry=registry)
+
+    collected = await _collect(service, db_engine)
+
+    assert len(collected.attachment_ids) == 1
+    assert len(client.downloaded) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_keeps_stalling_is_retried_on_the_next_read_keeping_the_rest(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The poll is rescheduled, and the next attempt fetches only what is missing."""
+    _quick_cutoffs(monkeypatch)
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    client = _client_with_outputs({"a.stl": b"a", "b.stl": b"b"})
+    stalled = {"workspace/outputs/b.stl"}
+
+    async def fetch(path: str) -> bytes:
+        if path in stalled:
+            return await _never_answers()
+        return path.encode()
+
+    client.respond_to_download = fetch
+    service = _make_service(client, attachment_registry=registry)
+
+    with pytest.raises(DelegationTransientError, match="stalled 3 times"):
+        await _collect(service, db_engine)
+    stalled.clear()
+    collected = await _collect(service, db_engine)
+
+    fetched = list(client.downloaded)
+    assert fetched.count("workspace/outputs/a.stl") == 1
+    assert len(collected.attachment_ids) == 2
+
+
+@pytest.mark.asyncio
+async def test_running_out_of_collection_budget_reschedules_rather_than_fails(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient error is what keeps the poll task's retries unspent."""
+    monkeypatch.setattr(
+        interactions_agent_service, "OUTPUT_COLLECTION_BUDGET_SECONDS", 0.05
+    )
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    client = _client_with_outputs({"slow.glb": b"g"})
+
+    async def fetch(_path: str) -> bytes:
+        return await _never_answers()
+
+    client.respond_to_download = fetch
+    service = _make_service(client, attachment_registry=registry)
+
+    with pytest.raises(DelegationTransientError, match="took longer than"):
+        await _collect(service, db_engine)
+
+
+@pytest.mark.asyncio
+async def test_outputs_download_several_at_a_time(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    names = [f"part{i}.stl" for i in range(6)]
+    client = _client_with_outputs({name: b"x" for name in names})
+    in_flight = 0
+    peak = 0
+    all_started = asyncio.Event()
+
+    async def fetch(_path: str) -> bytes:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        if in_flight == interactions_agent_service.OUTPUT_DOWNLOAD_CONCURRENCY:
+            all_started.set()
+        await all_started.wait()
+        in_flight -= 1
+        return b"x"
+
+    client.respond_to_download = fetch
+    service = _make_service(client, attachment_registry=registry)
+
+    collected = await _collect(service, db_engine)
+
+    assert peak == interactions_agent_service.OUTPUT_DOWNLOAD_CONCURRENCY
+    assert len(collected.attachment_ids) == len(names)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_collection_leaves_no_download_running(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    """Siblings are cancelled, or they run on past the budget beside the retry."""
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    client = _client_with_outputs({"a.stl": b"a", "b.stl": b"b"})
+    cancelled: list[str] = []
+
+    async def fetch(path: str) -> bytes:
+        if path.endswith("a.stl"):
+            raise DelegationPermanentError("403 permission denied")
+        try:
+            return await _never_answers()
+        except asyncio.CancelledError:
+            cancelled.append(path)
+            raise
+
+    client.respond_to_download = fetch
+    service = _make_service(client, attachment_registry=registry)
+
+    with pytest.raises(DelegationPermanentError, match="403"):
+        await _collect(service, db_engine)
+
+    assert cancelled == ["workspace/outputs/b.stl"]
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_file_over_a_limit_frees_its_slot(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cap counts files returned, not files fetched."""
+    monkeypatch.setattr(interactions_agent_service, "MAX_RETURNED_OUTPUT_FILES", 2)
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config={"max_file_size": 4}
+    )
+    client = _client_with_outputs(
+        {"a-huge.bin": b"x" * 9, "b.txt": b"b", "c.txt": b"c", "d.txt": b"d"},
+        sizes_listed=False,
+    )
+    service = _make_service(client, attachment_registry=registry)
+
+    collected = await _collect(service, db_engine)
+
+    assert len(collected.attachment_ids) == 2
+    assert collected.omitted == [
+        "a-huge.bin (9 bytes, over the attachment size limit)",
+        "d.txt (beyond the first 2 files)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_peek_shows_the_latest_steps_and_newest_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A glance, not a transcript: recent steps, newest files, both capped."""
+    monkeypatch.setattr(interactions_agent_service, "PEEK_RECENT_STEPS", 2)
+    monkeypatch.setattr(interactions_agent_service, "PEEK_FILES", 2)
+    client = _antigravity_client("gemini-3.8-flash")
+    client.poll_returns(
+        Interaction(id="inter_peek", status="in_progress", environment_id="env_peek")
+    )
+    client.peek_steps = [
+        AgentStep(kind="thought", text="planning"),
+        AgentStep(kind="code_execution_call", text="python build.py"),
+        AgentStep(
+            kind="code_execution_result",
+            text="[STDOUT]\nbuilt 2 parts\n[STDERR]\nwarning: thin wall\n",
+        ),
+    ]
+    at = datetime(2026, 10, 21, 8, 0, tzinfo=UTC)
+    client.sandbox_entries = [
+        SandboxFileEntry(
+            path=f"workspace/{name}",
+            size_bytes=size,
+            mime_type=None,
+            modified=at + timedelta(minutes=minutes),
+        )
+        for name, size, minutes in (
+            ("old.stl", 10, 0),
+            ("plate.3mf", 2048, 9),
+            ("hat.stl", 1024, 5),
+        )
+    ]
+    service = _make_service(client)
+
+    account = await service.peek_async("inter_peek")
+
+    assert account.splitlines() == [
+        "Remote status: in_progress. Steps so far: 3.",
+        "Latest 2 step(s), oldest first:",
+        "- ran: python build.py",
+        "- output: built 2 parts (stderr: warning: thin wall)",
+        "Files in its workspace (3), most recently changed first:",
+        "- /workspace/plate.3mf (2,048 bytes, changed 08:09:00 UTC)",
+        "- /workspace/hat.stl (1,024 bytes, changed 08:05:00 UTC)",
+        "- … and 1 more",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_run_without_a_provider_start_is_bounded_by_its_submit_time(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    """A completed Antigravity interaction omits its creation time (Tuit #98).
+
+    The submit time stands in, less a margin for clock skew, so a resume still
+    returns only what it wrote.
+    """
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    client = _client_with_outputs({})
+    submitted = datetime(2026, 10, 21, 9, 0, 0, tzinfo=UTC)
+    client.sandbox_entries = [
+        SandboxFileEntry(
+            path=f"workspace/outputs/{name}",
+            size_bytes=1,
+            mime_type="text/plain",
+            modified=submitted + offset,
+        )
+        for name, offset in (
+            ("predecessor.stl", timedelta(minutes=-10)),
+            ("just-before.txt", timedelta(seconds=-3)),
+            ("new.stl", timedelta(minutes=2)),
+        )
+    ]
+
+    async def fetch(_path: str) -> bytes:
+        return b"x"
+
+    client.respond_to_download = fetch
+    service = _make_service(client, attachment_registry=registry)
+
+    await service.collect_outputs(
+        _finished_with_environment("env_prev"),
+        owner_user_id="user-1",
+        conversation_id="conv-1",
+        taint_state=TurnTaintState.empty(),
+        db_context=Database(db_engine),
+        submitted_at=submitted,
+    )
+
+    fetched = sorted(client.downloaded)
+    assert fetched == ["workspace/outputs/just-before.txt", "workspace/outputs/new.stl"]
+
+
+@pytest.mark.asyncio
+async def test_files_the_agent_moved_away_are_not_returned_as_empty_attachments(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    """The listing keeps a moved file, and its download is empty or 404 (Tuit #97).
+
+    Probed live on 21 Oct: after the agent moved report.md and a scripts
+    directory out of outputs, both stayed listed as sizeless files; their
+    downloads answered 404 or 503 and then an empty 200. Twelve such entries
+    were once stored as zero-byte attachments.
+    """
+    registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    client = _client_with_outputs(
+        {
+            "keep.txt": b"keep",
+            "report.md": b"",
+            "scripts": SandboxFileMissingError("scripts could not be read back"),
+        },
+        sizes_listed=False,
+    )
+    service = _make_service(client, attachment_registry=registry)
+
+    collected = await _collect(service, db_engine)
+
+    assert collected.omitted == []
+    [attachment_id] = collected.attachment_ids
+    metadata = await registry.get_attachment(
+        Database(db_engine), attachment_id, acting_user_id="user-1"
+    )
+    assert metadata is not None
+    assert metadata.metadata["original_filename"] == "keep.txt"

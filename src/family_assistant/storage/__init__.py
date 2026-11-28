@@ -27,10 +27,18 @@ from family_assistant.storage.base import (
     metadata,
 )
 from family_assistant.storage.calendar_provenance import calendar_event_provenance_table
+from family_assistant.storage.chatgpt_plan import chatgpt_plan_credentials_table
+from family_assistant.storage.claude_agent_sessions import (
+    claude_agent_session_entries_table,
+    claude_agent_session_turns_table,
+)
 
 # Import table definitions for direct use
 from family_assistant.storage.confirmation_requests import confirmation_requests_table
-from family_assistant.storage.conversation_shares import conversation_shares_table
+from family_assistant.storage.conversation_shares import (
+    conversation_message_shares_table,
+    conversation_shares_table,
+)
 from family_assistant.storage.conversation_summaries import (
     conversation_summaries_table,
 )
@@ -46,12 +54,12 @@ from family_assistant.storage.error_logs import error_logs_table
 from family_assistant.storage.events import (
     EventActionType,
     EventSourceType,
-    InterfaceType,
     event_listeners_table,
     recent_events_table,
 )
 from family_assistant.storage.history_compaction import history_compaction_events_table
 from family_assistant.storage.ios_push_token import ios_push_tokens_table
+from family_assistant.storage.mcp_event_cursors import mcp_event_cursors_table
 from family_assistant.storage.memory_change_log import memory_change_log_table
 from family_assistant.storage.memory_review import (
     memory_contribution_state_table,
@@ -69,6 +77,7 @@ from family_assistant.storage.schedule_automations import schedule_automations_t
 from family_assistant.storage.scripts import scripts_table
 from family_assistant.storage.taint_audit import taint_audit_events_table
 from family_assistant.storage.tasks import tasks_table
+from family_assistant.storage.turn_feedback import turn_feedback_table
 
 logger = logging.getLogger(__name__)
 
@@ -364,10 +373,13 @@ __all__ = [
     # Enums
     "EventActionType",
     "EventSourceType",
-    "InterfaceType",
     "calendar_event_provenance_table",
+    "chatgpt_plan_credentials_table",
+    "claude_agent_session_entries_table",
+    "claude_agent_session_turns_table",
     "confirmation_requests_table",
     "conversation_homes_table",
+    "conversation_message_shares_table",
     "conversation_read_markers_table",
     "conversation_shares_table",
     "conversation_summaries_table",
@@ -379,6 +391,7 @@ __all__ = [
     "history_compaction_events_table",
     "init_db",  # Now defined above
     "ios_push_tokens_table",
+    "mcp_event_cursors_table",
     "memory_change_log_table",
     "memory_contribution_state_table",
     "memory_review_watermarks_table",
@@ -395,6 +408,7 @@ __all__ = [
     "scripts_table",
     "taint_audit_events_table",
     "tasks_table",
+    "turn_feedback_table",
     "user_oauth_connections_table",
     # Vector Storage Exports are added conditionally below
     # The names themselves will be defined (real or placeholder)

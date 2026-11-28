@@ -16,7 +16,8 @@ other entry.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from family_assistant.llm.providers.google_genai_client import (
     is_interactions_agent_model,
@@ -104,6 +105,8 @@ def resolve_entry_client_config(
     }
     if entry.provider:
         client_config["provider"] = entry.provider
+    if entry.flex:
+        client_config["flex"] = True
     return client_config
 
 
@@ -356,6 +359,79 @@ def _reject_interactions_agent_tier(
         raise ValueError(msg)
 
 
+ClaudeAgentEffort = Literal["low", "medium", "high", "xhigh", "max"]
+
+
+@dataclass(frozen=True)
+class ClaudeAgentModel:
+    """What one tier runs as in a Claude Agent SDK session."""
+
+    model: str
+    effort: ClaudeAgentEffort | None
+    # Appended to the system prompt, as the chat clients do with an entry's
+    # `custom_instructions`.
+    custom_instructions: str | None
+
+
+def resolve_claude_agent_model(
+    tier_name: str,
+    tier: ModelTierConfig,
+    # ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
+    global_llm_parameters: dict[str, dict[str, Any]],
+) -> ClaudeAgentModel:
+    """The model and effort a Claude Agent SDK session runs *tier* with.
+
+    Parameters resolve the way the Anthropic client resolves them -- every
+    global pattern the model id contains, in order, then the entry's own
+    overlay -- so a tier means the same recipe on this profile as on a chat
+    profile. Claude Code accepts only an effort and adaptive thinking, so any
+    other parameter is refused rather than dropped: a run would otherwise be
+    named for a recipe it did not execute.
+    """
+    entry = tier.chain[0]
+    model = entry.model
+    if not model:
+        msg = f"Model tier '{tier_name}' must name its model."
+        raise ValueError(msg)
+    # ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
+    params: dict[str, Any] = {}
+    for pattern, pattern_params in resolve_entry_model_parameters(
+        entry, global_llm_parameters
+    ).items():
+        if pattern in model:
+            params.update(pattern_params)
+
+    effort: ClaudeAgentEffort | None = None
+    custom_instructions: str | None = None
+    for key, value in params.items():
+        if key == "thinking" and value == {"type": "adaptive"}:
+            continue
+        if (
+            key == "output_config"
+            and isinstance(value, dict)
+            and set(value) <= {"effort"}
+        ):
+            requested = value.get("effort")
+            if requested is not None and requested not in get_args(ClaudeAgentEffort):
+                msg = f"Model tier '{tier_name}' sets unknown effort {requested!r}."
+                raise ValueError(msg)
+            effort = cast("ClaudeAgentEffort | None", requested)
+            continue
+        if key == "custom_instructions" and isinstance(value, str):
+            custom_instructions = value
+            continue
+        msg = (
+            f"Model tier '{tier_name}' runs '{model}' with llm_parameters "
+            f"'{key}': {value!r}, which a Claude Agent SDK session cannot apply. "
+            "It accepts adaptive thinking, output_config.effort and "
+            "custom_instructions."
+        )
+        raise ValueError(msg)
+    return ClaudeAgentModel(
+        model=model, effort=effort, custom_instructions=custom_instructions
+    )
+
+
 def _reject_non_reasoning_model_tier(
     profile_id: str,
     tier_name: str,
@@ -379,6 +455,8 @@ def _reject_non_reasoning_model_tier(
         )
     elif entry.llm_parameters:
         problem = "its entry sets llm_parameters, which the agent does not accept"
+    elif entry.flex:
+        problem = "its entry sets flex, a price class the agent does not accept"
     if problem is not None:
         msg = (
             f"Profile '{profile_id}' runs the Antigravity managed agent and can "

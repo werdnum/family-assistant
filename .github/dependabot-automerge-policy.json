@@ -1,0 +1,56 @@
+{
+  "mode": "merge",
+  "repository": "werdnum/family-assistant",
+  "creator_id": 49699333,
+  "commit_email": "49699333+dependabot[bot]@users.noreply.github.com",
+  "reviewer_id": 199175422,
+  "merger_login": "andrewgarrett-image-updater[bot]",
+  "merge_method": "merge",
+  "stop_label": "stop-updating",
+  "pause_label": "dependabot-automerge-paused",
+  "max_files": 10,
+  "merge_window": {
+    "timezone": "Australia/Sydney",
+    "start_hour": 7,
+    "end_hour": 21
+  },
+  "min_minutes_between_merges": 60,
+  "agent": {
+    "mode": "merge",
+    "creator_id": 271070,
+    "branch_prefix": "claude/",
+    "allowed_files": [
+      "pyproject.toml",
+      "uv.lock",
+      "frontend/package.json",
+      "frontend/package-lock.json"
+    ],
+    "uv_registry": "https://pypi.org/simple",
+    "uv_json_api": "https://pypi.org/pypi/",
+    "uv_file_host": "https://files.pythonhosted.org/",
+    "npm_registry": "https://registry.npmjs.org/",
+    "min_release_age_hours": 72
+  },
+  "required_checks": ["all-tests"],
+  "checks": {
+    "all-tests": ".github/workflows/ci-with-devcontainer.yml"
+  },
+  "statuses": {
+    "alembic-heads": "github-actions[bot]"
+  },
+  "deny_paths": [
+    "^\\.github/",
+    "^\\.devcontainer/",
+    "^alembic/"
+  ],
+  "deny_packages": [
+    "\\btorch\\b",
+    "\\bsentence-transformers\\b",
+    "\\bsqlalchemy\\b",
+    "(?<![\\w-])alembic(?![\\w-])",
+    "\\basyncpg\\b",
+    "\\bpsycopg",
+    "\\bpgvector\\b",
+    "\\baiosqlite\\b"
+  ]
+}

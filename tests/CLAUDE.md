@@ -49,6 +49,13 @@ after, so there is no cross-test state. The container starts automatically when 
 (requires Docker/Podman, or `pgserver`). Tests needing pgvector should request
 `pg_vector_db_engine`.
 
+A test that uses none of the database fixtures (`DATABASE_FIXTURES` in `tests/conftest.py`) is
+marked `db_independent` at collection. It runs the same whatever `--db` says, so CI runs those tests
+once, in `test-backend-independent`, and the SQLite and PostgreSQL jobs select
+`-m "not db_independent"`. Local commands are unaffected: `poe test` and `poe test-postgres` still
+run everything. A new fixture that hands a test a database must be added to `DATABASE_FIXTURES`, or
+its tests are treated as independent and left out of the backend jobs.
+
 Running against PostgreSQL has caught real issues SQLite hides — event loop conflicts in error
 logging, different transaction handling, and schema differences — so exercise it before pushing
 changes that touch database operations.
@@ -62,9 +69,9 @@ Defined in `tests/conftest.py` unless noted otherwise.
 **`db_engine`** (function scope) — the primary fixture for database tests. Parameterized to SQLite
 or PostgreSQL by `pytest_generate_tests` from the `--db`/`--postgres` flags. SQLite uses a temporary
 on-disk file (`fa_test_*.sqlite`) deleted after the test; PostgreSQL creates and drops a unique
-database per test. SQLite copies a closed schema template initialized once per pytest worker;
-connections and data remain local to each test. Handles schema initialization. Not `autouse` — tests
-must request it.
+database per test. Both backends build the schema once per pytest worker and copy it for each test
+(a closed template file on SQLite, `CREATE DATABASE ... TEMPLATE` on PostgreSQL); connections and
+data remain local to each test. Not `autouse` — tests must request it.
 
 **`postgres_container`** (session scope) — manages the PostgreSQL server for the whole session, via
 `pgserver` (embedded) or an external instance from `TEST_DATABASE_URL`. Includes `pgvector`.
@@ -74,7 +81,8 @@ per test. Requesting it forces the test to the postgres backend only.
 
 **`session_db_engine`** (session scope, `tests/functional/web/conftest.py`) — shared file-based
 SQLite engine for performance-critical **read-only** tests; state persists across tests in the
-session. One database file per `pytest-xdist` worker.
+session. One database file per `pytest-xdist` worker. It is SQLite whatever `--db` says, so a
+`--db postgres` run deselects the tests that use it; the SQLite run covers them.
 
 **`api_db_context`** (function scope, `tests/functional/web/conftest.py`) — a `Database` handle over
 `db_engine`, so API tests can call repository methods directly.
@@ -194,6 +202,7 @@ In CI, start from the JSON test report in the run's artifacts
 (`gh run download <run-id> --name <artifact-name>`). Artifact names are suffixed with the run id:
 
 - `backend-test-artifacts-sqlite-<run-id>` → `test-results/backend-sqlite-report.json`
+- `backend-test-artifacts-independent-<run-id>` → `test-results/backend-independent-report.json`
 - `backend-test-artifacts-postgres-<run-id>` → `test-results/backend-postgres-report.json`
 - `playwright-artifacts-sqlite-<run-id>` → `test-results/playwright-sqlite-report.json`
 - `playwright-artifacts-postgres-<run-id>` → `test-results/playwright-postgres-report.json`

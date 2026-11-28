@@ -15,13 +15,16 @@ from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
-import caldav
 import httpx
 import vobject
+from caldav.calendarobjectresource import Event
+from caldav.collection import Calendar
+from caldav.davclient import DAVClient
 from caldav.lib.error import DAVError, NotFoundError
 from dateutil.parser import isoparse
 from sqlalchemy.exc import SQLAlchemyError
 
+from family_assistant.caldav_sync import sync_result
 from family_assistant.calendar_integration import (
     CalendarSource,
     fetch_ical_events_async,
@@ -57,7 +60,9 @@ from family_assistant.similarity import create_similarity_strategy_from_config
 from family_assistant.tools.calendar_provenance import (
     CALDAV_PROVENANCE_PROPERTY,
     PROVENANCE_PROPERTY,
+    caldav_event_participants,
     google_event_marker,
+    google_event_participants,
     grade_calendar_events,
     is_household_authored_google_event,
     new_event_marker,
@@ -98,6 +103,12 @@ class CalendarSearchResult(TypedDict):
     provenance_marker: NotRequired[str | None]
     event_version: NotRequired[str | None]
     user_vetted: NotRequired[bool]
+    household_participants: NotRequired[list[str] | None]
+    """Organizer and attendee addresses of an event on an owned calendar.
+
+    Grading trusts the event when every one is a household member. ``None``
+    when the calendar is not owned or a participant cannot be matched.
+    """
 
 
 # The calendar tools reach a user's Google calendars when the deployment requests
@@ -201,6 +212,17 @@ async def _grade_google_item(
     await grade_calendar_events(exec_context, [candidate])
 
 
+# caldav searches for the UID before a no_overwrite save unless the server is
+# known to refuse a duplicate UID itself. The event UID is a fresh UUID4, so
+# that search cannot find anything, and iCloud refuses the search's
+# calendar-query REPORT with 412 Precondition Failed, which failed every
+# add_calendar_event there. Declaring the feature skips the search; the PUT
+# still carries If-None-Match: *. Only the client that creates events uses it.
+_CREATE_EVENT_FEATURES: dict[str, dict[str, str]] = {
+    "save.no-uid-conflict": {"support": "full"}
+}
+
+
 def _record_external_calendar_taint(
     exec_context: ToolExecutionContext, *, source_id: str, reason: str
 ) -> None:
@@ -256,7 +278,7 @@ def _format_event_time_for_display(
 
 
 def _parse_caldav_event_component(
-    event: caldav.objects.Event,
+    event: Event,
     src: CalendarSource,
     local_tz: ZoneInfo,
 ) -> CalendarSearchResult | None:
@@ -299,16 +321,21 @@ def _parse_caldav_event_component(
         "user_vetted": (
             src.owned and not vevent.get("organizer") and not vevent.get("attendee")
         ),
+        "household_participants": (
+            caldav_event_participants(vevent.get("organizer"), vevent.get("attendee"))
+            if src.owned
+            else None
+        ),
     }
 
 
-def _caldav_event_version(event: caldav.objects.Event) -> str:
+def _caldav_event_version(event: Event) -> str:
     """Hash the complete event body; CalDAV Event exposes no stable ETag API."""
     return hashlib.sha256(event.icalendar_component.to_ical()).hexdigest()
 
 
 def _search_single_caldav_source(
-    client: caldav.DAVClient,
+    client: DAVClient,
     src: CalendarSource,
     search_start: datetime,
     search_end: datetime,
@@ -326,15 +353,17 @@ def _search_single_caldav_source(
         else search_end
     )
     try:
-        calendar_obj = client.calendar(url=src.url)
+        calendar_obj: Calendar = client.calendar(url=src.url)
         if not calendar_obj:
             logger.warning(f"Could not access calendar at {src.url}")
             return []
-        events = calendar_obj.search(
-            start=start_arg,
-            end=end_arg,
-            event=True,
-            expand=True,
+        events = sync_result(
+            calendar_obj.search(
+                start=start_arg,
+                end=end_arg,
+                event=True,
+                expand=True,
+            )
         )
     except Exception as e:
         logger.error(f"Error searching calendar {src.url}: {e}")
@@ -361,7 +390,7 @@ def _search_caldav_sources_sync(
     """Synchronously queries CalDAV collections for events in the specified range."""
     logger.debug(f"Connecting to CalDAV server: {client_url}")
     all_events: list[CalendarSearchResult] = []
-    with caldav.DAVClient(
+    with DAVClient(
         url=client_url,
         username=username,
         password=password,
@@ -541,6 +570,9 @@ async def _search_google_sources(
                 else None,
                 "user_vetted": source.owned
                 and is_household_authored_google_event(item),
+                "household_participants": (
+                    google_event_participants(item) if source.owned else None
+                ),
             })
     return events
 
@@ -636,8 +668,8 @@ async def check_for_duplicate_events(
         similarity_threshold = dup_detection.get("similarity_threshold", 0.30)
 
         try:
-            similarity_strategy = create_similarity_strategy_from_config(
-                calendar_config
+            similarity_strategy = await asyncio.to_thread(
+                create_similarity_strategy_from_config, calendar_config
             )
         except Exception as e:
             logger.warning(
@@ -1105,14 +1137,15 @@ async def add_calendar_event_tool(
         # Connect to CalDAV server and save event (synchronous, run in executor)
         def save_event_sync() -> tuple[str, str | None]:
             logger.debug(f"Connecting to CalDAV server: {client_url_to_use}")
-            with caldav.DAVClient(
+            with DAVClient(
                 url=client_url_to_use,  # Use base_url for client
                 username=username,
                 password=password,
                 timeout=30,
+                features=_CREATE_EVENT_FEATURES,
             ) as client:
                 # Get the specific calendar object using its full URL
-                target_calendar_obj: caldav.objects.Calendar = client.calendar(
+                target_calendar_obj: Calendar = client.calendar(
                     url=target_calendar_url  # Use full collection URL here
                 )
                 if not target_calendar_obj:
@@ -1121,9 +1154,10 @@ async def add_calendar_event_tool(
                     )
 
                 logger.info(f"Saving event to calendar: {target_calendar_obj.url}")
-                # Save event with no_overwrite=True to use If-None-Match:* for creation
-                new_event_resource: caldav.objects.Event = (
-                    target_calendar_obj.save_event(event_data, no_overwrite=True)
+                # no_overwrite=True sends If-None-Match: *, so the server refuses
+                # the PUT if an object already exists at that URL.
+                new_event_resource = sync_result(
+                    target_calendar_obj.add_event(event_data, no_overwrite=True)
                 )
                 logger.info(
                     f"Event saved successfully. URL: {getattr(new_event_resource, 'url', 'N/A')}, ETag: {getattr(new_event_resource, 'etag', 'N/A')}"
@@ -1517,7 +1551,9 @@ async def _filter_events_by_similarity(
     similarity_threshold = dup_detection.get("similarity_threshold", 0.30)
 
     try:
-        similarity_strategy = create_similarity_strategy_from_config(calendar_config)
+        similarity_strategy = await asyncio.to_thread(
+            create_similarity_strategy_from_config, calendar_config
+        )
         logger.info(
             f"Using similarity strategy: {similarity_strategy.name} with threshold {similarity_threshold}"
         )
@@ -1531,6 +1567,11 @@ async def _filter_events_by_similarity(
         return filtered, similarity_threshold
 
     scored = await _score_by_similarity(similarity_strategy, search_text, events)
+    # Title similarity scores a one-word query about as close to any short
+    # title as to one containing it, so literal matches go first; that also
+    # keeps them among the candidates Jev sees.
+    needle = search_text.lower()
+    scored.sort(key=lambda event: needle not in event["summary"].lower())
     matching = [
         event
         for event in scored
@@ -1556,12 +1597,13 @@ async def _score_by_similarity(
     strategy: SimilarityStrategy, text: str, events: list[CalendarSearchResult]
 ) -> list[CalendarSearchResult]:
     """Copies of *events* carrying their similarity to *text*, most similar first."""
+    similarities = await strategy.compute_similarities(
+        text, [event["summary"] for event in events]
+    )
     scored: list[CalendarSearchResult] = []
-    for event in events:
+    for event, similarity in zip(events, similarities, strict=True):
         event_with_sim: CalendarSearchResult = dict(event)  # type: ignore[assignment]
-        event_with_sim["similarity"] = await strategy.compute_similarity(
-            text, event["summary"]
-        )
+        event_with_sim["similarity"] = similarity
         scored.append(event_with_sim)
     scored.sort(key=lambda e: e.get("similarity") or 0.0, reverse=True)
     return scored
@@ -2002,14 +2044,14 @@ async def modify_calendar_event_tool(
         # Modify event (synchronous, run in executor)
         def modify_event_sync() -> tuple[str, CalendarSearchResult | None, str | None]:
             logger.debug(f"Connecting to CalDAV server: {client_url_to_use}")
-            with caldav.DAVClient(
+            with DAVClient(
                 url=client_url_to_use,
                 username=username,
                 password=password,
                 timeout=30,
             ) as client:
                 # Get the specific calendar
-                calendar_obj = client.calendar(url=target_cal_url)
+                calendar_obj: Calendar = client.calendar(url=target_cal_url)
                 if not calendar_obj:
                     raise ConnectionError(
                         f"Failed to obtain calendar object for URL: {target_cal_url}"
@@ -2021,7 +2063,7 @@ async def modify_calendar_event_tool(
                 def update_event() -> tuple[
                     str, CalendarSearchResult | None, str | None
                 ]:
-                    all_events = calendar_obj.events()
+                    all_events = sync_result(calendar_obj.get_events())
                     event = None
 
                     for evt in all_events:
@@ -2316,14 +2358,14 @@ async def delete_calendar_event_tool(
         # Delete event (synchronous, run in executor)
         def delete_event_sync() -> tuple[str, CalendarSearchResult | None]:
             logger.debug(f"Connecting to CalDAV server: {client_url_to_use}")
-            with caldav.DAVClient(
+            with DAVClient(
                 url=client_url_to_use,
                 username=username,
                 password=password,
                 timeout=30,
             ) as client:
                 # Get the specific calendar
-                calendar_obj = client.calendar(url=target_cal_url)
+                calendar_obj: Calendar = client.calendar(url=target_cal_url)
                 if not calendar_obj:
                     raise ConnectionError(
                         f"Failed to obtain calendar object for URL: {target_cal_url}"
@@ -2333,7 +2375,7 @@ async def delete_calendar_event_tool(
                 # Note: calendar.search(uid=uid) doesn't work reliably with all CalDAV servers
                 # So we fetch all events and search manually
                 def remove_event() -> tuple[str, CalendarSearchResult | None]:
-                    all_events = calendar_obj.events()
+                    all_events = sync_result(calendar_obj.get_events())
                     event = None
 
                     for evt in all_events:

@@ -25,6 +25,7 @@ from family_assistant.config_models import (
     AppConfig,  # Used at runtime
     ProcessingConfig,  # Used at runtime
     RetryConfig,  # Used at runtime
+    RetryModelConfig,  # Used at runtime
     mcp_servers_for_runtime,
 )
 from family_assistant.config_models import (  # Used at runtime
@@ -55,6 +56,7 @@ from family_assistant.embeddings import (
     OpenAIEmbeddingGenerator,
 )
 from family_assistant.events.indexing_source import IndexingSource
+from family_assistant.events.mcp_source import MCPEventSource, is_http_mcp_server
 from family_assistant.events.processor import EventProcessor
 from family_assistant.events.webhook_source import WebhookEventSource
 
@@ -77,6 +79,8 @@ from family_assistant.llm.antigravity_egress import (
     make_egress_credential_rotation_handler,
     stored_github_credentials,
 )
+from family_assistant.llm.call_context import Workload
+from family_assistant.llm.connections import ProviderConnections
 from family_assistant.llm.factory import LLMClientFactory
 from family_assistant.llm.model_routing import (
     MODEL_ROUTING_PROMPT_KEY,
@@ -89,7 +93,9 @@ from family_assistant.llm.model_selection import ModelTierEligibility
 from family_assistant.llm.model_tiers import (
     models_in_chain,
     resolve_antigravity_tier_client_config,
+    resolve_claude_agent_model,
     resolve_entry_client_config,
+    resolve_entry_model_parameters,
     resolve_profile_llm_model,
     resolve_tier_client_config,
     validate_profile_model_tier,
@@ -117,6 +123,15 @@ from family_assistant.processing import (
     ProcessingService,
     ProcessingServiceConfig,
 )
+from family_assistant.processing.background_turns import BackgroundTurnRunner
+from family_assistant.processing.claude_agent_loop import (
+    CLAUDE_CODE_OAUTH_TOKEN_ENV,
+    build_claude_agent_loop,
+    probe_claude_code,
+)
+from family_assistant.processing.claude_agent_loop import (
+    ClientFactory as ClaudeAgentClientFactory,
+)
 from family_assistant.processing.delegation_turns import RunningDelegationTurns
 from family_assistant.processing.history_relevance import (
     JevTurnRelevance,
@@ -133,6 +148,7 @@ from family_assistant.services.attachment_registry import (
     AttachmentRegistry,
     AttachmentRegistryConfig,
 )
+from family_assistant.services.chatgpt_plan import ChatGPTPlanAuth
 from family_assistant.services.confirmation_service import (
     CONFIRMATION_TOOL_EXECUTION_TASK_TYPE,
     ConfirmationService,
@@ -145,11 +161,13 @@ from family_assistant.services.effective_tool_registry import (
     build_effective_local_tool_registrations,
 )
 from family_assistant.services.google_provider import GOOGLE_PROVIDER
+from family_assistant.services.link_provider import LINK_PROVIDER
 from family_assistant.services.notification_dispatcher import NotificationDispatcher
 from family_assistant.services.oauth_credentials import OAuthCredentialResolver
 from family_assistant.services.oauth_integration_state import (
     OAuthIntegrationState,
     evaluate_oauth_integration_state,
+    oauth_integration_configured,
 )
 from family_assistant.services.push_notification import PushNotificationService
 from family_assistant.services.tool_call_review import ToolCallReviewer
@@ -159,9 +177,11 @@ from family_assistant.storage import init_db
 from family_assistant.storage.base import create_engine_with_sqlite_optimizations
 from family_assistant.storage.database import (
     Database,
+    dispose_engine,
     set_engine_history_taint_epoch,
     set_engine_memory_limits,
 )
+from family_assistant.storage.events import EventSourceType
 from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import TaskPriority
 from family_assistant.task_worker import (
@@ -190,6 +210,7 @@ from family_assistant.tools.infrastructure import (
     PolicyEnforcingToolsProvider,
     TaintTrackingToolsProvider,
 )
+from family_assistant.tools.link_wallet import LINK_TOOL_REQUIRED_SCOPES
 from family_assistant.tools.mcp import MCPToolsProvider
 from family_assistant.tools.memory import MEMORY_WRITE_TOOL_NAMES
 from family_assistant.tools.on_demand import OnDemandToolsView
@@ -211,6 +232,15 @@ from family_assistant.web.mcp_adapter.config import require_authentication_for_a
 from family_assistant.web.thread_turns import WebThreadTurnRunner
 from family_assistant.web.web_confirmation_ui_manager import WebConfirmationUIManager
 
+from .services.delegated_run_resumption import (
+    DELEGATED_RUN_RESUMER,
+    DelegatedRunResumer,
+)
+from .services.delegation_delivery import (
+    DELEGATION_DELIVERY_TASK_TYPE,
+    DELEGATION_WAKE_RESUMER,
+    DelegationWakeResumer,
+)
 from .services.turn_resumption import TURN_RESUME_TASK_TYPE, TurnLeaseRegistry
 from .telegram.service import TelegramService
 from .telegram.turn_resumption import TELEGRAM_RESUMER, TelegramTurnResumer
@@ -440,6 +470,14 @@ def delegation_sink_class(
     return RuntimeSinkClass.USER_LOCAL
 
 
+# Envoy Gateway keeps pooled upstream connections for up to an hour (Envoy's
+# default cluster idle timeout). If uvicorn closes an idle connection first,
+# Envoy can dispatch a request onto it as it closes and return a 503 that never
+# reached the app; uvicorn's 5s default made that race routine. Outlasting the
+# proxy's idle timeout leaves the close to the proxy.
+UVICORN_KEEP_ALIVE_SECONDS = 3660
+
+
 class ShutdownForwardingServer(uvicorn.Server):
     """A uvicorn server whose exit signal also starts the app's own shutdown.
 
@@ -597,6 +635,22 @@ def validate_antigravity_agent_config(
         )
 
 
+def validate_claude_code_profile(
+    profile_id: str, processing_config: ProcessingConfig, tiers: Sequence[str]
+) -> None:
+    """Reject a profile setting a Claude Code turn would silently ignore.
+
+    A turn on a ``runtime: "claude_code"`` tier is run by the Claude Agent SDK
+    loop, which does not evaluate a profile-level taint sink.
+    """
+    if processing_config.taint_sink_class is not None:
+        raise ValueError(
+            f"Profile '{profile_id}' sets taint_sink_class and can run on "
+            f"{', '.join(tiers)}, whose runtime is claude_code. A Claude Code "
+            "session does not evaluate a profile-level taint sink."
+        )
+
+
 class Assistant:
     """
     Orchestrates the Family Assistant application's lifecycle, including
@@ -609,8 +663,12 @@ class Assistant:
         llm_client_overrides: dict[str, LLMInterface] | None = None,
         database_engine: AsyncEngine | None = None,
         server_socket: socket.socket | None = None,
+        claude_agent_client_factory: ClaudeAgentClientFactory | None = None,
     ) -> None:
         self.config: AppConfig = config
+        # How a Claude Agent SDK profile reaches Claude Code; tests replace the
+        # CLI subprocess with a fake transport here.
+        self.claude_agent_client_factory = claude_agent_client_factory
         self._injected_database_engine = database_engine
         self.shutdown_event = asyncio.Event()
         self.server_socket = server_socket
@@ -626,10 +684,15 @@ class Assistant:
         self.embedding_generator: EmbeddingGenerator | None = None
         self.processing_services_registry: dict[str, DelegatableService] = {}
         self.delegation_turns = RunningDelegationTurns()
+        self.background_turns: BackgroundTurnRunner | None = None
         # One client per tier, shared by every profile that may run on it: a
         # tier's client is configured from the tier alone, so per-profile copies
         # would be identical objects multiplied by the profile count.
         self._tier_llm_clients: dict[str, LLMInterface] = {}
+        # Every client the application builds borrows its provider SDK client
+        # from here, so one endpoint is one connection pool however many tiers,
+        # profiles and helpers run on it.
+        self.llm_connections = ProviderConnections()
         self.a2a_cancel_events: dict[str, asyncio.Event] = {}
         self.a2a_background_tasks: dict[str, asyncio.Task[None]] = {}
         self.default_processing_service: ProcessingService | None = None
@@ -838,11 +901,32 @@ class Assistant:
             or integration.credential_encryption_key
         )
 
+    def _log_link_integration_state(self, state: OAuthIntegrationState) -> None:
+        """Log the resolved Link integration state at the right severity.
+
+        Because ``link_integration.oauth_client_id`` carries a public default,
+        a disabled Link integration logs at error only when the operator
+        explicitly enabled it (``link_integration.enabled: true``); otherwise
+        it stays quietly at debug.
+        """
+        if state.enabled:
+            logger.info(
+                "Link integration enabled. Enabled tools: %s",
+                sorted(state.enabled_tool_names),
+            )
+            return
+
+        if oauth_integration_configured(self.config.link_integration):
+            logger.error("Link integration disabled: %s", state.reason)
+        else:
+            logger.debug("Link integration not configured: %s", state.reason)
+
     async def setup_dependencies(self) -> None:
         """Initializes and wires up all core application components."""
         await self._setup_application()
         self._setup_embedding_generator()
         await self._setup_database()
+        self._setup_chatgpt_plan()
         self._setup_confirmation_interfaces()
         self._setup_attachment_registry()
         self._setup_error_logging()
@@ -1157,10 +1241,15 @@ class Assistant:
         assert self.fastapi_app is not None
         assert self.shared_httpx_client is not None
         google_integration_state = self._setup_google_integration()
+        link_integration_state = self._setup_link_integration()
+        self.fastapi_app.state.oauth_credential_resolvers = self.credential_resolvers
 
         logger.info("Creating root ToolsProvider with all available tools")
         root_local_registrations = build_effective_local_tool_registrations(
-            self.config, google_integration_state, self.weather_service
+            self.config,
+            google_integration_state,
+            self.weather_service,
+            link_integration_state=link_integration_state,
         )
         root_local_provider = LocalToolsProvider(
             registrations=root_local_registrations,
@@ -1193,6 +1282,40 @@ class Assistant:
             len(self.fastapi_app.state.tool_definitions),
         )
 
+    def _setup_chatgpt_plan(self) -> None:
+        """Make the deployment's ChatGPT sign-in available to clients and the web app.
+
+        Turned off, or without an encryption key to store it under, there is no
+        sign-in, and every OpenAI model stays on its API key.
+        """
+        assert self.fastapi_app is not None
+        assert self.shared_httpx_client is not None
+        plan_config = self.config.chatgpt_plan
+        key = (
+            plan_config.credential_encryption_key.get_secret_value()
+            or self.config.google_integration.credential_encryption_key.get_secret_value()
+        )
+        self.fastapi_app.state.chatgpt_plan = None
+        if not plan_config.enabled:
+            self.fastapi_app.state.chatgpt_plan_unavailable_reason = (
+                "ChatGPT sign-in is turned off for this deployment."
+            )
+            return
+        if not key:
+            self.fastapi_app.state.chatgpt_plan_unavailable_reason = (
+                "ChatGPT sign-in is not available: no credential encryption key is "
+                "configured."
+            )
+            return
+        auth = ChatGPTPlanAuth(
+            self._database(),
+            CredentialEncryption(key),
+            self.shared_httpx_client,
+            agent_name=plan_config.agent_name,
+        )
+        self.llm_connections.chatgpt_plan = auth
+        self.fastapi_app.state.chatgpt_plan = auth
+
     def _setup_google_integration(self) -> OAuthIntegrationState:
         """Resolve and publish the Google integration state."""
         assert self.fastapi_app is not None
@@ -1221,6 +1344,34 @@ class Assistant:
             )
             self.api_backend = HttpApiBackend(self.shared_httpx_client)
         return google_integration_state
+
+    def _setup_link_integration(self) -> OAuthIntegrationState:
+        """Resolve and publish the Stripe Link Agent Wallet integration state."""
+        assert self.fastapi_app is not None
+        assert self.shared_httpx_client is not None
+        link_integration_state = evaluate_oauth_integration_state(
+            LINK_PROVIDER,
+            self.config,
+            auth_enabled=AUTH_ENABLED,
+            tool_required_scopes=LINK_TOOL_REQUIRED_SCOPES,
+            shared_tool_required_scopes={},
+        )
+        self.oauth_integration_states[LINK_PROVIDER.name] = link_integration_state
+        self.fastapi_app.state.oauth_integration_states = self.oauth_integration_states
+        self.fastapi_app.state.oauth_http_client = self.shared_httpx_client
+        self._log_link_integration_state(link_integration_state)
+        if link_integration_state.enabled:
+            encryption = CredentialEncryption(
+                self.config.link_integration.credential_encryption_key.get_secret_value()
+            )
+            self.credential_resolvers[LINK_PROVIDER.name] = OAuthCredentialResolver(
+                LINK_PROVIDER,
+                self.config.link_integration,
+                encryption,
+                self.shared_httpx_client,
+                self.notification_dispatcher,
+            )
+        return link_integration_state
 
     async def _reject_duplicate_tool_names(self) -> None:
         """Close the root provider and fail startup on duplicate tool names."""
@@ -1251,6 +1402,7 @@ class Assistant:
         assert self.fastapi_app is not None
         assert self.root_tools_provider is not None
         resolved_profiles = self.config.service_profiles
+        self._validate_flex_tier_entries()
         note_registry = self._load_note_registry()
         delegation_sink_classes = {
             candidate.id: sink_class
@@ -1264,6 +1416,15 @@ class Assistant:
         model_router = self._create_model_router()
         self._conversation_summarizer = self._create_conversation_summarizer()
         turn_relevance = self._create_turn_relevance()
+        profile_ids = {profile.id for profile in resolved_profiles}
+        for experiment in self.config.experiments:
+            unknown_profiles = sorted(set(experiment.profiles) - profile_ids)
+            if unknown_profiles:
+                msg = (
+                    f"Experiment '{experiment.id}' names unknown profiles: "
+                    f"{', '.join(unknown_profiles)}."
+                )
+                raise ValueError(msg)
         for profile_conf in resolved_profiles:
             await self._setup_processing_profile(
                 profile_conf,
@@ -1277,6 +1438,22 @@ class Assistant:
         if not self.processing_services_registry:
             logger.critical("No processing service profiles initialized.")
             raise SystemExit("No processing service profiles initialized.")
+
+    def _validate_flex_tier_entries(self) -> None:
+        """Refuse a tier entry's ``flex`` that its client could not honour.
+
+        Tier clients are built on first use by a profile that can reach them,
+        so without this a tier nothing reaches yet would carry an invalid
+        setting until the day a profile is pointed at it.
+        """
+        for tier_id, tier in self.config.model_tiers.items():
+            for entry in tier.chain:
+                try:
+                    LLMClientFactory.validate_flex_config(
+                        resolve_entry_client_config(entry, self.config.llm_parameters)
+                    )
+                except ValueError as error:
+                    raise SystemExit(f"model_tiers.{tier_id}: {error}") from error
 
     def _load_note_registry(self) -> NoteRegistry | None:
         """Load builtin and user skills into the note registry."""
@@ -1337,7 +1514,10 @@ class Assistant:
                     }
 
                 def create_review_llm_client() -> LLMInterface:
-                    return LLMClientFactory.create_client(config=review_client_config)
+                    return LLMClientFactory.create_client(
+                        config=review_client_config,
+                        connections=self.llm_connections,
+                    )
 
                 tool_call_reviewer = ToolCallReviewer(
                     None,
@@ -1364,6 +1544,7 @@ class Assistant:
                 typesafe.calendar_duplicates.timeout_seconds,
                 typesafe.calendar_search.timeout_seconds,
                 typesafe.document_search.timeout_seconds,
+                typesafe.continue_selection.timeout_seconds,
                 typesafe.camera_frames.timeout_seconds,
             ),
             base_url=typesafe.base_url,
@@ -1379,6 +1560,18 @@ class Assistant:
             mode=typesafe.relevance_mode,
             threshold=typesafe.relevance_threshold,
             timeout_seconds=typesafe.timeout_seconds,
+        )
+
+    def _create_continue_relevance(self) -> TurnRelevance | None:
+        """Jev's turn relevance for what "Continue in a thread" ticks, unless it is off."""
+        selection = self.config.typesafe.continue_selection
+        if self._jev_client is None or selection.mode == "off":
+            return None
+        return JevTurnRelevance(
+            self._jev_client,
+            mode=selection.mode,
+            threshold=selection.threshold,
+            timeout_seconds=selection.timeout_seconds,
         )
 
     def _create_model_router(self) -> TierRouter | None:
@@ -1439,7 +1632,8 @@ class Assistant:
         llm_client = override or LLMClientFactory.create_client(
             config=resolve_entry_client_config(
                 routing.classifier, self.config.llm_parameters
-            )
+            ),
+            connections=self.llm_connections,
         )
         logger.info(
             "Model routing enabled in '%s' mode, classifier %s via %s.",
@@ -1481,7 +1675,8 @@ class Assistant:
             llm_client = override or LLMClientFactory.create_client(
                 config=resolve_entry_client_config(
                     summaries.model, self.config.llm_parameters
-                )
+                ),
+                connections=self.llm_connections,
             )
         except ValueError as error:
             # Summaries are on by default and the shipped model is Gemini, so a
@@ -1539,6 +1734,19 @@ class Assistant:
         tier_eligibility = ModelTierEligibility.from_profile(
             profile_conf, self.config.model_tiers
         )
+        runnable = {option.id for option in tier_eligibility.runnable}
+        for experiment in self.config.experiments_for_profile(profile_id):
+            # A covered tier the profile cannot reach would never see a turn.
+            unrunnable = sorted(
+                (set(experiment.arms) | set(experiment.tiers)) - runnable
+            )
+            if unrunnable:
+                msg = (
+                    f"Experiment '{experiment.id}' names tiers profile "
+                    f"'{profile_id}' cannot run on: {', '.join(unrunnable)}. Add "
+                    "them to its allowed_model_tiers or delegation_model_tiers."
+                )
+                raise ValueError(msg)
         llm_client_for_profile, tier_llm_clients = self._create_profile_llm_clients(
             profile_conf, profile_llm_model, model_tier, tier_eligibility
         )
@@ -1654,8 +1862,43 @@ class Assistant:
                 if self.fastapi_app is not None
                 else None
             ),
+            browser_live_view_publisher=(
+                getattr(self.fastapi_app.state, "conversation_stream_hub", None)
+                if self.fastapi_app is not None
+                else None
+            ),
             delegation_turns=self.delegation_turns,
         )
+        claude_code_models = {
+            option.id: resolve_claude_agent_model(
+                option.id,
+                self.config.model_tiers[option.id],
+                self.config.llm_parameters,
+            )
+            for option in tier_eligibility.runnable
+            if self.config.model_tiers[option.id].runtime == "claude_code"
+        }
+        if claude_code_models:
+            validate_claude_code_profile(
+                profile_id, profile_proc_conf, sorted(claude_code_models)
+            )
+            if os.environ.get(CLAUDE_CODE_OAUTH_TOKEN_ENV):
+                processing_service_instance.claude_agent_loop = build_claude_agent_loop(
+                    processing_service_instance,
+                    agent_config=self.config.claude_code,
+                    models=claude_code_models,
+                    client_factory=self.claude_agent_client_factory,
+                )
+                if self.claude_agent_client_factory is None:
+                    await probe_claude_code(profile_id, self.config.claude_code)
+            else:
+                logger.info(
+                    "Profile '%s' runs tiers %s on their API chain: their "
+                    "runtime is claude_code and %s is not set.",
+                    profile_id,
+                    ", ".join(sorted(claude_code_models)),
+                    CLAUDE_CODE_OAUTH_TOKEN_ENV,
+                )
 
         # Render once now so a template referencing a placeholder that no
         # longer exists -- {current_time} and {aggregated_other_context} moved
@@ -1836,7 +2079,9 @@ class Assistant:
             client_config = self._build_profile_llm_client_config(
                 profile_conf, profile_llm_model, model_tier
             )
-            llm_client = LLMClientFactory.create_client(config=client_config)
+            llm_client = LLMClientFactory.create_client(
+                config=client_config, connections=self.llm_connections
+            )
             logger.info(
                 "Profile '%s' using client: %s", profile_id, type(llm_client).__name__
             )
@@ -1871,7 +2116,9 @@ class Assistant:
             client_config = resolve_tier_client_config(
                 self.config.model_tiers[tier_id], self.config.llm_parameters
             )
-            client = LLMClientFactory.create_client(config=client_config)
+            client = LLMClientFactory.create_client(
+                config=client_config, connections=self.llm_connections
+            )
             self._tier_llm_clients[tier_id] = client
         return client
 
@@ -1894,7 +2141,9 @@ class Assistant:
             antigravity_config.agent,
             client_config["antigravity_model"],
         )
-        return LLMClientFactory.create_client(config=client_config)
+        return LLMClientFactory.create_client(
+            config=client_config, connections=self.llm_connections
+        )
 
     @staticmethod
     def _validate_computer_use_config(
@@ -1937,10 +2186,22 @@ class Assistant:
         if profile_proc_conf.retry_config is not None:
             return self._build_retry_client_config(profile_conf)
 
+        model_parameters = (
+            resolve_entry_model_parameters(
+                RetryModelConfig(
+                    provider=profile_proc_conf.provider,
+                    model=profile_llm_model,
+                    llm_parameters=profile_proc_conf.llm_parameters,
+                ),
+                self.config.llm_parameters,
+            )
+            if profile_proc_conf.llm_parameters
+            else self.config.llm_parameters
+        )
         # ast-grep-ignore: no-dict-any - Factory config has varying provider keys.
         client_config: dict[str, Any] = {
             "model": profile_llm_model,
-            "model_parameters": self.config.llm_parameters,
+            "model_parameters": model_parameters,
         }
         if profile_proc_conf.provider:
             client_config["provider"] = profile_proc_conf.provider
@@ -1990,6 +2251,9 @@ class Assistant:
         assert self.fastapi_app is not None
         default_service_profile_id = self.config.default_service_profile_id
         self.fastapi_app.state.processing_services = self.processing_services_registry
+        self.fastapi_app.state.continue_turn_relevance = (
+            self._create_continue_relevance()
+        )
         self.fastapi_app.state.a2a_cancel_events = self.a2a_cancel_events
         self.fastapi_app.state.a2a_background_tasks = self.a2a_background_tasks
 
@@ -2124,6 +2388,17 @@ class Assistant:
             else:
                 self.webhook_source = None
 
+            if event_config.sources.mcp.enabled and any(
+                is_http_mcp_server(server)
+                for server in self.config.mcp_config.mcpServers.values()
+            ):
+                event_sources[EventSourceType.mcp.value] = MCPEventSource(
+                    servers=self.config.mcp_config.mcpServers,
+                    database=self._database,
+                    config=event_config.sources.mcp,
+                )
+                logger.info("Created MCPEventSource for MCP server events")
+
             if event_sources:
                 sample_interval_hours = event_config.storage.sample_interval_hours
 
@@ -2145,10 +2420,27 @@ class Assistant:
                         profile.id: profile.processing_config.allow_wake_llm
                         for profile in self.config.service_profiles
                     },
+                    trusted_event_server_ids=[
+                        server_id
+                        for server_id, server in self.config.mcp_config.mcpServers.items()
+                        if server.trusted_events
+                    ],
+                    trusted_event_sources=[
+                        EventSourceType.home_assistant.value
+                        for ha_cfg in self.config.plugins.home_assistant.values()
+                        if ha_cfg.events and ha_cfg.trusted_events
+                    ],
                 )
                 logger.info(
                     f"Event processor initialized with {len(event_sources)} sources"
                 )
+                # Processing services are built before the event system, so they
+                # get the sources here rather than at construction.
+                for service in self.processing_services_registry.values():
+                    if isinstance(service, ProcessingService):
+                        service.event_sources = self.event_processor.sources
+                if self.fastapi_app is not None:
+                    self.fastapi_app.state.event_sources = self.event_processor.sources
             else:
                 logger.info("Event system enabled but no event sources configured")
 
@@ -2256,13 +2548,20 @@ class Assistant:
         if self.server_socket is not None:
             # Use the pre-bound socket to avoid race conditions
             uvicorn_config = uvicorn.Config(
-                self.fastapi_app, fd=self.server_socket.fileno(), log_level="info"
+                self.fastapi_app,
+                fd=self.server_socket.fileno(),
+                log_level="info",
+                timeout_keep_alive=UVICORN_KEEP_ALIVE_SECONDS,
             )
             logger.info(f"Web server using pre-bound socket on port {server_port}")
         else:
             # Use normal host/port binding
             uvicorn_config = uvicorn.Config(
-                self.fastapi_app, host="0.0.0.0", port=server_port, log_level="info"
+                self.fastapi_app,
+                host="0.0.0.0",
+                port=server_port,
+                log_level="info",
+                timeout_keep_alive=UVICORN_KEEP_ALIVE_SECONDS,
             )
             logger.info(f"Web server running on http://0.0.0.0:{server_port}")
 
@@ -2294,6 +2593,17 @@ class Assistant:
         # it; in-process only, since workers share in-memory futures and registries
         # within this event loop. The reserved workers additionally keep capacity
         # free for interactive work while the general ones are busy.
+        # The workers run delegation wake turns, so they are what resumes one.
+        self._turn_lease_registry().register_resumer(
+            DELEGATION_WAKE_RESUMER, DelegationWakeResumer(self._database())
+        )
+        self._turn_lease_registry().register_self_deciding_resumer(
+            DELEGATED_RUN_RESUMER, DelegatedRunResumer(self._database())
+        )
+        self.background_turns = BackgroundTurnRunner(
+            max_concurrent=self.config.max_background_turns,
+            lease_registry=self._turn_lease_registry(),
+        )
         worker_count = self.config.task_worker_count
         reserved_worker_count = self.config.reserved_task_worker_count
         worker_lanes: list[TaskPriority | None] = [None] * worker_count + [
@@ -2829,24 +3139,36 @@ class Assistant:
             # Web threads stream their first turn live; other surfaces' threads
             # run in the worker itself.
             thread_turn_runner=WebThreadTurnRunner(self.fastapi_app.state),
+            turn_lease_registry=self._turn_lease_registry(),
+            background_turns=self.background_turns,
         )
         worker.register_task_handler("log_message", task_wrapper_handle_log_message)
         if self.document_indexer:
             worker.register_task_handler(
-                "process_uploaded_document", self.document_indexer.process_document
+                "process_uploaded_document",
+                self.document_indexer.process_document,
+                workload=Workload.BACKGROUND,
             )
         if self.email_indexer:
             worker.register_task_handler(
-                "index_email", self.email_indexer.handle_index_email
+                "index_email",
+                self.email_indexer.handle_index_email,
+                workload=Workload.BACKGROUND,
             )
         worker.register_task_handler(
-            EMAIL_INTAKE_ACTION_TASK_TYPE, handle_email_intake_action
+            EMAIL_INTAKE_ACTION_TASK_TYPE,
+            handle_email_intake_action,
+            workload=Workload.BACKGROUND,
         )
         if self.notes_indexer:
             worker.register_task_handler(
-                "index_note", self.notes_indexer.handle_index_note
+                "index_note",
+                self.notes_indexer.handle_index_note,
+                workload=Workload.BACKGROUND,
             )
-        worker.register_task_handler("llm_callback", handle_llm_callback)
+        worker.register_task_handler(
+            "llm_callback", handle_llm_callback, workload=Workload.BACKGROUND
+        )
         worker.register_task_handler(
             TURN_RESUME_TASK_TYPE,
             self._turn_lease_registry().handle_resume_task,
@@ -2854,6 +3176,10 @@ class Assistant:
         worker.register_task_handler(
             "delegated_profile_run",
             worker.handle_delegated_profile_run,
+        )
+        worker.register_task_handler(
+            DELEGATION_DELIVERY_TASK_TYPE,
+            worker.handle_delegation_delivery,
         )
         worker.register_task_handler(
             "delegation_poll",
@@ -2868,10 +3194,14 @@ class Assistant:
             worker.handle_delegation_run_cleanup,
         )
         worker.register_task_handler(
-            "embed_and_store_batch", handle_embed_and_store_batch
+            "embed_and_store_batch",
+            handle_embed_and_store_batch,
+            workload=Workload.BACKGROUND,
         )
         worker.register_task_handler(
-            "index_message_history_batch", handle_index_message_history_batch
+            "index_message_history_batch",
+            handle_index_message_history_batch,
+            workload=Workload.BACKGROUND,
         )
         worker.register_task_handler(
             "system_event_cleanup", handle_system_event_cleanup
@@ -2879,7 +3209,9 @@ class Assistant:
         worker.register_task_handler(
             "system_error_log_cleanup", handle_system_error_log_cleanup
         )
-        worker.register_task_handler("script_execution", handle_script_execution)
+        worker.register_task_handler(
+            "script_execution", handle_script_execution, workload=Workload.BACKGROUND
+        )
         worker.register_task_handler(
             SCHEDULE_AUTOMATION_ADVANCE_TASK_TYPE,
             worker.handle_schedule_automation_advance,
@@ -2896,13 +3228,18 @@ class Assistant:
         )
         worker.register_task_handler("confirmation_expiry", handle_confirmation_expiry)
         worker.register_task_handler("attachment_cleanup", handle_attachment_cleanup)
-        worker.register_task_handler("reindex_document", self.handle_reindex_document)
+        worker.register_task_handler(
+            "reindex_document",
+            self.handle_reindex_document,
+            workload=Workload.BACKGROUND,
+        )
         worker.register_task_handler(
             MEMORY_REVIEW_SWEEP_TASK_TYPE,
             make_memory_review_sweep_handler(
                 settings=self.config.memory_config.to_review_settings(),
                 configured_contributors=self._memory_contributing_profiles(),
             ),
+            workload=Workload.BACKGROUND,
         )
         worker.register_task_handler(
             CONVERSATION_SUMMARY_SWEEP_TASK_TYPE,
@@ -2911,6 +3248,7 @@ class Assistant:
                 config=self.config.conversation_summaries,
                 stream_hub=self.fastapi_app.state.conversation_stream_hub,
             ),
+            workload=Workload.BACKGROUND,
         )
         worker.register_task_handler(
             MEMORY_REVIEW_TASK_TYPE,
@@ -2928,6 +3266,7 @@ class Assistant:
                     self.config
                 ).label_for_stored_user_id,
             ),
+            workload=Workload.BACKGROUND,
         )
         worker.register_task_handler(
             EGRESS_CREDENTIAL_ROTATION_TASK_TYPE,
@@ -2947,8 +3286,6 @@ class Assistant:
             worker.register_task_handler(task_type, handler)
         logger.info(f"Registered task handlers for worker {worker.worker_id}")
         return worker
-
-    WORKER_INACTIVITY_TIMEOUT = 600
 
     async def _check_and_restart_workers(self) -> None:
         """Run one health-check pass over the pool, restarting dead/stuck workers.
@@ -2983,26 +3320,18 @@ class Assistant:
                 self.task_worker_tasks[index] = asyncio.create_task(worker.run())
                 continue
 
-            # Check last activity time for this worker
-            if worker.last_activity:
-                time_since_activity = (
-                    datetime.now(UTC) - worker.last_activity
-                ).total_seconds()
+            stuck_reason = worker.stuck_reason()
+            if stuck_reason is not None:
+                logger.error(
+                    f"Task worker {worker.worker_id} appears stuck ({stuck_reason}), "
+                    "cancelling and restarting..."
+                )
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker_task
 
-                if time_since_activity > self.WORKER_INACTIVITY_TIMEOUT:
-                    logger.error(
-                        f"Task worker {worker.worker_id} appears stuck (no activity "
-                        f"for {time_since_activity:.0f}s), cancelling and restarting..."
-                    )
-                    worker_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await worker_task
-
-                    self.task_worker_tasks[index] = asyncio.create_task(worker.run())
-                    logger.info(
-                        f"Task worker {worker.worker_id} restarted after inactivity "
-                        "timeout"
-                    )
+                self.task_worker_tasks[index] = asyncio.create_task(worker.run())
+                logger.info(f"Task worker {worker.worker_id} restarted after stalling")
 
     async def _monitor_task_worker_health(self) -> None:
         """Monitors the health of the task worker pool and restarts dead workers."""
@@ -3089,6 +3418,12 @@ class Assistant:
             await asyncio.gather(*owned_tasks, return_exceptions=True)
             logger.info("Owned background tasks cancelled.")
 
+        # Turns no lease resumes -- callback and memory review tasks -- are
+        # stopped while the database is still up, so they can hand their
+        # tasks back to the queue.
+        if self.background_turns is not None:
+            await self.background_turns.cancel_all()
+
         # Only now that this process's workers are gone, so none of them can
         # claim a lease and be torn down with it.
         await self._hand_off_turn_leases()
@@ -3160,6 +3495,10 @@ class Assistant:
             await self.plugin_runtime.close()
         if self._jev_client is not None:
             await self._jev_client.close()
+        try:
+            await self.llm_connections.aclose()
+        except Exception:
+            logger.exception("Error closing LLM provider connections")
         if self.shared_httpx_client:
             await self.shared_httpx_client.aclose()
             logger.info("Shared httpx client closed.")
@@ -3172,7 +3511,7 @@ class Assistant:
 
         # Close database engine (only if we created it, not if it was injected)
         if self.database_engine and not self._injected_database_engine:
-            await self.database_engine.dispose()
+            await dispose_engine(self.database_engine)
             logger.info("Database engine disposed.")
         elif self._injected_database_engine:
             logger.info(

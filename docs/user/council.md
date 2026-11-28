@@ -17,15 +17,16 @@ Ask the Assistant in any chat: "Ask the council whether we should replace the ho
 a heat pump or solar", or "Get a council of models to look at this design". Attach any files the
 question depends on. The Assistant convenes the council and brings its answer back to you.
 
-The council sees none of your household's notes, calendar, documents or email. Put everything the
+The council and each model on it can look things up in your notes, documents, calendar, past
+conversations and Home Assistant, but not your email or Google Drive. It helps to put what the
 question depends on into the request, or attach it.
 
 ## Who sits on it
 
-Four models each take a seat: **GPT-6 Astra**, **Claude Fable 5.1**, **Kimi K3** and **Gemini 4
-Argon**. You can ask for **Claude Opus 5.5** to sit in place of Fable. Each seat is always the model
-named: if one is unavailable, the council says so rather than quietly using a different model. A
-separate coordinator runs the process and writes the final answer; it does not vote.
+Four models each take a seat: **GPT-6.2 Astra**, **Claude Fable 5.2**, **Kimi K3** and **Gemini 4
+Carbon**. You can ask for **Claude Opus 5.5** to sit in place of Fable. Each seat is always the
+model named: if one is unavailable, the council says so rather than quietly using a different model.
+A separate coordinator runs the process and writes the final answer; it does not vote.
 
 ## What happens
 

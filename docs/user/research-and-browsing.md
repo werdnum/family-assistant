@@ -19,6 +19,17 @@ browsing, and deep research.
 Always give the full address starting with `http://` or `https://`. For a straightforward page the
 assistant fetches the content directly — no special command needed.
 
+## GitHub lookups
+
+Where the setup has GitHub access configured, the assistant can read repositories, issues and pull
+requests directly — read only, it can't comment, merge or push:
+
+- "Did my pull request for the calendar fix merge?"
+- "What issues are open on the tuit repository?"
+- "Show me the last few commits to main."
+
+For changing code, use the coding agent instead (see [slash-commands.md](slash-commands.md)).
+
 ## Interactive browsing (`/browse`)
 
 When a page needs navigation, forms, logins, or heavy JavaScript, use the browsing mode. In Telegram
@@ -56,10 +67,11 @@ automatically when it's ready; you can ask a follow-up that continues that same 
 
 Work handed off like this can be called off while it's still going: ask the assistant to cancel it
 ("stop that research", "cancel the duplicate coder job"). It stops and reports nothing further;
-anything it had already done, such as a note it saved, stays done. A remote agent may finish the step
-it's on first, and one that was only just being started may carry on to the end unseen; either way
-you won't get its result. A task that is itself waiting on other handed-off work can be cancelled once that work
-finishes, and work running as a separate thread is stopped from the thread itself.
+anything it had already done, such as a note it saved, stays done. A remote agent may finish the
+step it's on first, and one that was only just being started may carry on to the end unseen; either
+way you won't get its result. A task that is itself waiting on other handed-off work can be
+cancelled once that work finishes, and work running as a separate thread is stopped from the thread
+itself.
 
 ## Saving what you find
 

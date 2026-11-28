@@ -52,6 +52,19 @@ use a condition script, which receives the event and returns a boolean:
   counts as above 25
 - Any motion sensor: `event.get('entity_id', '').startswith('binary_sensor.motion')`
 
+### Events from your other apps
+
+Some of the apps the assistant is connected to through MCP can announce changes, and an automation
+can wait for them. The Tuit task tracker is one:
+
+- "Tell me when Teija hands me a task in Tuit."
+- "Let me know whenever anything in my Tuit inbox becomes ready."
+- "Watch the gutters task and tell me when it's done."
+
+Ask "which apps can I get events from?" to see what's available. Each automation watches as you, so
+it only hears about what that app would show you. A change takes up to about half a minute to reach
+the assistant.
+
 ## Scheduled automations
 
 For anything recurring, use a scheduled automation rather than a chain of one-off reminders:
@@ -67,11 +80,11 @@ which are simpler than automations and often what you actually want.
 ## Where the assistant replies
 
 If your household has threads turned on (the web chat opens on **Home** — see
-[Home and threads](interfaces.md#home-and-threads)), an automation you create in the web or iOS app
-replies in your Home, whichever conversation you were in when you set it up. Reminders and callbacks
-work the same way, and so do a script's `wake_llm()` hand-offs and the note you get when a script
-automation fails. If you don't have a Home yet, the first reply creates one. You get a notification
-as with any other reply.
+[threads.md](threads.md)), an automation you create in the web or iOS app replies in your Home,
+whichever conversation you were in when you set it up. Reminders and callbacks work the same way,
+and so do a script's `wake_llm()` hand-offs and the note you get when a script automation fails. If
+you don't have a Home yet, the first reply creates one. You get a notification as with any other
+reply.
 
 There are two exceptions:
 
@@ -152,6 +165,12 @@ an event triggered. Notes it saves are quarantined under the `event_logs` label 
 into your main assistant's context; you can read them in the web interface. If you want an
 event-driven result in a normally visible note, have a **script** automation write the note rather
 than the woken assistant.
+
+Some connected services are set up as trusted sources, because their events only carry your
+household's own data. Tuit, the household task tracker, is the usual example. An automation that
+wakes the assistant on one of their events runs with the same abilities as the conversation that
+created it. For example, "when a Tuit task is handed to you, work on it" can claim, update and
+complete the task like you could in chat.
 
 ## Scheduled health checks
 

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 import aiofiles
 import httpx
+import httpx2
 from google import genai
 from google.genai import types
 from google.genai.client import DebugConfig
@@ -57,7 +58,10 @@ from family_assistant.llm.antigravity_egress import (
     EgressResolver,
     github_git_instruction,
 )
+from family_assistant.llm.call_context import current_service_tier
+from family_assistant.llm.connections import ConnectionKey, ProviderConnections
 from family_assistant.llm.deferred_tools import resolve_deferred_tools
+from family_assistant.llm.genai_sdk import new_genai_client
 from family_assistant.llm.google_types import (
     GeminiProviderMetadata,
     GeminiThoughtSignature,
@@ -71,6 +75,17 @@ from family_assistant.llm.messages import (
     ToolMessage,
     UserMessage,
     is_turn_scaffolding,
+)
+from family_assistant.llm.providers.gemini_interactions import (
+    InteractionGenerationSettings,
+    InteractionStepAccumulator,
+    function_tools,
+    history_steps,
+    interaction_generation_settings,
+    interaction_replay_metadata,
+    native_retrieval_tools,
+    read_steps,
+    tool_choice_setting,
 )
 from family_assistant.llm.utils.call_telemetry import LLMCallTelemetry
 from family_assistant.observability.metrics import (
@@ -123,6 +138,41 @@ def _first_finish_reason(
 T = TypeVar("T", bound=BaseModel)
 _T = TypeVar("_T")
 
+# The llm_parameters key that keeps a Gemini model's chat on generateContent,
+# as use_responses_api does for OpenAI. It is read by the client, not sent.
+USE_INTERACTIONS_API_PARAM = "use_interactions_api"
+
+# The keyword arguments of one ``interactions.create`` chat call.
+# ast-grep-ignore: no-dict-any - **kwargs for the Interactions SDK's create()
+type InteractionRequest = dict[str, Any]
+
+# The llm_parameters key that turns off Gemini's native retrieval of deferred
+# tools for a model (on by default; it is also the kill switch). Read by the
+# client, not sent.
+NATIVE_TOOL_RETRIEVAL_PARAM = "native_tool_retrieval"
+
+
+def _declares_tool_search(request: Mapping[str, object]) -> bool:
+    tools = request.get("tools")
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("type") == "tool_search" for tool in tools
+    )
+
+
+def _refuses_tool_retrieval(error: BaseException) -> bool:
+    """Whether *error* is the API refusing tool retrieval for this request."""
+    if _http_status(error) != 400:
+        return False
+    message = str(error).lower()
+    return (
+        "tool_search" in message or "tool search" in message or "retrieval" in message
+    )
+
+
+# Statuses that end a chat interaction without an answer. "incomplete" is not
+# one: like a generateContent MAX_TOKENS finish, it returns what was produced.
+_CHAT_INTERACTION_FAILED_STATUSES = frozenset({"failed", "cancelled"})
+
 # Maps Interactions API ErrorEvent.error.code values to our typed exception classes.
 # See https://cloud.google.com/apis/design/errors for canonical error codes.
 _STREAM_ERROR_CODE_TO_EXCEPTION: dict[str, type[LLMProviderError]] = {
@@ -158,7 +208,9 @@ def _caused_by_transport_failure(error: BaseException) -> bool:
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
-        if isinstance(current, httpx.TransportError):
+        # The SDK raises whichever HTTP package it runs on: httpx2 by
+        # default since google-genai 3, httpx where a caller injected one.
+        if isinstance(current, (httpx.TransportError, httpx2.TransportError)):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__
@@ -192,6 +244,110 @@ class SandboxFile:
     path: str
     content: bytes
     mime_type: str
+
+
+@dataclass
+class AgentStep:
+    """One step of a running agent, as its event stream describes it."""
+
+    # The step's type, e.g. ``code_execution_call`` or ``thought``.
+    kind: str
+    text: str = ""
+    is_error: bool = False
+
+
+def _event_dict(event: object) -> dict[str, Any]:  # ast-grep-ignore: no-dict-any
+    """An SSE event as plain JSON, whatever the SDK handed back."""
+    if isinstance(event, BaseModel):
+        return event.model_dump(mode="json", exclude_none=True)
+    if isinstance(event, dict):
+        return cast("dict[str, Any]", event)  # ast-grep-ignore: no-dict-any
+    return {}
+
+
+def _step_text(step: Mapping[str, Any]) -> str:  # ast-grep-ignore: no-dict-any
+    """The readable part of a step as it starts: the code run, or its output."""
+    arguments = step.get("arguments")
+    if isinstance(arguments, Mapping) and isinstance(arguments.get("code"), str):
+        return arguments["code"]
+    for key in ("result", "text"):
+        if isinstance(step.get(key), str):
+            return step[key]
+    pieces = [
+        part.get("text", "")
+        for part in step.get("content") or step.get("summary") or []
+        if isinstance(part, Mapping)
+    ]
+    return "".join(pieces)
+
+
+def _apply_step_event(
+    steps: list[AgentStep],
+    event: Mapping[str, Any],  # ast-grep-ignore: no-dict-any
+) -> None:
+    """Fold one stream event into the steps seen so far.
+
+    An ``error`` frame is the provider failing after the stream opened. It is
+    raised, classified, rather than folded away: the steps before it would read
+    as a successful look at a run that has in fact gone wrong.
+    """
+    event_type = event.get("event_type")
+    if event_type == "error":
+        raise _peek_stream_error(event.get("error") or {})
+    if event_type == "step.start":
+        step = event.get("step") or {}
+        steps.append(
+            AgentStep(
+                kind=str(step.get("type") or "step"),
+                text=_step_text(step),
+                is_error=bool(step.get("is_error")),
+            )
+        )
+    elif event_type in {"step.delta", "content.delta"} and steps:
+        delta = event.get("delta") or {}
+        content = delta.get("content")
+        text = (
+            content.get("text") if isinstance(content, Mapping) else delta.get("text")
+        )
+        if isinstance(text, str):
+            steps[-1].text += text
+
+
+# Error-frame codes a peek may simply try again later; the rest say the look
+# cannot succeed. An unrecognised code is treated as passing, since a peek is
+# only a look and the next one will say more.
+_PEEK_PERMANENT_ERROR_CODES = frozenset({
+    "unauthenticated",
+    "permission_denied",
+    "invalid_argument",
+    "invalid_request",
+})
+
+
+def _peek_stream_error(
+    error: Mapping[str, Any],  # ast-grep-ignore: no-dict-any
+) -> Exception:
+    """The delegation error an event stream's ``error`` frame amounts to."""
+    code = str(error.get("code") or "")
+    message = (
+        f"The run's event stream reported an error ({code or 'no code'}): "
+        f"{error.get('message') or 'no message'}"
+    )
+    if code == "not_found":
+        return DelegationTaskNotFoundError(message)
+    if code in _PEEK_PERMANENT_ERROR_CODES:
+        return DelegationPermanentError(message)
+    return DelegationTransientError(message)
+
+
+class SandboxFileMissingError(DelegationPermanentError):
+    """A listed sandbox file that the environment cannot produce.
+
+    The environments listing keeps an entry for a file the agent moved or
+    deleted after writing it -- a moved directory included, reported as a file
+    -- and downloading one answers 404 or 503 for a while and then an empty
+    200. That is one file gone, not a failure of the run's other outputs.
+    """
 
 
 @dataclass(frozen=True)
@@ -474,6 +630,21 @@ def _http_options_for_base_url(base_url: str) -> types.HttpOptions:
     )
 
 
+# Gemini reports the capacity a request was served from as its usage's traffic
+# type; these are the price classes those name.
+_SERVED_SERVICE_TIERS: dict[object, str] = {
+    types.TrafficType.ON_DEMAND: "standard",
+    types.TrafficType.ON_DEMAND_FLEX: "flex",
+    types.TrafficType.ON_DEMAND_PRIORITY: "priority",
+    types.TrafficType.PROVISIONED_THROUGHPUT: "provisioned",
+}
+
+
+async def _close_genai_client(client: genai.Client) -> None:
+    """Release a shared SDK client's async connection pool."""
+    await client.aio.aclose()
+
+
 class GoogleGenAIClient(BaseLLMClient):
     """Direct Google Generative AI implementation."""
 
@@ -493,6 +664,7 @@ class GoogleGenAIClient(BaseLLMClient):
         antigravity_egress_resolver: EgressResolver | None = None,
         debug_messages: bool | None = None,
         debug_config: dict[str, str | None] | None = None,
+        connections: ProviderConnections | None = None,
         **kwargs: Any,  # noqa: ANN401 # Accepts arbitrary Google GenAI API parameters
     ) -> None:
         """
@@ -515,30 +687,63 @@ class GoogleGenAIClient(BaseLLMClient):
                 primarily for tests; built from ``antigravity_environment`` when omitted
             debug_messages: Enable detailed message logging. If None, reads from DEBUG_LLM_MESSAGES env var.
             debug_config: SDK DebugConfig dict for record/replay in tests (client_mode, replay_id, replays_directory)
+            connections: Registry to borrow the SDK client from; the client
+                owns a private one when omitted, or when ``debug_config`` is
+                set, since a record/replay client is bound to one cassette
             **kwargs: Default parameters for generation, as for ``model_parameters``
         """
         http_options = _http_options_for_base_url(base_url) if base_url else None
+        self._owns_client = connections is None or bool(debug_config)
         # Create client with optional debug_config for record/replay in tests
         if debug_config:
-            self.client = genai.Client(
+            self.client = new_genai_client(
                 api_key=api_key,
                 http_options=http_options,
                 debug_config=DebugConfig(**debug_config),
             )
+        elif connections is None:
+            self.client = new_genai_client(api_key=api_key, http_options=http_options)
         else:
-            self.client = genai.Client(api_key=api_key, http_options=http_options)
+            self.client = connections.get(
+                ConnectionKey("google", base_url, api_key),
+                lambda: new_genai_client(api_key=api_key, http_options=http_options),
+                _close_genai_client,
+            )
         # Google API requires 'models/' prefix
         self.model_name = (
             f"models/{model}" if not model.startswith("models/") else model
         )
         self.model_parameters = model_parameters or {}
         self.default_kwargs = kwargs
-        self._generation_fields = _generation_config_fields(
-            {
-                **self.default_kwargs,
-                **self._get_model_specific_params(self.model_name),
-            },
-            model=model,
+        request_params = {
+            **self.default_kwargs,
+            **self._get_model_specific_params(self.model_name),
+        }
+        use_interactions_api = request_params.pop(USE_INTERACTIONS_API_PARAM, True)
+        native_tool_retrieval = request_params.pop(NATIVE_TOOL_RETRIEVAL_PARAM, True)
+        if not isinstance(native_tool_retrieval, bool):
+            raise ValueError(
+                f"llm_parameters for Gemini model '{model}' set "
+                f"{NATIVE_TOOL_RETRIEVAL_PARAM}={native_tool_retrieval!r}; it must be "
+                "true or false."
+            )
+        self._native_tool_retrieval = native_tool_retrieval
+        self._native_tool_retrieval_rejected = False
+        if not isinstance(use_interactions_api, bool):
+            raise ValueError(
+                f"llm_parameters for Gemini model '{model}' set "
+                f"{USE_INTERACTIONS_API_PARAM}={use_interactions_api!r}; it must be "
+                "true or false."
+            )
+        self._generation_fields = _generation_config_fields(request_params, model=model)
+        # Chat turns go to the Interactions API unless the model opts out.
+        # Computer use and the Interactions agents keep their own paths.
+        self._interaction_settings: InteractionGenerationSettings | None = (
+            interaction_generation_settings(self._generation_fields, model=model)
+            if use_interactions_api
+            and not enable_computer_use
+            and not is_interactions_agent_model(model)
+            else None
         )
 
         # New configuration options
@@ -595,13 +800,15 @@ class GoogleGenAIClient(BaseLLMClient):
     async def close(self) -> None:
         """Close the client and flush any pending cassettes (for record/replay)."""
         # Close the underlying API client to flush replay cassettes
-        # The _api_client may be a ReplayApiClient which has a close() method
-        try:
-            api_client = getattr(self.client, "_api_client", None)
-            if api_client and hasattr(api_client, "close"):
-                api_client.close()
-        except Exception as e:
-            logger.debug(f"Error closing API client: {e}")
+        # The _api_client may be a ReplayApiClient which has a close() method.
+        # A borrowed client is closed by the registry it came from.
+        if self._owns_client:
+            try:
+                api_client = getattr(self.client, "_api_client", None)
+                if api_client and hasattr(api_client, "close"):
+                    api_client.close()
+            except Exception as e:
+                logger.debug(f"Error closing API client: {e}")
         if self._owned_antigravity_egress is not None:
             await self._owned_antigravity_egress.aclose()
 
@@ -630,8 +837,13 @@ class GoogleGenAIClient(BaseLLMClient):
         Every generateContent path starts here, so a parameter configured in
         ``llm_parameters`` reaches chat, streaming and structured output alike.
         Callers then set the fields the client owns (tools, response format).
+        The price class is the in-flight call's, not the client's: one client
+        serves interactive and background calls alike.
         """
-        return types.GenerateContentConfig.model_validate(self._generation_fields)
+        config = types.GenerateContentConfig.model_validate(self._generation_fields)
+        if current_service_tier() == "flex":
+            config.service_tier = types.ServiceTier.FLEX
+        return config
 
     def _extract_text_response(self, response: object) -> str | None:
         """Extract text content from a GenerateContent response."""
@@ -841,31 +1053,19 @@ class GoogleGenAIClient(BaseLLMClient):
         )
 
     def _supports_multimodal_tools(self) -> bool:
-        """Check if model supports multimodal tool responses.
-
-        This includes Gemini 3+ and Computer Use models which need
-        screenshots in function responses.
-        """
-        model_lower = self.model_name.lower()
-        return "gemini-3" in model_lower or self.enable_computer_use
+        return True
 
     def _process_tool_messages(
         self,
         messages: list[LLMMessage],
     ) -> list[LLMMessage]:
-        """Process tool messages, preserving attachments for multimodal-capable models.
+        """Keep tool attachments on their ToolMessages.
 
-        When multimodal tools are supported (Gemini 3+, Computer Use), we keep
-        transient_attachments on ToolMessages so they can be included in the
-        FunctionResponse as inline data blobs. Otherwise, we use the base class
-        behavior which extracts attachments for injection as user messages.
+        Gemini accepts inline data blobs inside a FunctionResponse, so
+        transient_attachments stay on the message and
+        _convert_messages_to_genai_format attaches them there instead of
+        injecting a following user message.
         """
-        if not self._supports_multimodal_tools():
-            return super()._process_tool_messages(messages)
-
-        # For multimodal-capable models, just return messages as-is
-        # The attachments will be included in the FunctionResponse in
-        # _convert_messages_to_genai_format
         return list(messages)
 
     def create_attachment_injection(
@@ -1207,8 +1407,7 @@ class GoogleGenAIClient(BaseLLMClient):
                     f"has_attachments={msg.transient_attachments is not None}"
                 )
 
-                # Handle multimodal attachments for Gemini 3+
-                if self._supports_multimodal_tools() and msg.transient_attachments:
+                if msg.transient_attachments:
                     fr_parts = []
                     for att in msg.transient_attachments:
                         if att.content:
@@ -1351,6 +1550,10 @@ class GoogleGenAIClient(BaseLLMClient):
         """Generate response using Google GenAI."""
         # Validate user input before processing
         self._validate_user_input(messages)
+        if self._interaction_settings is not None:
+            return await self._generate_interaction_chat_response(
+                messages, tools, tool_choice, self._interaction_settings
+            )
         tools = resolve_deferred_tools(tools, messages)
 
         with tracer.start_as_current_span("llm.provider.generate") as span:
@@ -1614,8 +1817,392 @@ class GoogleGenAIClient(BaseLLMClient):
                 # terminal path has recorded the call.
                 telemetry.finish_abandoned()
 
-    def _map_error_to_typed_exception(self, e: Exception) -> LLMProviderError:
-        """Map a raw exception to a typed LLMProviderError subclass."""
+    def _stream_error_frame_exception(
+        self, error: object, label: str
+    ) -> LLMProviderError:
+        """The typed error an Interactions stream's ``error`` frame amounts to."""
+        error_code = getattr(error, "code", None)
+        error_message = getattr(error, "message", None) or str(error)
+        logger.error(f"{label} stream error: code={error_code} msg={error_message}")
+        exc_class = _STREAM_ERROR_CODE_TO_EXCEPTION.get(
+            error_code or "", LLMProviderError
+        )
+        if exc_class is RateLimitError:
+            return RateLimitError(
+                error_message,
+                provider="google",
+                model=self.model_name,
+                retry_after=self._parse_retry_after(error_message),
+            )
+        return exc_class(error_message, provider="google", model=self.model_name)
+
+    def _interaction_chat_request(
+        self,
+        messages: Sequence[LLMMessage],
+        tools: list[ToolDefinition] | None,
+        tool_choice: str | None,
+        settings: InteractionGenerationSettings,
+        *,
+        native_retrieval: bool,
+        # ast-grep-ignore: no-dict-any - **kwargs for the Interactions SDK's create()
+    ) -> dict[str, Any]:
+        """``interactions.create`` kwargs for one stateless chat turn.
+
+        *tools* arrive with on-demand ones marked deferred. With
+        *native_retrieval* they become a client-side ``tool_search`` (see
+        ``native_retrieval_tools``); otherwise, or when nothing is deferred,
+        the list is narrowed to what the history has activated, as every
+        adapter without native deferral does.
+        """
+
+        def to_contents(batch: list[LLMMessage]) -> list[types.Content]:
+            contents = self._convert_messages_to_genai_format(batch)
+            assert all(isinstance(content, types.Content) for content in contents)
+            return cast("list[types.Content]", contents)
+
+        retrieval = native_retrieval_tools(tools or []) if native_retrieval else None
+        steps = history_steps(
+            self._process_tool_messages(list(messages)),
+            to_contents,
+            media_resolution=settings.media_resolution,
+            loaded=retrieval.loaded if retrieval is not None else None,
+        )
+        request_tools: list[JsonObject] = (
+            retrieval.tools
+            if retrieval is not None
+            else function_tools(resolve_deferred_tools(tools, messages) or [])
+        )
+        if self.enable_url_context:
+            request_tools.append({"type": "url_context"})
+        if self.enable_google_search:
+            request_tools.append({"type": "google_search"})
+        generation = dict(settings.generation_config)
+        choice = tool_choice_setting(tool_choice)
+        if choice is not None and request_tools:
+            generation["tool_choice"] = choice
+        # ast-grep-ignore: no-dict-any - **kwargs for the Interactions SDK's create()
+        request: dict[str, Any] = {
+            "model": self._agent_name,
+            "store": False,
+            "input": steps,
+        }
+        if request_tools:
+            request["tools"] = request_tools
+        if generation:
+            request["generation_config"] = generation
+        service_tier = (
+            "flex" if current_service_tier() == "flex" else settings.service_tier
+        )
+        if service_tier is not None:
+            request["service_tier"] = service_tier
+        return request
+
+    @property
+    def _native_retrieval_enabled(self) -> bool:
+        return self._native_tool_retrieval and not self._native_tool_retrieval_rejected
+
+    async def _create_chat_interaction(
+        self,
+        request: InteractionRequest,
+        without_retrieval: Callable[[], InteractionRequest],
+    ) -> object:
+        """``interactions.create(**request)``, falling back if native retrieval is refused.
+
+        Tool retrieval is a preview, enabled per model. If the API rejects the
+        client-side ``tool_search`` for this model, the request is sent again
+        without it and the client stops asking: the fallback narrows the tool
+        list as before, costing a cache miss per activation but nothing else.
+        """
+        try:
+            return await self.client.aio.interactions.create(**request)
+        except Exception as e:
+            if not (_declares_tool_search(request) and _refuses_tool_retrieval(e)):
+                raise
+            self._native_tool_retrieval_rejected = True
+            logger.warning(
+                "Gemini model %s refused native tool retrieval (%s); "
+                "narrowing its tool list instead from now on",
+                self.model_name,
+                e,
+            )
+        return await self.client.aio.interactions.create(**without_retrieval())
+
+    def _interaction_chat_reasoning_info(
+        self,
+        usage: Usage | None,
+        served_tier: object,
+        thought_summaries: Sequence[str],
+    ) -> MessageReasoningInfo | None:
+        reasoning_info = self._reasoning_info_from_interaction_usage(usage)
+        if isinstance(served_tier, str) and served_tier:
+            reasoning_info = reasoning_info or MessageReasoningInfo()
+            reasoning_info["service_tier"] = served_tier
+        if thought_summaries:
+            reasoning_info = reasoning_info or MessageReasoningInfo()
+            reasoning_info["thought_summaries"] = [
+                {"summary": summary} for summary in thought_summaries
+            ]
+        return reasoning_info
+
+    def _raise_for_failed_chat_interaction(self, status: object) -> None:
+        if status in _CHAT_INTERACTION_FAILED_STATUSES:
+            raise ServiceUnavailableError(
+                f"Gemini chat interaction {status}",
+                provider="google",
+                model=self.model_name,
+            )
+
+    async def _generate_interaction_chat_response(
+        self,
+        messages: Sequence[LLMMessage],
+        tools: list[ToolDefinition] | None,
+        tool_choice: str | None,
+        settings: InteractionGenerationSettings,
+    ) -> LLMOutput:
+        """One non-streamed chat turn on the Interactions API."""
+        # Built before the span: rendering history happens in this process,
+        # and a failure there is not a provider error.
+        request = self._interaction_chat_request(
+            messages,
+            tools,
+            tool_choice,
+            settings,
+            native_retrieval=self._native_retrieval_enabled,
+        )
+        request["stream"] = False
+
+        def without_retrieval() -> InteractionRequest:
+            fallback = self._interaction_chat_request(
+                messages, tools, tool_choice, settings, native_retrieval=False
+            )
+            fallback["stream"] = False
+            return fallback
+
+        with tracer.start_as_current_span("llm.provider.generate") as span:
+            telemetry = LLMCallTelemetry(
+                span,
+                provider="google",
+                system="google-genai",
+                requested_model=self.model_name,
+                messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                streaming=False,
+            )
+
+            async def request_success() -> LLMOutput:
+                interaction = _agent_interaction_response(
+                    await self._create_chat_interaction(request, without_retrieval)
+                )
+                telemetry.record_response_metadata(
+                    resolved_model=interaction.model,
+                    response_id=interaction.id,
+                    finish_reason=interaction.status,
+                )
+                self._raise_for_failed_chat_interaction(interaction.status)
+                steps = [
+                    cast("JsonObject", step.model_dump(mode="json", exclude_none=True))
+                    for step in interaction.steps or []
+                ]
+                output = read_steps(steps)
+                llm_output = LLMOutput(
+                    content=output.content,
+                    tool_calls=[
+                        ToolCallItem(
+                            id=call_id,
+                            type="function",
+                            function=ToolCallFunction(name=name, arguments=arguments),
+                        )
+                        for call_id, name, arguments in output.tool_calls
+                    ]
+                    or None,
+                    reasoning_info=telemetry.finalize_usage(
+                        self._interaction_chat_reasoning_info(
+                            interaction.usage,
+                            interaction.service_tier,
+                            output.thought_summaries,
+                        )
+                    ),
+                    provider_metadata=interaction_replay_metadata(steps),
+                    resolved_model=interaction.model,
+                )
+                telemetry.record_output(llm_output)
+                telemetry.finish_success(asdict(llm_output))
+                return llm_output
+
+            try:
+                return await request_success()
+            except Exception as e:
+                telemetry.finish_error(e)
+                if isinstance(e, LLMProviderError):
+                    raise
+                raise self._map_error_to_typed_exception(e) from e
+            finally:
+                telemetry.finish_abandoned()
+
+    async def _generate_interaction_chat_stream(
+        self,
+        messages: Sequence[LLMMessage],
+        tools: list[ToolDefinition] | None,
+        tool_choice: str | None,
+        settings: InteractionGenerationSettings,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        """One streamed chat turn on the Interactions API.
+
+        Text streams as it arrives. The steps are rebuilt from the deltas,
+        since the completion event carries none, and recorded on the done
+        event for replay; tool calls are emitted once the stream ends, as the
+        generateContent path does.
+        """
+        request = self._interaction_chat_request(
+            messages,
+            tools,
+            tool_choice,
+            settings,
+            native_retrieval=self._native_retrieval_enabled,
+        )
+        request["stream"] = True
+
+        def without_retrieval() -> InteractionRequest:
+            fallback = self._interaction_chat_request(
+                messages, tools, tool_choice, settings, native_retrieval=False
+            )
+            fallback["stream"] = True
+            return fallback
+
+        span = tracer.start_span("llm.provider.generate_stream")
+        telemetry = LLMCallTelemetry(
+            span,
+            provider="google",
+            system="google-genai",
+            requested_model=self.model_name,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            streaming=True,
+        )
+        content_yielded = False
+
+        async def stream_events() -> AsyncGenerator[LLMStreamEvent]:
+            nonlocal content_yielded
+            stream = cast(
+                "AsyncIterator[Any]",
+                await self._create_chat_interaction(request, without_retrieval),
+            )
+            accumulator = InteractionStepAccumulator()
+            usage: Usage | None = None
+            served_model: str | None = None
+            served_tier: object = None
+            status: object = None
+            with trace.use_span(span, end_on_exit=False):
+                async for chunk in stream:
+                    interaction = getattr(chunk, "interaction", None)
+                    if model := getattr(interaction, "model", None):
+                        served_model = model
+                        telemetry.record_response_metadata(resolved_model=model)
+                    if reported := getattr(interaction, "usage", None):
+                        usage = reported
+                        telemetry.record_usage(
+                            self._reasoning_info_from_interaction_usage(reported)
+                        )
+                    served_tier = (
+                        getattr(interaction, "service_tier", None) or served_tier
+                    )
+                    event = _event_dict(chunk)
+                    event_type = event.get("event_type")
+                    index = event.get("index")
+                    if event_type == "step.start" and isinstance(index, int):
+                        accumulator.start(index, event.get("step") or {})
+                    elif event_type == "step.delta" and isinstance(index, int):
+                        text = accumulator.delta(index, event.get("delta") or {})
+                        if text:
+                            text_event = LLMStreamEvent(type="content", content=text)
+                            telemetry.observe_event(text_event)
+                            yield text_event  # noqa: ASYNC119 - use_span only scopes the tracing context
+                            content_yielded = True
+                    elif event_type == "step.stop" and isinstance(index, int):
+                        accumulator.stop(index)
+                    elif event_type == "interaction.status_update":
+                        status = event.get("status") or status
+                        self._raise_for_failed_chat_interaction(status)
+                    elif event_type in {
+                        "interaction.completed",
+                        "interaction.complete",
+                    }:
+                        status = getattr(interaction, "status", None) or status
+                        self._raise_for_failed_chat_interaction(status)
+                    elif event_type == "error":
+                        raise self._stream_error_frame_exception(
+                            chunk.error, "Gemini chat"
+                        )
+
+            steps = accumulator.steps
+            output = read_steps(steps)
+            for call_id, name, arguments in output.tool_calls:
+                tool_call_event = LLMStreamEvent(
+                    type="tool_call",
+                    tool_call=ToolCallItem(
+                        id=call_id,
+                        type="function",
+                        function=ToolCallFunction(name=name, arguments=arguments),
+                    ),
+                    tool_call_id=call_id,
+                )
+                telemetry.observe_event(tool_call_event)
+                yield tool_call_event
+
+            telemetry.record_response_metadata(
+                resolved_model=served_model,
+                finish_reason=status if isinstance(status, str) else None,
+            )
+            done_metadata: StreamEventMetadata = {}
+            if (replay_metadata := interaction_replay_metadata(steps)) is not None:
+                done_metadata["provider_metadata"] = replay_metadata
+            if served_model:
+                done_metadata["resolved_model"] = served_model
+            done_metadata["reasoning_info"] = telemetry.finalize_usage(
+                self._interaction_chat_reasoning_info(
+                    usage, served_tier, output.thought_summaries
+                )
+            )
+            telemetry.finish_success({"streaming": True, "metadata": done_metadata})
+            yield LLMStreamEvent(type="done", metadata=done_metadata)
+
+        events = stream_events()
+        try:
+            async for stream_event in events:
+                yield stream_event
+        except Exception as e:
+            telemetry.finish_error(e)
+            typed_error = (
+                e
+                if isinstance(e, LLMProviderError)
+                else self._map_error_to_typed_exception(e)
+            )
+            logger.exception(
+                f"Gemini Interactions chat stream error ({type(typed_error).__name__}): {e}"
+            )
+            if not content_yielded:
+                raise typed_error from e
+            yield LLMStreamEvent(
+                type="error",
+                error=str(e),
+                metadata={
+                    "error_id": str(e.__class__.__name__),
+                    "error_type": type(typed_error).__name__,
+                    "provider": "google",
+                    "model": self.model_name,
+                },
+            )
+        finally:
+            try:
+                await events.aclose()
+            finally:
+                telemetry.finish_abandoned()
+                span.end()
+
+    def _map_error_message_to_typed_exception(self, e: Exception) -> LLMProviderError:
+        """Map an exception that carries no HTTP status, by its message."""
         error_message = str(e)
 
         if "401" in error_message or "api key" in error_message.lower():
@@ -1628,6 +2215,14 @@ class GoogleGenAIClient(BaseLLMClient):
                 provider="google",
                 model=self.model_name,
                 retry_after=self._parse_retry_after(error_message),
+            )
+        elif (
+            "503" in error_message
+            or "unavailable" in error_message.lower()
+            or "overloaded" in error_message.lower()
+        ):
+            return ServiceUnavailableError(
+                error_message, provider="google", model=self.model_name
             )
         elif "404" in error_message or "not found" in error_message.lower():
             return ModelNotFoundError(
@@ -1700,6 +2295,9 @@ class GoogleGenAIClient(BaseLLMClient):
             )
             if image_tokens is not None:
                 reasoning_info[key] = image_tokens  # pyright: ignore[reportGeneralTypeIssues] - key is a literal from the tuple above
+        served_tier = _SERVED_SERVICE_TIERS.get(getattr(usage, "traffic_type", None))
+        if served_tier is not None:
+            reasoning_info["service_tier"] = served_tier
         return reasoning_info
 
     @staticmethod
@@ -1753,11 +2351,14 @@ class GoogleGenAIClient(BaseLLMClient):
             return float(match.group(1))
         return None
 
-    def _map_interactions_error(self, e: Exception) -> LLMProviderError:
-        """Map an Interactions API exception to a typed LLMProviderError.
+    def _map_error_to_typed_exception(self, e: Exception) -> LLMProviderError:
+        """Map a raw exception to a typed LLMProviderError subclass.
 
-        Uses duck-typing to check for status_code (SDK APIStatusError) and
-        falls back to string-based matching for non-HTTP errors.
+        An HTTP status is authoritative where the SDK error carries one --
+        generateContent's ``APIError.code`` and the Interactions API's
+        ``status_code`` alike -- so a 503, which a Flex request returns when
+        capacity runs out, is unavailable rather than an unknown error. Only
+        errors without one fall back to matching the message.
         """
         error_message = str(e)
         status_code = _http_status(e)
@@ -1780,7 +2381,7 @@ class GoogleGenAIClient(BaseLLMClient):
                     error_message, provider="google", model=self.model_name
                 )
 
-        return self._map_error_to_typed_exception(e)
+        return self._map_error_message_to_typed_exception(e)
 
     async def format_user_message_with_file(
         self,
@@ -1832,10 +2433,14 @@ class GoogleGenAIClient(BaseLLMClient):
         """Generate streaming response using Google GenAI."""
         # Validate user input before processing
         self._validate_user_input(messages)
-        tools = resolve_deferred_tools(tools, messages)
 
         if is_interactions_agent_model(self.model_name):
             return self._generate_agent_interaction_stream(messages)
+        if self._interaction_settings is not None:
+            return self._generate_interaction_chat_stream(
+                messages, tools, tool_choice, self._interaction_settings
+            )
+        tools = resolve_deferred_tools(tools, messages)
         return self._generate_response_stream(messages, tools, tool_choice)
 
     def _extract_agent_input_text(self, messages: Sequence[LLMMessage]) -> str:
@@ -2110,21 +2715,24 @@ class GoogleGenAIClient(BaseLLMClient):
         any file uploaded for the resume, or -- given an environment created
         for the resume -- run there instead of where the work is.
 
-        A first run gets an environment created for it, even with nothing to
-        upload, because only an environment created through the API accepts
-        uploads later: a resume that brings new files needs one.
-
         Files go through the environments API's upload rather than as inline
         ``environment.sources``, because the API rejects an inline source over
         1 MiB of base64 (and a request whose inline sources total over 2 MiB)
         with a bare ``400 Request contains an invalid argument`` -- which is
         every photo or screenshot a user attaches.
 
-        A run on an existing environment ignores any ``env`` sent with the run,
-        so the egress policy's ``env`` is set on the environment when it is
-        created; ``network`` goes with every run, since the credentials its
-        rules carry are minted per run. Environments are not deleted: deleting
-        one deletes the interactions run in it.
+        The Environments API's create call rejects ``env`` with ``Unknown
+        parameter 'env'``, and the Interactions API rejects ``env`` alongside
+        ``environment_id`` with ``Updating environment variables for an
+        existing environment is not supported`` (#1635). A first run that
+        carries ``env`` therefore lets ``interactions.create`` create its
+        sandbox implicitly so ``env`` is bound at creation; any files for that
+        run are uploaded to the returned ``environment_id`` immediately after
+        create, and a resumed run omits ``env`` because the sandbox it
+        continues already holds it. A first run without ``env`` gets an
+        environment created ahead of time so its files are in place before the
+        run starts. Environments are not deleted: deleting one deletes the
+        interactions run in it.
         """
         environments = self.client.aio.environments
         environment_id: str | None = None
@@ -2135,14 +2743,11 @@ class GoogleGenAIClient(BaseLLMClient):
                 )
             )
             environment_id = previous.environment_id
+        if environment_id is None and "env" in environment:
+            return dict(environment)
         if environment_id is None:
-            # ast-grep-ignore: no-dict-any - environment payload for the Interactions SDK
-            extra_body: dict[str, Any] = {}
-            if "env" in environment:
-                extra_body["env"] = environment["env"]
             created = await environments.create_environment(
-                network=environment.get("network"),
-                extra_body=extra_body or None,
+                network=environment.get("network")
             )
             if not created.id:
                 raise DelegationTransientError(
@@ -2156,6 +2761,17 @@ class GoogleGenAIClient(BaseLLMClient):
         if "network" in environment:
             block["network"] = environment["network"]
         return block
+
+    @staticmethod
+    def _uploading_files_note(files: Sequence[SandboxFile]) -> str:
+        """Tell the agent that its attached files are being uploaded right after start."""
+        paths = ", ".join(f"`{file.path}`" for file in files)
+        verb = "is" if len(files) == 1 else "are"
+        return (
+            f"Note: {paths} {verb} being uploaded into the sandbox right now "
+            "and will appear in a few seconds; if a file is not there on your "
+            "first check, wait briefly and check again."
+        )
 
     async def _upload_sandbox_file(
         self, environment_id: str, file: SandboxFile
@@ -2206,8 +2822,8 @@ class GoogleGenAIClient(BaseLLMClient):
         future), not just Deep Research — used by the submit/poll/cancel
         primitives for the pollable-delegation path (not the interactive
         streaming path, which raises ``LLMProviderError`` subtypes via
-        ``_map_interactions_error`` instead). Duck-types on ``status_code``
-        (SDK ``APIStatusError``), mirroring ``_map_interactions_error``'s own
+        ``_map_error_to_typed_exception`` instead). Duck-types on ``status_code``
+        (SDK ``APIStatusError``), mirroring ``_map_error_to_typed_exception``'s own
         pattern.
 
         A connection that failed or timed out is transient wherever it
@@ -2268,14 +2884,8 @@ class GoogleGenAIClient(BaseLLMClient):
         # reaches no terminal poll.
         started = time.monotonic()
         try:
-            if sandbox_files or self.runs_in_sandbox:
-                create_kwargs["environment"] = await self._provision_sandbox(
-                    create_kwargs.get("environment", {}),
-                    sandbox_files,
-                    create_kwargs.get("previous_interaction_id"),
-                )
-            interaction = _agent_interaction_response(
-                await self.client.aio.interactions.create(**create_kwargs, stream=False)
+            interaction = await self._submit_agent_interaction(
+                create_kwargs, sandbox_files
             )
         except Exception as e:
             error = self._classify_agent_delegation_error(e)
@@ -2287,6 +2897,42 @@ class GoogleGenAIClient(BaseLLMClient):
             )
             self._record_failed_submission(error, time.monotonic() - started)
             raise error
+        return interaction
+
+    async def _submit_agent_interaction(
+        self,
+        # ast-grep-ignore: no-dict-any - SDK create() kwargs
+        create_kwargs: dict[str, Any],
+        sandbox_files: Sequence[SandboxFile],
+    ) -> Interaction:
+        """Provision the sandbox, submit the interaction, and upload any post-create files."""
+        if sandbox_files or self.runs_in_sandbox:
+            environment = await self._provision_sandbox(
+                create_kwargs.get("environment", {}),
+                sandbox_files,
+                create_kwargs.get("previous_interaction_id"),
+            )
+            create_kwargs["environment"] = environment
+        else:
+            environment = {}
+        upload_after_create = (
+            bool(sandbox_files) and "environment_id" not in environment
+        )
+        if upload_after_create:
+            create_kwargs["input"] = (
+                f"{create_kwargs['input']}\n\n"
+                f"{self._uploading_files_note(sandbox_files)}"
+            )
+        interaction = _agent_interaction_response(
+            await self.client.aio.interactions.create(**create_kwargs, stream=False)
+        )
+        if upload_after_create:
+            if not interaction.environment_id:
+                raise DelegationTransientError(
+                    "Interactions API create response carried no environment id"
+                )
+            for file in sandbox_files:
+                await self._upload_sandbox_file(interaction.environment_id, file)
         return interaction
 
     def _record_failed_submission(
@@ -2390,10 +3036,46 @@ class GoogleGenAIClient(BaseLLMClient):
             # Missing for good, the file is lost -- not the run, which a 404
             # would otherwise classify as, and resubmit.
             if _http_status(e) == 404:
-                raise DelegationPermanentError(
+                raise SandboxFileMissingError(
                     f"{path} could not be read back from the sandbox: {e}"
                 ) from e
             raise self._classify_agent_delegation_error(e) from e
+
+    async def peek_agent_interaction(
+        self, interaction_id: str, *, read_seconds: float
+    ) -> list[AgentStep]:
+        """The steps a run has taken so far, read from its event stream.
+
+        A plain read of a run in progress carries no steps until it finishes;
+        its event stream does, replaying every step from the start before
+        waiting for the next. The stream never closes while the run is going --
+        the agent may be in a minute-long command -- so it is read for
+        ``read_seconds`` and then let go, which leaves the run untouched.
+        """
+        steps: list[AgentStep] = []
+        try:
+            stream = await self.client.aio.interactions.get(interaction_id, stream=True)
+        except Exception as e:
+            raise self._classify_agent_delegation_error(e) from e
+        try:
+            async with asyncio.timeout(read_seconds):
+                async for event in cast("AsyncIterator[object]", stream):
+                    _apply_step_event(steps, _event_dict(event))
+        except TimeoutError:
+            pass
+        except (
+            DelegationTransientError,
+            DelegationPermanentError,
+            DelegationTaskNotFoundError,
+        ):
+            raise
+        except Exception as e:
+            raise self._classify_agent_delegation_error(e) from e
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                await close()
+        return steps
 
     async def cancel_agent_interaction(self, interaction_id: str) -> None:
         """Best-effort cancellation of any Interactions API agent run.
@@ -2530,34 +3212,7 @@ class GoogleGenAIClient(BaseLLMClient):
                         )
 
                 elif event_type == "error":
-                    error_obj = chunk.error
-                    error_code = getattr(error_obj, "code", None)
-                    error_message = getattr(error_obj, "message", None) or str(
-                        error_obj
-                    )
-                    logger.error(
-                        f"{agent_label} stream error: code={error_code} msg={error_message}"
-                    )
-
-                    # Map error code to typed exception
-                    exc_class = _STREAM_ERROR_CODE_TO_EXCEPTION.get(
-                        error_code or "", LLMProviderError
-                    )
-                    if exc_class is RateLimitError:
-                        typed_exc = RateLimitError(
-                            error_message,
-                            provider="google",
-                            model=self.model_name,
-                            retry_after=self._parse_retry_after(error_message),
-                        )
-                    else:
-                        typed_exc = exc_class(
-                            error_message,
-                            provider="google",
-                            model=self.model_name,
-                        )
-
-                    raise typed_exc
+                    raise self._stream_error_frame_exception(chunk.error, agent_label)
 
             # 4. Finalize
             done_metadata: StreamEventMetadata = {}
@@ -2611,7 +3266,7 @@ class GoogleGenAIClient(BaseLLMClient):
             if isinstance(e, LLMProviderError):
                 typed_error = e
             else:
-                typed_error = self._map_interactions_error(e)
+                typed_error = self._map_error_to_typed_exception(e)
             logger.exception(
                 f"Google {agent_label} error ({type(typed_error).__name__}): {e}"
             )
@@ -2785,16 +3440,14 @@ class GoogleGenAIClient(BaseLLMClient):
                             resolved_model=resolved_model, response_id=response_id
                         )
 
-                    # Extract text content from chunk
-                    if hasattr(chunk, "text") and chunk.text:
-                        chunk_event = LLMStreamEvent(type="content", content=chunk.text)
-                        telemetry.observe_event(chunk_event)
-                        yield chunk_event  # noqa: ASYNC119
-                        content_yielded = True
-
-                    # Handle candidates structure for more complex responses
-                    elif hasattr(chunk, "candidates") and chunk.candidates:
-                        for candidate in chunk.candidates:
+                    # Walk the parts rather than reading ``chunk.text``: that
+                    # joins the text parts of a chunk that also carries a
+                    # function call, and the call would be lost with it. Only
+                    # the first candidate is the answer, as ``chunk.text`` and
+                    # the non-streaming path read it; any others are
+                    # alternatives to it.
+                    if chunk.candidates:
+                        for candidate in chunk.candidates[:1]:
                             if (
                                 hasattr(candidate, "content")
                                 and candidate.content

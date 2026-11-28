@@ -313,6 +313,16 @@ class DeferredConfirmationCallback(RequestConfirmationCallback, Protocol):
         ...
 
 
+def is_deferred_confirmation_callback(
+    callback: RequestConfirmationCallback | None,
+) -> bool:
+    """Whether a confirmation through ``callback`` would be answered later, not in this run."""
+    return (
+        isinstance(callback, DeferredConfirmationCallback)
+        and callback.is_deferred_confirmation()
+    )
+
+
 class CalendarEvent(TypedDict):
     """Represents a calendar event with structured data."""
 
@@ -577,6 +587,11 @@ class ToolExecutionContext:
     download that is the turn's first external read, say. Registration merges
     this so the attachment carries the tier its own result will raise the turn to.
     """
+    sensitive_read_exempted: bool = False
+    """Set by an attachment reader when a call only read an eligible own-scope
+    public browser snapshot, so the generic fallback in
+    ``TaintTrackingToolsProvider`` does not overwrite the carve-out. Reset and
+    restored per tool call by the provider."""
     tool_call_review_state: ToolCallReviewTurnState = field(
         default_factory=ToolCallReviewTurnState
     )
@@ -751,7 +766,7 @@ class ToolResult:
         if self.text is not None:
             try:
                 return json.loads(self.text)  # type: ignore[return-value]
-            except (json.JSONDecodeError, TypeError):
+            except json.JSONDecodeError, TypeError:
                 return self.text
 
         return None

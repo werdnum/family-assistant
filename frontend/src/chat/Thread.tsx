@@ -14,17 +14,24 @@ import {
   CalendarIcon,
   CheckCircle2Icon,
   CheckIcon,
-  ChevronDownIcon,
   ChevronRightIcon,
+  ChevronUpIcon,
   CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
   FileSearchIcon,
   FolderInputIcon,
   GitBranchPlusIcon,
   Loader2Icon,
+  Share2Icon,
+  ShieldAlertIcon,
   StickyNoteIcon,
   SquareIcon,
+  ThumbsDownIcon,
+  ThumbsUpIcon,
 } from 'lucide-react';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   ComposerAddAttachment,
   ComposerAttachments,
@@ -39,21 +46,31 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { AssistantResponseImages } from './AssistantResponseImages';
-import { type ConversationLoadStatus, useChatControls } from './chatControls';
+import {
+  type ConversationLoadStatus,
+  type SendAsThreadProfile,
+  useChatControls,
+} from './chatControls';
 import { LOADING_MARKER } from './constants';
 import { DynamicToolUI } from './DynamicToolUI';
 import { useHomeTurnActions } from './homeTurnActions';
 import { MarkdownText } from './MarkdownText';
 import { PendingDelegationsChip } from './PendingDelegationsChip';
 import { ThreadEchoHeader } from './ThreadEchoHeader';
+import { ThreadCard } from './StartThreadCard';
 import { useThreadsContext } from './threadsContext';
-import { useProfiles } from './profilesContext';
+import { offersIntelligenceChoice, useProfiles } from './profilesContext';
 import { ToolGroup } from './ToolGroup';
 import { TooltipIconButton } from './TooltipIconButton';
-import type { MessageReasoningInfo } from './types';
+import { useTurnFeedback } from './turnFeedback';
+import type { MessageReasoningInfo, ReviewRejectionNotice, TurnRating } from './types';
 
 const messageContentComponents = {
   Text: MarkdownText,
@@ -65,11 +82,19 @@ const messageContentComponents = {
   },
 };
 
-export const Thread: React.FC = () => {
-  return <ThreadContent />;
+export interface ThreadProps {
+  readOnly?: boolean;
+  emptyState?: React.ReactNode;
+  readOnlyFooter?: React.ReactNode;
+}
+
+export const Thread: React.FC<ThreadProps> = ({ readOnly = false, emptyState, readOnlyFooter }) => {
+  return (
+    <ThreadContent readOnly={readOnly} emptyState={emptyState} readOnlyFooter={readOnlyFooter} />
+  );
 };
 
-const ThreadContent: React.FC = () => {
+const ThreadContent: React.FC<ThreadProps> = ({ readOnly = false, emptyState, readOnlyFooter }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const conversationLoadStatus = useChatControls()?.conversationLoadStatus ?? null;
   return (
@@ -77,12 +102,14 @@ const ThreadContent: React.FC = () => {
       <div className="relative flex min-h-0 flex-1 flex-col">
         <ThreadPrimitive.Viewport
           ref={viewportRef}
-          data-testid="thread-viewport"
+          data-testid={readOnly ? 'readonly-thread-viewport' : 'thread-viewport'}
           className="flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin scrollbar-thumb-muted-foreground/20 min-h-0"
         >
           <div className="pb-6">
             {conversationLoadStatus ? (
               <ThreadConversationLoad status={conversationLoadStatus} />
+            ) : readOnly ? (
+              <ThreadPrimitive.Empty>{emptyState ?? null}</ThreadPrimitive.Empty>
             ) : (
               <ThreadWelcome />
             )}
@@ -103,16 +130,26 @@ const ThreadContent: React.FC = () => {
           </div>
         </ThreadPrimitive.Viewport>
         <ThreadScrollToBottom />
-        <ReportViewportAtBottom />
+        {!readOnly && <ReportViewportAtBottom />}
       </div>
 
-      <div
-        className="flex-shrink-0 border-t border-border/50 bg-background/80 backdrop-blur-sm px-4 py-3 md:px-6 md:py-4"
-        data-testid="composer-container"
-      >
-        <ThreadPendingDelegations />
-        <Composer />
-      </div>
+      {readOnly ? (
+        <div
+          className="flex-shrink-0 border-t border-border/50 bg-background/80 backdrop-blur-sm px-4 py-3 md:px-6"
+          data-testid="readonly-thread-footer"
+        >
+          <ThreadPendingDelegations />
+          {readOnlyFooter}
+        </div>
+      ) : (
+        <div
+          className="flex-shrink-0 border-t border-border/50 bg-background/80 backdrop-blur-sm px-4 py-3 md:px-6 md:py-4"
+          data-testid="composer-container"
+        >
+          <ThreadPendingDelegations />
+          <Composer />
+        </div>
+      )}
     </ThreadPrimitive.Root>
   );
 };
@@ -126,7 +163,10 @@ const ThreadLoadOlderMessages: React.FC<{
   // Older messages arrive above the reader, which would push what they were
   // looking at down the page. Remember the distance from the bottom when they
   // ask, and restore it once the longer thread renders.
-  const pendingAnchorRef = useRef<{ messageCount: number; fromBottom: number } | null>(null);
+  const pendingAnchorRef = useRef<{
+    messageCount: number;
+    fromBottom: number;
+  } | null>(null);
   const status = controls?.olderMessagesStatus;
 
   useLayoutEffect(() => {
@@ -296,7 +336,7 @@ const ThreadWelcomeSuggestions: React.FC = () => {
         return (
           <ThreadPrimitive.Suggestion
             key={index}
-            className="flex items-center gap-3 px-4 py-3.5 text-left rounded-xl border border-border/60 bg-card hover:bg-accent/50 hover:border-border transition-all duration-200 hover:shadow-sm cursor-pointer group"
+            className="flex items-center gap-3 px-4 py-3.5 text-left rounded-xl border border-border/60 bg-card hover:bg-accent/50 hover:border-border transition-all duration-200 hover:shadow-xs cursor-pointer group"
             prompt={suggestion.prompt}
             method="replace"
             autoSend
@@ -331,7 +371,10 @@ const ThreadPendingDelegations: React.FC = () => {
   }
   return (
     <div className="pb-2">
-      <PendingDelegationsChip delegations={delegations} />
+      <PendingDelegationsChip
+        delegations={delegations}
+        onSelectDelegation={controls?.onPeekDelegation}
+      />
     </div>
   );
 };
@@ -417,17 +460,17 @@ const Composer: React.FC = () => {
               isRunning ? 'Steer the assistant while it works…' : 'Message Family Assistant...'
             }
             onKeyDown={handleKeyDown}
-            className="w-full min-h-11 max-h-48 pl-4 pr-4 py-2.5 text-sm border rounded-2xl bg-muted/40 border-border/60 resize-none focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary/40 transition-all duration-200 placeholder:text-muted-foreground/60"
+            className="w-full min-h-11 max-h-48 pl-4 pr-4 py-2.5 text-sm border rounded-2xl bg-muted/40 border-border/60 resize-none focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary/40 transition-all duration-200 placeholder:text-muted-foreground/60"
             data-testid="chat-input"
           />
         </div>
         <ComposerAction steering={steering} onSteer={submitSteer} />
-        {controls?.sendAsThread && (
+        {controls?.sendAsThread && controls.sendAsThread.profiles.length > 0 && (
           <ThreadPrimitive.If running={false}>
             <SendAsThreadMenu
               profiles={controls.sendAsThread.profiles}
-              onSend={(profileId) => {
-                controls.sendAsThread?.prepare(profileId);
+              onSend={(profileId, tierId) => {
+                controls.sendAsThread?.prepare(profileId, tierId);
                 void aui.composer.send();
               }}
             />
@@ -439,12 +482,13 @@ const Composer: React.FC = () => {
 };
 
 /**
- * Sends what the composer holds as a new thread's opening message, on the
- * profile picked here, instead of as a Home turn.
+ * Sends what the composer holds to an assistant other than Home's own. An
+ * assistant that offers a choice of model opens a submenu of them; `tierId` is
+ * left out for one that doesn't, so Home's choice carries over where it can.
  */
 const SendAsThreadMenu: React.FC<{
-  profiles: { id: string; label: string }[];
-  onSend: (profileId: string) => void;
+  profiles: SendAsThreadProfile[];
+  onSend: (profileId: string, tierId?: string | null) => void;
 }> = ({ profiles, onSend }) => {
   const canSend = useAuiState((s) => s.composer.canSend && s.composer.text.trim().length > 0);
   return (
@@ -454,26 +498,66 @@ const SendAsThreadMenu: React.FC<{
           type="button"
           variant="outline"
           className="h-11 shrink-0 gap-1 rounded-full px-3"
-          disabled={!canSend || profiles.length === 0}
-          aria-label="Send as a new thread"
-          title="Send as a new thread"
+          disabled={!canSend}
+          aria-label="Send to another assistant"
+          title="Send to another assistant"
           data-testid="send-as-thread-button"
         >
-          <GitBranchPlusIcon size={16} aria-hidden="true" />
-          <ChevronDownIcon size={12} aria-hidden="true" />
+          <ChevronUpIcon size={16} aria-hidden="true" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" side="top">
-        <DropdownMenuLabel>Send as a new thread on</DropdownMenuLabel>
-        {profiles.map((profile) => (
-          <DropdownMenuItem
-            key={profile.id}
-            onSelect={() => onSend(profile.id)}
-            data-testid={`send-as-thread-${profile.id}`}
-          >
-            {profile.label}
-          </DropdownMenuItem>
-        ))}
+        <DropdownMenuLabel>Send to</DropdownMenuLabel>
+        {profiles.map((profile) =>
+          offersIntelligenceChoice(profile.tiers, profile.presets) ? (
+            <DropdownMenuSub key={profile.id}>
+              <DropdownMenuSubTrigger data-testid={`send-as-thread-${profile.id}`}>
+                {profile.label}
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="max-h-[60vh] overflow-y-auto">
+                {profile.tiers.map((tier) => (
+                  <DropdownMenuItem
+                    key={tier.id}
+                    // Named even when it is the default: a start naming no tier
+                    // is Auto's to decide on a profile that routes.
+                    onSelect={() => onSend(profile.id, tier.id)}
+                    data-testid={`send-as-thread-${profile.id}-${tier.id}`}
+                  >
+                    <span>{tier.label}</span>
+                    {tier.id === profile.defaultTierId && (
+                      <span className="ml-auto text-xs text-muted-foreground">Default</span>
+                    )}
+                  </DropdownMenuItem>
+                ))}
+                {profile.presets.length > 0 && (
+                  <>
+                    {profile.tiers.length > 0 && <DropdownMenuSeparator />}
+                    <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                      Specific model
+                    </DropdownMenuLabel>
+                    {profile.presets.map((preset) => (
+                      <DropdownMenuItem
+                        key={preset.id}
+                        onSelect={() => onSend(profile.id, preset.id)}
+                        data-testid={`send-as-thread-${profile.id}-${preset.id}`}
+                      >
+                        {preset.label}
+                      </DropdownMenuItem>
+                    ))}
+                  </>
+                )}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          ) : (
+            <DropdownMenuItem
+              key={profile.id}
+              onSelect={() => onSend(profile.id)}
+              data-testid={`send-as-thread-${profile.id}`}
+            >
+              {profile.label}
+            </DropdownMenuItem>
+          )
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -485,14 +569,10 @@ interface ComposerActionProps {
 }
 
 const ComposerAction: React.FC<ComposerActionProps> = ({ steering, onSteer }) => {
-  // The composer refuses to send while it is already sending, which is the
-  // window in which attachments upload. Reading that rather than attachment
-  // status keeps the button honest whatever an attachment adapter reports.
-  // Sending is also refused while the open conversation's history loads, which
-  // is not a send in progress.
+  // A send waits as the composer's submission while its attachments upload.
+  // Sending is also refused while the open conversation's history loads.
   const conversationLoading = (useChatControls()?.conversationLoadStatus ?? null) !== null;
-  const isSending =
-    useAuiState((s) => !s.composer.canSend && !s.composer.isEmpty) && !conversationLoading;
+  const isSending = useAuiState((s) => s.composer.submission !== undefined);
   // While running, the single action button steers when there's text to send
   // and stops the turn when the composer is empty.
   const hasText = useAuiState((s) => s.composer.text.trim().length > 0);
@@ -567,7 +647,7 @@ const UserMessage: React.FC = () => {
         <UserMessageAttachments />
         <div className="flex items-end gap-2.5 justify-end min-w-0">
           <div
-            className="max-w-full md:max-w-[75%] min-w-0 px-4 py-2.5 bg-primary text-primary-foreground rounded-2xl rounded-br-md shadow-sm overflow-x-auto"
+            className="max-w-full md:max-w-[75%] min-w-0 px-4 py-2.5 bg-primary text-primary-foreground rounded-2xl rounded-br-md shadow-xs overflow-x-auto"
             data-testid="user-message-content"
           >
             <MessagePrimitive.Parts />
@@ -583,7 +663,7 @@ const EditComposer: React.FC = () => {
     <Card className="p-4 m-2">
       <ComposerPrimitive.Root className="space-y-3">
         <ComposerPrimitive.Input
-          className="w-full p-3 border rounded-lg bg-background min-h-[60px] resize-y focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
+          className="w-full p-3 border rounded-lg bg-background min-h-[60px] resize-y focus:outline-hidden focus:ring-2 focus:ring-ring focus:border-transparent"
           autoFocus
         />
         <div className="flex gap-2 justify-end">
@@ -643,11 +723,22 @@ const AssistantMessage: React.FC = () => {
     reasoning_info?: MessageReasoningInfo;
     echoed_from_thread?: string;
     moved_to_thread?: string;
+    started_thread?: string;
+    review_rejection?: ReviewRejectionNotice;
     internal_id?: number;
+    has_own_attachments?: boolean;
     turn_id?: string;
+    feedback?: TurnRating;
+    unrateable?: boolean;
   };
   if (custom.moved_to_thread) {
     return <MovedTurnMarker threadConversationId={custom.moved_to_thread} />;
+  }
+  if (custom.started_thread) {
+    return <StartedThreadMarker threadConversationId={custom.started_thread} />;
+  }
+  if (custom.review_rejection) {
+    return <ReviewRejectionCard notice={custom.review_rejection} />;
   }
   // An echo of a thread's outcome is attributed to the thread rather than to
   // the Home profile and turn its copy was stored under.
@@ -656,9 +747,11 @@ const AssistantMessage: React.FC = () => {
   const profile = profileId ? profilesById[profileId] : null;
   const reasoningInfo = echoedFromThread ? undefined : custom.reasoning_info;
   const tierId = reasoningInfo?.model_tier;
+  // A live experiment's arm stays hidden so the user's rating is blind.
+  const isExperiment = reasoningInfo?.model_tier_source === 'experiment';
   // The label comes from the configured tiers; an id with no configured label
   // (a tier removed since the turn ran) still names what served the turn.
-  const tierLabel = tierId ? (tierLabels[tierId] ?? tierId) : null;
+  const tierLabel = isExperiment ? 'Experiment' : tierId ? (tierLabels[tierId] ?? tierId) : null;
   const hasCopyableContent = hasCopyableAssistantContent(message?.content);
 
   return (
@@ -715,7 +808,11 @@ const AssistantMessage: React.FC = () => {
                 className="text-[10px] px-1.5 py-0 mb-1 ml-1 font-normal"
                 data-testid="model-tier-badge"
                 title={
-                  reasoningInfo?.model ? `${tierLabel} · ${reasoningInfo.model}` : `${tierLabel}`
+                  isExperiment
+                    ? 'Part of a model comparison; which model answered is hidden'
+                    : reasoningInfo?.model
+                      ? `${tierLabel} · ${reasoningInfo.model}`
+                      : `${tierLabel}`
                 }
               >
                 {tierLabel}
@@ -750,13 +847,24 @@ const AssistantMessage: React.FC = () => {
               {/* Images the assistant attached, shown inline rather than only
                   behind the collapsed attachments tool group. */}
               <AssistantResponseImages />
-              {hasCopyableContent && (
-                <AssistantActionBar
-                  internalId={custom.internal_id}
-                  turnId={custom.turn_id}
-                  isEcho={Boolean(echoedFromThread)}
-                />
-              )}
+              <AssistantActionBar
+                internalId={custom.internal_id}
+                turnId={custom.turn_id}
+                isEcho={Boolean(echoedFromThread)}
+                feedback={custom.feedback}
+                unrateable={Boolean(custom.unrateable)}
+                canCopy={hasCopyableContent}
+                canShare={hasCopyableContent || Boolean(custom.has_own_attachments)}
+                servedBy={
+                  reasoningInfo
+                    ? {
+                        reasoningInfo,
+                        profileLabel: profile?.description ?? profileId,
+                        tierLabels,
+                      }
+                    : undefined
+                }
+              />
             </div>
           </div>
         </div>
@@ -787,7 +895,7 @@ const MovedTurnMarker: React.FC<{ threadConversationId: string }> = ({ threadCon
           <button
             type="button"
             onClick={() => threads.openConversation(threadConversationId)}
-            className="flex min-w-0 items-center gap-1.5 rounded-full border border-dashed border-border/70 px-3 py-1 text-xs text-muted-foreground hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-w-0 items-center gap-1.5 rounded-full border border-dashed border-border/70 px-3 py-1 text-xs text-muted-foreground hover:text-foreground focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
             aria-label={thread ? `Open thread: ${thread.title}` : 'Open the thread it moved to'}
             data-testid="moved-turn-link"
           >
@@ -803,16 +911,201 @@ const MovedTurnMarker: React.FC<{ threadConversationId: string }> = ({ threadCon
   );
 };
 
+interface ServedBy {
+  reasoningInfo: MessageReasoningInfo;
+  profileLabel?: string;
+  tierLabels: Record<string, string>;
+}
+
+const TIER_SOURCE_LABELS: Record<string, string> = {
+  user: 'chosen by you',
+  model: 'chosen by the assistant',
+  auto: 'chosen by Auto',
+  experiment: 'assigned by an experiment',
+  default: 'profile default',
+};
+
+/** What served a reply, spelled out: the profile, tier, model and any experiment arm. */
+const ServedByDetails: React.FC<{ servedBy: ServedBy }> = ({ servedBy }) => {
+  const { reasoningInfo: info, profileLabel, tierLabels } = servedBy;
+  const tierName = (tier: string) => tierLabels[tier] ?? tier;
+  const model = info.resolved_model ?? info.model;
+  const source = info.model_tier_source ? TIER_SOURCE_LABELS[info.model_tier_source] : undefined;
+  const rows: [string, string][] = [];
+  if (profileLabel) {
+    rows.push(['Profile', profileLabel]);
+  }
+  if (info.model_tier) {
+    rows.push([
+      'Intelligence',
+      source ? `${tierName(info.model_tier)} (${source})` : tierName(info.model_tier),
+    ]);
+  }
+  if (info.model_tier_requested && info.model_tier_requested !== info.model_tier) {
+    rows.push(['Requested', tierName(info.model_tier_requested)]);
+  }
+  if (model) {
+    rows.push(['Model', info.provider ? `${model} via ${info.provider}` : model]);
+  }
+  if (info.experiment_id) {
+    rows.push(['Experiment', info.experiment_id]);
+    if (info.experiment_arm) {
+      rows.push(['Arm', tierName(info.experiment_arm)]);
+    }
+  }
+  return (
+    <dl
+      className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs"
+      data-testid="served-by-details"
+    >
+      {rows.length === 0 ? (
+        <dd className="col-span-2 text-muted-foreground">No model details were recorded.</dd>
+      ) : (
+        rows.map(([label, value]) => (
+          <React.Fragment key={label}>
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="min-w-0 break-words">{value}</dd>
+          </React.Fragment>
+        ))
+      )}
+    </dl>
+  );
+};
+
+/** A thread the user started from Home: its card, where it was started. */
+const StartedThreadMarker: React.FC<{ threadConversationId: string }> = ({
+  threadConversationId,
+}) => {
+  const thread = useThreadsContext()?.threadsByConversationId.get(threadConversationId);
+  if (!thread) {
+    return null;
+  }
+  return (
+    <MessagePrimitive.Root className="px-4 py-1 md:px-6" data-testid="started-thread-marker">
+      <div className="max-w-3xl mx-auto">
+        <ThreadCard thread={thread} />
+      </div>
+    </MessagePrimitive.Root>
+  );
+};
+
+const reviewRejectionHeadline = (notice: ReviewRejectionNotice): string =>
+  notice.stage === 'admission'
+    ? `Script review didn’t approve “${notice.automation_name}” when it was saved`
+    : `Script review stopped “${notice.automation_name}” from running`;
+
+/** Script review would not vouch for an automation: why, and where to review it. */
+const ReviewRejectionCard: React.FC<{ notice: ReviewRejectionNotice }> = ({ notice }) => (
+  <MessagePrimitive.Root className="px-4 py-1 md:px-6" data-testid="review-rejection-card">
+    <div className="max-w-3xl mx-auto">
+      <Card className="border-destructive/40 bg-destructive/5 p-4 gap-2">
+        <div className="flex items-start gap-2">
+          <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
+          <div className="min-w-0 space-y-1">
+            <p className="text-sm font-medium break-words">{reviewRejectionHeadline(notice)}</p>
+            {notice.reason && (
+              <p className="text-xs text-muted-foreground break-words">{notice.reason}</p>
+            )}
+          </div>
+        </div>
+        {notice.artifacts.length > 0 ? (
+          <div className="flex flex-wrap gap-2 pl-6">
+            {notice.artifacts.map((artifact) => (
+              <Button key={`${artifact.kind}:${artifact.id}`} variant="outline" size="sm" asChild>
+                <Link to={artifact.review_url}>Review “{artifact.name}”</Link>
+              </Button>
+            ))}
+          </div>
+        ) : (
+          <p className="pl-6 text-xs text-muted-foreground">
+            Nothing here can be reviewed, so it will not run as it is.
+          </p>
+        )}
+      </Card>
+    </div>
+  </MessagePrimitive.Root>
+);
+
 const AssistantActionBar: React.FC<{
   internalId?: number;
   turnId?: string;
   isEcho: boolean;
-}> = ({ internalId, turnId, isEcho }) => {
+  feedback?: TurnRating;
+  unrateable: boolean;
+  canCopy: boolean;
+  /** Text to read or an attachment of its own, unlike a turn's tool-only step. */
+  canShare: boolean;
+  servedBy?: ServedBy;
+}> = ({ internalId, turnId, isEcho, feedback, unrateable, canCopy, canShare, servedBy }) => {
   const aui = useAui();
   const homeActions = useHomeTurnActions();
+  const turnFeedback = useTurnFeedback();
+  // An echo's turn belongs to the thread it came from; it is rated there.
+  const canRate = turnFeedback !== null && turnId !== undefined && !isEcho && !unrateable;
+  const [askingWhy, setAskingWhy] = useState(false);
+  const [feedbackComment, setFeedbackComment] = useState('');
+  const [feedbackError, setFeedbackError] = useState(false);
+  const [showServedBy, setShowServedBy] = useState(false);
+  // An experiment reply stays blind until it is rated, so the reveal cannot
+  // bias the rating. A reply that cannot be rated has nothing to protect.
+  const canReveal =
+    servedBy !== undefined &&
+    !isEcho &&
+    (servedBy.reasoningInfo.model_tier_source !== 'experiment' ||
+      !canRate ||
+      feedback !== undefined);
+  const servedByShown = showServedBy && canReveal;
+
+  // A slower earlier request must not reopen or close the form after a newer
+  // press has settled what the user sees.
+  const rateRequestRef = useRef(0);
+  const rate = async (
+    rating: TurnRating | null,
+    comment?: string
+  ): Promise<'saved' | 'failed' | 'superseded'> => {
+    if (!turnFeedback || !turnId) {
+      return 'failed';
+    }
+    const request = ++rateRequestRef.current;
+    setFeedbackError(false);
+    try {
+      await turnFeedback.rate(turnId, rating, comment);
+    } catch {
+      if (request !== rateRequestRef.current) {
+        return 'superseded';
+      }
+      setFeedbackError(true);
+      return 'failed';
+    }
+    return request === rateRequestRef.current ? 'saved' : 'superseded';
+  };
+
+  const toggleRating = async (rating: TurnRating) => {
+    if (feedback === rating) {
+      setAskingWhy(false);
+      await rate(null);
+      return;
+    }
+    const outcome = await rate(rating);
+    if (outcome === 'superseded') {
+      return;
+    }
+    setAskingWhy(outcome === 'saved' && rating === 'down');
+    setFeedbackComment('');
+  };
+
+  const sendFeedbackComment = async () => {
+    if ((await rate('down', feedbackComment.trim())) === 'saved') {
+      setAskingWhy(false);
+    }
+  };
   // Only an exchange the user started moves; an echo stays in Home.
   const canMove = homeActions !== null && !isEcho && homeActions.turnHasUserMessage(turnId);
-  const target = () => ({ internalId, turnId, quote: aui.message().getCopyText() });
+  const target = () => ({
+    internalId,
+    turnId,
+    quote: aui.message().getCopyText(),
+  });
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
 
@@ -837,6 +1130,12 @@ const AssistantActionBar: React.FC<{
     setCopied(true);
   };
 
+  // A reply of only images or tool results has nothing to copy but can still
+  // be rated.
+  if (!canCopy && !canRate && !canReveal && !(homeActions && canShare)) {
+    return null;
+  }
+
   return (
     <>
       {copyError && (
@@ -844,6 +1143,44 @@ const AssistantActionBar: React.FC<{
           Couldn't copy response. Select the text and copy it manually.
         </p>
       )}
+      {feedbackError && (
+        <p role="alert" className="mt-2 text-sm text-destructive">
+          Couldn't save your feedback. Try again.
+        </p>
+      )}
+      {askingWhy && (
+        <form
+          className="mt-2 flex items-center gap-2"
+          data-testid="feedback-comment-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void sendFeedbackComment();
+          }}
+        >
+          <input
+            type="text"
+            value={feedbackComment}
+            onChange={(event) => setFeedbackComment(event.target.value)}
+            placeholder="What was wrong? (optional)"
+            aria-label="What was wrong with this response"
+            maxLength={2000}
+            className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-sm focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          />
+          <Button type="submit" size="sm" variant="secondary" className="h-8">
+            Send
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8"
+            onClick={() => setAskingWhy(false)}
+          >
+            Skip
+          </Button>
+        </form>
+      )}
+      {servedByShown && servedBy && <ServedByDetails servedBy={servedBy} />}
       <span role="status" className="sr-only">
         {copied ? 'Response copied to clipboard.' : ''}
       </span>
@@ -852,23 +1189,84 @@ const AssistantActionBar: React.FC<{
         hideWhenRunning
         autohide="never"
         data-testid="assistant-action-bar"
-        className="absolute left-0 top-full z-10 mt-1 flex items-center gap-1 rounded-lg border border-border/50 bg-background/95 p-1 opacity-0 shadow-sm backdrop-blur-sm pointer-events-none transition-opacity duration-200 group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto"
+        className="absolute left-0 top-full z-10 mt-1 flex items-center gap-1 rounded-lg border border-border/50 bg-background/95 p-1 opacity-0 shadow-xs backdrop-blur-sm pointer-events-none transition-opacity duration-200 group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto"
       >
-        {/* @ts-expect-error - TooltipIconButton JSX component */}
-        <TooltipIconButton
-          tooltip={copied ? 'Copied' : 'Copy'}
-          aria-label="Copy response"
-          size="icon"
-          variant="ghost"
-          className="h-7 w-7 rounded-lg"
-          onClick={copyResponse}
-        >
-          {copied ? (
-            <CheckIcon size={12} aria-hidden="true" />
-          ) : (
-            <CopyIcon size={12} aria-hidden="true" />
-          )}
-        </TooltipIconButton>
+        {canCopy && (
+          <>
+            {/* @ts-expect-error - TooltipIconButton JSX component */}
+            <TooltipIconButton
+              tooltip={copied ? 'Copied' : 'Copy'}
+              aria-label="Copy response"
+              size="icon"
+              variant="ghost"
+              className="h-7 w-7 rounded-lg"
+              onClick={copyResponse}
+            >
+              {copied ? (
+                <CheckIcon size={12} aria-hidden="true" />
+              ) : (
+                <CopyIcon size={12} aria-hidden="true" />
+              )}
+            </TooltipIconButton>
+          </>
+        )}
+        {canRate && (
+          <>
+            {/* @ts-expect-error - TooltipIconButton JSX component */}
+            <TooltipIconButton
+              tooltip={feedback === 'up' ? 'Rated good' : 'Good response'}
+              aria-label="Good response"
+              aria-pressed={feedback === 'up'}
+              size="icon"
+              variant="ghost"
+              className={`h-7 w-7 rounded-lg ${feedback === 'up' ? 'text-primary' : ''}`}
+              onClick={() => void toggleRating('up')}
+              data-testid="feedback-up"
+            >
+              <ThumbsUpIcon
+                size={12}
+                aria-hidden="true"
+                fill={feedback === 'up' ? 'currentColor' : 'none'}
+              />
+            </TooltipIconButton>
+            {/* @ts-expect-error - TooltipIconButton JSX component */}
+            <TooltipIconButton
+              tooltip={feedback === 'down' ? 'Rated bad' : 'Bad response'}
+              aria-label="Bad response"
+              aria-pressed={feedback === 'down'}
+              size="icon"
+              variant="ghost"
+              className={`h-7 w-7 rounded-lg ${feedback === 'down' ? 'text-destructive' : ''}`}
+              onClick={() => void toggleRating('down')}
+              data-testid="feedback-down"
+            >
+              <ThumbsDownIcon
+                size={12}
+                aria-hidden="true"
+                fill={feedback === 'down' ? 'currentColor' : 'none'}
+              />
+            </TooltipIconButton>
+          </>
+        )}
+        {canReveal && (
+          /* @ts-expect-error - TooltipIconButton JSX component */
+          <TooltipIconButton
+            tooltip={servedByShown ? 'Hide model details' : 'Which model answered?'}
+            aria-label="Which model answered"
+            aria-expanded={servedByShown}
+            size="icon"
+            variant="ghost"
+            className={`h-7 w-7 rounded-lg ${servedByShown ? 'text-primary' : ''}`}
+            onClick={() => setShowServedBy((shown) => !shown)}
+            data-testid="reveal-served-by"
+          >
+            {servedByShown ? (
+              <EyeOffIcon size={12} aria-hidden="true" />
+            ) : (
+              <EyeIcon size={12} aria-hidden="true" />
+            )}
+          </TooltipIconButton>
+        )}
         {homeActions && (internalId !== undefined || turnId) && (
           <>
             {/* @ts-expect-error - TooltipIconButton JSX component */}
@@ -895,6 +1293,20 @@ const AssistantActionBar: React.FC<{
                 data-testid="move-to-thread"
               >
                 <FolderInputIcon size={12} aria-hidden="true" />
+              </TooltipIconButton>
+            )}
+            {canShare && (
+              /* @ts-expect-error - TooltipIconButton JSX component */
+              <TooltipIconButton
+                tooltip="Share message"
+                aria-label="Share message"
+                size="icon"
+                variant="ghost"
+                className="h-7 w-7 rounded-lg"
+                onClick={() => homeActions.shareMessage(target())}
+                data-testid="share-message"
+              >
+                <Share2Icon size={12} aria-hidden="true" />
               </TooltipIconButton>
             )}
           </>

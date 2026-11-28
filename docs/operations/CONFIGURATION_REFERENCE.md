@@ -173,9 +173,7 @@ interactive work (reminders, confirmations, delegated runs, automations) ahead o
 ### reserved_task_worker_count
 
 Number of **reserved** workers, in addition to the general ones. A reserved worker runs interactive
-tasks only, so a burst of background work cannot delay a reminder or a confirmation. It also never
-runs a handler that parks waiting on another queued task (a delegated run waiting on a human
-confirmation), because holding one would occupy the capacity that has to run the task releasing it.
+tasks only, so a burst of background work cannot delay a reminder or a confirmation.
 
 | Property  | Value |
 | --------- | ----- |
@@ -184,23 +182,41 @@ confirmation), because holding one would occupy the capacity that has to run the
 | Sensitive | No    |
 | Example   | `2`   |
 
-**Capacity caveat:** a delegated run that asks for a human confirmation holds its worker until the
-decision arrives (up to its handler timeout), and its approval resumes that same handler rather than
-queueing separate work. So a pool of one general worker and no reserved worker does not deadlock,
-but everything else in the queue waits behind the pending decision for as long as it takes. The
-default of two general workers and one reserved worker keeps the rest of the queue moving while a
-run is parked.
+Background LLM turns -- delegated runs, a web thread's first turn, delegation follow-ups, scheduled
+callbacks and reminders, and memory reviews -- do not hold a worker while they run; see
+`max_background_turns`.
+
+### max_background_turns
+
+How many background turns may run at once: delegated runs' turns, including a web thread's first
+turn, the follow-up turns that deliver a delegation's result, scheduled callbacks and reminders
+(including scripts' and automations' wakes), and memory reviews. None of them occupies a worker
+while it runs, and a turn cut off by a restart is resumed rather than failed. Delegated and
+follow-up turns run on budgets of their own rather than a worker's handler timeout; a callback or
+memory review still runs under its task's handler timeout, and is retried when it overruns. This
+bounds model and tool load. A run that finds every slot taken stays queued and tries again a few
+seconds later; a delivery is not held back, because its run was already admitted. See
+[docs/design/background-turns-off-the-task-worker.md](../design/background-turns-off-the-task-worker.md).
+
+| Property  | Value |
+| --------- | ----- |
+| Required  | No    |
+| Default   | `4`   |
+| Sensitive | No    |
+| Example   | `6`   |
 
 ### Restarts and in-progress turns
 
 A web, iOS or Telegram chat turn that is running when the process stops is resumed by the next
 process; Telegram slash-command turns are not. On SIGTERM the process suspends running turns at a
-safe point (letting a tool that has started finish), waits up to 15 seconds for them, and hands them
-off so the replacement resumes them as soon as its task workers start. A turn killed without a
-graceful shutdown (SIGKILL, OOM, node loss) is resumed about two minutes later, once its lease
-expires. Resumption runs on the task worker pool as an interactive `resume_interrupted_turn` task.
+safe point (letting a tool that has started finish), waits up to 60 seconds for them, and hands them
+off so the replacement resumes them as soon as its task workers start. A turn on a Claude Code tier
+is interrupted cleanly instead, after 45 seconds if a tool is still running, and the replacement
+resumes the same Claude Code session. A turn killed without a graceful shutdown (SIGKILL, OOM, node
+loss) is resumed about two minutes later, once its lease expires. Resumption runs on the task worker
+pool as an interactive `resume_interrupted_turn` task.
 
-Give the pod at least 45 seconds to stop (`terminationGracePeriodSeconds`; Kubernetes defaults to
+Give the pod at least 90 seconds to stop (`terminationGracePeriodSeconds`; Kubernetes defaults to
 30\) so the suspension window and the rest of shutdown fit inside it. See
 [docs/design/turn-resumption-across-restarts.md](../design/turn-resumption-across-restarts.md).
 
@@ -581,6 +597,16 @@ back to arbitrary external senders. This is intentional: the email intake profil
 read tools, so outbound replies require a per-user sender mapping to avoid data exfiltration. It is
 not a general-purpose arbitrary-recipient email tool.
 
+The assistant's answer to an inbound email is a reply-all: it goes to the mapped sender and copies
+every other address on that email's `To` and `Cc` lines, minus the sender and the assistant's own
+addresses (the envelope recipient, `outbound_from_address` and `allowed_recipient_addresses`). If
+none of the assistant's addresses is on those lines, the sender Bcc'd it, and nobody else is copied.
+The turn's prompt names everyone who will read the reply. Other messages on the conversation, such
+as confirmation results, go to the sender only. The copied people never receive anything the sender
+did not address to them, but they do read model output from a turn that can use the profile's read
+tools. That is an accepted residual: the authenticated sender chose them, and the prompt tells the
+model to leave out private household details nobody asked it to share.
+
 | Option                     | Default        | Environment variable             | Sensitive |
 | -------------------------- | -------------- | -------------------------------- | --------- |
 | `outbound_mailgun_api_key` | `null`         | `MAILGUN_OUTBOUND_API_KEY`       | Yes       |
@@ -611,11 +637,26 @@ at the `/webhook/mail/mime` URL so Mailgun triggers raw-MIME forwarding. When
 `require_authenticated_sender` is true, requests without `body-mime` fail closed with `401`. DMARC
 failures always fail closed.
 
+DMARC authenticates the `From:` header, while `allowed_sender_addresses` and the user mapping read
+the SMTP envelope sender, which any client can set. So the policy also requires the message to have
+exactly one `From:` address and that address to equal the envelope sender. Otherwise a message from
+an attacker's own DMARC-passing domain, sent with a forged allowlisted envelope sender, would be
+accepted. Mail sent directly from a user's mailbox (including a forward) satisfies this. The
+sender's domain must publish a DMARC record: without one the result is `none`, not `pass`, even when
+DKIM and SPF pass.
+
 | Option                         | Default | Recommended |
 | ------------------------------ | ------- | ----------- |
 | `require_authenticated_sender` | `false` | `true`      |
 
 If `require_authenticated_sender` is true, the Mailgun signing key must also be set.
+
+The setting also decides whose words an email turn treats as a request. With it on, mail whose
+envelope sender is mapped to the target user in `users[].email_intake.sender_addresses` carries the
+text that sender typed as a trusted request, separate from the quoted, forwarded and signature
+material, so the `email_intake` profile's `review` rules can be satisfied by tool-call review. With
+it off, the whole email stays untrusted material and reviewed calls escalate to confirmation. See
+[email-authored-request.md](../design/email-authored-request.md).
 
 ### Size Limits
 
@@ -728,6 +769,23 @@ normal YAML config semantics and are replaced by the overlay value.
 
 ______________________________________________________________________
 
+### message_batching_config (config.yaml)
+
+How incoming Telegram messages are coalesced into one turn.
+
+| Key                            | Default     | Meaning                                                                       |
+| ------------------------------ | ----------- | ----------------------------------------------------------------------------- |
+| `strategy`                     | `"default"` | `"default"` waits `delay_seconds` after the last message; `"none"` starts now |
+| `delay_seconds`                | `5.0`       | Quiet period before a batch of plain messages starts a turn                   |
+| `media_group_quiet_seconds`    | `1.0`       | Quiet period for an album once every expected photo has arrived               |
+| `media_group_max_wait_seconds` | `60.0`      | Longest wait for an album whose attachments are still downloading             |
+
+The delay lets a question followed by a forward or a file ("can you print this?" plus the PDF) reach
+the assistant as one request. A message sent while a turn is already running steers that turn
+instead of waiting for the delay.
+
+______________________________________________________________________
+
 ## AI/LLM Services
 
 ### GEMINI_API_KEY
@@ -793,6 +851,107 @@ Required when using `provider: "anthropic"` in service profiles.
 
 ______________________________________________________________________
 
+### CLAUDE_CODE_OAUTH_TOKEN
+
+Claude subscription token for model tiers whose `runtime` is `claude_code`. A turn on such a tier
+runs in a Claude Code session, on the tier's primary model, billed to the subscription instead of
+per token on the API. The shipped `deep` (Opus 5.5) and `frontier` (Fable 5.2) tiers are both
+`claude_code`, as are the Claude presets (`claude_opus_5_5`, `claude_sonnet_5_5`,
+`claude_fable_5_2`), so on a deployment with a token every turn on Deep, Max or a Claude preset runs
+on the subscription, whichever profile it is on.
+
+| Property  | Value                                         |
+| --------- | --------------------------------------------- |
+| Required  | No (without it the tiers run on the API)      |
+| Default   | None                                          |
+| Sensitive | **Yes**                                       |
+| Example   | `sk-ant-oat01-...`, from `claude setup-token` |
+
+Generate it with `claude setup-token` (a one-year token; requires a Pro, Max, Ultra, Team or
+Enterprise plan) on any machine with Claude Code installed, and set it in the application's
+environment. Without it, a `claude_code` tier runs on its `chain` like any other tier, and the log
+says so at startup.
+
+**Fallback.** When a session fails before it has produced anything — the subscription's window is
+exhausted, the token is rejected, the CLI will not start, or Claude Code reports that it would bill
+an API key — the turn reruns on the tier's `chain` through the ordinary API clients, and a warning
+is logged. A session that fails after producing output fails the turn, because rerunning it could
+repeat a tool call that already took effect. A fallback costs API money, so watch the session
+outcomes below.
+
+The session refuses to start a turn unless Claude Code reports that no API key is in use. The
+application's own `ANTHROPIC_API_KEY` is blanked in the Claude Code subprocess's environment for
+this reason; it is still used by the `anthropic` provider everywhere else, including the fallback.
+
+**Configuring a tier.** `runtime: "claude_code"` requires the chain's primary to be an `anthropic`
+model without `flex`, run with only adaptive thinking, `output_config.effort` and
+`custom_instructions` as parameters; the chain may keep a fallback, which serves the API path. A
+profile that can reach such a tier may not set `taint_sink_class`. Claude Code itself is the binary
+bundled with the `claude-agent-sdk` package, so its version follows the lockfile; the top-level
+`claude_code.cli_path` points at another executable instead. See
+[claude-agent-sdk-profile.md](../design/claude-agent-sdk-profile.md), including its note on
+Anthropic's terms of use.
+
+**Checking it works.** At startup the application runs `claude auth status` (no model request, no
+quota) and logs, for each profile that reaches a `claude_code` tier, either
+`Profile '<id>' can run Claude Code sessions on the subscription` or an error saying why not. It
+also exports these Prometheus metrics:
+
+| Metric                                                                    | Meaning                                                                                                                                                         |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `family_assistant_claude_agent_ready{profile}`                            | 1 when the startup check passed. It cannot prove the token is accepted.                                                                                         |
+| `family_assistant_claude_agent_sessions_total{profile,outcome}`           | Sessions by outcome: `completed`, `max_turns`, `ended_quietly`, `review_terminated`, `cancelled`, `billing_refused`, `auth_failed`, `rate_limited`, `error`.    |
+| `family_assistant_claude_agent_wakes_total{profile,decision}`             | Delegation wakes: `resumed` the stored session, or rebuilt it from history because there was `no_session`, the `conversation_moved_on`, or the `setup_changed`. |
+| `family_assistant_claude_subscription_rate_limit_status{rate_limit_type}` | 0 allowed, 1 approaching the limit, 2 limit hit, as Claude Code last reported each window.                                                                      |
+| `family_assistant_claude_subscription_utilization{rate_limit_type}`       | Fraction of the window used, when Claude Code reports it.                                                                                                       |
+| `family_assistant_claude_subscription_resets_at_seconds{rate_limit_type}` | When the window resets.                                                                                                                                         |
+
+Each model call is also counted in `family_assistant_llm_calls_total` and
+`family_assistant_llm_tokens_total` with `provider="claude_agent_sdk"`, and saved messages carry
+that provider in their usage, so subscription turns are visible beside the API providers without
+being priced as API spend. `billing_refused` sessions mean Claude Code would have used an API key;
+`auth_failed` usually means the token was revoked, mistyped or expired (they last a year).
+
+______________________________________________________________________
+
+### ChatGPT plan (Sign in with ChatGPT)
+
+Lets OpenAI models run on a household member's ChatGPT Plus or Pro plan through OpenAI's
+[Sign in with ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source),
+instead of billing `OPENAI_API_KEY`. There is nothing to configure per model: once someone signs in
+under Settings → Connected Accounts, every chat model that calls OpenAI directly tries the plan
+first and uses its API key only when the plan cannot serve the request.
+
+| Property  | Value                                                     |
+| --------- | --------------------------------------------------------- |
+| Required  | `CREDENTIAL_ENCRYPTION_KEY`, and a sign-in in the web app |
+| Default   | Available; unused until someone signs in                  |
+| Sensitive | Tokens are stored encrypted in `chatgpt_plan_credentials` |
+
+- **`chatgpt_plan.enabled`** (default `true`) is the only switch. `false` removes the sign-in from
+  the web app and keeps every model on its API key.
+- The deployment holds **one** sign-in, used whoever is acting, automations included. Any signed-in
+  user can sign in or out.
+- Covered: the `openai` provider at OpenAI's own endpoint. Not covered: OpenRouter, a `base_url` or
+  `OPENAI_BASE_URL` endpoint, embeddings and image generation.
+- The plan is skipped for a model whose `llm_parameters` set something the route refuses
+  (`temperature`, `top_p`, `max_tokens`/`max_output_tokens`, `metadata`, `user`, `service_tier`,
+  `store: true`, `truncation`, `prompt_cache_retention`, `use_responses_api: false`, and the other
+  fields OpenAI lists under its preview limitations). `reasoning_effort` and `custom_instructions`
+  are fine.
+- Falls back to the API key, before anything has been streamed, when the plan's usage limit is
+  reached, the plan refuses the model, or the sign-in lapsed. A usage limit pauses the plan for that
+  model for 15 minutes, and a refusal pauses it for an hour. Without `OPENAI_API_KEY` the plan is
+  the only route, and its error reaches the user.
+- A refresh token lapses after 30 days without use, and someone signs in again.
+- `chatgpt_plan.agent_name` (default `Family Assistant`) is the app name shown on ChatGPT's consent
+  screen. `chatgpt_plan.credential_encryption_key` overrides `CREDENTIAL_ENCRYPTION_KEY` for these
+  tokens alone.
+
+See [docs/design/chatgpt-plan-usage.md](../design/chatgpt-plan-usage.md).
+
+______________________________________________________________________
+
 ### LLM_MODEL
 
 Default LLM model identifier.
@@ -823,12 +982,44 @@ llm_parameters:
     use_responses_api: false # opt a model back out; the default is on
 ```
 
+#### Custom instructions per model
+
+The reserved key `custom_instructions` holds text appended to the system prompt of every request
+sent to a matching model, whichever profile, tier, fallback or experiment arm sent it. It is for
+correcting a model's habits rather than shaping a profile, which is what the profile's own prompt is
+for. The key is removed before the request is built, so no provider sees it as a parameter.
+
+```yaml
+llm_parameters:
+  "gpt-":
+    custom_instructions: |
+      Avoid drafting communications unless specifically asked to.
+```
+
+- Every pattern that matches the model contributes, in map order, separated by a blank line, so a
+  broad entry (`"gpt-"`) and a specific one (`"gpt-6.2-sol"`) combine. Identical text is included
+  once.
+- The text goes at the end of the first system message, inside its prompt-cache prefix; a request
+  with no system message gets one. It therefore reaches background calls on that model too
+  (summaries, classifiers, tool-call review), not only conversation turns.
+- To confine it to one tier, set it on that tier's chain entry instead: `chain[].llm_parameters`
+  overlays the global map for that entry only (see [model_tiers](#model_tiers)). For an inline-model
+  profile that cannot use a tier (such as the native computer-use visual profiles),
+  `processing_config.llm_parameters` applies the same per-profile overlay under that profile's model
+  id and cannot be combined with `model_tier` or `retry_config`.
+- The shipped `standard` tier's Sonnet fallback and the `claude_sonnet_5_5` preset carry a
+  completion policy this way (run the read-only checks that could change the answer before
+  replying). An operator entry keyed by the exact model id `claude-sonnet-5-5` is overridden by it
+  on those entries, because the chain entry's overlay wins key by key; a broader key such as
+  `"claude-"` still adds to it.
+
 #### Reasoning propagation, by provider
 
 Reasoning state has to be replayed on each turn of a tool loop or the model restarts its reasoning
 from scratch on every step. How that works differs:
 
-- **Google (Gemini)** — thought signatures are captured and replayed automatically. No
+- **Google (Gemini)** — chat runs on the Interactions API, which records the model's steps (thoughts
+  and their signatures included) with each assistant message and replays them verbatim. No
   configuration.
 
 - **OpenAI** — direct OpenAI models use the **Responses API by default**. Only Responses returns the
@@ -850,10 +1041,10 @@ from scratch on every step. How that works differs:
 The configuration shape differs by model generation and the two are **not** interchangeable — a
 single `"claude-"` prefix entry cannot serve both:
 
-| Model generation           | Shape                                                                  |
-| -------------------------- | ---------------------------------------------------------------------- |
-| `claude-sonnet-4-6`, `4-5` | `thinking: {type: enabled, budget_tokens: N}`                          |
-| `claude-fable-5`, `5-1`    | `thinking: {type: adaptive}` plus `output_config: {effort: low\|high}` |
+| Model generation               | Shape                                                                  |
+| ------------------------------ | ---------------------------------------------------------------------- |
+| `claude-sonnet-4-6`, `4-5`     | `thinking: {type: enabled, budget_tokens: N}`                          |
+| `claude-fable-5`, `5-1`, `5-2` | `thinking: {type: adaptive}` plus `output_config: {effort: low\|high}` |
 
 Applying the `enabled` shape to a model that wants `adaptive` is rejected by the API at request time
 with a message naming the alternative.
@@ -873,10 +1064,17 @@ is the candidate. Note that thinking is incompatible with a non-default `tempera
 
 #### Gemini thinking and other request fields
 
-Gemini parameters are `GenerateContentConfig` field names from the `google-genai` SDK, and any field
-it models is accepted — `thinking_config`, `safety_settings`, `seed`, `stop_sequences`,
-`media_resolution`, `service_tier` and so on. `max_tokens` is accepted as the name the other
-providers use for `max_output_tokens`. They apply to chat, streaming and structured output alike.
+Gemini parameters are `GenerateContentConfig` field names from the `google-genai` SDK. `max_tokens`
+is accepted as the name the other providers use for `max_output_tokens`.
+
+Chat (streamed and not) runs on the **Interactions API** by default, statelessly: each request
+carries the whole conversation. Structured output stays on `generateContent`. Only the parameters
+with an Interactions equivalent can be used for a model whose chat runs there: `temperature`,
+`top_p`, `seed`, `max_output_tokens`, `stop_sequences`, `thinking_config.thinking_level`,
+`thinking_config.include_thoughts`, `media_resolution` and `service_tier`. Any other field
+(`safety_settings`, `thinking_config.thinking_budget`, ...) fails at startup naming the model. Set
+`use_interactions_api: false` to keep that model's chat on `generateContent`, where every
+`GenerateContentConfig` field is accepted; computer-use profiles stay there regardless.
 
 ```yaml
 llm_parameters:
@@ -885,6 +1083,7 @@ llm_parameters:
       thinking_level: low # minimal | low | medium | high; Gemini 3 and later
       include_thoughts: true # thought summaries, recorded with the message's usage
   "gemini-2.5-":
+    use_interactions_api: false # opt a model back out; the default is on
     thinking_config:
       thinking_budget: 2048 # Gemini 2.5 takes a token budget instead of a level
 ```
@@ -892,6 +1091,21 @@ llm_parameters:
 A key that is not a field, or one the client sets itself per request (`tools`, `tool_config`,
 `system_instruction`, the response format fields), fails at startup naming the model, rather than
 being dropped from every request. Media resolution defaults to high unless configured.
+
+On-demand tools (`tools_config.on_demand_local_tools`, on-demand MCP servers) use Gemini's native
+**tool retrieval** on the Interactions API: `activate_tools` is declared as a client-side
+`tool_search`, the on-demand tools are not declared, and an activation hands the model the tools'
+definitions in its result, whether `activate_tools` or a skill's `get_note` made it. The declared
+tool list then never changes, so activating a tool no longer costs a prompt-cache miss. It is on by
+default; `native_tool_retrieval: false` turns it off for a model. A model that refuses it (tool
+retrieval is a preview, enabled per model) is detected on its first request, which is resent without
+it, and that client narrows its tool list instead from then on.
+
+```yaml
+llm_parameters:
+  "gemini-3.5-flash-lite":
+    native_tool_retrieval: false # skip the refused first attempt on a model without it
+```
 
 #### OpenAI-compatible extensions
 
@@ -944,6 +1158,7 @@ service_profiles:
 | `chain[].provider`       | Optional; auto-detected from the model name when omitted.                   |
 | `chain[].model`          | Required on every entry.                                                    |
 | `chain[].llm_parameters` | Request parameters for **this entry only**, overlaid on the global map.     |
+| `chain[].flex`           | Send this entry's background calls at the Flex price class. Default false.  |
 | `label`                  | User-facing name for the tier.                                              |
 | `description`            | One line on when the tier is worth its cost.                                |
 | `slash_command`          | Per-message chat command that runs one request on this tier.                |
@@ -970,7 +1185,7 @@ This exists because the global map is matched by *substring* in insertion order,
 same model at two efforts inexpressible there — the first matching pattern wins for every use of the
 model. Put the shared defaults in the global map and the tier-specific difference on the entry. In
 the example above, no `claude-fable-` entry exists in the global map at all — it matches by
-substring, so one would reach every model in the family — and Fable 5.1 therefore inherits no
+substring, so one would reach every model in the family — and Fable 5.2 therefore inherits no
 thinking configuration wherever a deployment names it, while Fable 5 gets adaptive thinking only in
 `frontier`.
 
@@ -979,6 +1194,32 @@ or with the bot's own commands (`/start`, `/interrupt`): a chat surface dispatch
 by looking it up, so a collision means one of the two silently never runs — and against a built-in
 it is always the configured one that loses. Compared case-insensitively, since Telegram treats
 `/Deep` and `/deep` as one command. Shipped: `/deep` and `/max`.
+
+#### Flex: `chain[].flex`
+
+`flex: true` sends the entry's **background** calls at the provider's Flex price class — about half
+the token price, in exchange for queueing and occasional capacity rejections. A call is background
+when it runs inside a task nobody waits on: scheduled automations and callbacks, event listener
+wakes, reminders, email intake, memory review, conversation-list summaries, document, email and note
+indexing, and script execution. Chat turns, resumed turns, delegated runs and confirmed actions are
+interactive and never use Flex.
+
+A Flex attempt that is rate limited, unavailable, times out, or has not started responding within
+120 seconds is made again at Standard on the **same model**; only a failure at Standard reaches the
+chain's fallback. After a capacity failure the entry stops attempting Flex for ten minutes. Neither
+number is configurable.
+
+Flex is available on Google (Gemini Developer API) and OpenAI-compatible providers, including
+OpenRouter for models that list a Flex endpoint. On OpenRouter, a model with no Flex endpoint is
+served at Standard prices regardless. Setting `flex` on an Anthropic entry, an Interactions API
+agent model, an Antigravity profile's tier, or an entry whose `llm_parameters` already set
+`service_tier` is a startup error. `flex` also works on a profile's `retry_config` entries. Leave it
+off where the caller has a shorter deadline of its own than the Flex wait — conversation summaries
+give up after 20 seconds, so a queued Flex call there fails the summary instead of falling back.
+
+Shipped: on the `standard` tier's Gemini entry. Each call's metrics carry a `service_tier` label —
+the tier the provider reported serving, where it reports one, otherwise the tier requested — and
+message history records the served tier in `reasoning_info.service_tier`.
 
 #### Eligibility: `model_tier`, `allowed_model_tiers`, `auto_model_tiers`, `delegation_model_tiers`
 
@@ -989,13 +1230,13 @@ it is always the configured one that loses. Compared case-insensitively, since T
   confirmation: a `delegate_to_service` `model_tier` argument, and the Auto classifier. Omitted
   means "only its own `model_tier`".
 - `delegation_model_tiers` (likewise top level) — further tiers **a delegating model** may name for
-  the profile, which the Auto classifier never routes to and the intelligence control does not list.
-  This is where exact-model presets go: a tier holding one model and no fallback (startup refuses
-  one with a fallback), so a delegation that names it gets that model's answer or a visible failure,
-  never another model's answer under its name. It is what lets one profile put the same question to
-  several specific models and compare the answers. A person may also name a preset through the API,
-  since a model may not reach what a person would be refused, but no client lists them. Omitted
-  means none.
+  the profile, which the Auto classifier never routes to and the intelligence control lists only
+  under its "Specific model" submenu, apart from the tiers. This is where exact-model presets go: a
+  tier holding one model and no fallback (startup refuses one with a fallback), so a delegation that
+  names it gets that model's answer or a visible failure, never another model's answer under its
+  name. It is what lets one profile put the same question to several specific models and compare the
+  answers. A person may also choose a preset, since a model may not reach what a person would be
+  refused; the web and iOS clients offer them in that submenu. Omitted means none.
 
 The lists are replaced, never merged, when a profile or an operator overrides one, so they can only
 narrow. Every name must exist in `model_tiers`; the profile's own `model_tier` must appear in
@@ -1008,13 +1249,15 @@ request *is* the authorization. A model choosing it is not, which is why the shi
 `default_assistant` allows `standard`, `deep` and `frontier` but admits only `standard` and `deep`
 automatically.
 
-The shipped presets — `gpt_6_astra`, `gpt_6_sol`, `claude_opus_5_5`, `claude_fable_5_1`, `kimi_k3`
-and `gemini_4_argon` — are listed once, in `default_profile_settings.delegation_model_tiers`, so a
-delegating model may pin any profile that has a tier to any of them without a confirmation ("run
-complex_tasks on Gemini 4 Argon"). A profile that names an inline model drops the inherited list,
-and a profile that declares its own replaces it, so `delegation_model_tiers: []` keeps a profile off
-presets entirely. Adding a preset is a `model_tiers` entry plus a name in that list. The profile
-catalog lists the presets most profiles share once, rather than under each profile.
+The shipped presets — `gpt_6_2_astra`, `gpt_6_2_sol`, `gpt_6_1_terra`, `claude_opus_5_5`,
+`claude_sonnet_5_5`, `claude_haiku_5_5`, `claude_fable_5_2`, `kimi_k3`, `gemini_4_argon`,
+`gemini_4_carbon`, `gemini_4_hydrogen` and `gemini_4_neon` — are listed once, in
+`default_profile_settings.delegation_model_tiers`, so a delegating model may pin any profile that
+has a tier to any of them without a confirmation ("run complex_tasks on Gemini 4 Argon"). A profile
+that names an inline model drops the inherited list, and a profile that declares its own replaces
+it, so `delegation_model_tiers: []` keeps a profile off presets entirely. Adding a preset is a
+`model_tiers` entry plus a name in that list. The profile catalog lists the presets most profiles
+share once, rather than under each profile.
 
 #### The council's seats
 
@@ -1023,8 +1266,10 @@ exact-model preset per seat (see [the user guide](../user/council.md) and
 [the design doc](../design/council.md)). Two settings have to agree:
 
 - **The roster** is in the `council` profile's system prompt: which preset sits in seats A, B, C and
-  D, and which preset is the alternative Anthropic seat. The shipped roster is `gpt_6_astra`,
-  `claude_fable_5_1`, `kimi_k3` and `gemini_4_argon`, with `claude_opus_5_5` as the alternative.
+  D, and which preset is the alternative Anthropic seat. The shipped roster is `gpt_6_2_astra`,
+  `claude_fable_5_2`, `kimi_k3` and `gemini_4_carbon`, with `claude_opus_5_5` as the alternative.
+  `council_member` also admits `gemini_4_argon`, so the Gemini seat can be moved back to it by
+  editing the roster alone.
 - **The admissions** are `council_member`'s `delegation_model_tiers`. It declares its own list
   rather than inheriting the default one, so a change to the shared presets cannot unseat a member.
 
@@ -1038,10 +1283,12 @@ not admit fails that member's delegation visibly rather than running on another 
   by `allowed_model_tiers`; a tier the profile does not accept is a 400 naming the ones that would
   have worked. `GET /api/v1/profiles` reports each profile's `model_tiers` and `default_model_tier`,
   which is what a client renders its intelligence control from — an empty list means the profile is
-  pinned to one model — plus `model_selection`, which says whether a request naming no tier gets
-  `default_model_tier` or gets one chosen for it. `model_selection` reports **effective** behaviour:
-  a profile configured for Auto reads as `explicit` while `model_routing.mode` is `off` or `shadow`,
-  because that is what its requests actually do.
+  pinned to one model — and `model_presets`, the profile's `delegation_model_tiers` not already in
+  `model_tiers`, which a client offers as specific models. Plus `model_selection`, which says
+  whether a request naming no tier gets `default_model_tier` or gets one chosen for it.
+  `model_selection` reports **effective** behaviour: a profile configured for Auto reads as
+  `explicit` while `model_routing.mode` is `off` or `shadow`, because that is what its requests
+  actually do.
 - **Delegation:** `model_tier` on `delegate_to_service`, bound by the *target's* `auto_model_tiers`
   and `delegation_model_tiers`, which the delegating model sees in its profile catalog.
   `get_delegation_status` and `list_delegations` report each run's `model_tier`. The resolved tier
@@ -1124,6 +1371,84 @@ Shipped: `default_assistant` is `auto` over `standard` and `deep`, with `mode: s
 routes yet. `frontier` stays outside the automatic range — a classifier false positive there has
 asymmetric cost, so reaching Max remains a person's explicit choice.
 
+#### Live model experiments: `experiments`
+
+Compares tiers on real use: each turn an experiment covers is randomly assigned one of its arms.
+Without `tiers`, an experiment covers the turns nobody chose a tier for (no explicit choice, no
+sticky choice carried from earlier in the conversation). With `tiers`, it covers every turn on those
+tiers, including turns a person picked the tier for.
+
+```yaml
+experiments:
+  - id: argon-vs-opus-2026-10
+    profiles: [default_assistant]
+    arms:              # tier id -> relative weight
+      claude_opus_5_5: 1
+      gemini_4_argon: 1
+    enabled: true
+  - id: frontier-fable-vs-astra-2026-10
+    profiles: [default_assistant]
+    tiers: [frontier]  # whoever chose Frontier
+    arms:
+      claude_fable_5_2: 1
+      gemini_astra: 1
+```
+
+- Each arm must be a configured tier the profile can run on (`allowed_model_tiers` or
+  `delegation_model_tiers`); startup fails otherwise. Per profile, one enabled experiment may cover
+  unchosen turns and one may cover each tier; an experiment naming the tier a turn is on wins over
+  one covering unchosen turns.
+- A person who picks a covered tier keeps it: it stays sticky and the tier picker still shows it,
+  and their turns keep landing on their conversation's arm. The reply records the tier they chose in
+  `model_tier_requested`.
+- The arm is a hash of the experiment id and the conversation, so every turn of a conversation runs
+  on the same arm and keeps its prompt cache. Home is drawn again each day in the profile's time
+  zone. A delegated run (for example `browser_profile` or `complex_tasks` reached through
+  `delegate_to_service`) is drawn per delegation, and a tier the delegating model names counts as
+  chosen, like a person's pick. Turns a person chose Auto for are not enrolled.
+- Enrolled replies record `model_tier_source: experiment`, `experiment_id` and `experiment_arm` in
+  `message_history.reasoning_info`; the web and iOS badges show "Experiment" rather than the tier,
+  so ratings are blind. An enrolled turn is not Auto-routed.
+- Assignment is not stored. Changing a running experiment's arms or weights reshuffles
+  conversations, so start a new `id` instead.
+
+Compare arms by joining per-turn ratings (`turn_feedback`) to the replies:
+
+```sql
+SELECT mh.reasoning_info->>'experiment_arm' AS arm,
+       count(DISTINCT mh.turn_id) AS turns,
+       count(DISTINCT f.id) FILTER (WHERE f.rating = 'up') AS up,
+       count(DISTINCT f.id) FILTER (WHERE f.rating = 'down') AS down
+FROM message_history mh
+LEFT JOIN turn_feedback f ON f.turn_id = mh.turn_id
+WHERE mh.role IN ('assistant', 'error')
+  AND mh.reasoning_info->>'experiment_id' = 'argon-vs-opus-2026-10'
+GROUP BY 1;
+```
+
+A delegated run's reply is not shown to the person, so its rating sits on the turn that delivered
+it: the delegating turn when the run finished inline, or a later wake turn when it was handed off.
+The wake turn is not recorded on the run, so the query below rates inline runs only. It counts
+outcomes for every run from the arm persisted on the run when it was queued, so a run that failed
+before it started is counted too. A thread's reply is shown to the person and rated where it
+appears, like any other turn, so thread runs are left to the query above:
+
+```sql
+SELECT dr.model_selection_json->>'tier' AS arm,
+       count(DISTINCT dr.delegation_id) AS runs,
+       count(DISTINCT dr.delegation_id) FILTER (WHERE dr.status = 'failed') AS failed,
+       count(DISTINCT f.id) FILTER (WHERE f.rating = 'up') AS up,
+       count(DISTINCT f.id) FILTER (WHERE f.rating = 'down') AS down
+FROM delegation_runs dr
+LEFT JOIN turn_feedback f
+       ON f.turn_id = dr.source_turn_id AND dr.handed_off_at IS NULL
+WHERE dr.run_kind = 'delegation'
+  AND dr.model_selection_json->>'experiment_id' = 'browser-argon-vs-sol-2026-10'
+GROUP BY 1;
+```
+
+See [docs/design/live-model-experiments.md](../design/live-model-experiments.md).
+
 #### Precedence against `retry_config` / `llm_model` / `provider`
 
 A profile names **either** a tier **or** an inline model, never both:
@@ -1176,8 +1501,9 @@ typesafe:
   relevance_mode: "shadow" # off | shadow | active
   relevance_threshold: 0.5
   calendar_duplicates: { mode: "shadow", threshold: 0.6, timeout_seconds: 1.0 }
-  calendar_search: { mode: "shadow", threshold: 0.5, timeout_seconds: 1.0 }
+  calendar_search: { mode: "active", threshold: 0.5, timeout_seconds: 1.0 }
   document_search: { mode: "shadow", threshold: 0.5, timeout_seconds: 2.5 }
+  continue_selection: { mode: "active", threshold: 0.5, timeout_seconds: 2.0 }
   camera_frames: { mode: "active", threshold: 0.5, timeout_seconds: 10.0 }
 ```
 
@@ -1201,12 +1527,13 @@ typesafe:
   with `search_text`. The closest events by title similarity (up to 30 for a duplicate check, 90 for
   a search) each get one yes/no question — "the same occurrence as the new event?" or "what the
   search is looking for?" — and those at or above `threshold` are kept, most probable first.
-  `active` uses that set and shows Jev's probability as the result's `match` score; `shadow`
-  (shipped) keeps the similarity filter and logs what Jev would have kept (one
-  `Jev <surface> filter` line per call, plus `family_assistant_jev_filter_decisions`); `off` never
-  asks. A timeout or error falls back to the similarity filter. The duplicate threshold sits above
-  an even chance because a match blocks the write until the model retries with
-  `bypass_duplicate_check`. Sends event titles and calendar names to TypeSafe.
+  `active` (shipped for `calendar_search`) uses that set and shows Jev's probability as the result's
+  `match` score; `shadow` (shipped for `calendar_duplicates`) keeps the similarity filter and logs
+  what Jev would have kept (one `Jev <surface> filter` line per call, plus
+  `family_assistant_jev_filter_decisions`); `off` never asks. A timeout or error falls back to the
+  similarity filter. The duplicate threshold sits above an even chance because a match blocks the
+  write until the model retries with `bypass_duplicate_check`. Sends event titles and calendar names
+  to TypeSafe.
 - **Document search.** With `document_search` not `off`, `search_documents` retrieves 30 candidates
   by hybrid rank instead of `limit`, and Jev is asked of each whether it helps answer the query
   (title, source and a 1,500-character excerpt). `active` shows those at or above `threshold`, most
@@ -1215,6 +1542,14 @@ typesafe:
   `shadow` (shipped) shows the top `limit` by rank and logs what Jev would have shown. The longer
   timeout covers 30 excerpts' worth of state. Sends excerpts of indexed documents, notes and emails
   to TypeSafe.
+- **Continue in a thread.** When the user continues a Home message in a thread with the conversation
+  along, the dialog previews the message's exchange and up to four Home turns before it. Jev is
+  asked of each earlier turn whether it goes with the message being continued, and in `active`
+  (shipped) mode only those at or above `threshold` start ticked; the user can change the ticks
+  before starting. `shadow` logs the answers and ticks every turn; `off` never asks. A timeout or
+  error ticks every turn. Sends the previewed turns' text (each user message and final reply,
+  shortened) to TypeSafe. Active by default because a wrong answer is visible and costs the user one
+  tick.
 - **Camera frames.** `scan_camera_frames` and `find_camera_change` ask Jev, one image per request,
   whether each sampled frame satisfies the search's condition, using TypeSafe's experimental image
   input (`TypeSafe-Danger-Zone-Images`). `active` (shipped) uses Jev; `off` keeps frames off
@@ -1377,11 +1712,11 @@ half its budget, so the next one is many turns away:
 
 A stub is only left for a profile that can follow it: a profile without `get_message_history` (or,
 for images, `delegate_to_service`, the only way to have a model look at one again) keeps such turns
-verbatim or drops them whole. A compacted turn keeps the on-demand tools it activated and the taint
-of everything it read. Each event's decision is recorded in `history_compaction_events`, and later
-requests render from it, so nothing about a compacted turn is stored beyond the decision. If a
-provider still rejects a request as too long, the window is compacted once more to half its size and
-the request retried.
+verbatim or drops them whole. A compacted turn keeps the taint of everything it read, but not the
+on-demand tools it activated, which the model can activate again. Each event's decision is recorded
+in `history_compaction_events`, and later requests render from it, so nothing about a compacted turn
+is stored beyond the decision. If a provider still rejects a request as too long, the window is
+compacted once more to half its size and the request retried.
 
 An inlined image counts as 4,000 characters. Cached history is cheap on every current provider, so
 the budget is a setting for the model's attention rather than for cost; tune it from the prompt and
@@ -1399,15 +1734,18 @@ the latest message. A background sweep summarizes a conversation once it has bee
 `idle_seconds`, and again after new messages; until then, and wherever summarizing failed, the list
 shows the latest message.
 
-| Key                      | Default (shipped)  | Meaning                                                                 |
-| ------------------------ | ------------------ | ----------------------------------------------------------------------- |
-| `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.              |
-| `model`                  | `gemini-3.8-flash` | `provider` / `model` (and optional `llm_parameters`) of the summarizer. |
-| `sweep_interval_minutes` | `2`                | How often the sweep runs.                                               |
-| `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                         |
-| `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.            |
-| `batch_size`             | `10`               | Summaries generated per sweep.                                          |
-| `timeout_seconds`        | `20`               | A summary not returned by then counts as failed.                        |
+| Key                      | Default (shipped)  | Meaning                                                                               |
+| ------------------------ | ------------------ | ------------------------------------------------------------------------------------- |
+| `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.                            |
+| `model`                  | `gemini-3.8-flash` | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
+| `sweep_interval_minutes` | `2`                | How often the sweep runs.                                                             |
+| `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                                       |
+| `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.                          |
+| `batch_size`             | `10`               | Summaries generated per sweep.                                                        |
+| `timeout_seconds`        | `60`               | Per attempt, at most 120. A timed-out attempt is retried once, then counts as failed. |
+
+A sweep stops starting new summaries once it could not finish one more within four minutes, even if
+every attempt timed out; the rest wait for the next sweep.
 
 The instructions are `conversation_summary_prompt` in `prompts.yaml`; enabling summaries without it
 is a startup error, as is a `model` whose provider has no credentials — a deployment without
@@ -1577,6 +1915,8 @@ plugins:
     default:
       # api_url and token usually come from HOMEASSISTANT_URL / HOMEASSISTANT_API_KEY.
       verify_ssl: true
+      # Total time allowed for one get_camera_snapshot request.
+      camera_snapshot_timeout_seconds: 40
       # Jinja template behind the get_home_status tool: the household overview the
       # assistant reads on demand. Omit it and the tool is not offered.
       context_template: |
@@ -1585,15 +1925,25 @@ plugins:
       # Run the state-change event source that automations and event listeners use.
       # Only one instance may have it on.
       events: true
+      # Trust state-change event payloads like Home Assistant's output_trusted
+      # read tools: event wakes run under their creating profile instead of
+      # event_handler, and the payload adds no trigger taint.
+      trusted_events: false
 ```
 
-| Key                | Default | Notes                                                      |
-| ------------------ | ------- | ---------------------------------------------------------- |
-| `api_url`          | None    | Base URL, without `/api`. Required to start the instance.  |
-| `token`            | None    | Long-lived access token. **Sensitive.** Required to start. |
-| `verify_ssl`       | `true`  |                                                            |
-| `context_template` | None    | Backs `get_home_status`; no template means no such tool.   |
-| `events`           | `true`  | The `home_assistant` event source.                         |
+| Key                               | Default | Notes                                                                                      |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------------------ |
+| `api_url`                         | None    | Base URL, without `/api`. Required to start the instance.                                  |
+| `token`                           | None    | Long-lived access token. **Sensitive.** Required to start.                                 |
+| `verify_ssl`                      | `true`  |                                                                                            |
+| `camera_snapshot_timeout_seconds` | `40`    | Time limit for one `get_camera_snapshot` request.                                          |
+| `context_template`                | None    | Backs `get_home_status`; no template means no such tool.                                   |
+| `events`                          | `true`  | The `home_assistant` event source.                                                         |
+| `trusted_events`                  | `false` | Run `home_assistant` event wakes under their creating profile with no event-payload taint. |
+
+Keep `camera_snapshot_timeout_seconds` longer than the upstream timeout of any gateway in front of
+the cameras (such as go2rtc behind nginx), so the gateway's own error is reported instead of the
+client giving up first.
 
 An instance missing `api_url` or `token` is not started, with a warning at startup, and profiles
 that would use it run without Home Assistant.
@@ -1949,7 +2299,10 @@ ______________________________________________________________________
 ### CREDENTIAL_ENCRYPTION_KEY
 
 URL-safe base64-encoded Fernet key used to encrypt stored refresh tokens at rest. Maps to
-`google_integration.credential_encryption_key`.
+`google_integration.credential_encryption_key`, `link_integration.credential_encryption_key`, and
+`chatgpt_plan.credential_encryption_key`, so it also enables the
+[Link Agent Wallet integration](#link-agent-wallet-integration) and
+[ChatGPT plan sign-in](#chatgpt-plan-sign-in-with-chatgpt).
 
 | Property  | Value                              |
 | --------- | ---------------------------------- |
@@ -2013,7 +2366,7 @@ must **Reconnect** to grant calendar access.
 
 The draft tool never sends email, although Google's `gmail.compose` scope itself also authorizes
 sending. Drive writes are deterministically confined to the app-created Family Assistant folder and
-app-marked files within it.
+the app-marked subfolders and files within it.
 
 **Enablement conditions** (validated at startup):
 
@@ -2075,6 +2428,108 @@ part of the floor check:
 
 ______________________________________________________________________
 
+## Link Agent Wallet Integration
+
+Enables per-user Stripe Link Agent Wallet access (device-code OAuth, wallet status, saved shipping
+addresses, and virtual-card spend requests approved out-of-band in Link). See
+`docs/design/link-agent-wallet.md`.
+
+Each user connects their own Link account in the web app under **Settings → Connected Accounts**
+using Link's RFC 8628 device-code flow. Refresh tokens are stored encrypted in
+`user_oauth_connections` using `CREDENTIAL_ENCRYPTION_KEY`, and rotated refresh tokens returned on
+refresh are persisted atomically under the per-user refresh lock.
+
+```yaml
+link_integration:
+  enabled: false
+  oauth_client_id: "lwlpk_U7Qy7ThG69STZk"
+  oauth_client_secret: ""
+  credential_encryption_key: ""
+  scopes:
+    - "payment_methods.agentic"
+    - "userinfo:read"
+  require_taint_enforcement: false
+```
+
+### LINK_INTEGRATION_ENABLED
+
+Explicit opt-in toggle for the Stripe Link Agent Wallet integration. Maps to
+`link_integration.enabled`.
+
+| Property  | Value   |
+| --------- | ------- |
+| Required  | No      |
+| Default   | `false` |
+| Sensitive | No      |
+| Example   | `true`  |
+
+Because `link_integration.oauth_client_id` ships with Link CLI's public client id, this toggle keeps
+Link quietly disabled on deployments that have not opted in (even when `CREDENTIAL_ENCRYPTION_KEY`
+is already set for Google or ChatGPT plan sign-in).
+
+______________________________________________________________________
+
+### LINK_OAUTH_CLIENT_ID
+
+OAuth client id used for Link device-code authorization and token refresh. Maps to
+`link_integration.oauth_client_id`.
+
+| Property  | Value                  |
+| --------- | ---------------------- |
+| Required  | No                     |
+| Default   | `lwlpk_U7Qy7ThG69STZk` |
+| Sensitive | No                     |
+| Example   | `lwlpk_U7Qy7ThG69STZk` |
+
+Defaults to Link CLI's public client id; override if you register your own Link OAuth application.
+
+______________________________________________________________________
+
+### LINK_OAUTH_CLIENT_SECRET
+
+Optional OAuth client secret for deployments using a confidential Link OAuth client. Maps to
+`link_integration.oauth_client_secret`.
+
+| Property  | Value   |
+| --------- | ------- |
+| Required  | No      |
+| Default   | `""`    |
+| Sensitive | **Yes** |
+| Example   | `...`   |
+
+Omitted from token requests when empty. Redacted from logged configuration and diagnostics exports.
+
+______________________________________________________________________
+
+### link_integration.scopes
+
+Allowlist of Link OAuth scopes requested during device-code authorization.
+
+| Property  | Value                                          |
+| --------- | ---------------------------------------------- |
+| Required  | No                                             |
+| Default   | `payment_methods.agentic`, `userinfo:read`     |
+| Sensitive | No                                             |
+| Example   | `["payment_methods.agentic", "userinfo:read"]` |
+
+Only `payment_methods.agentic` and `userinfo:read` are allowed in v1. Configuring unsupported scopes
+such as `financial_insights.*` disables the integration at startup.
+
+**Enablement conditions** (validated at startup):
+
+1. `link_integration.enabled` is `true`, `oauth_client_id` is non-empty, and a valid Fernet
+   `CREDENTIAL_ENCRYPTION_KEY` is configured.
+2. Every configured scope is in the supported allowlist (`payment_methods.agentic`,
+   `userinfo:read`).
+3. Real web authentication is active (OIDC configured and `users` block populated) — the shared dev
+   `test_user` mode is refused.
+
+Link opts out of the Google-style taint floor: spend control comes from static `decision: "review"`
+on `link_create_spend_request`, mechanical `merchant_url` origin binding, `checked` browser scope
+latching on every Link tool, and Link's own out-of-band biometric approval.
+
+______________________________________________________________________
+
 ## Automatic Tool-Call Review
 
 ### tool_call_review
@@ -2092,10 +2547,11 @@ tool_call_review:
       provider: "google"
       model: "gemini-3.8-flash"
   timeout_seconds: 30.0
-  max_reviews_per_turn: 25
+  max_reviews_per_turn: 60
   escalation:
     consecutive_denials: 3
     total_denials_per_turn: 20
+  browser_brief_review_enabled: true
   guidance: >-
     Optional deployment-wide trusted guidance about routine workflows.
 ```
@@ -2115,6 +2571,14 @@ a tail past 15 s, and the 30 s default leaves room for a fallback review rather 
 a fail-closed verdict. Lower it only with evidence from `taint_audit_events` that the configured
 model returns sooner, and read it alongside `max_reviews_per_turn`, which bounds how many such waits
 one turn can incur.
+
+`max_reviews_per_turn` is a runaway guard rather than a quota: once a turn has used it, every
+further reviewed call takes its caller's fallback, which is normally a confirmation, so one long
+task becomes a run of prompts. It counts reviews, not tool calls, and a script's calls inherit its
+single program review. The default of 60 sits above the longest ordinary turns measured in
+production (49 reviews for a `complex_tasks` turn running 42 sandbox commands one by one, 27 for a
+multi-step train search). Lower it only to cap reviewer cost or latency, knowing that the turns that
+hit it then prompt per call.
 
 The reviewer gets no tools. It receives only explicitly trusted-tier conversation rows, an
 audit-safe provenance digest, the matched policy context, and the complete proposed arguments fenced
@@ -2214,17 +2678,29 @@ taint `adjudicate` match the same call, one reviewer invocation receives both co
 verdict spaces and fallbacks merge toward the stricter result. A `confirm` verdict with no available
 confirmation path degrades to a structured denial.
 
-The confined-profile exemption skips a taint-only disclosure review only when
-`include_aggregated_context` is `false`, the turn recorded no sensitive reads or high-taint history,
-no effective `confirm`/`deny` floor applies, and the reviewer message window proves it contains only
-the current turn (system scaffolding followed by the current user message, with no prior user,
-assistant, tool, or error rows). This taint-layer exemption also applies to browser-tagged actions;
-independent static/action-review rules are unchanged. Browser tools that return page content are
-tagged as sensitive reads, so a successful browser read disables the exemption for later
-disclosures. A missing or ambiguous message window fails toward review. The exemption resolves to
-`audit`, never `allow`. Destination-bearing local tools declare their destination argument in
-trusted metadata; an exact whole-value match in the current trusted request is passed to the
-reviewer as evidence, not as authorization. URL matching normalizes scheme and host case but
+The confined-profile exemption skips a taint-only disclosure review for non-browser confined
+profiles only when `include_aggregated_context` is `false`, the turn recorded no sensitive reads or
+high-taint history, no effective `confirm`/`deny` floor applies, and the reviewer message window
+proves it contains only the current turn (system scaffolding followed by the current user message,
+with no prior user, assistant, tool, or error rows).
+
+Delegated `browser_profile` and `browser_visual_profile` sessions use **upfront brief review**
+instead: when a delegation opens a browser session, `ToolCallReviewer` classifies the brief once as
+`unchecked` (public browsing with no household identity, secrets, or private data) or `checked`
+(per-action security review). `browser_profile`'s outbound `delegate_to_service` policy is pinned to
+non-household targets (`browser_visual_profile`, `credential_browser_profile`, self, `coder`,
+`research`, `research_max`). In `unchecked` mode, taint-only disclosure reviews on browser tools
+resolve to `audit`, while static policy rules, verdict floors, `execute_script`, `coder`, shopping
+tools, and native computer-use safety confirmations remain enforced. Mode transitions are in-memory,
+keyed by `browser_scope_key`, and strictly one-way (`unchecked` → `checked`): delegations with
+attachments, reviewer errors/timeouts/exhausted budgets, resumed delegations after a restart, human
+handbacks (`browser_claim_handback`), protected credential/authenticated-site sessions, direct
+`/browse` sessions, and any recorded `sensitive_read` all stay or flip `checked`. Set
+`tool_call_review.browser_brief_review_enabled: false` to force every browser session into `checked`
+mode without a code change. A missing or ambiguous message window fails toward review. The exemption
+resolves to `audit`, never `allow`. Destination-bearing local tools declare their destination
+argument in trusted metadata; an exact whole-value match in the current trusted request is passed to
+the reviewer as evidence, not as authorization. URL matching normalizes scheme and host case but
 preserves path, query, and fragment case; non-URL destinations retain case-insensitive text
 normalization.
 
@@ -2486,6 +2962,12 @@ The profile is deliberately narrow: it reads bounded diagnostics, writes **only*
 instructed to), and can create only script automations — never ones that wake the full assistant.
 Its notes are quarantined, so log text carrying injected content cannot reach a trusted
 conversation.
+
+An automation keeps the profile that created it, and `update_automation` refuses a caller from any
+other profile, so changing one of this profile's automations from the assistant means delegating to
+`ops_automation` with the automation id and the complete replacement script. The profile holds
+`update_automation` for that, but not `get_automation` or `list_automations` (which read every
+profile's automations), so the delegating profile reads the current script and sends the edited one.
 
 To let a profile read those reports, grant it the `ops_diagnostics` visibility label. Without that
 grant the reports are readable only through the web interface. See
@@ -2947,7 +3429,8 @@ The two search tools judge each frame with [TypeSafe Jev](#typesafe-jev) where i
 with the turn's model otherwise. Each configured instance under `plugins.reolink` is one set of
 cameras, keyed by camera id; the instance named `default` serves every profile that doesn't choose
 another. Which profiles may call the tools is up to `tools_policy` — shipped `defaults.yaml` grants
-them only to `camera_analyst`.
+them in `default_profile_settings` as on-demand tools, revealed when the assistant loads the
+built-in Camera Integration skill.
 
 ```yaml
 plugins:
@@ -3108,6 +3591,21 @@ Set it to `false` to declare every advertisable tool up front, as before. Either
 session has no confirmation channel, so tools that require confirmation are never advertised to it
 and `call_tool` refuses them.
 
+```yaml
+gemini_live_config:
+  tools:
+    excluded_tools:
+      - "some_mcp_tool_search"
+```
+
+`excluded_tools` (default empty) names tools a voice session never offers or runs, though chat still
+may: ones whose output is fine in a chat turn but too large to be heard in voice, such as an MCP
+server's own tool search, which `search_tools` already covers. They are left out of the catalog and
+`search_tools`, refused by `call_tool`, and refused when a voice client calls one by name. With
+`on_demand: false` they are still declared, since that mode exists to declare everything; a call to
+one is refused all the same. To hide a tool from every interface, use a `deny` rule in
+`tools_policy` instead.
+
 See [voice-mode-on-demand-tools.md](../design/voice-mode-on-demand-tools.md).
 
 ______________________________________________________________________
@@ -3122,11 +3620,13 @@ gemini_live_config:
 A Live model takes in the whole function response before it says anything, so a large one is heard
 as dead air. A tool result at least this many KiB is saved as an attachment, and the voice model
 gets the same pointer the chat assistant gets for results past
-`attachment_config.large_tool_result_threshold_kb` (default 100): the attachment ID and a hint to
+`attachment_config.large_tool_result_threshold_kb` (default 48): the attachment ID and a hint to
 read it with `jq_query` or `read_text_attachment`. It applies to every voice entry point (browser,
 iOS, watch and Asterisk calls). In an app session the attachment belongs to the caller. A profile
 that can reach neither `jq_query` nor `read_text_attachment` gets the whole result instead, since it
-could not follow the pointer.
+could not follow the pointer. A `search_tools` result is never converted, since it is the schema the
+model needs for its next call. A result with both text and structured data reaches the voice model
+as its text alone, as it does in chat; size is measured on that.
 
 ______________________________________________________________________
 
@@ -3231,7 +3731,9 @@ ______________________________________________________________________
 Whether the web and iOS profile pickers offer the profile. Opt-in: a profile without it is treated
 as internal (a delegation target, a background task's profile) and left out of the picker. It only
 controls listing; slash commands, delegation and explicit API requests still reach the profile. The
-default profile is always offered, and remote A2A profiles never are.
+default profile is always offered, and remote A2A profiles never are. The pickers list profiles in
+configuration order, so shipped `defaults.yaml` puts the most-used ones first; a profile an operator
+adds in `config.yaml` comes after the shipped ones.
 
 ```yaml
 service_profiles:
@@ -3415,7 +3917,12 @@ engine.
 
 The rules apply regardless of the profile's own `tools_policy`, which otherwise replaces the shipped
 defaults wholesale rather than merging with them. Use it for tools that must be available in all
-contexts. Operator policy still overrides global rules.
+contexts, or a `deny` rule for a tool no profile should see. Operator policy still overrides global
+rules.
+
+Rules in `config.yaml` are **added to** the shipped ones rather than replacing them, so a deployment
+can add a global deny without restating the shipped grants below. To withdraw a shipped grant, write
+a `deny` rule at a higher priority, or use a profile's `excluded_global_tools`.
 
 **A profile's own `tools_policy` cannot opt out.** Global rules are injected at the `profile` policy
 layer, which outranks the `defaults` layer a profile's own `tools_policy` occupies, so a deny rule
@@ -3426,7 +3933,8 @@ global rules at the maximum priority, which is what makes it effective. The ship
 profile withholds all of them, because none is safe in a fully untrusted context:
 `read_text_attachment` and `jq_query` resolve any attachment the acting user owns rather than only
 the current turn's artifacts, `report_technical_problem` persists model-supplied text, and
-`finish_thread` echoes a reply into the user's Home.
+`finish_thread` echoes a reply into the user's Home, and `execute_script`'s attachment API reads any
+attachment the acting user owns while its Keychute API is egress.
 
 ```yaml
 service_profiles:
@@ -3436,12 +3944,13 @@ service_profiles:
       - "jq_query"
       - "report_technical_problem"
       - "finish_thread"
+      - "execute_script"
 ```
 
 Keep this section to broadly safe tools, and treat anything that reads user-owned data by id, or
 writes, as needing an exclusion in every profile that processes untrusted input.
 
-The shipped default uses it for three things:
+The shipped default uses it for four things:
 
 - `report_technical_problem`, so the assistant can always report bugs — these surface through the
   error-log and diagnostics endpoints.
@@ -3451,6 +3960,11 @@ The shipped default uses it for three things:
   [conversation_threads](#conversation_threads)). It is offered only in a thread's own turns. Every
   shipped profile that withholds the other global tools withholds this one too; the user closes
   their threads instead.
+- `execute_script`, because it is programmatic tool calling: a script reaches tools only through the
+  running profile's own provider, so every call it makes meets that profile's policy, taint
+  enforcement and tool-call review. The profiles that withhold the other global tools withhold this
+  one too, as does `telephone_external`, because the script attachment API resolves any attachment
+  the acting user owns.
 
 ```yaml
 global_tools_policy:
@@ -3469,6 +3983,11 @@ global_tools_policy:
     - match:
         names:
           - "finish_thread"
+      decision: "allow"
+      priority: 50
+    - match:
+        names:
+          - "execute_script"
       decision: "allow"
       priority: 50
 ```
@@ -3506,10 +4025,10 @@ providers from a profile that has this flag on, and has no effect on a profile t
 Every profile's user messages carry the time they were sent regardless of this flag; it is not
 sensitive.
 
-Shipped `defaults.yaml` sets it on six profiles: `default_assistant`, `data_visualization`,
-`camera_analyst`, `event_handler`, `complex_tasks` and `engineer`. Every other profile — including
-`telephone_external`, which serves external callers, and `media_analyst`, which reads
-attacker-controlled media — gets no aggregated context.
+Shipped `defaults.yaml` sets it on four profiles: `default_assistant`, `event_handler`,
+`complex_tasks` and `engineer`. Every other profile — including `telephone_external`, which serves
+external callers, and `media_analyst`, which reads attacker-controlled media — gets no aggregated
+context.
 
 ```yaml
 service_profiles:
@@ -3572,9 +4091,10 @@ revision); a value that is not an Antigravity id is a startup error.
 and on an Antigravity profile a tier's single chain entry is that model. So the profile must name a
 tier and must not set `provider`, `llm_model` or `retry_config`, and every tier it can reach must be
 exactly one Google model with no `llm_parameters` (the agent has no fallback and takes no request
-parameters). The shipped `coder` defaults to `gemini_3_8_flash` and admits `gemini_4_argon` from a
-person (`allowed_model_tiers`) and from a delegating model (`delegation_model_tiers`); a deployment
-can add another model the agent accepts as a one-model tier and list it the same way.
+parameters). The shipped `coder` defaults to `gemini_3_8_flash` and admits `gemini_4_hydrogen`,
+`gemini_4_argon` and `gemini_4_neon` from a person (`allowed_model_tiers`) and from a delegating
+model (`delegation_model_tiers`); a deployment can add another model the agent accepts as a
+one-model tier and list it the same way.
 
 `max_total_tokens` caps what a single run may spend; unset leaves the API's own default, which
 together with `max_async_seconds` is the only bound on how long an autonomous run iterates. A
@@ -4092,6 +4612,13 @@ Operator merge note for service profiles:
 - Profiles with new IDs are added alongside the built-in defaults.
 - Profiles whose ID matches a default override that default.
 - You do not need to re-list all default profiles to add a new one.
+- An override is deep-merged onto the shipped profile, so it states only what it changes. Lists are
+  replaced wholesale, with one exception: `tools_policy.rules` in an override is **added to** the
+  shipped profile's rules rather than replacing them, so granting a confined profile one more tool
+  does not mean restating its shipped policy. The added rules sit in the same layer as the shipped
+  ones; to withdraw a shipped grant, add a `deny` at a higher priority. A rule identical to a
+  shipped one is not added twice. `tools_policy.default_decision` still overrides the shipped value
+  when set.
 
 Operator merge note for tool policy:
 
@@ -4105,8 +4632,9 @@ Operator merge note for tool policy:
   `tools_policy` replaces the default and the operator's additions with it, which is what keeps a
   deployment-wide grant such as a web-search or code-execution MCP server out of confined profiles
   like `memory_curator`, `media_analyst`, `coder` and `email_intake`. To grant a tool to one of
-  those, override that profile's `tools_policy`; to grant or deny one everywhere, use
-  `global_tools_policy`, which a profile can still refuse through `excluded_global_tools`.
+  those, add a rule to that profile's `tools_policy` with a `service_profiles` entry of the same
+  `id` (see the merge note above); to grant or deny one everywhere, use `global_tools_policy`, which
+  a profile can still refuse through `excluded_global_tools`.
 
 ### Remote A2A profiles
 
@@ -4150,17 +4678,16 @@ such as the Anthropic client's `max_tokens`.
 
 Settings currently shipped in `defaults.yaml`:
 
-| Key               | Setting                                                       | Why                                                                                                                                                                                                            |
-| ----------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `claude-opus-5`   | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The recipe Opus 5 gets wherever a deployment names it; no shipped tier runs Opus 5 itself. Thinking on for the long tool loops it suits. See the comment in `defaults.yaml`.                                   |
-| `claude-opus-5-5` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` and `engineer` run on and the assistant reaches by request. Restated rather than inherited from `claude-opus-5` because Opus 5.5 defaults to `medium` effort. |
-| `gpt-6-sol`       | `reasoning_effort: high`                                      | The `deep` tier's fallback, so it can afford to think longer.                                                                                                                                                  |
-| `gpt-5.6-terra`   | `reasoning_effort: medium`                                    | The fallback for `default_assistant` and `camera_analyst`, both of which answer interactively, where time-to-first-token is felt directly.                                                                     |
+| Key               | Setting                                                       | Why                                                                                                                                                                                                           |
+| ----------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude-opus-5`   | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The recipe Opus 5 gets wherever a deployment names it; no shipped tier runs Opus 5 itself. Thinking on for the long tool loops it suits. See the comment in `defaults.yaml`.                                  |
+| `claude-opus-5-5` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` runs on and the assistant and `engineer` reach by request. Restated rather than inherited from `claude-opus-5` because Opus 5.5 defaults to `medium` effort. |
+| `gpt-6.2-sol`     | `reasoning_effort: high`                                      | The `deep` tier's fallback, so it can afford to think longer. The `browser` tier sets `medium` on its own entry.                                                                                              |
 
 `reasoning_effort` accepts `none`, `low`, `medium`, `high`, `xhigh` or `max` on GPT-6 and GPT-5.6
-models and defaults to `medium` when unset. Raising it trades latency and tokens for capability; it
-is the first dial to turn when a profile's agentic performance falls short, ahead of changing the
-model.
+models (GPT-6.2 rejects `none`) and defaults to `medium` when unset. Raising it trades latency and
+tokens for capability; it is the first dial to turn when a profile's agentic performance falls
+short, ahead of changing the model.
 
 ### mcp_config.json
 
@@ -4200,12 +4727,14 @@ userinfo password or a `token=`-style query parameter in a `url`, and the same i
 but it does not, for instance, pair `args: ["--token", "secret"]` with its value. Keep credentials
 in `env` and `token`.
 
-#### GitHub history for the engineer profile
+#### Read-only GitHub access
 
 `defaults.yaml` ships three hosted GitHub MCP servers — `github-repos`, `github-issues` and
-`github-pull-requests` — which give the engineer profile the repository history the running
-application cannot see for itself. The production image excludes `.git`, so without them the only
-version fact available is the `GIT_COMMIT` baked in at build time, which `get_system_info` reports.
+`github-pull-requests`. They give the engineer profile the repository history the running
+application cannot see for itself, and they let `default_assistant` and `complex_tasks` answer
+repository questions without delegating. All three are loaded on demand. The production image
+excludes `.git`, so without them the only version fact available is the `GIT_COMMIT` baked in at
+build time, which `get_system_info` reports.
 
 Set one variable to turn them on:
 
@@ -4217,7 +4746,7 @@ The token is required, including for a public repository. The hosted endpoint au
 session itself, before any repository is named, and answers an unauthenticated `initialize` with
 `401` — so there is no anonymous mode to fall back on, unlike GitHub's REST API. Without the
 variable the servers are marked `failed` like any other server missing its credential; the
-application still starts, and the engineer simply has no history tools.
+application still starts, and no profile has GitHub tools.
 
 Give the token read access only: repository contents, issues, pull requests and metadata. It is a
 separate credential from the `GITHUB_TOKEN` that `create_github_issue` uses, which needs write scope
@@ -4377,6 +4906,9 @@ That is the complete list. Any other placeholder is an error, and every profile'
 once at startup, so a template naming an unknown one fails the boot rather than the first
 conversation with that profile. Escape literal braces as `{{` and `}}`.
 
+A profile's `voice_system_prompt` replaces its `system_prompt` in browser, iOS and watch voice
+sessions, and takes the same placeholders. A profile without one uses its `system_prompt` there too.
+
 > **⚠️ BREAKING CHANGE for custom prompts**: `{current_time}` and `{aggregated_other_context}` are
 > no longer template variables. Each user message carries the time it was sent, and the context
 > providers' output is appended to the system prompt, so that the system prompt and conversation
@@ -4498,6 +5030,53 @@ to `tools_config.on_demand_mcp_server_ids`. This does not enable notifications.
 `tool_name_prefix` optionally prefixes exposed tool names (for shared or per-user servers). For
 example, `tuit_` exposes `create_task` as `tuit_create_task`, while MCP calls and `tool_metadata` /
 `parameter_overrides` configuration use the original server tool name.
+
+### MCP server events
+
+Event automations can watch MCP servers that implement the
+[Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3415) of
+protocol revision 2026-07-28 (Tuit does). FA polls `events/poll` over the server's Streamable HTTP
+`url`; it never asks a server to call back, so nothing needs to be reachable from outside the
+cluster and no path is exempted from edge authentication. Servers that offer an event type only by
+webhook or stream cannot be used.
+
+Each automation polls with its creator's credential for that server: their `user_auth` token
+(identity check included) when the server has one, otherwise the server's shared `token`. A person
+can only watch servers they have a credential for, and only ever hears what that server would show
+them. stdio servers are not polled.
+
+By default an event's payload is untrusted, like a webhook event (or a Home Assistant event without
+`trusted_events`): a `wake_llm` automation on it runs under the restricted `event_handler` profile,
+and the payload taints the turn `unknown_external`. Set `trusted_events: true` on a server to say
+its event payloads are as trustworthy as its tool output (the operator's call, typically for a
+server whose tools are already tagged `output_trusted`). A `wake_llm` automation (and a script
+action's `wake_llm()`) on that server then runs under the profile that created it, with that
+profile's tools, and the event payload adds no taint. The automation's own instruction is still
+judged by how it was authored. An automation stored with no creating profile keeps running as
+`event_handler`.
+
+```yaml
+mcp_config:
+  mcpServers:
+    tuit:
+      trusted_events: true
+```
+
+```yaml
+event_system:
+  sources:
+    mcp:
+      enabled: true                    # default
+      reconcile_interval_seconds: 30   # how soon a new or removed automation starts or stops polling
+      default_poll_interval_seconds: 30  # when a server suggests no interval (nextPollMs)
+      min_poll_interval_seconds: 10    # a faster suggestion is raised to this
+      max_error_backoff_seconds: 300
+      request_timeout_seconds: 30
+```
+
+Positions are stored in the `mcp_event_cursors` table, so a restart resumes where it stopped. An
+event can be delivered twice if FA stops between processing a page and storing its cursor. When a
+server reports that events were lost (`truncated`), FA logs a warning.
 
 ### Embedded iOS web pages
 

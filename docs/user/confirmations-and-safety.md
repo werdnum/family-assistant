@@ -36,6 +36,26 @@ reviewed separately, and confirming a note does not approve its attachments. If 
 while you are reviewing it, confirmation is refused: close the dialog, reload the list, and review
 the updated content.
 
+### When script review doesn't approve an automation
+
+Script review checks scripts and automations the assistant saves for you, and checks unapproved ones
+again each time they fire. When it doesn't approve one, a card appears in the chat, in the web
+interface and the iOS app:
+
+- **When it was saved:** the card appears in the conversation where you asked for it, saying review
+  didn't approve it and why. The assistant may already have told you it was saved; the card is the
+  reviewer's later verdict.
+- **When it fired:** if review stops an automation from running, the card appears in the
+  conversation where that automation reports, and the automation is skipped that time.
+
+Each card has a **Review** button for every script or automation that still needs approval. The
+button opens Artifact review at that item. If it is what you wanted, confirm it there; it is then
+trusted, and its next firing runs.
+
+The same refusal of an unchanged automation does not post another card. If you edit it, or confirm
+only part of it, the next refusal posts a fresh card. Cards are not included when you share a
+conversation.
+
 ## Approving
 
 - **Telegram:** inline **✅ Confirm** and **❌ Cancel** buttons.
@@ -72,6 +92,13 @@ running, a delegated task reporting back. If such a turn needs approval for some
 the request as a pending confirmation addressed to you, sends it to your primary channel, and
 finishes its turn. The action runs later, once you approve.
 
+A task running in the background (a browser search, a longer job the assistant handed off) works the
+same way: the approval appears in the conversation the task belongs to, the task carries on without
+waiting, and the action runs once you approve, with the result posted in that conversation. A step
+whose result the task needs before it can go on, such as an action inside a browser session, can't
+wait for you directly, so the task is told what human decision is needed and reports back to your
+conversation so you can decide.
+
 How long an approval stays open depends on the deployment and on which mode asked. Ordinary
 assistant confirmations expire after about an hour by default; requests raised from forwarded email
 stay open for 24 hours, since you may not be at a trusted interface when the reply lands. If a
@@ -94,6 +121,12 @@ content and then tries to do something consequential — write data, browse a pa
 choose, run networked code, send a message — the action may be audited, require approval, or be
 blocked, depending on your operator's policy. This is why you'll sometimes be asked to approve
 something that reads as harmless on its own.
+
+When the assistant hands a browsing job to the browser worker, the worker starts in an isolated
+clean room with no access to your notes, calendar, mail, or household profiles. Before the browser
+runs, its brief is checked once: public lookups carrying no personal contact details, booking
+references, credentials, or household text run without per-click reviews, while sessions that carry
+personal details, attachments, or a signed-in handback keep per-action review on.
 
 When the assistant hands part of a job to another mode — a browser run, a longer background task —
 that mode's actions are usually judged against your original request, not just against the

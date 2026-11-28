@@ -11,7 +11,6 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
-from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -48,15 +47,16 @@ from family_assistant.tools.infrastructure import (
     PolicyEnforcingToolsProvider,
     ToolsProvider,
 )
-from family_assistant.tools.mcp import MCPToolsProvider
 from family_assistant.tools.policy import (
     PolicyEngine,
     ToolPolicyConfig,
     ToolPolicyDecision,
 )
+from family_assistant.web.app_creator import create_app
 from family_assistant.web.auth import AuthService
 from family_assistant.web.conversation_stream_hub import ConversationStreamHub
 from family_assistant.web.jwt_tokens import JWTTokenService
+from family_assistant.web.mcp_adapter import MCPAdapter
 from family_assistant.web.routers.errors_api import (
     ERROR_INTAKE_ADDRESS_ADMISSION_RATE_LIMIT,
     ErrorIntakeRateLimiter,
@@ -234,20 +234,20 @@ def build_frontend_assets() -> None:
                 ["npm", "--version"], capture_output=True, text=True, check=True
             )
             print(f"npm version: {result.stdout.strip()}")
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except subprocess.CalledProcessError, FileNotFoundError:
             pytest.fail("npm is not available - required for building frontend assets")
 
-        # Check if node_modules exists
-        if not (frontend_dir / "node_modules").exists():
-            print("node_modules not found. Running npm install...")
-            # Don't capture output to avoid hanging on large output
-            result = subprocess.run(
-                ["npm", "install"],
-                cwd=str(frontend_dir),
-                check=True,
+        # npm writes its hidden lockfile once an install completes, so a tree left
+        # by an interrupted install does not pass for a working one. Installing is
+        # not done here: it takes minutes, longer than the per-test timeout that
+        # this fixture runs under, and a killed install is what leaves the tree
+        # half-built for the next worker.
+        if not (frontend_dir / "node_modules" / ".package-lock.json").exists():
+            pytest.fail(
+                "Frontend dependencies are missing or incomplete. Run "
+                "`npm ci --prefix frontend` (or `poe test`, which does it first), "
+                "then rerun the tests."
             )
-            if result.returncode != 0:
-                pytest.fail("npm install failed")
 
         # Check if we need to rebuild (comprehensive timestamp check)
         need_rebuild = True
@@ -1184,15 +1184,8 @@ async def api_test_tools_provider(
         registrations=local_tool_registrations,
         embedding_generator=None,  # Not needed for add_note
     )
-    # Mock MCP provider as it's not the focus here
-    mock_mcp_provider = AsyncMock(spec=MCPToolsProvider)
-    mock_mcp_provider.get_tool_definitions.return_value = []
-    mock_mcp_provider.execute_tool.return_value = "MCP tool executed (mock)."
-    mock_mcp_provider.close.return_value = None
 
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mock_mcp_provider]
-    )
+    composite_provider = CompositeToolsProvider(providers=[local_provider])
     await composite_provider.get_tool_definitions()  # Initialize
 
     policy_provider = PolicyEnforcingToolsProvider(
@@ -1258,11 +1251,37 @@ def attachment_registry_fixture(db_engine: AsyncEngine) -> AttachmentRegistry:
     )
 
 
-@pytest.fixture(scope="function")
-def actual_app(web_only_assistant: Assistant) -> FastAPI:
-    """Return the assistant's owned FastAPI app instance."""
-    assert web_only_assistant.fastapi_app is not None
-    return web_only_assistant.fastapi_app
+@pytest_asyncio.fixture(scope="function")
+async def actual_app() -> AsyncGenerator[FastAPI]:
+    """The production app's routes and middleware, with no services behind it.
+
+    `Assistant` builds its app from the same factory. Tests that need the
+    running services (task worker, real server socket) use `web_only_assistant`.
+    """
+    app = create_app()
+    mcp_adapter: MCPAdapter = app.state.mcp_adapter
+    serving = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def serve_mcp_endpoint() -> None:
+        # The app's lifespan does this in production. The MCP routes are bound
+        # to this adapter and answer 503 until its session manager runs, and
+        # the context has to be entered and left by one task.
+        async with mcp_adapter.run():
+            serving.set()
+            await stop.wait()
+
+    server = asyncio.create_task(serve_mcp_endpoint())
+    waiter = asyncio.create_task(serving.wait())
+    await asyncio.wait({server, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    if server.done():
+        waiter.cancel()
+        server.result()
+
+    yield app
+
+    stop.set()
+    await server
 
 
 @pytest_asyncio.fixture(scope="function")

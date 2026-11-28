@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -54,7 +53,6 @@ from family_assistant.tools.infrastructure import (
     TaintTrackingToolsProvider,
     ToolsProvider,
 )
-from family_assistant.tools.mcp import MCPToolsProvider
 from family_assistant.tools.policy import (
     PolicyEngine,
     PolicyRule,
@@ -110,9 +108,7 @@ async def confirm_policy_tools_provider(
         registrations=local_tool_registrations,
         embedding_generator=None,
     )
-    mock_mcp_provider = AsyncMock(spec=MCPToolsProvider)
-    mock_mcp_provider.get_tool_definitions.return_value = []
-    composite = CompositeToolsProvider(providers=[local_provider, mock_mcp_provider])
+    composite = CompositeToolsProvider(providers=[local_provider])
     await composite.get_tool_definitions()
 
     policy_provider = PolicyEnforcingToolsProvider(
@@ -337,7 +333,11 @@ async def test_reviewer_confirmation_for_ineligible_tool_is_not_deferred(
         if msg.role == "tool" and msg.tool_call_id == "delete_note_call_1"
     ]
     assert delete_results
-    assert all("blocked" in result.lower() for result in delete_results)
+    assert all(
+        "human confirmation is required" in result.lower()
+        and "was not executed" in result.lower()
+        for result in delete_results
+    )
     rows = await db.fetch_all(select(confirmation_requests_table.c.id))
     assert rows == []
     assert (

@@ -70,10 +70,54 @@ other request — a tool-call review, a structured or JSON output, a summary, an
 one-shot: its tail is unique and no later request extends it, so a breakpoint there writes a cache
 entry (at 1.25× the input price) that is never read, and skews the account's cache-hit metric.
 
+A streamed request carries two conversation breakpoints: one at the end, and one where the previous
+request's end was (the newest conversation message ahead of the newest assistant turn). A breakpoint
+finds an earlier entry only at its own position or within 20 content blocks behind it, and one step
+can append more than that — a `tool_addition` is a block per activated tool, so activating one MCP
+server's tools is enough. Past the window the read falls back to the system prompt and the whole
+history is written again, with no divergence for the cache diagnostics to report. Production calls
+with 25 or more blocks between consecutive breakpoints rewrote the history 83% of the time, against
+1% at 12 or fewer. The second marker costs nothing: it names a position already written.
+
 A prompt that is stable all the way to the end — what a template with no volatile placeholders
 produces — needs no split and is emitted as a single cacheable block. Only when there is no boundary
 at all does the client send the plain string as before, so requests that cannot benefit keep their
 existing wire format (and existing VCR cassettes keep matching).
+
+### System messages after the first
+
+Only the system messages that open the conversation go into the top-level `system`. One that arrives
+later — a delegation completion, a callback trigger, a system row a compacted turn kept — is
+rendered where it occurred, as a user text block labelled `[System notice]`. `system` precedes the
+whole message history in the cache key, so hoisting a later notice there kept the tools and stable
+instructions cached (they sit before the one-hour breakpoint) but rewrote the history's cache entry
+every time a notice appeared or dropped out.
+
+The native mid-conversation `system` role is not used because its placement rules depend on what
+follows the message (it must follow a user turn and be last or precede an assistant turn), so the
+same message would change shape between one request and the next — itself a prefix change, and one
+that invalidates later thinking blocks. A labelled user block is valid in every position on every
+model.
+
+### Detecting a broken prefix
+
+Two mechanisms, one before deploy and one after:
+
+- **A property test per adapter** (`tests/unit/llm/providers/test_*_prefix_stability.py`) generates
+  conversations in the shapes the agent loop produces — tool rounds, activations, new user turns,
+  system notices, delegation wakes — from a shared generator
+  (`tests/unit/llm/agent_loop_conversations.py`), and asserts each request the loop would send
+  extends the one before it. A conversion that rewrites earlier output fails it without anyone
+  having to think of the case. For Gemini, which reports nothing when a prefix breaks, this test is
+  the only guard.
+- **Anthropic cache diagnostics** on every streamed request. The client sends
+  `diagnostics.previous_message_id` naming the response that produced the conversation's newest
+  assistant turn (kept as `response_id` in that turn's provider metadata), and the API reports where
+  the two prompts diverged: `system_changed`, `tools_changed`, `messages_changed`, `model_changed`,
+  or why it could not compare. The reason lands in `reasoning_info.cache_miss_reason`, in the
+  `family_assistant_llm_cache_misses_total{reason}` counter, and — for an actual divergence — in a
+  warning log. Some divergences are expected (the final iteration drops the tool list); what the
+  counter is for is noticing a new one, or a familiar one becoming common.
 
 ### Loop stability
 
@@ -86,11 +130,27 @@ On-demand tool activation still rebuilds the system prompt, but only when the ad
 changes. Activation also changes the tool list, which invalidates the prefix regardless, so this
 costs nothing extra.
 
+An instruction meant for one turn only is sent as **trailing scaffolding**: a user message flagged
+`is_turn_scaffolding` that follows the conversation on that turn's requests and is never saved. The
+Anthropic client puts the conversation breakpoint on the last message that is *not* scaffolding, so
+the cache entry each request writes ends before the instruction, and the next request — which has
+moved the instruction or dropped it — reads that entry back whole.
+
+A delegation wake is the case this exists for. Its row is replayed on every later turn with the
+lines telling the model to act left out, so an old wake reads as a record rather than a request.
+Were the wake's own turn to see the row any other way, the turn after it would diverge at the wake
+and rewrite everything from there — the wake's handling of the result, often tens of thousands of
+tokens of tool rounds. So the wake's turn sees the row exactly as later turns replay it, and gets
+the act-now lines, with the attachment ids it may need, as the loop's `trailing_instruction`.
+
 ### Measurement
 
 `MessageReasoningInfo` gained `cached_prompt_tokens` and `cache_write_tokens`, populated by all
 three providers and surfaced as `gen_ai.usage.cached_input_tokens` /
-`gen_ai.usage.cache_write_input_tokens` span attributes.
+`gen_ai.usage.cache_write_input_tokens` span attributes. Anthropic also reports how much of the
+write was at the one-hour lifetime (`usage.cache_creation.ephemeral_1h_input_tokens`), recorded as
+`cache_write_1h_tokens` — a subset of `cache_write_tokens` — and exported as its own
+`cache_write_1h` token bucket, because it is billed at 2× the input price rather than 1.25×.
 
 Two providers reported nothing at all on the streaming path — which is the path the processing loop
 uses, so the profiles that matter most were unmeasurable:
@@ -133,6 +193,82 @@ per provider, because providers report it in the `done` event's metadata and the
 no span of its own. Doing it at the retry layer is what makes `gen_ai.usage.*` present for every
 provider instead of only the ones that instrument themselves.
 
+## Other providers
+
+Caching on OpenAI and Gemini is driven by the same rule — send each request as an extension of the
+last — but the controls differ, so each adapter applies what its API offers. Everything above the
+adapters (the stable system prompt, the time stamped on user messages, history-level fixes) applies
+to all of them unchanged.
+
+### OpenAI
+
+GPT-5.6 and later accept explicit breakpoints, cache lifetimes and `additional_tools` input items on
+the Responses API, with writes billed at 1.25× (30 minutes) or 2.5× (12 hours) and reads at 0.1×. On
+those models:
+
+- **The tools and stable system prompt carry a 12-hour breakpoint.** Shared by every conversation on
+  a profile and changed only by a note, skill or config edit, they are read back by a turn that
+  arrives after the 30-minute default expired. The position never moves, so nothing is re-written at
+  the longer lifetime.
+- **The agent loop keeps OpenAI's implicit breakpoint**, which caches each tool round at the end of
+  the latest message for the next. A non-streamed request is one-shot and runs in explicit-only
+  mode, writing nothing past the shared prefix.
+- **The `tools` array is fixed.** An activation appends an `additional_tools` item after the outputs
+  that activated it, the counterpart of Anthropic's `tool_addition` blocks.
+
+Earlier models, Chat Completions and OpenAI-compatible backends get none of this; they reject the
+fields.
+
+### Gemini
+
+Gemini caches implicitly, with no breakpoints, no write charge and no lifetime control, so prefix
+stability is the only lever, and the adapter already holds it: every system message is sent where it
+occurred, and thought signatures are replayed exactly as received. Explicit caching
+(`cachedContents`) exists on Flash but not on Gemini 4 Argon, and was measured at roughly $8–17 a
+month net of storage — not yet worth the lifecycle of recreating a cache whenever the prompt
+changes.
+
+## Deliberate simplifications
+
+- **An interrupted turn that activated a deferred tool rewrites the cache once.** The
+  `tool_addition` system message that surfaces the tool may only precede an assistant turn or end
+  the request. When a user message lands directly on the tool results instead of the model's reply,
+  the addition moves past it, so the request diverges from the one before at that point. Only an
+  interrupted turn produces this shape, and the cost is one rewrite of the conversation's cache
+  entry; the property test models the loop's ordinary shape and leaves this one out.
+- **System notices lose the operator role.** Rendered as a labelled user block rather than a native
+  mid-conversation `system` message, a notice reads to the model as context from the harness rather
+  than as an operator instruction. Before this change it was in `system`; nothing in the notices
+  requires operator authority, and the placement rules of the native role would make it change shape
+  between requests.
+- **The conversation history keeps the five-minute lifetime.** A turn that arrives more than five
+  minutes after the last one rewrites the history at 1.25×. A one-hour breakpoint at the end of the
+  settled history was shipped and taken out again, because it costs more than it saves. Moving the
+  breakpoint each turn writes every turn twice: at five minutes during the turn, then again at one
+  hour on the next turn, since a one-hour write is charged from the last one-hour entry even when a
+  warm five-minute entry covers more. No placement escapes the underlying arithmetic. Writing a span
+  at one hour costs an extra 0.75× input, and pays back 1.15× only if the next turn arrives five to
+  sixty minutes later, so it breaks even when that happens 65% of the time. Measured on production
+  Anthropic turns (September–October 2026), it happens 36% of the time. Even conditioned on the
+  previous gap, the most predictable case reaches only 47%. Replaying those turns against simulated
+  cache state put every variant tried above the five-minute baseline: the moving breakpoint, one
+  moved only when the tail had expired or only after enough new history, one anchored at compaction
+  boundaries, and a one-hour tail. Revisit only if the gap distribution changes enough to clear that
+  bar.
+- **On Gemini, activating a deferred tool costs that request its cache.** Gemini cannot add a tool
+  mid-conversation, so the tool list grows on activation and everything after it misses. In
+  production every such request missed (160 of 160), costing about $5 a month; sending every
+  on-demand tool on every request instead was measured at 3–60× that, per tool server.
+- **No long-lived breakpoint at the end of the settled history on OpenAI.** It would move every
+  turn, re-writing the turn just finished at 2.5× on the next request whether or not the cache was
+  still warm. On deep-tier traffic that costs about four times what it saves, because most
+  follow-ups arrive within the 30 minutes the default already covers.
+- **OpenAI structured and JSON calls get no cache controls.** They go through Chat Completions,
+  where the controls are not offered; they are few, and run on the default implicit caching.
+- **Diagnostics compare against the newest assistant turn only.** If that turn was served by another
+  provider, or predates response ids being stored, the request opts in without a predecessor and the
+  first divergence after it goes unreported.
+
 ## Deferred
 
 **Move `current_time` and `aggregated_other_context` out of the system prompt entirely**, to the end
@@ -163,7 +299,7 @@ telemetry above to confirm rather than assume. It also interacts with the 20-blo
 telemetry shows activation is frequent, Anthropic's `defer_loading` plus tool search would let tool
 schemas be appended rather than swapped, preserving the prefix.
 
-**The 20-block lookback window.** A breakpoint searches back at most 20 content blocks for a prior
-cache entry. A single iteration emitting more than 20 blocks (many parallel tool calls) would
-silently miss. Not currently instrumented; the cache-read telemetry would show it as an unexplained
-miss.
+**The 20-block lookback window.** *Since done — see "Anthropic breakpoint placement" above.* A
+breakpoint searches back at most 20 content blocks for a prior cache entry, so a single iteration
+emitting more than 20 blocks silently missed. The second conversation breakpoint removes the
+dependence on the window.

@@ -8,7 +8,7 @@ in unchanged, in the right position, and must not leak into other providers.
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Self
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel
@@ -18,12 +18,14 @@ from family_assistant.llm.base import InvalidRequestError, LLMProviderError
 from family_assistant.llm.messages import (
     AssistantMessage,
     LLMMessage,
+    SystemMessage,
     ToolMessage,
     UserMessage,
 )
 from family_assistant.llm.providers.anthropic_client import (
     AnthropicClient,
     log_input_transformations,
+    request_binding_prefix,
 )
 from family_assistant.tools.types import ToolDefinition
 
@@ -354,18 +356,32 @@ class _FakeAnthropicStream:
         )
 
 
+class _RecordingCreate:
+    """Stands in for ``messages.create``, returning one response and recording requests."""
+
+    def __init__(self, response: object) -> None:
+        self.response = response
+        self.requests: list[dict[str, object]] = []
+
+    async def __call__(self, **kwargs: object) -> object:
+        self.requests.append(kwargs)
+        return self.response
+
+
+async def _no_vcr_replay(_params: dict[str, object]) -> None:
+    return None
+
+
 async def test_production_stream_loop_emits_thinking_delta() -> None:
     """The production messages.stream branch keeps thinking separate from text."""
     client = AnthropicClient(api_key="test-key", model="claude-sonnet-4-6")
     fake_stream = _FakeAnthropicStream()
 
     with (
+        patch.object(client, "_maybe_parse_vcr_stream", new=_no_vcr_replay),
         patch.object(
-            client,
-            "_maybe_parse_vcr_stream",
-            new=AsyncMock(return_value=None),
+            client.client.messages, "stream", new=lambda **_kwargs: fake_stream
         ),
-        patch.object(client.client.messages, "stream", return_value=fake_stream),
     ):
         events = [
             event
@@ -377,7 +393,11 @@ async def test_production_stream_loop_emits_thinking_delta() -> None:
     assert [event.type for event in events] == ["thinking", "done"]
     assert events[0].content == "Checking the arithmetic"
     assert events[1].metadata is not None
-    assert events[1].metadata.get("provider_metadata") == _thinking_metadata()
+    provider_metadata = events[1].metadata.get("provider_metadata")
+    assert isinstance(provider_metadata, dict)
+    assert provider_metadata["thinking_blocks"] == [THINKING_BLOCK]
+    assert provider_metadata["response_id"] == "msg_fake"
+    assert isinstance(provider_metadata["thinking_prefix"], str)
 
 
 _SHIPPED_THINKING_PARAMS: dict[str, dict[str, object]] = {
@@ -494,17 +514,21 @@ async def test_structured_output_keeps_thinking_and_the_configured_effort() -> N
         usage=SimpleNamespace(input_tokens=1, output_tokens=1),
         stop_reason="end_turn",
     )
-    create = AsyncMock(return_value=response)
+    create = _RecordingCreate(response)
 
     with patch.object(client.client.messages, "create", new=create):
         result = await client.generate_structured([UserMessage(content="hi")], _Model)
 
     assert result == _Model(answer="42")
-    assert create.await_args is not None
-    sent = create.await_args.kwargs
-    assert sent["output_config"]["effort"] == "high"
-    assert sent["output_config"]["format"]["type"] == "json_schema"
-    assert sent["thinking"]["type"] == "adaptive"
+    assert len(create.requests) == 1
+    sent = create.requests[0]
+    output_config = sent["output_config"]
+    thinking = sent["thinking"]
+    assert isinstance(output_config, dict)
+    assert isinstance(thinking, dict)
+    assert output_config["effort"] == "high"
+    assert output_config["format"]["type"] == "json_schema"
+    assert thinking["type"] == "adaptive"
     assert "tools" not in sent
 
 
@@ -528,7 +552,7 @@ async def test_reply_ignoring_the_required_tool_is_a_provider_error(
     reply without the tool call it required.
     """
     client = _shipped_client()
-    create = AsyncMock(return_value=_text_only_response())
+    create = _RecordingCreate(_text_only_response())
 
     with (
         patch.object(client.client.messages, "create", new=create),
@@ -541,7 +565,7 @@ async def test_reply_ignoring_the_required_tool_is_a_provider_error(
 
 async def test_auto_reply_without_a_tool_call_is_fine() -> None:
     client = _shipped_client()
-    create = AsyncMock(return_value=_text_only_response())
+    create = _RecordingCreate(_text_only_response())
 
     with patch.object(client.client.messages, "create", new=create):
         output = await client.generate_response(
@@ -583,10 +607,54 @@ def test_no_binding_without_a_thinking_config() -> None:
     assert "extra_headers" not in params
 
 
-def test_prefix_mismatches_are_logged_as_warnings(
+def test_default_thinking_model_without_config_still_drops_mismatched_blocks() -> None:
+    """Fable 5.2 thinks with no ``thinking`` configured, so it still needs the binding.
+
+    The ``claude_fable_5_2`` tier carries no llm_parameters; without this the
+    request replayed bound thinking blocks with no ``drop_block`` and a
+    changed prefix was a 400 on every retry.
+    """
+    client = AnthropicClient(api_key="test-key", model="claude-fable-5-2")
+
+    params = client._build_request_params([], None, None, "auto", streaming=True)
+
+    assert params["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+    assert params["extra_headers"]["anthropic-beta"] == (
+        "thinking-binding-controls-2026-08-01"
+    )
+
+
+def test_model_that_does_not_think_by_default_gets_no_thinking_added() -> None:
+    """Opus 4.8 runs without thinking when it is omitted; adding it would change that."""
+    client = AnthropicClient(api_key="test-key", model="claude-opus-4-8")
+
+    params = client._build_request_params([], None, None, "auto", streaming=True)
+
+    assert "thinking" not in params
+    assert "extra_headers" not in params
+
+
+def test_between_tools_thinking_is_left_without_a_binding() -> None:
+    """``block_binding`` alongside ``between_tools`` is a 400 on Sonnet 5.5."""
+    client = AnthropicClient(
+        api_key="test-key",
+        model="claude-sonnet-5-5",
+        model_parameters={"claude-sonnet-5-5": {"thinking": {"type": "between_tools"}}},
+    )
+
+    params = client._build_request_params([], None, None, "auto", streaming=True)
+
+    assert params["thinking"] == {"type": "between_tools"}
+    assert "extra_headers" not in params
+
+
+def test_prefix_mismatches_are_logged_as_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A changed history is worth a warning; a model switch is expected."""
+    """A changed history must not pass silently; a model switch is expected."""
     message = SimpleNamespace(
         input_transformations=[
             {
@@ -610,6 +678,102 @@ def test_prefix_mismatches_are_logged_as_warnings(
         for record in caplog.records
     }
     assert levels == {
-        "prefix_binding_mismatch": "WARNING",
+        "prefix_binding_mismatch": "ERROR",
         "model_binding_mismatch": "INFO",
     }
+
+
+def _bound_history(
+    client: AnthropicClient,
+    *,
+    thinking_prefix: str | None,
+    system_prompt: str = "You are helpful.",
+) -> list[LLMMessage]:
+    """A two-turn history whose assistant turn carries recorded thinking."""
+    metadata = _thinking_metadata()
+    if thinking_prefix is not None:
+        metadata["thinking_prefix"] = thinking_prefix
+    return [
+        SystemMessage(content=system_prompt),
+        UserMessage(content="What is 42 times 17?"),
+        AssistantMessage(content="714.", provider_metadata=metadata),
+        UserMessage(content="And times 18?"),
+    ]
+
+
+def _first_request_prefix(client: AnthropicClient) -> str:
+    """The prefix fingerprint the first turn's response was produced against."""
+    params = client._assemble_request(
+        [
+            SystemMessage(content="You are helpful."),
+            UserMessage(content="What is 42 times 17?"),
+        ],
+        None,
+        None,
+        streaming=True,
+    )
+    return request_binding_prefix(params)
+
+
+def _replayed_block_types(params: dict[str, object]) -> list[object]:
+    messages = params["messages"]
+    assert isinstance(messages, list)
+    assistant = messages[1]
+    assert isinstance(assistant, dict)
+    content = assistant["content"]
+    assert isinstance(content, list)
+    return [block["type"] for block in content if isinstance(block, dict)]
+
+
+def test_thinking_replayed_against_its_own_prefix_is_kept(
+    client: AnthropicClient,
+) -> None:
+    """The next request extends the one that produced the thinking, so it stays.
+
+    The cache breakpoint moves between the two requests, which must not count
+    as a change of prefix.
+    """
+    history = _bound_history(client, thinking_prefix=_first_request_prefix(client))
+
+    params = client._assemble_request(history, None, None, streaming=True)
+
+    assert _replayed_block_types(params) == ["thinking", "text"]
+
+
+def test_thinking_whose_system_prompt_changed_is_dropped(
+    client: AnthropicClient,
+) -> None:
+    """A note write changes the system prompt, so the earlier thinking no longer binds."""
+    history = _bound_history(
+        client,
+        thinking_prefix=_first_request_prefix(client),
+        system_prompt="You are helpful. Remember: the dog is called Rex.",
+    )
+
+    params = client._assemble_request(history, None, None, streaming=True)
+
+    assert _replayed_block_types(params) == ["text"]
+
+
+def test_thinking_without_a_recorded_prefix_is_dropped(
+    client: AnthropicClient,
+) -> None:
+    """Thinking stored before prefixes were recorded cannot be shown to still bind."""
+    history = _bound_history(client, thinking_prefix=None)
+
+    params = client._assemble_request(history, None, None, streaming=True)
+
+    assert _replayed_block_types(params) == ["text"]
+
+
+def test_thinking_only_turn_keeps_its_thinking(client: AnthropicClient) -> None:
+    """An assistant turn cannot be sent empty, so its thinking is left for the API."""
+    history: list[LLMMessage] = [
+        UserMessage(content="What is 42 times 17?"),
+        AssistantMessage(content=None, provider_metadata=_thinking_metadata()),
+        UserMessage(content="Hello?"),
+    ]
+
+    params = client._assemble_request(history, None, None, streaming=True)
+
+    assert _replayed_block_types(params) == ["thinking"]

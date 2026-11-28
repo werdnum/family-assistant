@@ -1,5 +1,5 @@
 # Use the official UV image as the base
-FROM ghcr.io/astral-sh/uv:debian-slim AS base
+FROM ghcr.io/astral-sh/uv:0.13.7-debian-slim@sha256:f6da342fe598dc462a7e6f61e7b3bf7fc84e381467efbdf29ccc1d32f2fc68a4 AS base
 
 # Create non-root user and group early in the build with specific UID/GID
 RUN groupadd -r -g 1001 appuser && useradd -r -u 1001 -g appuser -m -d /home/appuser -s /bin/bash appuser
@@ -21,8 +21,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     gnupg \
     && \
     # Add NodeSource repository for newer Node.js
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -     && \
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -     && \
     apt-get install -y --no-install-recommends nodejs && \
+    sed -i \
+        -e 's|^mozilla/emSign_ECC_Root_CA_-_G3.crt|!&|' \
+        -e 's|^mozilla/Comodo_AAA_Services_root.crt|!&|' \
+        /etc/ca-certificates.conf && \
     update-ca-certificates && \
     # Clean up apt cache to reduce image size
     rm -rf /var/lib/apt/lists/*
@@ -31,8 +35,14 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # replaces @modelcontextprotocol/server-brave-search, which came from the archived MCP
 # reference-server collection and has a monthly rate-limit counter that never resets,
 # permanently failing "Rate limit exceeded" after ~15,000 calls until the process restarts.
-ARG BRAVE_SEARCH_MCP_VERSION=2.1.3
-RUN npm install --global "@brave/brave-search-mcp-server@${BRAVE_SEARCH_MCP_VERSION}"
+#
+# It is installed from its own lockfile rather than with `npm install --global`, because the
+# package pins @modelcontextprotocol/sdk to an exact version with known advisories, and only a
+# project install honours the `overrides` that lift it.
+COPY docker/brave-search-mcp/package.json docker/brave-search-mcp/package-lock.json /opt/brave-search-mcp/
+RUN cd /opt/brave-search-mcp && \
+    npm ci --omit=dev && \
+    ln -s /opt/brave-search-mcp/node_modules/.bin/brave-search-mcp-server /usr/local/bin/brave-search-mcp-server
 
 # Set working directory and prepare directories with proper permissions
 WORKDIR /app
@@ -51,7 +61,7 @@ RUN uv venv /app/.venv && \
 ENV PATH="/app/.venv/bin:$PATH"
 
 # --- Install Deno ---
-ARG DENO_VERSION=v2.2.11
+ARG DENO_VERSION=v2.9.8
 ARG TARGETARCH
 # Select the correct Deno binary based on architecture
 RUN ARCHITECTURE="" && \
@@ -91,8 +101,8 @@ ENV UV_TOOL_DIR=/uv/tools
 # server dies with an ImportError before it can speak MCP. Pin the SDK to the 1.x line the
 # application itself resolves. scripts/check_mcp_servers.py fails the container smoke test if this
 # regresses.
-RUN uv tool install mcp-server-time --with "mcp<2"
-RUN uv tool install mcp-server-fetch --with "mcp<2"
+RUN uv tool install mcp-server-time --with "mcp<2" --with "certifi>=2026.10.19"
+RUN uv tool install mcp-server-fetch --with "mcp<2" --with "certifi>=2026.10.19"
 
 # Switch back to root for remaining system-level operations
 USER root
@@ -119,11 +129,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Update PATH separately (use home directory agnostic path)
 ENV PATH="${UV_TOOL_BIN_DIR}:/home/appuser/.deno/bin:/usr/local/bin:${PATH}"
 
-# --- Install Python dependencies for contrib/scrape_mcp.py and Playwright browsers ---
-# Install rebrowser-playwright and markitdown packages first
-# Pin rebrowser-playwright to match pyproject.toml version to ensure browser compatibility
+# Install browser tooling from the same lock used by the application, before
+# downloading the matching browser binaries.
+COPY --chown=appuser:appuser pyproject.toml uv.lock ./
 USER appuser
-RUN uv pip install "rebrowser-playwright>=1.52.0" "markitdown[html]>=0.1.0"
+RUN uv sync --locked --no-install-project --extra local-embeddings
 
 # Install Playwright system dependencies and browser
 # Note: We install deps manually to handle renamed packages in newer Debian
@@ -156,6 +166,14 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     fonts-unifont \
     && rm -rf /var/lib/apt/lists/*
 
+# The npm bundled with the NodeSource package lags behind npm releases, and its vendored
+# dependencies (undici, brace-expansion) carry advisories fixed in later npm releases. This must
+# come after the last `apt-get upgrade`: the earlier apt layer is cached for weeks, so this one
+# upgrades the nodejs package whenever NodeSource has shipped a release since, and dpkg rewrites
+# the bundled npm over an upgrade made before it.
+ARG NPM_VERSION=11.21.2
+RUN npm install --global "npm@${NPM_VERSION}" && npm --version
+
 # Switch to appuser for browser installation
 USER appuser
 RUN python -m rebrowser_playwright install chromium && \
@@ -163,13 +181,6 @@ RUN python -m rebrowser_playwright install chromium && \
     ls -la ${PLAYWRIGHT_BROWSERS_PATH}/
 
 USER root
-
-# Copy dependency definition files
-COPY --chown=appuser:appuser pyproject.toml uv.lock* ./
-
-# Install Python dependencies (without installing the project itself yet)
-USER appuser
-RUN uv sync --no-install-project --extra local-embeddings
 
 # --- Frontend Build Stage ---
 # Copy frontend package files first for layer caching
@@ -197,13 +208,45 @@ COPY --chown=appuser:appuser . .
 # Install the package using uv sync to ensure uv.lock continues to apply.
 # This completes the installation by adding the project itself.
 USER appuser
-RUN uv sync --extra local-embeddings
+RUN uv sync --locked --extra local-embeddings
 
 # The production app serves prebuilt assets from src/family_assistant/static/dist.
 # Keeping the frontend workspace in the runtime image also keeps npm lockfiles and
 # build-only dependencies visible to vulnerability scanners.
 USER root
 RUN rm -rf /app/frontend
+
+# pip vendors its own copies of certifi, urllib3, msgpack and setuptools (pkg_resources), which
+# vulnerability scanners report and which no uv sync can upgrade. Nothing here runs pip, but it
+# reaches the image three ways: uv-managed Python interpreters ship it in their base
+# site-packages; llm and sqlite-utils depend on it (only for their `install` subcommands, which
+# the application never calls), so `uv sync` puts it in the app venv; and that sync leaves its
+# unpacked wheel in the uv cache. Remove it from all three. HOME is set explicitly because the
+# earlier `ENV HOME=/home/appuser` also applies to root.
+RUN set -eu; \
+    venv_purelib="$(/app/.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+    rm -rf "$venv_purelib/pip" "$venv_purelib"/pip-*.dist-info /app/.venv/bin/pip /app/.venv/bin/pip3*; \
+    if /app/.venv/bin/python -c 'import pip' 2>/dev/null; then echo "pip still importable from the app venv" >&2; exit 1; fi; \
+    uv cache clean pip; \
+    if find "$UV_CACHE_DIR" -path '*/pip/_vendor/vendor.txt' | grep -q .; then echo "pip still in the uv cache" >&2; exit 1; fi; \
+    found=0; \
+    for dir in "$(HOME=/root uv python dir)" "$(HOME=/home/appuser uv python dir)"; do \
+        for py in "$dir"/*/bin/python3; do \
+            [ -x "$py" ] || continue; \
+            found=1; \
+            purelib="$("$py" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+            rm -rf "$purelib/pip" "$purelib"/pip-*.dist-info; \
+            if "$py" -c 'import pip' 2>/dev/null; then echo "pip still importable from $py" >&2; exit 1; fi; \
+        done; \
+    done; \
+    [ "$found" = 1 ] || { echo "no uv-managed Python found" >&2; exit 1; }
+
+# The npm that NodeSource bundles vendors undici 6.28.0 and brace-expansion 5.0.9, which carry
+# advisories; the npm upgrade above replaces them. Scanners still report those versions against
+# the published image, so list every copy in the final filesystem and fail if a vulnerable one
+# survives, whichever layer it came from.
+COPY docker/check-node-vendored.js /tmp/check-node-vendored.js
+RUN node /tmp/check-node-vendored.js && rm /tmp/check-node-vendored.js
 USER appuser
 
 # --- Runtime Configuration ---

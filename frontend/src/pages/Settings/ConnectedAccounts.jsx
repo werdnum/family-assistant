@@ -12,6 +12,8 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import ChatGPTPlanCard from './ChatGPTPlanCard';
+import LinkWalletCard from './LinkWalletCard';
 
 const SCOPE_LABELS = {
   'https://www.googleapis.com/auth/gmail.readonly': 'Gmail read access',
@@ -314,6 +316,10 @@ const ConnectedAccounts = () => {
           )}
         </CardContent>
       </Card>
+
+      <ChatGPTPlanCard />
+
+      <LinkWalletCard />
 
       <AlertDialog
         open={confirmDisconnect}

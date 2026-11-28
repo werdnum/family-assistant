@@ -5,13 +5,14 @@ import re
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, NamedTuple, cast
-from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
-import caldav
 import pytest
+from caldav.calendarobjectresource import Event
+from caldav.davclient import DAVClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from family_assistant.caldav_sync import sync_result
 from family_assistant.calendar_integration import (
     fetch_upcoming_events,  # Added import
 )
@@ -51,6 +52,7 @@ from tests.mocks.mock_llm import (
     RuleBasedMockLLMClient,
     get_last_message_text,
 )
+from tests.mocks.recording_chat_interface import RecordingChatInterface
 
 logger = logging.getLogger(__name__)
 
@@ -124,19 +126,19 @@ def parse_search_results(search_result: str) -> list[SearchResultEntry]:
 
 def get_radicale_client(
     radicale_server_details: tuple[str, str, str, str],
-) -> caldav.DAVClient:
+) -> DAVClient:
     """Helper to get a caldav client for the test Radicale server."""
     base_url, user, passwd, _ = radicale_server_details
-    return caldav.DAVClient(url=base_url, username=user, password=passwd, timeout=30)
+    return DAVClient(url=base_url, username=user, password=passwd, timeout=30)
 
 
 async def get_event_by_summary_from_radicale(
     radicale_server_details: tuple[str, str, str, str],  # Includes calendar_url now
     event_summary: str,
-) -> caldav.objects.Event | None:
+) -> Event | None:
     """Fetches an event by its summary from the specified calendar_url on Radicale."""
     base_url, user, passwd, calendar_url = radicale_server_details
-    client = caldav.DAVClient(
+    client = DAVClient(
         url=base_url, username=user, password=passwd, timeout=30
     )  # Use base_url for client
 
@@ -150,9 +152,9 @@ async def get_event_by_summary_from_radicale(
         logger.exception(f"Error getting calendar at URL '{calendar_url}': {e_get_cal}")
         return None
 
-    events = await asyncio.to_thread(target_calendar.events)
-    for event_obj in events:  # event_obj is caldav.objects.Event
-        # caldav.objects.Event.data is a vobject.base.Component
+    events = sync_result(await asyncio.to_thread(target_calendar.get_events))
+    for event_obj in events:  # event_obj is Event
+        # Event.data is a vobject.base.Component
         # We need to access the VEVENT component and then its summary.
         try:
             vevent = event_obj.vobject_instance.vevent
@@ -329,7 +331,7 @@ async def test_modify_event(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service_for_add.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),  # Mock interface for this interaction
+        chat_interface=RecordingChatInterface(),
         interface_type="test_initial_add",  # Distinguish interface type
         conversation_id=f"{TEST_CHAT_ID}_initial_add",  # Distinguish conversation
         trigger_content_parts=[{"type": "text", "text": user_message_create_original}],
@@ -537,7 +539,7 @@ async def test_modify_event(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test",
         conversation_id=TEST_CHAT_ID,
         trigger_content_parts=[{"type": "text", "text": user_message_modify}],
@@ -681,7 +683,7 @@ async def test_delete_event(
         calendar_config=test_calendar_config,
     )
     processing_service = ProcessingService(
-        llm_client=MagicMock(),  # Will be replaced
+        llm_client=RuleBasedMockLLMClient(rules=[]),
         tools_provider=composite_provider,
         context_providers=[],
         service_config=service_config,
@@ -708,7 +710,7 @@ async def test_delete_event(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test",
         conversation_id=TEST_CHAT_ID,
         trigger_content_parts=[{"type": "text", "text": user_message_create_to_delete}],
@@ -795,7 +797,7 @@ async def test_delete_event(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test",
         conversation_id=TEST_CHAT_ID,
         trigger_content_parts=[{"type": "text", "text": user_message_delete}],
@@ -894,7 +896,7 @@ async def test_search_events(
         calendar_config=test_calendar_config,
     )
     processing_service = ProcessingService(
-        llm_client=MagicMock(),  # Will be replaced for each phase
+        llm_client=RuleBasedMockLLMClient(rules=[]),
         tools_provider=composite_provider,
         context_providers=[],
         service_config=service_config,
@@ -954,7 +956,7 @@ async def test_search_events(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test_search",
         conversation_id=f"{TEST_CHAT_ID}_add1",
         trigger_content_parts=[
@@ -1023,7 +1025,7 @@ async def test_search_events(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test_search",
         conversation_id=f"{TEST_CHAT_ID}_add2",
         trigger_content_parts=[
@@ -1141,7 +1143,7 @@ async def test_search_events(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test",
         conversation_id=TEST_CHAT_ID,
         trigger_content_parts=[{"type": "text", "text": user_message_search}],
@@ -1363,7 +1365,7 @@ async def test_similarity_based_search_finds_similar_events(
         calendar_config=test_calendar_config,
     )
     processing_service = ProcessingService(
-        llm_client=MagicMock(),  # Will be replaced
+        llm_client=RuleBasedMockLLMClient(rules=[]),
         tools_provider=composite_provider,
         context_providers=[],
         service_config=service_config,
@@ -1423,7 +1425,7 @@ async def test_similarity_based_search_finds_similar_events(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test_similarity",
         conversation_id=f"{TEST_CHAT_ID}_similarity_add1",
         trigger_content_parts=[{"type": "text", "text": f"schedule {event1_summary}"}],
@@ -1485,7 +1487,7 @@ async def test_similarity_based_search_finds_similar_events(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test_similarity",
         conversation_id=f"{TEST_CHAT_ID}_similarity_add2",
         trigger_content_parts=[{"type": "text", "text": f"schedule {event2_summary}"}],
@@ -1551,7 +1553,7 @@ async def test_similarity_based_search_finds_similar_events(
     db_context = Database(engine=pg_vector_db_engine)
     result = await processing_service.handle_chat_interaction(
         db_context=db_context,
-        chat_interface=MagicMock(),
+        chat_interface=RecordingChatInterface(),
         interface_type="test_similarity",
         conversation_id=f"{TEST_CHAT_ID}_similarity_add3",
         trigger_content_parts=[{"type": "text", "text": f"schedule {event3_summary}"}],

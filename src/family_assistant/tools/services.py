@@ -10,9 +10,10 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from sqlalchemy.exc import IntegrityError
 
@@ -29,13 +30,19 @@ from family_assistant.security.taint import (
     TaintSource,
     TaintSourceType,
     TurnTaintState,
+    agent_request_source,
     merge_taint_state_into_tracker,
     merge_taint_state_origins,
     unknown_external_taint_metadata,
 )
+from family_assistant.security.taint_audit import taint_audit_sources
 from family_assistant.services.tool_call_review import (
+    BrowserBriefReviewMode,
+    ToolCallReviewStatus,
     TriggerReviewInput,
     build_delegation_review_trigger,
+    collect_earlier_requests,
+    earlier_requests_to_json,
 )
 from family_assistant.storage.delegation_runs import (
     CANCELLABLE_DELEGATION_STATUSES,
@@ -43,7 +50,15 @@ from family_assistant.storage.delegation_runs import (
     delegated_subconversation_id,
 )
 from family_assistant.storage.tasks import TaskPriority
-from family_assistant.tools.browser_session import delegated_browser_scope
+from family_assistant.tools.browser_session import (
+    BROWSER_BRIEF_REVIEW_PROFILES,
+    browser_scope_key,
+    continues_parent_browser_tab,
+    delegated_browser_scope,
+    initialize_browser_session_review_mode,
+    is_browser_scope_unchecked,
+    mark_browser_scope_checked,
+)
 from family_assistant.tools.outcomes import ACTION_DECLINED_PREFIX
 from family_assistant.tools.types import (
     ConfirmationOutcome,
@@ -55,7 +70,7 @@ from family_assistant.tools.types import (
 from family_assistant.utils.clock import SystemClock
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from datetime import datetime
 
     from family_assistant.config_models import ToolsConfig
@@ -69,6 +84,7 @@ if TYPE_CHECKING:
     from family_assistant.storage.repositories.delegation_runs import (
         DelegationRunDict,
         DelegationRunSummary,
+        EarlierRequestRecord,
     )
     from family_assistant.tools.types import (
         ToolConfirmationAuthorization,
@@ -185,6 +201,19 @@ async def _delegation_review_trigger(
     ``tool_call_review_messages``, which carries prior turns as well: an earlier
     request must not arrive labelled as the one that authorized this delegation.
     """
+    started_by_human = exec_context.tool_call_review_trigger is None
+    earlier = (
+        await collect_earlier_requests(
+            exec_context.db_context,
+            interface_type=exec_context.interface_type,
+            conversation_id=exec_context.conversation_id,
+            subconversation_id=exec_context.subconversation_id,
+            processing_profile_id=exec_context.processing_profile_id,
+            source_turn_id=exec_context.turn_id,
+        )
+        if started_by_human and exec_context.turn_id is not None
+        else None
+    )
     return await build_delegation_review_trigger(
         exec_context.db_context,
         trigger_type="delegation_request",
@@ -197,9 +226,103 @@ async def _delegation_review_trigger(
         # event, a schedule, a script -- is exactly one carrying a review
         # trigger. An interactive turn carries none, and only it holds a human
         # message.
-        source_started_by_human=exec_context.tool_call_review_trigger is None,
+        source_started_by_human=started_by_human,
         inherited=exec_context.tool_call_review_trigger,
+        earlier_requests=earlier,
     )
+
+
+async def _run_review_context(
+    exec_context: ToolExecutionContext,
+    *,
+    user_request: str,
+    resume_delegation_id: str | None,
+) -> tuple[tuple[str, TaintMetadata] | None, tuple[tuple[str, TaintMetadata], ...]]:
+    """What a queued run's review answers to, resolved while its turn runs.
+
+    The originating request (see :func:`_run_originating_request`) and the
+    conversation's earlier requests, both recorded on the run so the worker
+    reviews against what this turn could see.
+    """
+    trigger = await _delegation_review_trigger(exec_context, definition=user_request)
+    originating = await _run_originating_request(
+        exec_context, trigger=trigger, resume_delegation_id=resume_delegation_id
+    )
+    return originating, trigger.earlier_requests
+
+
+class DelegatedRunReviewRecord(TypedDict):
+    """What a queued run's review answers to, as recorded on the run."""
+
+    originating_request: str | None
+    originating_request_taint_json: TaintMetadata | None
+    earlier_requests_json: list[EarlierRequestRecord] | None
+
+
+async def delegated_run_review_record(
+    exec_context: ToolExecutionContext,
+    *,
+    request: str,
+    resume_delegation_id: str | None = None,
+) -> DelegatedRunReviewRecord:
+    """The review context every worker-run delegation records when it is created.
+
+    Every creator of a delegation run spreads this into ``create_run``, so a
+    run queued by ``start_thread`` or ``post_to_conversation`` is reviewed
+    against the same requests as one queued by ``delegate_to_service``.
+    """
+    originating, earlier_requests = await _run_review_context(
+        exec_context,
+        user_request=request,
+        resume_delegation_id=resume_delegation_id,
+    )
+    return {
+        "originating_request": originating[0] if originating else None,
+        "originating_request_taint_json": originating[1] if originating else None,
+        "earlier_requests_json": earlier_requests_to_json(earlier_requests),
+    }
+
+
+async def _run_originating_request(
+    exec_context: ToolExecutionContext,
+    *,
+    trigger: TriggerReviewInput,
+    resume_delegation_id: str | None,
+) -> tuple[str, TaintMetadata] | None:
+    """The human request a queued run will answer, resolved while its turn runs.
+
+    Resolved now rather than when the worker claims the run, because only the
+    live turn knows what it inherited: a completion wake or another delegated
+    run holds no human row of its own, and re-reading it later would find
+    nothing. A resumed run answers to the request that started the delegation
+    as well as to the one that resumed it, so the earlier run's recorded request
+    comes first -- but only when the resuming turn's own request qualifies, so a
+    resume from an untrusted turn cannot borrow the earlier run's standing.
+    """
+    text = trigger.originating_request
+    metadata = trigger.originating_request_taint_metadata
+    if text is None or metadata is None:
+        return None
+    if resume_delegation_id is None:
+        return text, metadata
+    prior = await _load_delegation_run(exec_context, resume_delegation_id)
+    prior_text = prior["originating_request"] if prior is not None else None
+    prior_metadata = (
+        prior["originating_request_taint_json"] if prior is not None else None
+    )
+    if prior_text is None or prior_metadata is None or prior_text == text:
+        return text, metadata
+    # Joined, the request is only as attributable as its weakest part: a
+    # relayed half makes the whole of it the relaying agent's.
+    relayed = next(
+        (
+            candidate
+            for candidate in (metadata, prior_metadata)
+            if agent_request_source(candidate) is not None
+        ),
+        None,
+    )
+    return f"{prior_text}\n\n{text}", relayed or metadata
 
 
 def _terminal_delegation_run(run: DelegationRunDict | None) -> bool:
@@ -427,6 +550,215 @@ async def _completed_delegation_result(
     return ToolResult(text=final_text_reply, attachments=delegated_attachments)
 
 
+async def _record_browser_brief_review_audit(
+    exec_context: ToolExecutionContext,
+    *,
+    target_service_id: str,
+    subconversation_id: str,
+    scope: str,
+    mode: BrowserBriefReviewMode,
+    status: str,
+    reason: str,
+    latency_ms: float,
+    used_fallback: bool,
+    is_resume: bool,
+    has_attachments: bool,
+) -> None:
+    """Persist one audit event for an upfront browser delegation brief review."""
+    state = (
+        exec_context.taint_tracker.snapshot()
+        if exec_context.taint_tracker is not None
+        else TurnTaintState.empty()
+    )
+    await exec_context.db_context.taint_audit_events.add(
+        event_id=str(uuid.uuid4()),
+        event_type="browser_brief_review",
+        conversation_id=exec_context.conversation_id,
+        turn_id=exec_context.turn_id,
+        processing_profile_id=target_service_id,
+        subconversation_id=subconversation_id,
+        tool_name="delegate_to_service",
+        tool_call_id=exec_context.tool_call_id,
+        sink_class=None,
+        max_tier=state.max_tier.config_value,
+        result_tier=None,
+        sources=taint_audit_sources(state),
+        requested_outcome="browser_brief_review",
+        effective_outcome=mode.value,
+        mode=None,
+        reason=reason,
+        arguments_summary=None,
+        artifact_id=None,
+        review_verdict=mode.value,
+        review_status=status,
+        review_latency_ms=float(latency_ms),
+        review_context={
+            "delegating_contexts": ["browser_brief_review"],
+            "allowed_verdicts": [
+                BrowserBriefReviewMode.CHECKED.value,
+                BrowserBriefReviewMode.UNCHECKED.value,
+            ],
+            "fallback_verdict": BrowserBriefReviewMode.CHECKED.value,
+            "browser_scope": scope,
+            "is_resume": is_resume,
+            "has_attachments": has_attachments,
+            "used_fallback": used_fallback,
+            "total_source_count": state.total_source_count,
+            "distinct_source_count": state.distinct_source_count,
+            "omitted_source_count": state.omitted_source_count,
+        },
+    )
+
+
+async def review_browser_delegation_brief(
+    exec_context: ToolExecutionContext,
+    *,
+    target_service: object,
+    source_service_id: str | None,
+    target_service_id: str,
+    subconversation_id: str,
+    brief_text: str,
+    has_attachments: bool,
+    is_resume: bool,
+) -> None:
+    """Decide upfront whether a delegated browser session runs checked or unchecked.
+
+    Never blocks the delegation and never prompts a human. Fails closed to
+    ``checked`` on any missing reviewer, disabled toggle, attachment, error,
+    timeout, malformed output, exhausted review budget, or post-restart resume.
+    """
+    if target_service_id not in BROWSER_BRIEF_REVIEW_PROFILES:
+        return
+    service_config = getattr(target_service, "service_config", None)
+    if getattr(service_config, "include_aggregated_context", False):
+        return
+    parent_service = getattr(exec_context, "processing_service", None)
+    app_config = getattr(parent_service, "app_config", None)
+    handoff = getattr(app_config, "browser_handoff_config", None)
+    if handoff is not None and target_service_id in handoff.autofill_capable_profiles:
+        return
+
+    if await continues_parent_browser_tab(
+        exec_context,
+        parent_service,
+        source_service_id,
+        target_service_id,
+    ):
+        if has_attachments:
+            parent_scope = await browser_scope_key(exec_context)
+            mark_browser_scope_checked(parent_scope)
+        return
+
+    scope = f"{exec_context.conversation_id or 'default'}/{subconversation_id}"
+
+    # Local import: infrastructure imports tool modules transitively.
+    from family_assistant.tools.infrastructure import (  # noqa: PLC0415
+        TaintTrackingToolsProvider,
+        find_provider_by_type,
+    )
+
+    target_tools_provider = getattr(target_service, "tools_provider", None)
+    taint_provider = (
+        find_provider_by_type(target_tools_provider, TaintTrackingToolsProvider)
+        if target_tools_provider is not None
+        else None
+    )
+    review_config = taint_provider.review_config if taint_provider is not None else None
+    reviewer = taint_provider.tool_call_reviewer if taint_provider is not None else None
+
+    if review_config is not None and not review_config.browser_brief_review_enabled:
+        mark_browser_scope_checked(scope)
+        await _record_browser_brief_review_audit(
+            exec_context,
+            target_service_id=target_service_id,
+            subconversation_id=subconversation_id,
+            scope=scope,
+            mode=BrowserBriefReviewMode.CHECKED,
+            status=ToolCallReviewStatus.DISABLED_FALLBACK.value,
+            reason=(
+                "Browser brief review is disabled; browser session runs in "
+                "checked mode."
+            ),
+            latency_ms=0,
+            used_fallback=True,
+            is_resume=is_resume,
+            has_attachments=has_attachments,
+        )
+        return
+
+    if is_resume and not is_browser_scope_unchecked(scope):
+        # Already checked, or the application restarted while history persisted:
+        # fail closed without invoking the reviewer.
+        mark_browser_scope_checked(scope)
+        return
+
+    if has_attachments:
+        mark_browser_scope_checked(scope)
+        await _record_browser_brief_review_audit(
+            exec_context,
+            target_service_id=target_service_id,
+            subconversation_id=subconversation_id,
+            scope=scope,
+            mode=BrowserBriefReviewMode.CHECKED,
+            status="attachment_forced_checked",
+            reason="Delegation carries attachments; browser session runs in checked mode.",
+            latency_ms=0,
+            used_fallback=False,
+            is_resume=is_resume,
+            has_attachments=True,
+        )
+        return
+
+    if reviewer is None:
+        mark_browser_scope_checked(scope)
+        await _record_browser_brief_review_audit(
+            exec_context,
+            target_service_id=target_service_id,
+            subconversation_id=subconversation_id,
+            scope=scope,
+            mode=BrowserBriefReviewMode.CHECKED,
+            status=ToolCallReviewStatus.DISABLED_FALLBACK.value,
+            reason="Tool-call reviewer is not configured; browser session runs in checked mode.",
+            latency_ms=0,
+            used_fallback=True,
+            is_resume=is_resume,
+            has_attachments=False,
+        )
+        return
+
+    budget_exhausted = (
+        review_config is not None
+        and exec_context.tool_call_review_state.review_count
+        >= review_config.max_reviews_per_turn
+    )
+    if not budget_exhausted:
+        exec_context.tool_call_review_state.review_count += 1
+
+    result = await reviewer.review_browser_brief(
+        brief_text,
+        budget_exhausted=budget_exhausted,
+    )
+    if is_resume:
+        if result.mode is BrowserBriefReviewMode.CHECKED:
+            mark_browser_scope_checked(scope)
+    else:
+        initialize_browser_session_review_mode(scope, result.mode.value)
+
+    await _record_browser_brief_review_audit(
+        exec_context,
+        target_service_id=target_service_id,
+        subconversation_id=subconversation_id,
+        scope=scope,
+        mode=result.mode,
+        status=result.status.value,
+        reason=result.reason,
+        latency_ms=result.latency_ms,
+        used_fallback=result.used_fallback,
+        is_resume=is_resume,
+        has_attachments=False,
+    )
+
+
 async def _synchronous_delegation_result(
     exec_context: ToolExecutionContext,
     *,
@@ -466,6 +798,16 @@ async def _synchronous_delegation_result(
         _inherited_authenticated_binding(exec_context, subconversation_id),
         delegated_browser_scope(exec_context, subconversation_id, target_service_id),
     ):
+        await review_browser_delegation_brief(
+            exec_context,
+            target_service=target_service,
+            source_service_id=exec_context.processing_profile_id,
+            target_service_id=target_service_id,
+            subconversation_id=subconversation_id,
+            brief_text=delegation_brief_text(content_parts),
+            has_attachments=any(part.get("type") != "text" for part in content_parts),
+            is_resume=False,
+        )
         return await _run_synchronous_delegation(
             exec_context,
             target_service=target_service,
@@ -479,7 +821,7 @@ async def _synchronous_delegation_result(
 @asynccontextmanager
 async def _inherited_authenticated_binding(
     exec_context: ToolExecutionContext, subconversation_id: str
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     """Lend this turn's authenticated session to one inline child turn.
 
     Bound for the child's lifetime only, and released afterwards, so ownership
@@ -502,6 +844,18 @@ async def _inherited_authenticated_binding(
         yield
     finally:
         release_borrowed_session(subconversation_id)
+
+
+def delegation_brief_text(content_parts: Sequence[ContentPartDict]) -> str:
+    """Extract human-readable brief text from delegated content parts."""
+    text_parts = [
+        text
+        for part in content_parts
+        if part.get("type") == "text" and isinstance(text := part.get("text"), str)
+    ]
+    if text_parts:
+        return "\n\n".join(text_parts)
+    return json.dumps(list(content_parts), sort_keys=True)
 
 
 async def _run_synchronous_delegation(
@@ -539,7 +893,7 @@ async def _run_synchronous_delegation(
             ),
             tool_call_review_trigger=await _delegation_review_trigger(
                 exec_context,
-                definition=json.dumps(content_parts, sort_keys=True),
+                definition=delegation_brief_text(content_parts),
             ),
             model_selection=model_selection,
         )
@@ -1309,6 +1663,11 @@ async def _enqueue_delegation(
         delivery_hint,
     )
     taint_state_json = current_taint_metadata(exec_context)
+    review_record = await delegated_run_review_record(
+        exec_context,
+        request=user_request,
+        resume_delegation_id=resume_delegation_id,
+    )
 
     logger.info(
         "Enqueuing delegated request to service profile '%s' with %d content parts "
@@ -1341,6 +1700,7 @@ async def _enqueue_delegation(
             # configuration deployment between enqueue and execution must not
             # change the models of a run that was already authorized.
             "model_selection_json": model_selection.to_json(),
+            **review_record,
         })
         if prepare_run is not None:
             await prepare_run(txn, delegation_id, subconversation_id)
@@ -1533,7 +1893,7 @@ SERVICE_TOOLS_DEFINITION: list[ToolDefinition] = [
                     },
                     "model_tier": {
                         "type": "string",
-                        "description": "Optional. Run the target on a specific model tier or a specific model, as listed with the target profile in your system prompt. Only values listed there are accepted; omit to use the target's default. A specific model has no fallback: if it is unavailable the delegation fails rather than quietly answering with another model, so several delegations to the same profile at different specific models (for example, to compare independent answers) each come from the model named.",
+                        "description": "Optional. Run the target on a specific model tier or a specific model, as listed with the target profile in your system prompt. Only values listed there are accepted; omit to use the target's default. A specific model has no fallback: if it is unavailable the delegation fails rather than quietly answering with another model, so several delegations to the same profile at different specific models (for example, to compare independent answers) each come from the model named. A tier changes how carefully the target answers, never its tools, access or confirmations. Name a specific model only when the user asks for one, or for a side-by-side of models' answers (delegate the same request once per model, in parallel, and say which answer came from which).",
                     },
                 },
                 "required": ["target_service_id", "user_request"],
@@ -1546,7 +1906,11 @@ SERVICE_TOOLS_DEFINITION: list[ToolDefinition] = [
             "name": "get_delegation_status",
             "description": (
                 "Returns the status and available result for an asynchronous profile delegation reference. "
-                "Use this for references returned by delegate_to_service, not for spawn_worker task IDs."
+                "Use this for references returned by delegate_to_service, not for spawn_worker task IDs. "
+                "Set peek to true to also look at a run that is still going: for a coding agent, its "
+                "latest steps (commands run, their output, its thinking) and the files in its sandbox. "
+                "Peek when the user asks what the delegate is doing or a long run needs checking on; "
+                "it only looks and cannot steer or stop the run."
             ),
             "parameters": {
                 "type": "object",
@@ -1554,6 +1918,11 @@ SERVICE_TOOLS_DEFINITION: list[ToolDefinition] = [
                     "delegation_id": {
                         "type": "string",
                         "description": "The delegation reference ID returned by delegate_to_service, e.g. delegation_abc123.",
+                    },
+                    "peek": {
+                        "type": "boolean",
+                        "description": "Also report what a run still in progress has done so far. Takes a few seconds.",
+                        "default": False,
                     },
                 },
                 "required": ["delegation_id"],
@@ -1565,7 +1934,9 @@ SERVICE_TOOLS_DEFINITION: list[ToolDefinition] = [
         "function": {
             "name": "list_delegations",
             "description": (
-                "Lists recent asynchronous profile delegations for the current conversation. "
+                "Lists recent asynchronous profile delegations for the current conversation, "
+                "with a short preview of each request and of each completed result. "
+                "Call get_delegation_status for a completed run's full result. "
                 "This is distinct from list_worker_tasks, which lists spawn_worker jobs."
             ),
             "parameters": {
@@ -1758,6 +2129,17 @@ async def delegate_to_service_tool(
         acting_user_id=exec_context.user_id,
     )
 
+    await review_browser_delegation_brief(
+        exec_context,
+        target_service=target_service,
+        source_service_id=source_service_id,
+        target_service_id=target_service_id,
+        subconversation_id=subconversation_id,
+        brief_text=user_request,
+        has_attachments=bool(attachment_ids),
+        is_resume=resumed_subconversation_id is not None,
+    )
+
     enqueue_result = await _enqueue_delegation(
         exec_context,
         source_service_id=source_service_id,
@@ -1833,6 +2215,17 @@ async def start_delegation(
         acting_user_id=exec_context.user_id,
     )
 
+    await review_browser_delegation_brief(
+        exec_context,
+        target_service=target_service,
+        source_service_id=source_service_id,
+        target_service_id=target_service_id,
+        subconversation_id=subconversation_id,
+        brief_text=user_request,
+        has_attachments=False,
+        is_resume=resumed_subconversation_id is not None,
+    )
+
     enqueue_result = await _enqueue_delegation(
         exec_context,
         source_service_id=source_service_id,
@@ -1871,11 +2264,73 @@ async def await_started_delegation(
     )
 
 
+_PEEKABLE_STATUSES = frozenset({"awaiting_remote", "running"})
+
+
+async def _peek_at_delegation(
+    exec_context: ToolExecutionContext, run: DelegationRunDict
+) -> str:
+    """What a delegation still in progress has done so far, or why that is unknown.
+
+    The account is the delegate's own output, so it raises this turn's taint by
+    what the run's result would carry, before any of it is returned.
+    """
+    # Local import: the processing package imports the tools package.
+    from family_assistant.processing.protocol import (  # noqa: PLC0415
+        DelegationPermanentError,
+        DelegationTaskNotFoundError,
+        DelegationTransientError,
+        PeekableDelegationService,
+    )
+
+    if run["status"] not in _PEEKABLE_STATUSES:
+        return f"Nothing to peek at: the delegation is {run['status']}."
+    remote_task_id = run["remote_task_id"]
+    if remote_task_id is None:
+        return "Nothing to peek at yet: the run has not reached the agent."
+    processing_service = exec_context.processing_service
+    registry = (
+        processing_service.processing_services_registry
+        if processing_service is not None
+        else None
+    )
+    target = registry.get(run["target_service_id"]) if registry else None
+    if not isinstance(target, PeekableDelegationService):
+        return (
+            f"The {run['target_service_id']} profile does not report progress "
+            "while it runs."
+        )
+    try:
+        account = await target.peek_async(remote_task_id)
+    except (
+        DelegationTransientError,
+        DelegationPermanentError,
+        DelegationTaskNotFoundError,
+    ) as exc:
+        return f"Could not look at the run just now: {exc}"
+    if exec_context.taint_tracker is not None:
+        metadata = await delegation_run_result_taint_metadata(
+            exec_context.db_context, run
+        )
+        merge_taint_state_into_tracker(
+            exec_context.taint_tracker,
+            TurnTaintState.from_metadata(
+                metadata, preserve_origin=True
+            ).with_sensitive_reads_from(metadata),
+        )
+    return account
+
+
 async def get_delegation_status_tool(
     exec_context: ToolExecutionContext,
     delegation_id: str,
+    peek: bool = False,
 ) -> ToolResult:
-    """Return status for an asynchronous profile delegation."""
+    """Return status for an asynchronous profile delegation.
+
+    ``peek`` adds a live look at a run still in progress -- its latest steps
+    and the files it has written -- for a target that can report them.
+    """
     if not delegation_tools_config(exec_context).async_delegation_enabled:
         return ToolResult(
             text=(
@@ -1898,8 +2353,14 @@ async def get_delegation_status_tool(
         )
 
     await _merge_delegation_runs_taint(exec_context, [run])
-    summary = exec_context.db_context.delegation_runs.summarize_run(run)
+    summary = exec_context.db_context.delegation_runs.summarize_run(
+        run, include_result=True
+    )
     text = _format_delegation_summary(summary)
+    if peek:
+        text = (
+            f"{text}\n\nLive progress:\n{await _peek_at_delegation(exec_context, run)}"
+        )
     if _has_pending_delegation([summary]):
         text = f"{text}\n\n{_pending_delegation_nudge([run['origin_interface_type']])}"
     return ToolResult(
@@ -1930,7 +2391,8 @@ async def list_delegations_tool(
     )
     await _merge_delegation_runs_taint(exec_context, runs)
     summaries = [
-        exec_context.db_context.delegation_runs.summarize_run(run) for run in runs
+        exec_context.db_context.delegation_runs.summarize_run(run, include_result=False)
+        for run in runs
     ]
     if not summaries:
         status_text = f" with status '{status}'" if status else ""
@@ -1939,6 +2401,11 @@ async def list_delegations_tool(
             data=[],
         )
     text = json.dumps(summaries, indent=2, default=str)
+    if any("result_preview" in summary for summary in summaries):
+        text = (
+            f"{text}\n\nCompleted results are shown as previews; call "
+            "get_delegation_status with a delegation_id for the full result."
+        )
     if _has_pending_delegation(summaries):
         text = f"{text}\n\n{_pending_delegation_nudge(run['origin_interface_type'] for run in runs if run['status'] not in TERMINAL_DELEGATION_STATUSES)}"
     return ToolResult(

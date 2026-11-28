@@ -5,6 +5,7 @@ from .artifact_review import ArtifactReviewRepository
 from .automations import AutomationsRepository
 from .base import BaseRepository
 from .calendar_provenance import CalendarProvenanceRepository
+from .chatgpt_plan import ChatGPTPlanRepository
 from .confirmation_requests import ConfirmationRequestsRepository
 from .conversation_shares import ConversationSharesRepository
 from .conversation_summaries import ConversationSummariesRepository
@@ -15,6 +16,7 @@ from .error_logs import ErrorLogsRepository
 from .events import EventsRepository
 from .history_compaction import HistoryCompactionRepository
 from .ios_push_token import IosPushTokenRepository
+from .mcp_event_cursors import MCPEventCursorsRepository
 from .memory_change_log import MemoryChangeLogRepository
 from .memory_review import MemoryReviewRepository
 from .memory_store import MemoryStoreRepository
@@ -26,6 +28,7 @@ from .schedule_automations import ScheduleAutomationsRepository
 from .scripts import ScriptsRepository
 from .taint_audit import TaintAuditEventsRepository
 from .tasks import TasksRepository
+from .turn_feedback import TurnFeedbackRepository
 from .vector import VectorRepository
 from .worker_tasks import WorkerTasksRepository
 
@@ -35,6 +38,7 @@ __all__ = [
     "AutomationsRepository",
     "BaseRepository",
     "CalendarProvenanceRepository",
+    "ChatGPTPlanRepository",
     "ConfirmationRequestsRepository",
     "ConversationSharesRepository",
     "ConversationSummariesRepository",
@@ -45,6 +49,7 @@ __all__ = [
     "EventsRepository",
     "HistoryCompactionRepository",
     "IosPushTokenRepository",
+    "MCPEventCursorsRepository",
     "MemoryChangeLogRepository",
     "MemoryReviewRepository",
     "MemoryStoreRepository",
@@ -56,6 +61,7 @@ __all__ = [
     "ScriptsRepository",
     "TaintAuditEventsRepository",
     "TasksRepository",
+    "TurnFeedbackRepository",
     "VectorRepository",
     "WorkerTasksRepository",
 ]

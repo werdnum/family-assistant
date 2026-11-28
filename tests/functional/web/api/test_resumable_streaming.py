@@ -24,7 +24,6 @@ import uuid
 from collections.abc import AsyncGenerator, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypedDict
-from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -66,7 +65,6 @@ from family_assistant.tools.infrastructure import (
     PolicyEnforcingToolsProvider,
     ToolsProvider,
 )
-from family_assistant.tools.mcp import MCPToolsProvider
 from family_assistant.tools.policy import (
     PolicyEngine,
     ToolPolicyConfig,
@@ -187,14 +185,8 @@ async def test_tools_provider(
         registrations=local_tool_registrations,
         embedding_generator=None,
     )
-    mock_mcp_provider = AsyncMock(spec=MCPToolsProvider)
-    mock_mcp_provider.get_tool_definitions.return_value = []
-    mock_mcp_provider.execute_tool.return_value = "MCP tool executed (mock)."
-    mock_mcp_provider.close.return_value = None
 
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mock_mcp_provider]
-    )
+    composite_provider = CompositeToolsProvider(providers=[local_provider])
     await composite_provider.get_tool_definitions()
 
     policy_provider = PolicyEnforcingToolsProvider(
@@ -850,6 +842,7 @@ async def test_disconnect_without_ack_fires_push(
     assert llm_response in body
     assert metadata is not None
     assert metadata.category == MESSAGE_CATEGORY
+    assert metadata.turn_id == turn_id
 
     # Drain any background producer.
     pending = hub.get_active_producer_tasks(conversation_id)

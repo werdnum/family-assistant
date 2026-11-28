@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import tzinfo
 from typing import Any, TypedDict, cast
 
@@ -18,6 +18,7 @@ from family_assistant.actions import (
     execute_action,
 )
 from family_assistant.events.condition_evaluator import EventConditionEvaluator
+from family_assistant.events.mcp_source import SERVER_KEY
 from family_assistant.events.sources import EventSource
 from family_assistant.events.storage import EventStorage
 from family_assistant.scripting.errors import ScriptExecutionError
@@ -26,6 +27,7 @@ from family_assistant.storage.database import (
     DatabaseTransaction,
 )
 from family_assistant.storage.events import (
+    EventSourceType,
     check_and_update_rate_limit,
     event_listeners_table,
 )
@@ -79,6 +81,8 @@ class EventProcessor:
         get_db_context_func: Callable[[], Database] | None = None,
         timezone: tzinfo | None = None,
         profile_wake_llm_flags: Mapping[str, bool] | None = None,
+        trusted_event_server_ids: Collection[str] = (),
+        trusted_event_sources: Collection[str] = (),
     ) -> None:
         """
         Initialize event processor.
@@ -94,9 +98,17 @@ class EventProcessor:
                 to refuse wake_llm listeners whose *origin* profile may not wake
                 the LLM (creation-path guards cannot cover pre-existing or
                 admin-created listeners). None disables the check.
+            trusted_event_server_ids: MCP servers configured with
+                ``trusted_events``, whose wakes run under the listener's origin
+                profile instead of event_handler.
+            trusted_event_sources: Event source IDs (e.g. ``home_assistant``)
+                configured with ``trusted_events``, whose wakes run under the
+                listener's origin profile instead of event_handler.
         """
         self.sources = sources
         self.profile_wake_llm_flags = profile_wake_llm_flags
+        self.trusted_event_server_ids = frozenset(trusted_event_server_ids)
+        self.trusted_event_sources = frozenset(trusted_event_sources)
         self.event_storage = EventStorage(
             sample_interval_hours, get_db_context_func=get_db_context_func
         )
@@ -139,20 +151,45 @@ class EventProcessor:
             except Exception as e:
                 logger.exception(f"Failed to stop event source {source_id}: {e}")
 
-    # ast-grep-ignore: no-dict-any - event_data is arbitrary JSON from external sources (Home Assistant, webhooks) with no fixed schema
-    async def process_event(self, source_id: str, event_data: dict[str, Any]) -> None:
-        """Process an event from a source."""
+    @property
+    def is_running(self) -> bool:
+        """Whether events handed to :meth:`process_event` are processed."""
+        return self._running
+
+    async def process_event(
+        self,
+        source_id: str,
+        # ast-grep-ignore: no-dict-any - event_data is arbitrary JSON from external sources with no fixed schema
+        event_data: dict[str, Any],
+        *,
+        listener_ids: Collection[int] | None = None,
+    ) -> None:
+        """Process an event from a source.
+
+        ``listener_ids`` confines the event to those listeners, for a source
+        whose events were fetched on behalf of particular listeners -- with
+        their creator's credential -- and so must not reach anyone else's.
+        """
         if not self._running:
             return
 
         # Use lock to prevent concurrent cache refreshes
         async with self._process_lock:
-            # Refresh cache if needed
-            if time.time() - self._last_cache_refresh > self._cache_refresh_interval:
+            # A source that names its listeners read them from the database
+            # itself, so the cache must be at least as new as that read: a
+            # listener created or edited since the last refresh would otherwise
+            # be missed or matched against its old conditions.
+            if (
+                listener_ids is not None
+                or time.time() - self._last_cache_refresh > self._cache_refresh_interval
+            ):
                 await self._refresh_listener_cache()
 
             # Get all active listeners for this source
             listeners = self._listener_cache.get(source_id, [])
+            if listener_ids is not None:
+                wanted = set(listener_ids)
+                listeners = [item for item in listeners if item["id"] in wanted]
 
         # Get database handle (for tests or via factory function)
         if self._db_context:
@@ -211,6 +248,21 @@ class EventProcessor:
             return triggered
 
         triggered_listener_ids = await db_ctx.atomic(_process_matched)
+
+        # A one-time listener that just fired is disabled in the database, but
+        # the cache would offer it to the next event until the next refresh.
+        spent = {
+            listener["id"]
+            for listener in matched
+            if listener.get("one_time") and listener["id"] in triggered_listener_ids
+        }
+        if spent:
+            async with self._process_lock:
+                self._listener_cache[source_id] = [
+                    item
+                    for item in self._listener_cache.get(source_id, [])
+                    if item["id"] not in spent
+                ]
 
         # Deliberately after the commit, on the handle, and unable to fail the
         # call. This row is a debug and sampling artifact: nothing derives from
@@ -367,9 +419,11 @@ class EventProcessor:
         # Event triggers are untrusted (e.g. attacker-influenced email/webhook
         # content). A wake_llm turn processes that content and is the injectable
         # component, so it runs under the restricted "event_handler" profile
-        # rather than the listener creator's (often full-trust) profile. Script
-        # actions keep running under the creating profile so their validated tool
-        # set matches execution.
+        # rather than the listener creator's (often full-trust) profile -- unless
+        # the event comes from a source or MCP server the operator declared
+        # trusted_events for. Script actions keep running under the creating
+        # profile so their validated tool set matches execution.
+        payload_trusted = self._payload_is_trusted(listener)
         if action_type == ActionType.WAKE_LLM:
             # The event_handler routing must not launder a wake the origin
             # profile may not perform: creation of wake_llm listeners is denied
@@ -390,7 +444,11 @@ class EventProcessor:
                     origin_profile_id,
                 )
                 return
-            action_profile_id: str | None = EVENT_HANDLER_PROFILE_ID
+            action_profile_id: str | None = (
+                origin_profile_id
+                if payload_trusted and origin_profile_id is not None
+                else EVENT_HANDLER_PROFILE_ID
+            )
         else:
             action_profile_id = listener.get("processing_profile_id")
 
@@ -410,11 +468,22 @@ class EventProcessor:
                 else listener.get("description")
             ),
             tool_call_review_trigger_payload_present="event_data" in context,
+            tool_call_review_trigger_payload_trusted=payload_trusted,
         )
 
         logger.info(
             f"Executed {action_type.value} action for listener {listener['id']}"
         )
+
+    def _payload_is_trusted(self, listener: EventListenerDict) -> bool:
+        """Whether the listener's events come from a trusted source or MCP server."""
+        source_id = str(listener["source_id"])
+        if source_id in self.trusted_event_sources:
+            return True
+        if source_id != EventSourceType.mcp.value:
+            return False
+        server_id = (listener["match_conditions"] or {}).get(SERVER_KEY)
+        return server_id in self.trusted_event_server_ids
 
     async def _disable_listener(self, listener_id: int) -> None:
         """Disable a one-time listener after it triggers (opens new DB context)."""

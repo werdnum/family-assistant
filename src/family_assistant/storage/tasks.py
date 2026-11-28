@@ -27,6 +27,12 @@ from family_assistant.storage.base import metadata
 
 logger = logging.getLogger(__name__)
 
+# How long a claim may go unrenewed before dequeue treats its worker as dead and
+# reclaims the task. A worker renews its claim while the handler runs (see
+# ``TaskWorker``), so this bounds how long a crashed worker's task waits, not how
+# long a handler may run; it must comfortably exceed the renewal interval.
+STALE_TASK_TIMEOUT_MINUTES = 15
+
 # Module state for task notifications
 _task_event: Event | None = None
 
@@ -124,6 +130,17 @@ class TaskPriority(IntEnum):
     def label(self) -> str:
         """This lane's name where a string is wanted: metrics, the admin API."""
         return self.name.lower()
+
+
+class TaskAlreadyExistsError(RuntimeError):
+    """A non-system task id is already in the queue.
+
+    A deterministic task id is how a producer says "one of these at a time",
+    so the collision is information rather than a failure: the work is already
+    in flight. Typed, so a producer that means it can catch this and nothing
+    else; a subclass of RuntimeError, because that is what this has always
+    raised and a caller that catches the general case still does.
+    """
 
 
 @dataclass(frozen=True)

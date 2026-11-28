@@ -50,6 +50,7 @@ from family_assistant.services.tool_call_review import (
     review_prompt_revision,
 )
 from family_assistant.storage.database import Database
+from family_assistant.tools.catalog import LOCAL_TOOL_METADATA_BY_NAME
 from family_assistant.tools.infrastructure import (
     LocalToolsProvider,
     PolicyEnforcingToolsProvider,
@@ -673,6 +674,55 @@ async def test_eligible_unattended_review_confirmation_creates_durable_request(
     assert pending[0]["static_policy_reason"] is not None
 
 
+async def test_delegated_automation_update_confirm_creates_durable_request(
+    db_engine: AsyncEngine,
+) -> None:
+    executions = 0
+
+    async def execute(**_kwargs: object) -> ToolResult:
+        nonlocal executions
+        executions += 1
+        return ToolResult(text="updated")
+
+    provider = _provider(
+        cast("ToolImplementation", execute),
+        tool_name="update_automation",
+        reviewer_llm=_ReviewLLM(ToolCallReviewVerdict.CONFIRM),
+        static_decision=ToolPolicyDecision.REVIEW,
+        taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
+        executable_persistence=True,
+        deferred_confirmation_eligible=LOCAL_TOOL_METADATA_BY_NAME[
+            "update_automation"
+        ].deferred_confirmation_eligible,
+    )
+    deferred_confirmation = build_deferred_confirmation_callback(
+        target_user_id="owner-user",
+        source_prefix="From a background task — approve to run:",
+        missing_owner_message=lambda tool_name: f"No owner for {tool_name}",
+    )
+    context = _context(
+        db_engine,
+        TurnTaintState.empty(),
+        confirmation=deferred_confirmation,
+        turn_id="delegated-automation-update",
+    )
+
+    result = await provider.execute_tool(
+        "update_automation",
+        {"destination": "automation-112"},
+        context,
+        "delegated-update-call",
+    )
+
+    assert isinstance(result, str)
+    assert "Waiting on the user to approve" in result
+    assert executions == 0
+    pending = await ConfirmationService(db=context.db_context).list_pending_for_user(
+        user_id="owner-user"
+    )
+    assert [row["tool_name"] for row in pending] == ["update_automation"]
+
+
 async def test_ineligible_unattended_review_confirmation_denies_without_deferral(
     db_engine: AsyncEngine,
 ) -> None:
@@ -709,13 +759,27 @@ async def test_ineligible_unattended_review_confirmation_denies_without_deferral
     )
 
     assert isinstance(result, ToolResult)
-    assert "Action blocked by automatic review" in result.get_text()
-    assert "result is not independent and terminal" in result.get_text()
+    assert not result.get_text().startswith("Action blocked")
+    assert "Human confirmation is required before running 'reviewed_tool'" in (
+        result.get_text()
+    )
+    assert "Report what decision or approval is needed" in result.get_text()
     assert executions == 0
     pending = await ConfirmationService(db=context.db_context).list_pending_for_user(
         user_id="owner-user"
     )
     assert pending == []
+    audit_events = await context.db_context.taint_audit_events.list_for_turn(
+        "ineligible-unattended-review"
+    )
+    undeliverable = [
+        event
+        for event in audit_events
+        if event["event_type"] == "tool_call_review_confirmation"
+    ]
+    assert len(undeliverable) == 1
+    assert undeliverable[0]["review_status"] == "confirm_undeliverable"
+    assert undeliverable[0]["effective_outcome"] == "confirm_undeliverable"
 
 
 async def test_hard_static_confirm_keeps_existing_unattended_deferral(
@@ -757,6 +821,49 @@ async def test_hard_static_confirm_keeps_existing_unattended_deferral(
     assert len(pending) == 1
     assert pending[0]["tool_call_id"] == "hard-confirm-unattended-call"
     assert pending[0]["static_policy_reason"] is None
+
+
+async def test_hard_static_confirm_refuses_to_defer_a_browser_action(
+    db_engine: AsyncEngine,
+) -> None:
+    executed: list[object] = []
+
+    async def execute(**kwargs: object) -> ToolResult:
+        executed.append(kwargs)
+        return ToolResult(text="must not execute")
+
+    provider = _provider(
+        cast("ToolImplementation", execute),
+        reviewer_llm=None,
+        static_decision=ToolPolicyDecision.CONFIRM,
+        taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
+        browser=True,
+    )
+    deferred_confirmation = build_deferred_confirmation_callback(
+        target_user_id="owner-user",
+        source_prefix="From an unattended hard gate — approve to run:",
+        missing_owner_message=lambda tool_name: f"No owner for {tool_name}",
+    )
+    context = _context(
+        db_engine,
+        TurnTaintState.empty(),
+        confirmation=deferred_confirmation,
+        turn_id="hard-confirm-unattended-browser",
+    )
+
+    result = await provider.execute_tool(
+        "reviewed_tool",
+        {"destination": "https://example.test"},
+        context,
+        "hard-confirm-unattended-browser-call",
+    )
+
+    assert "cannot be queued for later approval" in str(result)
+    assert executed == []
+    pending = await ConfirmationService(db=context.db_context).list_pending_for_user(
+        user_id="owner-user"
+    )
+    assert pending == []
 
 
 async def test_adapted_deferred_placeholder_does_not_add_tool_output_taint(
@@ -1224,11 +1331,20 @@ async def test_missing_reviewer_keeps_unknown_external_sandbox_fallback_confirm(
 
     assert executions == 0
     assert isinstance(result, ToolResult)
-    assert "human confirmation is required but unavailable" in result.get_text()
+    assert not result.get_text().startswith("Action blocked")
+    assert "Human confirmation is required before running 'reviewed_tool'" in (
+        result.get_text()
+    )
     events = await _review_events(context)
     assert len(events) == 1
     assert events[0]["review_verdict"] == ToolCallReviewVerdict.CONFIRM.value
     assert events[0]["review_status"] == ToolCallReviewStatus.DISABLED_FALLBACK.value
+    all_events = await context.db_context.taint_audit_events.list_for_turn(
+        "sandbox-fallback-turn"
+    )
+    assert any(
+        event["review_status"] == "confirm_undeliverable" for event in all_events
+    )
 
 
 async def test_terminal_review_denial_records_trusted_result_metadata(

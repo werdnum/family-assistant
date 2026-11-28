@@ -21,6 +21,35 @@ refuses every option, so pylint is configured in `.pylintrc` and nowhere else. `
 whole configuration: pylint reads only the first config file it finds, so `[tool.pylint]` settings
 in `pyproject.toml` are silently ignored.
 
+### `test-lock.sh`
+
+The lock `run-tests.sh` takes so two `poe test` runs never overlap, where `flock` is missing
+(macOS). `flock` releases itself when its holder dies; this lock is a directory, and a run killed
+with SIGKILL -- as an agent harness kills a timed-out background task -- runs no trap and leaves it
+behind. So the holder records its pid and start time, and a later run reclaims the lock once that
+process has gone, rather than waiting five minutes and failing. The start time stops a recycled pid
+from passing for the holder. Never delete `~/.poe-test.lock.dir` by hand: a live run's lock looks
+the same.
+
+### `link-local-deps.sh` and `prune-worktrees.sh`
+
+On the macOS dev VM, checkouts live on a virtiofs share while uv's cache sits on the VM's APFS disk.
+uv cannot clone across that boundary, so a worktree's `.venv` was a full ~1.9GB copy and `npm ci`
+added ~540MB more. `link-local-deps.sh` creates both on the APFS side under
+`~/.cache/fa-worktree-deps/checkouts/<checkout>/` and symlinks them in: the venv is cloned from uv's
+cache (~20MB real), and `node_modules` is cloned with `cp -c` from a template built once per
+`package-lock.json` hash (~15MB real). Every checkout still gets its own copy, since a shared venv's
+editable install follows whichever checkout synced last. The symlink target must be named
+`node_modules`, because Node finds a package's dependencies by walking up to a directory of that
+name. The SessionStart hook runs it for local sessions and `setup-workspace.sh` runs it first; it
+does nothing off macOS, on a checkout already on the local disk, or for deps that already exist.
+
+`prune-worktrees.sh` (dry run unless `--apply`) removes worktrees that are unlocked, clean, idle for
+`--min-idle-hours` (default 12) and whose PR is merged or closed (or, without a PR, whose HEAD is in
+`origin/main`). HEAD is kept as `refs/worktree-backups/<name>` when it is not in main, so deleting
+the branch loses no commits. It then deletes the local-disk deps of checkouts that no longer exist
+and npm templates no checkout uses.
+
 ### `check_suppression_budget.py`
 
 Enforces the shrink-only lint suppression budgets in `.lint-budget.toml`. For each budgeted rule it
@@ -55,14 +84,26 @@ Runs a built image, waits for `/health`, then verifies the MCP servers in `$MCP_
 `time`) start inside it. Invoked by the `smoke-test` job in `build-containers.yml` via
 `.github/actions/smoke-test-action`, which gates the push of the main image.
 
+### `check_sse_frontdoor.py`
+
+Holds an event stream open through the production front door and prints when each frame arrives. The
+server sends heartbeats at a fixed cadence, so late, bunched or missing frames show the front door
+buffering or cutting long-lived responses, which the server cannot see. It needs a user access token
+in `FA_ACCESS_TOKEN`; the read-only diagnostics token is rejected by the chat endpoints.
+
 ### `run_pytest_adaptive.py`
 
 Default pytest runner used by `scripts/run-tests.sh`. It collects nodeids, groups complete test
 modules into serial pytest shards through GNU Parallel, and gates new shards on CPU load plus memory
 usage (`memory_gate.py`). Memory is read from cgroup v2 where a limit is set, and on macOS from
 `vm_stat` as Activity Monitor's "Memory Used" (app + wired + compressed) over physical memory;
-elsewhere it is not gated. Use `scripts/run-tests.sh --xdist-pytest` or
-`PYTEST_RUNNER=xdist scripts/run-tests.sh` to use direct pytest-xdist instead.
+elsewhere it is not gated. On macOS the gate also holds a shard back while the memory compressor is
+busy, because a Mac that is thrashing levels off below the usage threshold. A shard is always
+admitted when none is running, so pressure from something else on the machine slows a run but cannot
+hang it. GNU Parallel calls the gate about once a second throughout a run, so it has to answer at
+once: anything slower stalls the scheduler and leaves slots empty. Use
+`scripts/run-tests.sh --xdist-pytest` or `PYTEST_RUNNER=xdist scripts/run-tests.sh` to use direct
+pytest-xdist instead.
 
 Useful environment variables:
 
@@ -73,10 +114,14 @@ Useful environment variables:
   startup/load-balancing tradeoff. Tests marked `playwright` run first in batches capped at `25` so
   browser work remains distributed even in large modules. Markers and nodeids come from the final
   pytest collection, including selections made with `-m` and `-k`.
-- `PYTEST_ADAPTIVE_JOBS`: maximum concurrent pytest shards, defaults to `12`
+- `PYTEST_ADAPTIVE_JOBS`: maximum concurrent pytest shards, defaults to the usable CPU count plus
+  two (6 on a 4-CPU CI runner), where usable respects CPU affinity and a cgroup CPU quota. More than
+  that makes each shard slower without finishing sooner
 - `PYTEST_ADAPTIVE_MEM_THRESHOLD`: memory usage ratio that stops new shards. Defaults to `0.80` for
   cgroup and `0.90` on macOS, where a healthy full run at 16 jobs peaks around `0.85`
 - `PYTEST_ADAPTIVE_LOAD`: GNU Parallel `--load` value, defaults to `100%`
+- `PYTEST_ADAPTIVE_GATE_LOG`: file the memory gate appends each decision to (time, usage ratio,
+  compressor traffic, 0 admit / 1 hold), for tuning it
 
 ### `refresh-provider-model-skills.py`
 
@@ -180,3 +225,14 @@ a provider spend cap, leaves failed or malformed uploads and definitive 4xx crea
 pending for retry, refuses ambiguous job-creation outcomes, and harvests only exactly reconciled
 successful `STOP` responses. See `docs/development/tool-call-review-gemini-batch.md`; native batch
 reports are review drafts until maintainers promote cases through the ordinary corpus workflow.
+
+### `turn_replay_eval.py`
+
+Replays recorded assistant turns against one shipped model-tier chain entry, twice per trial: as
+shipped and with the entry's `custom_instructions` removed. Cases are JSON files under
+`.review-eval-local/turn-replay/` (they quote household conversations): the system prompt, history
+up to the user message that starts the turn, the tools offered, recorded tool results, and
+deterministic expectations (a tool that must be called, a ceiling on calls for a control case,
+phrases the reply must not contain). It prints pass rates, tool calls, requests, estimated cost and
+wall time per case and variant. Every trial is a billed call to the real provider. The format is
+documented in `family_assistant/eval/turn_replay.py`.

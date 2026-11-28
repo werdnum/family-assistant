@@ -15,7 +15,7 @@ by remembering to count it.
 **Token accounting is normalised here, once.** Providers disagree about what
 their own prompt and completion counts include, so the exported buckets are
 defined to be disjoint on every provider: ``input_uncached``, ``input_image``,
-``cache_read`` and ``cache_write`` sum to the full prompt, ``output``,
+``cache_read``, ``cache_write`` and ``cache_write_1h`` sum to the full prompt, ``output``,
 ``output_image`` and ``reasoning`` sum to everything generated, and
 ``tool_use`` is what the provider spent running its own server-side tools. A dashboard can therefore sum over
 ``kind`` without knowing which provider served the call.
@@ -33,6 +33,7 @@ from family_assistant.llm.call_context import (
     CallAttribution,
     current_model_selection,
     current_processing_profile,
+    current_service_tier,
 )
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "INDEXING_DOCUMENTS",
+    "LLM_CACHE_MISSES",
     "LLM_CALLS",
     "LLM_CALL_DURATION",
     "LLM_TIME_TO_FIRST_OUTPUT",
@@ -123,6 +125,7 @@ _LLM_LABELS: Final = (
     "model",
     "resolved_model",
     "operation",
+    "service_tier",
 )
 
 # Provider call latency spans three orders of magnitude: a cached one-liner
@@ -195,6 +198,17 @@ LLM_CALLS = Counter(
     (*_LLM_LABELS, "outcome", "error_type"),
 )
 
+LLM_CACHE_MISSES = Counter(
+    "family_assistant_llm_cache_misses",
+    (
+        "LLM calls whose prompt diverged from the previous call in the same "
+        "conversation, by where the provider says it diverged. Counts the "
+        "divergence, not the cost: a call can diverge and still read most of "
+        "its prompt from an earlier breakpoint."
+    ),
+    (*_LLM_LABELS, "reason"),
+)
+
 LLM_CALL_DURATION = Histogram(
     "family_assistant_llm_call_duration_seconds",
     "Wall-clock duration of an LLM provider call.",
@@ -233,6 +247,16 @@ TURNS = Counter(
     ("profile", "outcome"),
 )
 
+CLAUDE_AGENT_WAKES = Counter(
+    "family_assistant_claude_agent_wakes",
+    (
+        "Delegation wakes on a Claude Agent SDK profile, by whether they "
+        "resumed the stored session or why they rebuilt it from history: "
+        "resumed, no_session, conversation_moved_on or setup_changed."
+    ),
+    ("profile", "decision"),
+)
+
 TURN_DURATION = Histogram(
     "family_assistant_turn_duration_seconds",
     "Wall-clock duration of a processing turn, tools included.",
@@ -244,6 +268,54 @@ TURNS_IN_PROGRESS = Gauge(
     "family_assistant_turns_in_progress",
     "Processing turns currently running.",
     ("profile",),
+)
+
+CLAUDE_AGENT_SESSIONS = Counter(
+    "family_assistant_claude_agent_sessions",
+    (
+        "Claude Agent SDK sessions, by how they ended: completed, max_turns, "
+        "ended_quietly, review_terminated, cancelled, billing_refused (the "
+        "session would have been billed to an API key), auth_failed, "
+        "rate_limited or error."
+    ),
+    ("profile", "outcome"),
+)
+
+CLAUDE_AGENT_READY = Gauge(
+    "family_assistant_claude_agent_ready",
+    (
+        "1 when the startup check found Claude Code runnable and set to use the "
+        "subscription token rather than an API key, 0 when it did not. It does "
+        "not prove the token is valid; a rejected token shows as auth_failed "
+        "sessions."
+    ),
+    ("profile",),
+)
+
+CLAUDE_SUBSCRIPTION_UTILIZATION = Gauge(
+    "family_assistant_claude_subscription_utilization",
+    (
+        "Fraction of a Claude subscription rate-limit window used, as Claude "
+        "Code last reported it. Reported only when the window's state changes, "
+        "so it can lag."
+    ),
+    ("rate_limit_type",),
+)
+
+CLAUDE_SUBSCRIPTION_RATE_LIMIT_STATUS = Gauge(
+    "family_assistant_claude_subscription_rate_limit_status",
+    (
+        "A Claude subscription rate-limit window's state as Claude Code last "
+        "reported it: 0 allowed, 1 allowed_warning (approaching the limit), 2 "
+        "rejected (limit hit)."
+    ),
+    ("rate_limit_type",),
+)
+
+CLAUDE_SUBSCRIPTION_RESETS_AT = Gauge(
+    "family_assistant_claude_subscription_resets_at_seconds",
+    "Unix time a Claude subscription rate-limit window resets, as last reported.",
+    ("rate_limit_type",),
 )
 
 INDEXING_DOCUMENTS = Counter(
@@ -429,7 +501,8 @@ TASK_DUE_LATENCY = Gauge(
 # reports the whole prompt in prompt_tokens with the cache numbers as subsets
 # of it. An unrecognised provider is assumed to follow the OpenAI convention,
 # which is what an OpenAI-compatible endpoint will do.
-_DISJOINT_PROMPT_PROVIDERS: Final = frozenset({"anthropic"})
+# Claude Code reports Anthropic's usage unchanged.
+_DISJOINT_PROMPT_PROVIDERS: Final = frozenset({"anthropic", "claude_agent_sdk"})
 
 # Google reports thoughts_token_count alongside a candidates_token_count that
 # excludes it; OpenAI and Anthropic fold reasoning/thinking into their output
@@ -449,7 +522,7 @@ def normalized_token_buckets(
     from one that cached nothing this call.
 
     The kinds are disjoint by construction: ``input_uncached + input_image +
-    cache_read + cache_write`` is the full prompt, ``output + output_image +
+    cache_read + cache_write + cache_write_1h`` is the full prompt, ``output + output_image +
     reasoning`` is everything generated, and ``tool_use`` is what the provider
     spent on its own server-side tools -- whichever provider served the call.
     """
@@ -465,6 +538,12 @@ def normalized_token_buckets(
         buckets["cache_read"] = max(0, cache_read)
     if cache_write is not None:
         buckets["cache_write"] = max(0, cache_write)
+    # One-hour writes are billed at a different multiple from the default
+    # lifetime, so they are their own tier, carved out of `cache_write`.
+    cache_write_1h = reasoning_info.get("cache_write_1h_tokens")
+    if cache_write_1h is not None:
+        buckets["cache_write_1h"] = max(0, cache_write_1h)
+        buckets["cache_write"] = max(0, (cache_write or 0) - cache_write_1h)
 
     # Image input is priced above text input wherever a provider reports the
     # split, so it is a tier of its own and comes out of the text bucket
@@ -525,6 +604,7 @@ def current_call_attribution() -> CallAttribution:
     return CallAttribution(
         profile_id=current_processing_profile() or UNATTRIBUTED_PROFILE,
         model_selection=current_model_selection(),
+        service_tier=current_service_tier(),
     )
 
 
@@ -554,6 +634,9 @@ def record_llm_call(
         model,
         resolved_model or model,
         operation,
+        # What the provider says it served, where it says: a Flex request a
+        # provider quietly ran at Standard was billed at Standard.
+        (reasoning_info or {}).get("service_tier") or attribution.service_tier,
     )
     try:
         LLM_CALLS.labels(*labels, outcome, error_type or "").inc()
@@ -562,10 +645,62 @@ def record_llm_call(
             LLM_TIME_TO_FIRST_OUTPUT.labels(*labels).observe(
                 time_to_first_output_seconds
             )
-        for kind, count in normalized_token_buckets(reasoning_info, provider).items():
-            LLM_TOKENS.labels(*labels, kind).inc(count)
+        _record_llm_usage(labels, provider, reasoning_info)
     except Exception:
         logger.debug("Failed to record LLM call metrics", exc_info=True)
+
+
+def _record_llm_usage(
+    labels: tuple[str, ...],
+    provider: str,
+    reasoning_info: MessageReasoningInfo | None,
+) -> None:
+    """Count a call's tokens, and the cache divergence its provider diagnosed."""
+    for kind, count in normalized_token_buckets(reasoning_info, provider).items():
+        LLM_TOKENS.labels(*labels, kind).inc(count)
+    if reasoning_info and (reason := reasoning_info.get("cache_miss_reason")):
+        LLM_CACHE_MISSES.labels(*labels, reason).inc()
+
+
+_RATE_LIMIT_STATUS_VALUES: Final = {"allowed": 0, "allowed_warning": 1, "rejected": 2}
+
+
+def record_claude_agent_session(profile: str, outcome: str) -> None:
+    """Count one Claude Agent SDK session by how it ended."""
+    try:
+        CLAUDE_AGENT_SESSIONS.labels(profile, outcome).inc()
+    except Exception:
+        logger.debug("Failed to record Claude agent session", exc_info=True)
+
+
+def record_claude_agent_wake(profile: str, decision: str) -> None:
+    """Count one delegation wake by whether it resumed its session."""
+    try:
+        CLAUDE_AGENT_WAKES.labels(profile, decision).inc()
+    except Exception:
+        logger.debug("Failed to record Claude agent wake", exc_info=True)
+
+
+def record_claude_agent_ready(profile: str, *, ready: bool) -> None:
+    CLAUDE_AGENT_READY.labels(profile).set(1 if ready else 0)
+
+
+def record_claude_subscription_rate_limit(
+    *,
+    rate_limit_type: str | None,
+    status: str,
+    utilization: float | None,
+    resets_at: int | None,
+) -> None:
+    """Record what Claude Code last said about a subscription window."""
+    window = rate_limit_type or "unknown"
+    value = _RATE_LIMIT_STATUS_VALUES.get(status)
+    if value is not None:
+        CLAUDE_SUBSCRIPTION_RATE_LIMIT_STATUS.labels(window).set(value)
+    if utilization is not None:
+        CLAUDE_SUBSCRIPTION_UTILIZATION.labels(window).set(utilization)
+    if resets_at is not None:
+        CLAUDE_SUBSCRIPTION_RESETS_AT.labels(window).set(resets_at)
 
 
 def record_indexing_documents(

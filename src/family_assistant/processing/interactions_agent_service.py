@@ -16,10 +16,13 @@ unchanged) still streams the interaction live for that interactive path.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import mimetypes
 import re
-from datetime import datetime
+from collections import OrderedDict, deque
+from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from family_assistant.llm.call_context import (
@@ -29,8 +32,11 @@ from family_assistant.llm.call_context import (
 )
 from family_assistant.llm.messages import UserMessage
 from family_assistant.llm.providers.google_genai_client import (
+    AgentStep,
     GoogleGenAIClient,
     SandboxFile,
+    SandboxFileEntry,
+    SandboxFileMissingError,
     is_interaction_terminal_error_status,
 )
 from family_assistant.observability.metrics import record_llm_call
@@ -71,6 +77,7 @@ if TYPE_CHECKING:
     from family_assistant.llm.messages import LLMMessage, MessageReasoningInfo
     from family_assistant.llm.model_selection import ResolvedModelSelection
     from family_assistant.services.attachment_registry import AttachmentMetadata
+    from family_assistant.services.tool_call_review import TriggerReviewInput
     from family_assistant.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -91,6 +98,33 @@ _SANDBOX_OUTPUT_DIR = "workspace/outputs"
 MAX_RETURNED_OUTPUT_FILES = 20
 MAX_RETURNED_OUTPUT_BYTES = 50 * 1024 * 1024
 
+# Collecting a run's outputs happens inside a delegation poll, whose handler is
+# cut off at 300 s. The provider's file downloads occasionally stall waiting for
+# response headers, and its SDK waits forever by default, so every download is
+# bounded and retried, several run at once, and the whole collection has a
+# budget of its own: running out of it is a transient failure, which reschedules
+# the poll instead of spending the task's retries on a handler timeout.
+OUTPUT_COLLECTION_BUDGET_SECONDS = 180.0
+OUTPUT_DOWNLOAD_CONCURRENCY = 4
+OUTPUT_DOWNLOAD_ATTEMPTS = 3
+# A transfer is allowed this long plus its size at this rate: generous for a
+# healthy connection, short enough that a stall is cut off and retried.
+OUTPUT_DOWNLOAD_BASE_SECONDS = 30.0
+OUTPUT_DOWNLOAD_MIN_BYTES_PER_SECOND = 256 * 1024
+# Files fetched by an attempt that then ran out of budget are kept for the next,
+# up to this much, so a retry continues rather than starting over.
+OUTPUT_DOWNLOAD_CACHE_BYTES = 200 * 1024 * 1024
+# How far before our own submit time a run's outputs may be dated, for the
+# gap between this host's clock and the provider's.
+OUTPUT_CLOCK_SKEW_MARGIN = timedelta(seconds=5)
+
+# How a peek at a running agent reads and reports. The event stream replays the
+# run from its start and then waits, so it is read for a few seconds and let go.
+PEEK_READ_SECONDS = 6.0
+PEEK_RECENT_STEPS = 8
+PEEK_STEP_CHARS = 300
+PEEK_FILES = 15
+
 # Added to a sandboxed agent's prompt on the submit path only: that is the path
 # whose completion collects outputs. A run streamed directly into a chat does
 # not, so its prompt must not promise the files.
@@ -100,14 +134,149 @@ _OUTPUTS_INSTRUCTION = (
     "/workspace/outputs: the files there are sent to {user_name} as "
     "attachments with your reply, up to "
     f"{MAX_RETURNED_OUTPUT_FILES} files and "
-    f"{MAX_RETURNED_OUTPUT_BYTES // (1024 * 1024)} MB in all. Nothing else in "
-    "the sandbox is returned."
+    f"{MAX_RETURNED_OUTPUT_BYTES // (1024 * 1024)} MB in all. Only files saved "
+    "or changed during this run are sent, so to send again a file an earlier "
+    "run already returned, save it again. Nothing else in the sandbox is "
+    "returned."
 )
 
 # Filenames come from user-supplied metadata, so they are reduced to a safe
 # basename: no directory traversal, no separators, nothing that could land the
 # file outside the mount directory.
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _run_start(
+    observation: RemoteObservation, submitted_at: datetime | None
+) -> datetime | None:
+    """When the run began, by the provider's clock where it says.
+
+    An Antigravity interaction reports its creation time only while it is in
+    progress; the worker carries that forward from an earlier poll. A run that
+    finished before it was first polled has none, so the time this application
+    submitted it stands in, moved earlier by a margin for the gap between the
+    two clocks: a file the predecessor wrote just before the resume is returned
+    again, which is harmless, rather than one this run wrote early being lost.
+    """
+    started = observation.remote_created_at
+    if started is None and submitted_at is not None:
+        started = submitted_at - OUTPUT_CLOCK_SKEW_MARGIN
+    if started is None or started.tzinfo is None:
+        return None
+    return started.replace(microsecond=0)
+
+
+def _output_name(entry: SandboxFileEntry) -> str:
+    """An output's path within the outputs directory."""
+    return entry.path.removeprefix(f"{_SANDBOX_OUTPUT_DIR}/")
+
+
+def _first_failure(failures: BaseExceptionGroup) -> BaseException:
+    """The first leaf failure of a task group, to raise as itself."""
+    first = failures.exceptions[0]
+    while isinstance(first, BaseExceptionGroup):
+        first = first.exceptions[0]
+    return first
+
+
+class _OutputDownloadCache:
+    """Output files fetched for a collection that has not finished yet.
+
+    Keyed by the file's environment, path, size and modified time, so a file
+    the agent changed since is fetched afresh. Bounded: past ``max_bytes`` the
+    oldest entries go, which costs a re-fetch and nothing else. Kept in memory
+    for the life of the service, which is what a re-read poll in the same
+    process needs; a restart starts over.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[tuple[str, str, int | None, str], bytes] = (
+            OrderedDict()
+        )
+        self._bytes = 0
+
+    @staticmethod
+    def _key(
+        environment_id: str, entry: SandboxFileEntry
+    ) -> tuple[str, str, int | None, str]:
+        modified = entry.modified.isoformat() if entry.modified else ""
+        return (environment_id, entry.path, entry.size_bytes, modified)
+
+    def get(self, environment_id: str, entry: SandboxFileEntry) -> bytes | None:
+        return self._entries.get(self._key(environment_id, entry))
+
+    def put(self, environment_id: str, entry: SandboxFileEntry, content: bytes) -> None:
+        key = self._key(environment_id, entry)
+        if key in self._entries or len(content) > self._max_bytes:
+            return
+        self._entries[key] = content
+        self._bytes += len(content)
+        while self._bytes > self._max_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self._bytes -= len(evicted)
+
+    def forget(self, environment_id: str) -> None:
+        """Drop an environment's files once its outputs have been delivered."""
+        for key in [key for key in self._entries if key[0] == environment_id]:
+            self._bytes -= len(self._entries.pop(key))
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
+def _execution_output(raw: str) -> str:
+    """A command's output without the sandbox's ``[STDOUT]``/``[STDERR]`` frame."""
+    if not raw.startswith("[STDOUT]"):
+        return _clip(raw, PEEK_STEP_CHARS)
+    stdout, _, stderr = raw.removeprefix("[STDOUT]").partition("[STDERR]")
+    stdout, stderr = stdout.strip(), stderr.strip()
+    if stderr:
+        return _clip(
+            f"{stdout} (stderr: {stderr})" if stdout else f"stderr: {stderr}",
+            PEEK_STEP_CHARS,
+        )
+    return _clip(stdout, PEEK_STEP_CHARS)
+
+
+def _describe_step(step: AgentStep) -> str:
+    """One line for one step of a running agent."""
+    text = _clip(step.text, PEEK_STEP_CHARS)
+    if step.kind == "code_execution_call":
+        return f"ran: {text}"
+    if step.kind == "code_execution_result":
+        label = "error output" if step.is_error else "output"
+        return f"{label}: {_execution_output(step.text) or '(none)'}"
+    if step.kind == "thought":
+        return f"thinking: {text}"
+    if step.kind == "model_output":
+        return f"wrote: {text}"
+    return f"{step.kind}: {text}" if text else step.kind
+
+
+def _describe_files(entries: Sequence[SandboxFileEntry]) -> str:
+    """The sandbox's files, most recently changed first."""
+    if not entries:
+        return "No files in its workspace yet."
+    newest = sorted(
+        entries,
+        key=lambda e: e.modified or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    )
+    lines = [f"Files in its workspace ({len(entries)}), most recently changed first:"]
+    for entry in newest[:PEEK_FILES]:
+        size = (
+            f"{entry.size_bytes:,} bytes"
+            if entry.size_bytes is not None
+            else "size unknown"
+        )
+        changed = f", changed {entry.modified:%H:%M:%S} UTC" if entry.modified else ""
+        lines.append(f"- /{entry.path} ({size}{changed})")
+    if len(entries) > PEEK_FILES:
+        lines.append(f"- … and {len(entries) - PEEK_FILES} more")
+    return "\n".join(lines)
 
 
 def _output_over_limit(size: int, total_so_far: int, max_file_size: int) -> str | None:
@@ -216,7 +385,7 @@ def _interaction_timestamp(value: str | datetime | None) -> datetime | None:
         return value
     try:
         return datetime.fromisoformat(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.warning("Unparseable Interactions API timestamp: %r", value)
         return None
 
@@ -327,6 +496,7 @@ class InteractionsAgentProcessingService(ProcessingService):
         db_context: Database,
         messages: Sequence[LLMMessage],
         llm_client: LLMInterface,
+        review_trigger: TriggerReviewInput | None,
     ) -> None:
         """Authorize a pollable submit through the shared reviewer chokepoint.
 
@@ -379,6 +549,9 @@ class InteractionsAgentProcessingService(ProcessingService):
             taint_tracker=InMemoryTurnTaintTracker(state),
             taint_policy_snapshot=state,
             tool_call_review_messages=tuple(messages),
+            # The goal below was composed by the delegating turn; the human
+            # request it answers reaches the reviewer only through the trigger.
+            tool_call_review_trigger=review_trigger,
         )
         try:
             await taint_provider.authorize_taint_sink(
@@ -491,6 +664,7 @@ class InteractionsAgentProcessingService(ProcessingService):
         initial_taint_state: TurnTaintState | None = None,
         source_turn_id: str | None = None,
         model_selection: ResolvedModelSelection | None = None,
+        review_trigger: TriggerReviewInput | None = None,
     ) -> RemoteSubmission:
         """Start the agent interaction without blocking on its result.
 
@@ -554,6 +728,7 @@ class InteractionsAgentProcessingService(ProcessingService):
             db_context=db_context,
             messages=messages,
             llm_client=llm_client,
+            review_trigger=review_trigger,
         )
 
         client = self._google_client(llm_client)
@@ -601,6 +776,7 @@ class InteractionsAgentProcessingService(ProcessingService):
         conversation_id: str,
         taint_state: TurnTaintState,
         db_context: Database,
+        submitted_at: datetime | None,
     ) -> CollectedOutputs:
         """Return what the agent left under ``/workspace/outputs`` as attachments.
 
@@ -618,11 +794,10 @@ class InteractionsAgentProcessingService(ProcessingService):
         entries = await client.list_sandbox_files(environment_id, _SANDBOX_OUTPUT_DIR)
         # A resumed run works in its predecessor's sandbox, whose outputs were
         # returned with that run: only what this run wrote is its output. The
-        # listing has whole-second timestamps, so the run's start is truncated
-        # to match; a file that reports no time is returned rather than lost.
-        started = observation.remote_created_at
-        if started is not None and started.tzinfo is not None:
-            started = started.replace(microsecond=0)
+        # listing has whole-second timestamps, so the start is truncated to
+        # match; a file that reports no time is returned rather than lost.
+        started = _run_start(observation, submitted_at)
+        if started is not None:
             entries = [
                 entry
                 for entry in entries
@@ -646,38 +821,17 @@ class InteractionsAgentProcessingService(ProcessingService):
         # failure partway through is retried from the start, and registering
         # as we went would store another copy of every earlier file on each
         # retry, with nothing holding the ids of the last attempt's.
-        staged: list[tuple[str, bytes, str]] = []
-        omitted: list[str] = []
-        total_bytes = 0
-        for entry in sorted(entries, key=lambda e: e.path):
-            relative = entry.path.removeprefix(f"{_SANDBOX_OUTPUT_DIR}/")
-            if len(staged) >= MAX_RETURNED_OUTPUT_FILES:
-                omitted.append(
-                    f"{relative} (beyond the first {MAX_RETURNED_OUTPUT_FILES} files)"
+        try:
+            async with asyncio.timeout(OUTPUT_COLLECTION_BUDGET_SECONDS):
+                staged, omitted = await self._download_outputs(
+                    client, environment_id, entries, registry.max_file_size
                 )
-                continue
-            # The listed size, when given, spares downloading a file that
-            # cannot be returned; the downloaded size is what decides.
-            listed = entry.size_bytes
-            reason = (
-                _output_over_limit(listed, total_bytes, registry.max_file_size)
-                if listed is not None
-                else None
-            )
-            if reason is None:
-                content = await client.download_sandbox_file(environment_id, entry.path)
-                reason = _output_over_limit(
-                    len(content), total_bytes, registry.max_file_size
-                )
-            if reason is not None:
-                omitted.append(f"{relative} ({reason})")
-                continue
-            total_bytes += len(content)
-            staged.append((
-                relative,
-                content,
-                _output_mime_type(entry.mime_type, relative),
-            ))
+        except TimeoutError as exc:
+            raise DelegationTransientError(
+                "Collecting the run's output files took longer than "
+                f"{OUTPUT_COLLECTION_BUDGET_SECONDS:.0f} s; the run will be "
+                "read again, keeping the files already fetched."
+            ) from exc
 
         attachment_ids: list[str] = []
         for relative, content, mime_type in staged:
@@ -693,7 +847,165 @@ class InteractionsAgentProcessingService(ProcessingService):
                 taint_state=taint_state,
             )
             attachment_ids.append(metadata.attachment_id)
+        self._output_downloads.forget(environment_id)
         return CollectedOutputs(attachment_ids=attachment_ids, omitted=omitted)
+
+    @cached_property
+    def _output_downloads(self) -> _OutputDownloadCache:
+        return _OutputDownloadCache(OUTPUT_DOWNLOAD_CACHE_BYTES)
+
+    async def _download_outputs(
+        self,
+        client: GoogleGenAIClient,
+        environment_id: str,
+        entries: Sequence[SandboxFileEntry],
+        max_file_size: int,
+    ) -> tuple[list[tuple[str, bytes, str]], list[str]]:
+        """Fetch the returnable outputs; name the rest and why.
+
+        Files are taken in path order, in waves that fill the slots still free,
+        and each wave is fetched several at a time. A listed size rules a file
+        out before it is fetched; the downloaded size is what finally decides,
+        and a file it rules out frees its slot for the next wave.
+        """
+        pending = deque(sorted(entries, key=lambda e: e.path))
+        staged: list[tuple[str, bytes, str]] = []
+        omitted: list[str] = []
+        total_bytes = 0
+        while pending and len(staged) < MAX_RETURNED_OUTPUT_FILES:
+            wave: list[SandboxFileEntry] = []
+            projected = total_bytes
+            while pending and len(staged) + len(wave) < MAX_RETURNED_OUTPUT_FILES:
+                entry = pending.popleft()
+                if entry.size_bytes is not None:
+                    reason = _output_over_limit(
+                        entry.size_bytes, projected, max_file_size
+                    )
+                    if reason is not None:
+                        omitted.append(f"{_output_name(entry)} ({reason})")
+                        continue
+                    projected += entry.size_bytes
+                wave.append(entry)
+            contents = await self._fetch_outputs(client, environment_id, wave)
+            for entry, content in zip(wave, contents, strict=True):
+                # Nothing to deliver: a file the agent emptied, or -- far more
+                # often -- one it moved away, which the listing keeps and the
+                # download answers with nothing or a 404. Neither is named in
+                # the reply; a moved file is not one the user is missing.
+                if not content:
+                    logger.warning(
+                        "Skipping output %s from %s: %s.",
+                        entry.path,
+                        environment_id,
+                        "it could not be read" if content is None else "it is empty",
+                    )
+                    continue
+                reason = _output_over_limit(len(content), total_bytes, max_file_size)
+                if reason is not None:
+                    omitted.append(f"{_output_name(entry)} ({reason})")
+                    continue
+                total_bytes += len(content)
+                staged.append((
+                    _output_name(entry),
+                    content,
+                    _output_mime_type(entry.mime_type, _output_name(entry)),
+                ))
+        omitted.extend(
+            f"{_output_name(entry)} (beyond the first {MAX_RETURNED_OUTPUT_FILES} files)"
+            for entry in pending
+        )
+        return staged, omitted
+
+    async def _fetch_outputs(
+        self,
+        client: GoogleGenAIClient,
+        environment_id: str,
+        entries: Sequence[SandboxFileEntry],
+    ) -> list[bytes | None]:
+        """Fetch ``entries`` several at a time, in their order; None if gone."""
+        gate = asyncio.Semaphore(OUTPUT_DOWNLOAD_CONCURRENCY)
+
+        async def fetch(entry: SandboxFileEntry) -> bytes | None:
+            async with gate:
+                try:
+                    return await self._download_output(client, environment_id, entry)
+                except SandboxFileMissingError:
+                    return None
+
+        # A task group, not gather: when one download fails, the rest are
+        # cancelled and awaited before the failure propagates, so none keeps
+        # running past the collection's budget beside the next attempt's.
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(fetch(entry)) for entry in entries]
+        except BaseExceptionGroup as failures:
+            raise _first_failure(failures) from failures
+        return [task.result() for task in tasks]
+
+    async def _download_output(
+        self,
+        client: GoogleGenAIClient,
+        environment_id: str,
+        entry: SandboxFileEntry,
+    ) -> bytes:
+        """One output file: from an earlier attempt if it fetched it, else fetched.
+
+        Each transfer is cut off once it outlasts what its size could need on a
+        healthy connection, and tried again: the provider's stalls are of the
+        request, not the connection, so a fresh request usually goes through.
+        """
+        cached = self._output_downloads.get(environment_id, entry)
+        if cached is not None:
+            return cached
+        limit = OUTPUT_DOWNLOAD_BASE_SECONDS + (entry.size_bytes or 0) / (
+            OUTPUT_DOWNLOAD_MIN_BYTES_PER_SECOND
+        )
+        for attempt in range(1, OUTPUT_DOWNLOAD_ATTEMPTS + 1):
+            try:
+                async with asyncio.timeout(limit):
+                    content = await client.download_sandbox_file(
+                        environment_id, entry.path
+                    )
+            except TimeoutError:
+                logger.warning(
+                    "Download of %s from %s stalled past %.0f s (attempt %d of %d).",
+                    entry.path,
+                    environment_id,
+                    limit,
+                    attempt,
+                    OUTPUT_DOWNLOAD_ATTEMPTS,
+                )
+                continue
+            self._output_downloads.put(environment_id, entry, content)
+            return content
+        raise DelegationTransientError(
+            f"Downloading {entry.path} stalled {OUTPUT_DOWNLOAD_ATTEMPTS} times; "
+            "the run will be read again."
+        )
+
+    async def peek_async(self, remote_task_id: str) -> str:
+        """The run's latest steps and the files in its sandbox, as of now.
+
+        The steps come from its event stream, the only place a run in progress
+        shows them; the files from its environment, which is live. Both are
+        trimmed: this is a glance for whoever is waiting, not a transcript.
+        """
+        client = self._google_client()
+        interaction = await client.get_agent_interaction(remote_task_id)
+        steps = await client.peek_agent_interaction(
+            remote_task_id, read_seconds=PEEK_READ_SECONDS
+        )
+        lines = [f"Remote status: {interaction.status}. Steps so far: {len(steps)}."]
+        if steps:
+            recent = steps[-PEEK_RECENT_STEPS:]
+            lines.append(f"Latest {len(recent)} step(s), oldest first:")
+            lines.extend(f"- {_describe_step(step)}" for step in recent)
+        if interaction.environment_id:
+            entries = await client.list_sandbox_files(
+                interaction.environment_id, "workspace"
+            )
+            lines.append(_describe_files(entries))
+        return "\n".join(lines)
 
     async def observe_async(self, remote_task_id: str) -> RemoteObservation:
         """Read the interaction once and classify it. The only classifier.

@@ -15,14 +15,18 @@ import pytest
 
 from family_assistant.assistant import Assistant
 from family_assistant.config_models import AppConfig
+from family_assistant.llm.custom_instructions import CustomInstructionsClient
 from family_assistant.llm.factory import LLMClientFactory
 from family_assistant.llm.model_selection import ModelTierEligibility
 from family_assistant.llm.model_tiers import (
+    resolve_entry_client_config,
+    resolve_entry_model_parameters,
     resolve_profile_llm_model,
     resolve_tier_client_config,
     validate_profile_model_tier,
 )
 from family_assistant.llm.providers.anthropic_client import AnthropicClient
+from family_assistant.llm.providers.google_genai_client import GoogleGenAIClient
 from family_assistant.llm.providers.openai_client import OpenAIClient
 from tests.unit.conftest import shipped_profile
 
@@ -46,14 +50,107 @@ def _tier_config_for(config: AppConfig, profile_id: str) -> dict[str, object]:
     return resolve_tier_client_config(tier, config.llm_parameters)
 
 
+# ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
+def _standard_fallback_parameters(config: AppConfig) -> dict[str, dict[str, object]]:
+    return resolve_entry_model_parameters(
+        config.model_tiers["standard"].chain[1], config.llm_parameters
+    )
+
+
+def test_standard_tier_falls_back_to_sonnet_at_medium_effort(
+    shipped_config: AppConfig,
+) -> None:
+    """Sonnet 5.5 rejects `enabled` + `budget_tokens`, so its shape is asserted."""
+    resolved = resolve_tier_client_config(
+        shipped_config.model_tiers["standard"], shipped_config.llm_parameters
+    )["retry_config"]
+    wrapped = LLMClientFactory.create_client({
+        **resolved["fallback"],
+        "api_key": "test-key",
+    })
+    assert isinstance(wrapped, CustomInstructionsClient)
+    fallback = wrapped.inner
+
+    assert isinstance(fallback, AnthropicClient)
+    assert fallback.model == "claude-sonnet-5-5"
+    assert fallback._get_model_specific_params(fallback.model) == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "medium"},
+    }
+
+
+def test_sonnet_preset_runs_as_the_standard_fallback_does(
+    shipped_config: AppConfig,
+) -> None:
+    """An experiment arm on the preset compares models, not efforts."""
+    preset = shipped_config.model_tiers["claude_sonnet_5_5"]
+    standard_fallback = shipped_config.model_tiers["standard"].chain[1]
+
+    assert len(preset.chain) == 1
+    assert preset.chain[0].model == standard_fallback.model
+    assert resolve_entry_model_parameters(
+        preset.chain[0], shipped_config.llm_parameters
+    ) == _standard_fallback_parameters(shipped_config)
+
+
+@pytest.mark.parametrize(
+    ("tier_id", "entry_index"),
+    [
+        pytest.param("standard", 1, id="standard-fallback"),
+        pytest.param("claude_sonnet_5_5", 0, id="preset"),
+    ],
+)
+def test_sonnet_chat_entries_carry_the_completion_policy(
+    shipped_config: AppConfig, tier_id: str, entry_index: int
+) -> None:
+    """Sonnet in everyday chat is told to run the checks it identifies."""
+    entry = shipped_config.model_tiers[tier_id].chain[entry_index]
+    client = LLMClientFactory.create_client({
+        **resolve_entry_client_config(entry, shipped_config.llm_parameters),
+        "api_key": "test-key",
+    })
+
+    assert isinstance(client, CustomInstructionsClient)
+    assert "Finish the job in this turn." in client.custom_instructions
+
+
+def test_browser_fallback_has_no_completion_policy(
+    shipped_config: AppConfig,
+) -> None:
+    """A browsing run has its own prompt; the chat policy stays out of it."""
+    entry = shipped_config.model_tiers["browser"].chain[1]
+    client = LLMClientFactory.create_client({
+        **resolve_entry_client_config(entry, shipped_config.llm_parameters),
+        "api_key": "test-key",
+    })
+
+    assert isinstance(client, GoogleGenAIClient)
+
+
+@pytest.mark.parametrize(
+    "preset",
+    ["claude_sonnet_5_5", "claude_haiku_5_5", "gpt_6_1_terra", "gemini_4_hydrogen"],
+)
+def test_default_assistant_can_run_the_standard_candidate_presets(
+    shipped_config: AppConfig, preset: str
+) -> None:
+    """An experiment arm must be a tier the profile can run on."""
+    assistant = shipped_profile(shipped_config, "default_assistant")
+    eligibility = ModelTierEligibility.from_profile(
+        assistant, shipped_config.model_tiers
+    )
+
+    assert preset in {option.id for option in eligibility.runnable}
+
+
 @pytest.mark.parametrize(
     "profile_id",
     [
         pytest.param("default_assistant", id="default-assistant"),
-        pytest.param("camera_analyst", id="camera-analyst"),
+        pytest.param("engineer", id="engineer"),
     ],
 )
-def test_standard_tier_profiles_keep_the_gemini_terra_chain(
+def test_standard_tier_profiles_keep_the_gemini_sonnet_chain(
     shipped_config: AppConfig, profile_id: str
 ) -> None:
     """Through the assistant, so the tier reaching the client is asserted too."""
@@ -63,27 +160,19 @@ def test_standard_tier_profiles_keep_the_gemini_terra_chain(
                 "provider": "google",
                 "model": "gemini-3.8-flash",
                 "model_parameters": shipped_config.llm_parameters,
+                "flex": True,
             },
             "fallback": {
-                "provider": "openai",
-                "model": "gpt-5.6-terra",
-                "model_parameters": shipped_config.llm_parameters,
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "model_parameters": _standard_fallback_parameters(shipped_config),
             },
         }
     }
 
 
-@pytest.mark.parametrize(
-    "profile_id",
-    [
-        pytest.param("complex_tasks", id="complex-tasks"),
-        pytest.param("engineer", id="engineer"),
-    ],
-)
-def test_deep_tier_profiles_run_the_opus_sol_chain(
-    shipped_config: AppConfig, profile_id: str
-) -> None:
-    assert _tier_config_for(shipped_config, profile_id) == {
+def test_complex_tasks_runs_the_opus_sol_chain(shipped_config: AppConfig) -> None:
+    assert _tier_config_for(shipped_config, "complex_tasks") == {
         "retry_config": {
             "primary": {
                 "provider": "anthropic",
@@ -92,17 +181,28 @@ def test_deep_tier_profiles_run_the_opus_sol_chain(
             },
             "fallback": {
                 "provider": "openai",
-                "model": "gpt-6-sol",
+                "model": "gpt-6.2-sol",
                 "model_parameters": shipped_config.llm_parameters,
             },
         }
     }
 
 
-def test_engineer_offers_every_tier_with_deep_as_its_floor(
+@pytest.mark.parametrize("preset", ["gemini_4_argon", "gemini_4_neon"])
+def test_complex_tasks_can_run_the_deep_candidate_presets(
+    shipped_config: AppConfig, preset: str
+) -> None:
+    """An experiment arm must be a tier the profile can run on."""
+    profile = shipped_profile(shipped_config, "complex_tasks")
+    eligibility = ModelTierEligibility.from_profile(profile, shipped_config.model_tiers)
+
+    assert preset in {option.id for option in eligibility.runnable}
+
+
+def test_engineer_offers_every_tier_with_standard_as_its_default(
     shipped_config: AppConfig,
 ) -> None:
-    """Diagnosis runs on `deep` by default; a person may still pick either way.
+    """The engineer has the assistant's tier setup; a person may pick up from there.
 
     `frontier` is absent from the automatic range for the same reason as on
     the assistant: it is chosen when somebody decides a request is worth the
@@ -110,7 +210,7 @@ def test_engineer_offers_every_tier_with_deep_as_its_floor(
     """
     profile = shipped_profile(shipped_config, "engineer")
 
-    assert profile.processing_config.model_tier == "deep"
+    assert profile.processing_config.model_tier == "standard"
     assert profile.processing_config.llm_model is None
     assert profile.processing_config.provider is None
     assert profile.allowed_model_tiers == ["standard", "deep", "frontier"]
@@ -130,11 +230,12 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
                 "provider": "google",
                 "model": "gemini-3.8-flash",
                 "model_parameters": shipped_config.llm_parameters,
+                "flex": True,
             },
             "fallback": {
-                "provider": "openai",
-                "model": "gpt-5.6-terra",
-                "model_parameters": shipped_config.llm_parameters,
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "model_parameters": _standard_fallback_parameters(shipped_config),
             },
         }
     }
@@ -147,7 +248,7 @@ def test_deep_tier_reasoning_still_comes_from_the_global_map(
     deep = shipped_config.model_tiers["deep"]
 
     assert all(entry.llm_parameters is None for entry in deep.chain)
-    assert shipped_config.llm_parameters["gpt-6-sol"]["reasoning_effort"] == "high"
+    assert shipped_config.llm_parameters["gpt-6.2-sol"]["reasoning_effort"] == "high"
     assert shipped_config.llm_parameters["claude-opus-5-5"]["output_config"] == {
         "effort": "high"
     }
@@ -190,17 +291,17 @@ def test_frontier_thinking_config_reaches_the_anthropic_client(
     client = LLMClientFactory.create_client({**resolved, "api_key": "test-key"})
 
     assert isinstance(client, AnthropicClient)
-    assert client.model == "claude-fable-5-1"
+    assert client.model == "claude-fable-5-2"
     assert client._get_model_specific_params(client.model) == {
         "thinking": {"type": "adaptive"},
-        "output_config": {"effort": "xhigh"},
+        "output_config": {"effort": "high"},
     }
 
 
 def test_the_global_map_still_configures_nothing_for_fable(
     shipped_config: AppConfig,
 ) -> None:
-    """Fable 5.1 must inherit no thinking config wherever a deployment names it.
+    """Fable 5.2 must inherit no thinking config wherever a deployment names it.
 
     The `frontier` overlay is per entry precisely so enabling thinking for the
     tier that exists for it does not reach other models in the same family.
@@ -276,14 +377,13 @@ def test_snapshot_browser_profiles_run_the_browser_tier(
     assert profile.processing_config.model_tier == "browser"
 
 
-def test_browser_tier_runs_sol_with_a_sonnet_fallback_at_medium_effort(
+def test_browser_tier_runs_sol_with_a_hydrogen_fallback_at_medium_effort(
     shipped_config: AppConfig,
 ) -> None:
     """End to end: shipped tier -> factory -> the params each entry's request carries.
 
-    Sonnet 5.5 rejects `enabled` + `budget_tokens` mid-conversation, and the
-    global map has no `gpt-6.1-sol` key (`gpt-6-sol` does not match it by
-    substring), so both entries' parameters are asserted where they land.
+    Both entries pin medium effort so the browser tier's effort wins over
+    global high-effort defaults on `gpt-6.2-sol` and `gemini-4-hydrogen`.
     """
     resolved = resolve_tier_client_config(
         shipped_config.model_tiers["browser"], shipped_config.llm_parameters
@@ -298,13 +398,30 @@ def test_browser_tier_runs_sol_with_a_sonnet_fallback_at_medium_effort(
     })
 
     assert isinstance(primary, OpenAIClient)
-    assert primary.model == "gpt-6.1-sol"
+    assert primary.model == "gpt-6.2-sol"
     assert primary._get_model_specific_params(primary.model) == {
         "reasoning_effort": "medium"
     }
-    assert isinstance(fallback, AnthropicClient)
-    assert fallback.model == "claude-sonnet-5-5"
-    assert fallback._get_model_specific_params(fallback.model) == {
-        "thinking": {"type": "adaptive"},
-        "output_config": {"effort": "medium"},
+    assert isinstance(fallback, GoogleGenAIClient)
+    assert fallback.model_name == "models/gemini-4-hydrogen"
+    assert fallback._get_model_specific_params(fallback.model_name) == {
+        "thinking_config": {"thinking_level": "medium"},
     }
+
+
+def test_every_shipped_flex_entry_is_one_its_client_can_honour(
+    shipped_config: AppConfig,
+) -> None:
+    """The startup check, over every tier, including ones no profile reaches."""
+    flex_entries = [
+        (tier_id, entry)
+        for tier_id, tier in shipped_config.model_tiers.items()
+        for entry in tier.chain
+        if entry.flex
+    ]
+
+    assert flex_entries, "the shipped configuration enables Flex somewhere"
+    for _tier_id, entry in flex_entries:
+        LLMClientFactory.validate_flex_config(
+            resolve_entry_client_config(entry, shipped_config.llm_parameters)
+        )

@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from pathlib import Path
 from typing import get_args
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from pydantic import SecretStr
@@ -20,6 +20,7 @@ from family_assistant.plugins.registry import PLUGINS, PLUGINS_BY_ID
 from family_assistant.plugins.runtime import PluginRuntime
 from family_assistant.tools.catalog import LOCAL_TOOL_METADATA_BY_NAME, TOOLS_DEFINITION
 from family_assistant.tools.metadata import ToolTag, join_tool_registrations
+from tests.mocks.home_assistant_client import make_home_assistant_client
 
 
 def _ha(**overrides: object) -> HomeAssistantConfig:
@@ -45,6 +46,9 @@ def test_plugin_tools_join_the_tool_catalogue_with_their_metadata() -> None:
         assert LOCAL_TOOL_METADATA_BY_NAME[registration.name] == registration.metadata
     assert ToolTag.EXTERNAL_COMM in (
         LOCAL_TOOL_METADATA_BY_NAME["call_home_assistant_action"].tags
+    )
+    assert ToolTag.OUTPUT_TRUSTED in (
+        LOCAL_TOOL_METADATA_BY_NAME["get_camera_snapshot"].tags
     )
 
 
@@ -161,6 +165,29 @@ plugins:
         assert default.api_url == "http://ha.local:8123"
         assert default.token == SecretStr("env-token")
         assert default.context_template == "{{ states('sun.sun') }}"
+        assert default.trusted_events is False
+
+    def test_trusted_events_is_configurable_per_instance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            """
+plugins:
+  home_assistant:
+    default:
+      trusted_events: true
+"""
+        )
+        monkeypatch.setenv("HOMEASSISTANT_URL", "http://ha.local:8123")
+        monkeypatch.setenv("HOMEASSISTANT_API_KEY", "env-token")
+        config = load_config(
+            defaults_file_path=str(tmp_path / "missing_defaults.yaml"),
+            config_file_path=str(config_file),
+            prompts_file_path=str(tmp_path / "missing_prompts.yaml"),
+            load_dotenv_file=False,
+        )
+        assert config.plugins.home_assistant["default"].trusted_events is True
 
     @pytest.mark.parametrize("token", ["token", ""])
     def test_an_instance_without_a_url_is_left_out(self, token: str) -> None:
@@ -175,10 +202,10 @@ plugins:
 
 class TestRuntime:
     @pytest.fixture(autouse=True)
-    def _fake_client(self) -> Iterator[None]:
+    def _offline_sdk_client(self) -> Iterator[None]:
         with patch(
             "family_assistant.plugins.home_assistant.plugin.create_home_assistant_client",
-            side_effect=lambda **_: MagicMock(),
+            new=lambda **kwargs: make_home_assistant_client(**kwargs).wrapper,
         ):
             yield
 

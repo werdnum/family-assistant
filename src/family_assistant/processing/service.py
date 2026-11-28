@@ -13,7 +13,9 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from family_assistant.llm import LLMInterface, LLMStreamEvent
+from family_assistant.llm.base import LLMProviderError
 from family_assistant.llm.call_context import CallAttribution, attributed_call
+from family_assistant.llm.experiments import assign_arm
 from family_assistant.llm.messages import (
     AssistantMessage,
     ContentPartDict,
@@ -42,6 +44,7 @@ from family_assistant.processing.history_compaction import (
     HISTORY_TOOL_NAME,
     MEDIA_TOOL_NAMES,
     CompactionCapabilities,
+    is_consequential,
     without_bound_thinking,
 )
 from family_assistant.processing.history_window import (
@@ -60,7 +63,7 @@ from family_assistant.security.taint import (
     sources_explaining_state,
 )
 from family_assistant.storage.delegation_runs import (
-    historical_delegation_wake_content,
+    delegation_wake_instruction,
     is_delegation_wake_trigger,
 )
 from family_assistant.storage.history_compaction import HistoryScope
@@ -72,7 +75,7 @@ from family_assistant.utils.text_normalization import normalize_latex_to_unicode
 from .attachments import AttachmentProcessor
 from .context import ContextPreparer
 from .household_context import render_household_context_section
-from .llm_loop import LLMStreamingLoop
+from .llm_loop import LLMStreamingLoop, collect_turn
 from .message_time import MESSAGE_TIME_GUIDANCE
 from .tool_execution import ToolExecutor
 from .types import (
@@ -91,6 +94,8 @@ if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
+        Awaitable,
+        Callable,
         Collection,
         Mapping,
         Sequence,
@@ -105,6 +110,7 @@ if TYPE_CHECKING:
     from family_assistant.llm.typesafe import JevClient
     from family_assistant.memory.review_context import MemoryReviewContext
     from family_assistant.plugins.runtime import ProfilePlugins
+    from family_assistant.processing.claude_agent_loop import ClaudeAgentLoop
     from family_assistant.processing.delegation_turns import RunningDelegationTurns
     from family_assistant.processing.history_relevance import TurnRelevance
     from family_assistant.processing.protocol import DelegatableService
@@ -122,6 +128,7 @@ if TYPE_CHECKING:
         AttachmentMetadata,
         AttachmentRegistry,
     )
+    from family_assistant.services.browser_live_view import BrowserLiveViewPublisher
     from family_assistant.services.oauth_credentials import OAuthCredentialResolver
     from family_assistant.services.tool_call_review import TriggerReviewInput
     from family_assistant.storage.database import Database
@@ -336,6 +343,7 @@ class ProcessingService:
         turn_relevance: TurnRelevance | None = None,
         jev_client: JevClient | None = None,
         home_activity_publisher: HomeActivityPublisher | None = None,
+        browser_live_view_publisher: BrowserLiveViewPublisher | None = None,
         delegation_turns: RunningDelegationTurns | None = None,
     ) -> None:
         """Build a profile's service.
@@ -367,6 +375,7 @@ class ProcessingService:
         """
         self.jev_client = jev_client
         self.home_activity_publisher = home_activity_publisher
+        self.browser_live_view_publisher = browser_live_view_publisher
         self.delegation_turns = delegation_turns
         self._llm_client = llm_client
         self._tier_llm_clients: dict[str, LLMInterface] = dict(tier_llm_clients or {})
@@ -420,6 +429,10 @@ class ProcessingService:
             self.tool_executor,
             self.attachment_processor,
         )
+        # Runs the turns whose tier's runtime is claude_code, where the
+        # deployment provides a subscription token; set by the assistant at
+        # startup. Every other turn runs on llm_loop.
+        self.claude_agent_loop: ClaudeAgentLoop | None = None
 
     def sink_refusal_reason(
         self,
@@ -557,26 +570,79 @@ class ProcessingService:
             )
         )
         previous = model_selection_from_reasoning(reasoning)
-        if (
-            previous is None
-            or previous.source != "user"
-            or previous.tier is None
-            or previous.tier == default_tier
-        ):
+        if previous is None:
+            return None
+        # An experiment covering the person's tier ran an arm instead, and kept
+        # what they chose in ``requested``.
+        chosen = {"user": previous.tier, "experiment": previous.requested}.get(
+            previous.source
+        )
+        if chosen is None or chosen == default_tier:
             return None
         try:
             return self.resolve_model_selection(
-                ModelSelectionRequest(tier=previous.tier, source="user")
+                ModelSelectionRequest(tier=chosen, source="user")
             )
         except ModelTierNotPermitted:
             logger.info(
                 "Conversation %s was on model tier '%s', which profile '%s' no "
                 "longer allows; continuing on its default.",
                 conversation_id,
-                previous.tier,
+                chosen,
                 self.service_config.id,
             )
             return None
+
+    async def _experiment_selection(
+        self,
+        db_context: Database,
+        selection: ResolvedModelSelection | None,
+        *,
+        conversation_id: str,
+        subconversation_id: str | None,
+    ) -> ResolvedModelSelection | None:
+        """The arm of a live experiment this turn is assigned to, if enrolled.
+
+        *selection* is the tier the turn would otherwise run on, chosen by a
+        person (explicitly or sticky), by a delegating model, or by nobody. An
+        experiment naming that tier swaps it for an arm, and a person's choice
+        is kept in ``requested`` so it stays sticky; an experiment naming no
+        tiers only takes turns nobody chose for. Frozen envelopes and Auto are
+        not enrolled. The arm is drawn per conversation so its turns share one
+        model and its prompt cache; Home never ends, so it is drawn per day. A
+        delegated run is drawn per subconversation, which is the history it
+        extends.
+        """
+        default_tier = self.service_config.tier_eligibility.default_tier
+        current = selection or ResolvedModelSelection.unselected(default_tier)
+        if (
+            default_tier is None
+            or current.frozen
+            or current.source not in {"default", "user", "model"}
+        ):
+            return None
+        experiment = self.app_config.experiment_for_turn(
+            self.service_config.id,
+            tier=current.tier,
+            chosen=current.source != "default",
+        )
+        if experiment is None:
+            return None
+        unit = subconversation_id or conversation_id
+        if subconversation_id is None and await db_context.conversation_threads.is_home(
+            conversation_id
+        ):
+            today = self.clock.now().astimezone(self.service_config.timezone).date()
+            unit = f"{conversation_id}:{today.isoformat()}"
+        arm = assign_arm(experiment.id, unit, experiment.arms)
+        admitted = self.resolve_model_selection(
+            ModelSelectionRequest(tier=arm, source="experiment")
+        )
+        return replace(
+            admitted,
+            requested=current.tier if current.source == "user" else None,
+            experiment_id=experiment.id,
+        )
 
     def _run_binding(
         self, selection: ResolvedModelSelection | None
@@ -644,7 +710,8 @@ class ProcessingService:
         A turn that names no tier continues the conversation's sticky choice,
         wakes included: they extend the same history, so running them at
         another tier would cost the cache the choice exists to keep. A frozen
-        envelope is a queued run's own authorization and is left alone.
+        envelope is a queued run's own authorization and is left alone. A live
+        experiment covering the tier settled so far then swaps it for an arm.
         """
         if selection is None or (
             selection.source == "default" and not selection.frozen
@@ -657,6 +724,15 @@ class ProcessingService:
                 )
                 or selection
             )
+        selection = (
+            await self._experiment_selection(
+                db_context,
+                selection,
+                conversation_id=conversation_id,
+                subconversation_id=subconversation_id,
+            )
+            or selection
+        )
         routed = await self._auto_routed_selection(
             db_context,
             selection,
@@ -698,7 +774,18 @@ class ProcessingService:
         empty history of its own new subconversation, a resumed one reads the
         history it is continuing. Passing ``None`` would not mean "no history"
         -- it selects the main conversation.
+
+        A live experiment is applied here too, for the same reason: the run's
+        arm has to be in the envelope that is persisted.
         """
+        enrolled = await self._experiment_selection(
+            db_context,
+            selection,
+            conversation_id=conversation_id,
+            subconversation_id=subconversation_id,
+        )
+        if enrolled is not None:
+            return enrolled
         routed = await self._auto_routed_selection(
             db_context,
             selection,
@@ -1193,6 +1280,7 @@ class ProcessingService:
     async def _compaction_capabilities(self) -> CompactionCapabilities:
         """Which references this profile can follow, for compacted turns."""
         from family_assistant.tools.infrastructure import (  # noqa: PLC0415
+            ToolDescriptorProvider,
             get_tool_definitions_for_advertisement,
         )
 
@@ -1202,9 +1290,19 @@ class ProcessingService:
         names = {
             definition.get("function", {}).get("name") for definition in advertised
         }
+        descriptors = (
+            await self.tools_provider.get_tool_descriptors()
+            if isinstance(self.tools_provider, ToolDescriptorProvider)
+            else []
+        )
         return CompactionCapabilities(
             history_tool=HISTORY_TOOL_NAME in names,
             media_tool=not names.isdisjoint(MEDIA_TOOL_NAMES),
+            consequential_tools=frozenset(
+                descriptor.name
+                for descriptor in descriptors
+                if is_consequential(descriptor.tags)
+            ),
         )
 
     async def _window_references(
@@ -1489,7 +1587,12 @@ class ProcessingService:
         if self.on_demand_view is None:
             return self.tools_provider
         if self._live_tools_provider is None:
-            self._live_tools_provider = LiveMetaToolsProvider(self.on_demand_view)
+            self._live_tools_provider = LiveMetaToolsProvider(
+                self.on_demand_view,
+                excluded_tool_names=frozenset(
+                    self.app_config.gemini_live_config.tools.excluded_tools
+                ),
+            )
         return self._live_tools_provider
 
     async def delegation_catalog_addition(self) -> str:
@@ -1746,36 +1849,6 @@ class ProcessingService:
                 msg.content = f"{msg.content}\n\n{metadata_text}"
                 return
 
-    @staticmethod
-    def _replace_historical_delegation_wake_with_active_system_trigger(
-        messages_for_llm: list[LLMMessage],
-        trigger_content: str,
-    ) -> None:
-        """Make the current wake a system trigger without replaying old wakes as system."""
-        delegation_reference_line = next(
-            (
-                line
-                for line in trigger_content.splitlines()
-                if line.startswith("Delegation reference:")
-            ),
-            None,
-        )
-        historical_trigger = historical_delegation_wake_content(trigger_content)
-        for index in range(len(messages_for_llm) - 1, -1, -1):
-            msg = messages_for_llm[index]
-            if not (isinstance(msg, UserMessage) and isinstance(msg.content, str)):
-                continue
-            if (
-                delegation_reference_line is not None
-                and msg.content.startswith(
-                    "Historical delegation completion event from a previous turn."
-                )
-                and delegation_reference_line in msg.content
-            ) or msg.content == historical_trigger:
-                messages_for_llm.pop(index)
-                break
-        messages_for_llm.append(SystemMessage(content=trigger_content))
-
     async def _echo_if_thread_finished(
         self,
         db_context: Database,
@@ -1938,9 +2011,17 @@ class ProcessingService:
         initial_taint_sources: Sequence[TaintSource] | None = None,
         resume: bool = False,
     ) -> tuple[
-        int | None, list[LLMMessage], tuple[TaintSource, ...], ContextLengthCompactor
+        int | None,
+        list[LLMMessage],
+        tuple[TaintSource, ...],
+        ContextLengthCompactor,
+        str | None,
     ]:
         """Build the full pre-LLM turn state shared by sync and streaming flows.
+
+        The fifth element is an instruction to send after the conversation on
+        every request of this turn, and on no later turn's (see
+        ``trailing_instruction`` on the loop).
 
         ``resume`` continues a turn whose earlier run was interrupted: its user
         row and every row it produced are already in history, so nothing is
@@ -1975,12 +2056,19 @@ class ProcessingService:
         # producer before it runs still leaves the prompt durable. Only the web
         # path sets this; other callers insert here as usual, so we avoid an extra
         # read on their (often single-connection SQLite) db_context.
+        #
+        # A resumed system-triggered turn (a delegation wake) finds its trigger
+        # the same way. Its caller persists the turn's data row before the
+        # trigger, so a run cut off between the two leaves no trigger behind;
+        # that one is saved now, which is all the original run would have done.
         existing_user_row = (
-            await db_context.message_history.get_user_row_by_turn_id(turn_id)
-            if (reuse_existing_user_row or resume) and trigger_role == "user"
+            await db_context.message_history.get_first_row_by_turn_id(
+                turn_id, role=trigger_role
+            )
+            if resume or (reuse_existing_user_row and trigger_role == "user")
             else None
         )
-        if resume and existing_user_row is None:
+        if resume and existing_user_row is None and trigger_role == "user":
             raise RuntimeError(
                 f"Cannot resume turn {turn_id}: its user message is not in history"
             )
@@ -2031,13 +2119,6 @@ class ProcessingService:
             resume=resume,
             referenced_row_ids=window_referenced_row_ids,
         )
-        if trigger_role == "system" and is_delegation_wake_trigger(
-            user_content_for_history
-        ):
-            self._replace_historical_delegation_wake_with_active_system_trigger(
-                active_messages,
-                user_content_for_history,
-            )
         window_messages = self._repaired_window(window_messages, conversation_id)
         synthesized, dropped = self._repair_unmatched_tool_calls(active_messages)
         if synthesized or dropped:
@@ -2067,24 +2148,46 @@ class ProcessingService:
             acting_user_id=user_id,
             llm_client=llm_client,
         )
-        # Before the injection messages are appended, so the block lands on the
-        # trigger rather than on the newest injection. An injection built by a
-        # provider adapter can carry its payload in `parts`, which is what that
-        # provider renders -- text appended to `content` there is dropped on the
-        # floor.
-        #
         # Injected attachments are listed alongside the trigger's own: a
         # delegated profile receives its attachments only as injections, and
         # without their ids in the block it can see the image but cannot name
         # it to transform_image or any other attachment-taking tool.
-        self._inject_trigger_attachment_metadata(
-            messages_for_llm=messages_for_llm,
-            target=resumed_turn_opening,
-            trigger_attachments=merge_attachment_metadata(
-                trigger_attachments, processed_content_parts.attachments
-            ),
+        turn_attachments = merge_attachment_metadata(
+            trigger_attachments, processed_content_parts.attachments
         )
-        messages_for_llm.extend(processed_content_parts.messages)
+        trailing_instruction: str | None = None
+        if trigger_role == "system" and is_delegation_wake_trigger(
+            user_content_for_history
+        ):
+            # The wake's row is in the history as every later turn will replay
+            # it, so its prefix stays cached across that boundary; what makes
+            # this turn the one that acts on it is sent after the conversation
+            # instead. The attachment block goes there too, since writing it
+            # into the row would change the row on this turn only.
+            trailing_instruction = delegation_wake_instruction(user_content_for_history)
+            metadata_text = format_attachment_metadata_block(turn_attachments)
+            if metadata_text:
+                trailing_instruction = f"{trailing_instruction}\n\n{metadata_text}"
+        else:
+            # Before the injection messages are appended, so the block lands on
+            # the trigger rather than on the newest injection. An injection
+            # built by a provider adapter can carry its payload in `parts`,
+            # which is what that provider renders -- text appended to `content`
+            # there is dropped on the floor.
+            self._inject_trigger_attachment_metadata(
+                messages_for_llm=messages_for_llm,
+                target=resumed_turn_opening,
+                trigger_attachments=turn_attachments,
+            )
+        # On a resume they go beside the prompt they belong to, ahead of the
+        # rows the interrupted run produced, as the original run had them.
+        if resumed_turn_opening is not None:
+            injection_at = self._index_after(messages_for_llm, resumed_turn_opening)
+            messages_for_llm[injection_at:injection_at] = (
+                processed_content_parts.messages
+            )
+        else:
+            messages_for_llm.extend(processed_content_parts.messages)
         # A reply to a thread carries a summary of the thread's attachments. It is
         # rebuilt rather than persisted, which is acceptable only because such a
         # turn already replaces the history with the whole thread, so its prompt
@@ -2100,7 +2203,8 @@ class ProcessingService:
             )
             if resumed_turn_opening is not None:
                 messages_for_llm.insert(
-                    self._index_after(messages_for_llm, resumed_turn_opening),
+                    self._index_after(messages_for_llm, resumed_turn_opening)
+                    + len(processed_content_parts.messages),
                     thread_context_message,
                 )
             else:
@@ -2165,6 +2269,7 @@ class ProcessingService:
             typed_messages_for_llm,
             context_taint_sources,
             compact_for_context_length,
+            trailing_instruction,
         )
 
     def _repaired_window(
@@ -2225,31 +2330,30 @@ class ProcessingService:
             - A dictionary containing reasoning/usage info from the final LLM call (or None).
             - A list of attachment IDs to send with the response (or None).
         """
-        return await self.llm_loop.run(
-            db_context=db_context,
-            messages=messages,
-            interface_type=interface_type,
-            conversation_id=conversation_id,
-            user_name=user_name,
-            turn_id=turn_id,
-            chat_interface=chat_interface,
-            llm_client=llm_client,
-            model_selection=model_selection,
-            user_id=user_id,
-            chat_interfaces=chat_interfaces,
-            confirmation_ui_managers=confirmation_ui_managers,
-            request_confirmation_callback=request_confirmation_callback,
-            subconversation_id=subconversation_id,
-            processing_service=self,
-            plugins=self.plugins,
-            event_sources=self.event_sources,
-            mid_turn_input_provider=mid_turn_input_provider,
-            initial_taint_sources=initial_taint_sources,
-            taint_tracker=taint_tracker,
-            tool_call_review_trigger=tool_call_review_trigger,
-            memory_review=memory_review,
-            allow_quiet_end=allow_quiet_end,
-            context_length_compactor=context_length_compactor,
+        return await collect_turn(
+            self.process_message_stream(
+                db_context=db_context,
+                messages=messages,
+                interface_type=interface_type,
+                conversation_id=conversation_id,
+                user_name=user_name,
+                turn_id=turn_id,
+                chat_interface=chat_interface,
+                llm_client=llm_client,
+                model_selection=model_selection,
+                user_id=user_id,
+                chat_interfaces=chat_interfaces,
+                confirmation_ui_managers=confirmation_ui_managers,
+                request_confirmation_callback=request_confirmation_callback,
+                subconversation_id=subconversation_id,
+                mid_turn_input_provider=mid_turn_input_provider,
+                initial_taint_sources=initial_taint_sources,
+                taint_tracker=taint_tracker,
+                tool_call_review_trigger=tool_call_review_trigger,
+                memory_review=memory_review,
+                allow_quiet_end=allow_quiet_end,
+                context_length_compactor=context_length_compactor,
+            )
         )
 
     async def process_message_stream(
@@ -2276,6 +2380,7 @@ class ProcessingService:
         allow_quiet_end: bool = False,
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
+        trailing_instruction: str | None = None,
     ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
         """
         Streaming version of process_message that yields LLMStreamEvent objects as they are generated.
@@ -2286,33 +2391,83 @@ class ProcessingService:
 
         This generator handles the same logic as process_message but yields events incrementally.
         """
-        async for item in self.llm_loop.run_stream(
-            db_context=db_context,
-            messages=messages,
-            interface_type=interface_type,
-            conversation_id=conversation_id,
-            user_name=user_name,
-            turn_id=turn_id,
-            chat_interface=chat_interface,
-            llm_client=llm_client,
-            model_selection=model_selection,
-            user_id=user_id,
-            chat_interfaces=chat_interfaces,
-            confirmation_ui_managers=confirmation_ui_managers,
-            request_confirmation_callback=request_confirmation_callback,
-            subconversation_id=subconversation_id,
-            processing_service=self,
-            plugins=self.plugins,
-            event_sources=self.event_sources,
-            mid_turn_input_provider=mid_turn_input_provider,
-            initial_taint_sources=initial_taint_sources,
-            taint_tracker=taint_tracker,
-            tool_call_review_trigger=tool_call_review_trigger,
-            memory_review=memory_review,
-            allow_quiet_end=allow_quiet_end,
-            completed_iterations=completed_iterations,
-            context_length_compactor=context_length_compactor,
-        ):
+
+        def start(
+            loop: LLMStreamingLoop,
+        ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
+            return loop.run_stream(
+                db_context=db_context,
+                messages=messages,
+                interface_type=interface_type,
+                conversation_id=conversation_id,
+                user_name=user_name,
+                turn_id=turn_id,
+                chat_interface=chat_interface,
+                llm_client=llm_client,
+                model_selection=model_selection,
+                user_id=user_id,
+                chat_interfaces=chat_interfaces,
+                confirmation_ui_managers=confirmation_ui_managers,
+                request_confirmation_callback=request_confirmation_callback,
+                subconversation_id=subconversation_id,
+                processing_service=self,
+                plugins=self.plugins,
+                event_sources=self.event_sources,
+                mid_turn_input_provider=mid_turn_input_provider,
+                initial_taint_sources=initial_taint_sources,
+                taint_tracker=taint_tracker,
+                tool_call_review_trigger=tool_call_review_trigger,
+                memory_review=memory_review,
+                allow_quiet_end=allow_quiet_end,
+                completed_iterations=completed_iterations,
+                context_length_compactor=context_length_compactor,
+                trailing_instruction=trailing_instruction,
+            )
+
+        async for item in self._run_turn_on_its_runtime(model_selection, start):
+            yield item
+
+    async def _run_turn_on_its_runtime(
+        self,
+        model_selection: ResolvedModelSelection,
+        start: Callable[
+            [LLMStreamingLoop], AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]
+        ],
+    ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
+        """Run a turn on the loop its tier's runtime names.
+
+        A turn on a claude_code tier runs in a Claude Code session. If the
+        session fails before producing anything -- the subscription's window is
+        exhausted, the token is rejected, the CLI will not start -- nothing has
+        been shown, saved or executed, so the turn runs on the tier's API chain
+        instead. Once it has produced output, a failure is the turn's: running
+        it again could repeat a tool call that already took effect.
+        """
+        agent = self.claude_agent_loop
+        if agent is None or model_selection.tier not in agent.models:
+            async for item in start(self.llm_loop):
+                yield item
+            return
+        produced = False
+        session = start(agent)
+        try:
+            async for item in session:
+                produced = True
+                yield item
+        except LLMProviderError as exc:
+            if produced:
+                raise
+            logger.warning(
+                "Profile '%s': Claude Code session on tier '%s' failed before "
+                "producing anything (%s); running the turn on the tier's API "
+                "chain.",
+                self.service_config.id,
+                model_selection.tier,
+                exc,
+            )
+        else:
+            return
+        async for item in start(self.llm_loop):
             yield item
 
     async def handle_chat_interaction(
@@ -2344,6 +2499,7 @@ class ProcessingService:
         memory_review: MemoryReviewContext | None = None,
         allow_quiet_end: bool = False,
         resume: bool = False,
+        on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None,
     ) -> ChatInteractionResult:
         """
         Handles a complete chat interaction from user input to final response.
@@ -2380,6 +2536,11 @@ class ProcessingService:
                 for a turn nobody is owed a reply on; see ``quiet_turn``.
             resume: Continue an interrupted turn from the rows it already
                 persisted (see ``_prepare_turn_messages_for_llm``).
+            on_stream_event: Called with each event the loop produces, after
+                any message it carries is saved, so a caller can show the turn
+                live while it runs. A ``user_input`` event therefore reaches it
+                only once the steering message is durable, which is what a
+                client's echo of that message promises.
 
         Returns:
             ChatInteractionResult containing:
@@ -2423,6 +2584,7 @@ class ProcessingService:
                 typed_messages_for_llm,
                 context_taint_sources,
                 compact_for_context_length,
+                trailing_instruction,
             ) = await self._prepare_turn_messages_for_llm(
                 db_context,
                 interface_type=interface_type,
@@ -2464,6 +2626,7 @@ class ProcessingService:
             recorded_on_tool_rows: set[str] = set()
             async for event, turn_msg in self.process_message_stream(
                 context_length_compactor=compact_for_context_length,
+                trailing_instruction=trailing_instruction,
                 db_context=db_context,
                 messages=typed_messages_for_llm,
                 interface_type=interface_type,
@@ -2494,6 +2657,8 @@ class ProcessingService:
                     if "attachment_ids" in event.metadata:
                         response_attachment_ids = event.metadata["attachment_ids"]
                 if turn_msg is None:
+                    if on_stream_event is not None:
+                        await on_stream_event(event)
                     continue
 
                 if (
@@ -2540,6 +2705,9 @@ class ProcessingService:
                         and turn_msg.ended_quietly
                     ),
                 )
+
+                if on_stream_event is not None:
+                    await on_stream_event(event)
 
                 if isinstance(turn_msg, AssistantMessage) and turn_msg.ended_quietly:
                     ended_quietly = True
@@ -2701,6 +2869,7 @@ class ProcessingService:
                 typed_messages_for_llm,
                 context_taint_sources,
                 compact_for_context_length,
+                trailing_instruction,
             ) = await self._prepare_turn_messages_for_llm(
                 db_context,
                 interface_type=interface_type,
@@ -2727,6 +2896,7 @@ class ProcessingService:
             recorded_on_tool_rows: set[str] = set()
             async for event, stream_msg in self.process_message_stream(
                 context_length_compactor=compact_for_context_length,
+                trailing_instruction=trailing_instruction,
                 db_context=db_context,
                 messages=typed_messages_for_llm,
                 interface_type=interface_type,

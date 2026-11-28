@@ -1,11 +1,97 @@
 import Foundation
 import UniformTypeIdentifiers
 
+/// The URLSessions the app's network traffic is split across.
+///
+/// On HTTP/1.1, which the production gateway serves, every open event stream
+/// holds a connection for as long as it lives, and URLSession allows only a few
+/// per host per session. With streams and ordinary requests in one session, a
+/// few open screens fill the pool and every request queues behind them
+/// indefinitely: sends, polls and telemetry alike. Each class of traffic
+/// therefore gets its own pool. See docs/design/mobile-state-sync.md.
+enum ChatNetworkSessions {
+    /// Enough for every stream the app can hold open, with room for reconnects
+    /// that overlap the connection they replace.
+    static let maximumStreamConnections = 16
+    /// Telemetry runs behind everything else and never needs to be parallel.
+    static let maximumTelemetryConnections = 2
+
+    static func streamConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = maximumStreamConnections
+        return configuration
+    }
+
+    static func telemetryConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = maximumTelemetryConnections
+        return configuration
+    }
+
+    static let streams = session(streamConfiguration())
+    static let telemetry = session(telemetryConfiguration())
+
+    /// Tests intercept traffic with `URLProtocol.registerClass`, which reaches
+    /// only the shared session.
+    private static func session(_ configuration: URLSessionConfiguration) -> URLSession {
+        let isUnderTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.arguments.contains("--ui-testing")
+        return isUnderTest ? .shared : URLSession(configuration: configuration)
+    }
+}
+
+/// How one request spent its time, from `URLSessionTaskMetrics`. `queuedSeconds`
+/// is the wait before URLSession gave the request a connection, which is the
+/// direct measure of a full connection pool.
+struct ChatRequestTiming: Equatable {
+    let operation: String
+    let queuedSeconds: Double
+    let totalSeconds: Double
+    let networkProtocol: String
+    let reusedConnection: Bool
+}
+
+private final class ChatRequestTimingRecorder: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let operation: String
+    private let report: @Sendable (ChatRequestTiming) -> Void
+
+    init(operation: String, report: @escaping @Sendable (ChatRequestTiming) -> Void) {
+        self.operation = operation
+        self.report = report
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        guard let transaction = metrics.transactionMetrics.last else {
+            return
+        }
+        let start = metrics.taskInterval.start
+        let assigned = transaction.connectStartDate ?? transaction.requestStartDate ?? metrics.taskInterval.end
+        report(ChatRequestTiming(
+            operation: operation,
+            queuedSeconds: max(0, assigned.timeIntervalSince(start)),
+            totalSeconds: metrics.taskInterval.duration,
+            networkProtocol: transaction.networkProtocolName ?? "unknown",
+            reusedConnection: transaction.isReusedConnection
+        ))
+    }
+}
+
 @MainActor
 struct ChatAPIClient {
     let authManager: AuthManager
     var urlSession: URLSession = .shared
+    /// Long-lived event streams only: see ``ChatNetworkSessions``.
+    var streamSession: URLSession = ChatNetworkSessions.streams
+    /// Receives the timing of the requests a send depends on.
+    var requestTimingObserver: (@Sendable (ChatRequestTiming) -> Void)?
     private static let conversationPageSize = 100
+    /// Smaller than a list page: search shows its first page while the rest
+    /// waits for scrolling, so the first page is what the person waits for.
+    static let conversationSearchPageSize = 50
     private static let iso8601Formatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -86,6 +172,31 @@ struct ChatAPIClient {
         return try JSONDecoder.chatDecoder.decode(ChatMoveTurnResult.self, from: data)
     }
 
+    /// Record the caller's thumbs up or down on a turn of the conversation, or
+    /// withdraw it with a nil `rating`. A turn with no assistant reply in the
+    /// conversation is a 404. Both are idempotent, so a retry is harmless.
+    func setTurnFeedback(
+        conversationID: String,
+        turnID: String,
+        rating: ChatTurnRating?,
+        comment: String? = nil
+    ) async throws {
+        let encodedID = Self.encodedPathComponent(conversationID)
+        let encodedTurnID = Self.encodedPathComponent(turnID)
+        var request = try await authManager.authorizedRequest(
+            url: apiURL("/api/v1/chat/conversations/\(encodedID)/turns/\(encodedTurnID)/feedback"),
+            method: rating == nil ? "DELETE" : "PUT"
+        )
+        if let rating {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder.chatEncoder.encode(
+                ChatTurnFeedbackRequest(rating: rating, comment: comment)
+            )
+        }
+        let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
+        try validate(response: response, data: data)
+    }
+
     /// Move the caller's read marker in Home or a thread forward to
     /// `throughMessageID`. The server never moves it back.
     func markConversationRead(conversationID: String, throughMessageID: Int) async throws -> ChatMarkReadResponse {
@@ -117,7 +228,7 @@ struct ChatAPIClient {
             )
             conversations.append(contentsOf: response.conversations)
 
-            if response.conversations.isEmpty || conversations.count >= response.count {
+            guard let total = response.count, !response.conversations.isEmpty, conversations.count < total else {
                 return conversations
             }
             offset += response.conversations.count
@@ -133,20 +244,39 @@ struct ChatAPIClient {
         try await listConversationPage(limit: Self.conversationPageSize, offset: 0).conversations
     }
 
-    /// Search the caller's conversations by what was said anywhere in them,
-    /// most recent first, paging through every match.
-    func searchConversations(query: String) async throws -> [ChatConversationSummary] {
-        try await listAllConversationPages(query: query)
+    /// One page of the caller's conversations matching `query` anywhere in
+    /// what was said, most recent first. The server is asked not to count
+    /// every match, which costs more than the page for a common word; a full
+    /// page means another may follow.
+    func searchConversations(query: String, offset: Int = 0) async throws -> ChatConversationSearchPage {
+        let pageSize = Self.conversationSearchPageSize
+        let response = try await listConversationPage(
+            limit: pageSize,
+            offset: offset,
+            query: query,
+            includeCount: false
+        )
+        return ChatConversationSearchPage(
+            conversations: response.conversations,
+            hasMore: response.conversations.count >= pageSize
+        )
     }
 
     private func listConversationPage(
         limit: Int,
         offset: Int,
         query: String? = nil,
-        ordinaryOnly: Bool = false
+        ordinaryOnly: Bool = false,
+        includeCount: Bool = true
     ) async throws -> ChatConversationListResponse {
         let (data, response) = try await authorizedGETWithAuthRetry(
-            url: conversationListURL(limit: limit, offset: offset, query: query, ordinaryOnly: ordinaryOnly)
+            url: conversationListURL(
+                limit: limit,
+                offset: offset,
+                query: query,
+                ordinaryOnly: ordinaryOnly,
+                includeCount: includeCount
+            )
         )
         try validate(response: response, data: data)
         return try JSONDecoder.chatDecoder.decode(ChatConversationListResponse.self, from: data)
@@ -181,9 +311,8 @@ struct ChatAPIClient {
         return try JSONDecoder.chatDecoder.decode(ChatConversationMessagesResponse.self, from: data)
     }
 
-    func getConversationShareStatus(conversationID: String) async throws -> Bool {
-        let encodedID = Self.encodedPathComponent(conversationID)
-        let url = try apiURL("/api/v1/chat/conversations/\(encodedID)/share")
+    func getShareStatus(target: ConversationShareTarget) async throws -> Bool {
+        let url = try apiURL(target.path(encoding: Self.encodedPathComponent))
         let (data, response) = try await authorizedGETWithAuthRetry(url: url)
         try validate(response: response, data: data)
         return try JSONDecoder.chatDecoder.decode(ChatConversationShareStatusResponse.self, from: data).active
@@ -197,16 +326,58 @@ struct ChatAPIClient {
         return try JSONDecoder.chatDecoder.decode(ChatPendingDelegationsResponse.self, from: data).delegations
     }
 
-    /// Rotate the conversation's active share and return its absolute URL.
-    func createConversationShare(conversationID: String) async throws -> URL {
+    func getSubconversationMessages(
+        conversationID: String,
+        subconversationID: String,
+        beforeID: Int? = nil,
+        limit: Int = 50
+    ) async throws -> ChatSubconversationMessagesResponse {
+        let encodedConv = Self.encodedPathComponent(conversationID)
+        let encodedSub = Self.encodedPathComponent(subconversationID)
+        var components = URLComponents(
+            url: try apiURL("/api/v1/chat/conversations/\(encodedConv)/subconversations/\(encodedSub)/messages"),
+            resolvingAgainstBaseURL: false
+        )
+        var queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let beforeID {
+            queryItems.append(URLQueryItem(name: "before_id", value: String(beforeID)))
+        }
+        components?.queryItems = queryItems
+        guard let url = components?.url else {
+            throw ChatAPIError.invalidServerURL
+        }
+        let (data, response) = try await authorizedGETWithAuthRetry(url: url)
+        try validate(response: response, data: data)
+        return try JSONDecoder.chatDecoder.decode(ChatSubconversationMessagesResponse.self, from: data)
+    }
+
+    /// Connect to a read-only live SSE stream for peeking into a running
+    /// delegated subconversation. Runs on `streamSession` (`ChatNetworkSessions.streams`)
+    /// so it cannot contend with sends on `URLSession.shared`.
+    func streamSubconversation(
+        conversationID: String,
+        subconversationID: String,
+        fromSeq: Int = 0,
+        follow: Bool = true
+    ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let encodedConv = Self.encodedPathComponent(conversationID)
+        let encodedSub = Self.encodedPathComponent(subconversationID)
+        return try await openEventStream(
+            path: "/api/v1/chat/conversations/\(encodedConv)/subconversations/\(encodedSub)/stream",
+            fromSeq: fromSeq,
+            follow: follow
+        )
+    }
+
+    /// Rotate the target's active share and return its absolute URL.
+    func createShare(target: ConversationShareTarget) async throws -> URL {
         let capturedAuthEpoch = authManager.authEpoch
-        let encodedID = Self.encodedPathComponent(conversationID)
         let request = try await authManager.authorizedRequest(
-            url: apiURL("/api/v1/chat/conversations/\(encodedID)/share"),
+            url: apiURL(target.path(encoding: Self.encodedPathComponent)),
             method: "POST"
         )
         let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
-        try validateNonIdempotentResponse(
+        try await validateNonIdempotentResponse(
             response: response,
             data: data,
             capturedAuthEpoch: capturedAuthEpoch,
@@ -216,15 +387,14 @@ struct ChatAPIClient {
         return try apiURL(share.shareURL)
     }
 
-    func revokeConversationShare(conversationID: String) async throws {
+    func revokeShare(target: ConversationShareTarget) async throws {
         let capturedAuthEpoch = authManager.authEpoch
-        let encodedID = Self.encodedPathComponent(conversationID)
         let request = try await authManager.authorizedRequest(
-            url: apiURL("/api/v1/chat/conversations/\(encodedID)/share"),
+            url: apiURL(target.path(encoding: Self.encodedPathComponent)),
             method: "DELETE"
         )
         let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
-        try validateNonIdempotentResponse(
+        try await validateNonIdempotentResponse(
             response: response,
             data: data,
             capturedAuthEpoch: capturedAuthEpoch,
@@ -243,7 +413,9 @@ struct ChatAPIClient {
         conversationID: String,
         after: Date?,
         limit: Int,
-        includeConversationProfile: Bool = false
+        includeConversationProfile: Bool = false,
+        timeout: TimeInterval? = nil,
+        timedOperation: String? = nil
     ) async throws -> ChatConversationMessagesResponse {
         let encodedID = Self.encodedPathComponent(conversationID)
         var components = URLComponents(
@@ -261,7 +433,11 @@ struct ChatAPIClient {
         guard let url = components?.url else {
             throw ChatAPIError.invalidServerURL
         }
-        let (data, response) = try await authorizedGETWithAuthRetry(url: url)
+        let (data, response) = try await authorizedGETWithAuthRetry(
+            url: url,
+            timeout: timeout,
+            timedOperation: timedOperation
+        )
         try validate(response: response, data: data)
         return try JSONDecoder.chatDecoder.decode(ChatConversationMessagesResponse.self, from: data)
     }
@@ -443,7 +619,11 @@ struct ChatAPIClient {
                 modelTier: modelTier
             )
         )
-        let (startData, startResponse) = try await urlSession.dataExpectingJSON(for: startRequest, authWallError: ChatAPIError.authWall)
+        let (startData, startResponse) = try await urlSession.dataExpectingJSON(
+            for: startRequest,
+            authWallError: ChatAPIError.authWall,
+            delegate: timingDelegate(operation: "start_turn")
+        )
         if (startResponse as? HTTPURLResponse)?.statusCode == 409,
            let conflict = try? JSONDecoder.chatDecoder.decode(ChatTurnConflictResponse.self, from: startData) {
             throw ChatAPIError.turnAlreadyRunning(activeTurnID: conflict.detail.activeTurnID)
@@ -556,7 +736,7 @@ struct ChatAPIClient {
             method: "GET"
         )
         // auth-wall-stream-chokepoint: validatedStreamResponse sniffs the prefix.
-        let (bytes, response) = try await urlSession.bytes(for: request)
+        let (bytes, response) = try await streamSession.bytes(for: request)
         let (initialBytes, iterator) = try await validatedStreamResponse(
             bytes,
             response: response
@@ -669,8 +849,24 @@ struct ChatAPIClient {
         eventTypes: [String]? = nil
     ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
         let encodedConversation = Self.encodedPathComponent(conversationID)
+        return try await openEventStream(
+            path: "/api/v1/chat/conversations/\(encodedConversation)/stream",
+            fromSeq: fromSeq,
+            follow: follow,
+            ackSeq: ackSeq,
+            eventTypes: eventTypes
+        )
+    }
+
+    private func openEventStream(
+        path: String,
+        fromSeq: Int,
+        follow: Bool,
+        ackSeq: Int? = nil,
+        eventTypes: [String]? = nil
+    ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
         var components = URLComponents(
-            url: try apiURL("/api/v1/chat/conversations/\(encodedConversation)/stream"),
+            url: try apiURL(path),
             resolvingAgainstBaseURL: false
         )
         var queryItems = [
@@ -697,7 +893,7 @@ struct ChatAPIClient {
         // Callers rely on errors surfacing here so reconnect backoff is not reset
         // for a stream object that immediately fails.
         // auth-wall-stream-chokepoint: validatedStreamResponse sniffs the prefix.
-        let (bytes, response) = try await urlSession.bytes(for: request)
+        let (bytes, response) = try await streamSession.bytes(for: request)
         let (initialBytes, iterator) = try await validatedStreamResponse(
             bytes,
             response: response
@@ -822,7 +1018,13 @@ struct ChatAPIClient {
         return UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
     }
 
-    private func conversationListURL(limit: Int, offset: Int, query: String?, ordinaryOnly: Bool) throws -> URL {
+    private func conversationListURL(
+        limit: Int,
+        offset: Int,
+        query: String?,
+        ordinaryOnly: Bool,
+        includeCount: Bool
+    ) throws -> URL {
         var components = URLComponents(url: try apiURL("/api/v1/chat/conversations"), resolvingAgainstBaseURL: false)
         var queryItems = [
             URLQueryItem(name: "interface_type", value: ChatConstants.interfaceType),
@@ -834,6 +1036,9 @@ struct ChatAPIClient {
         }
         if ordinaryOnly {
             queryItems.append(URLQueryItem(name: "kind", value: "ordinary"))
+        }
+        if !includeCount {
+            queryItems.append(URLQueryItem(name: "include_count", value: "false"))
         }
         components?.queryItems = queryItems
         guard let url = components?.url else {
@@ -867,13 +1072,31 @@ struct ChatAPIClient {
     /// terminal ``AuthManager/authRequired`` state is latched (which drives the
     /// coordinator's `.authRequired` presentation). The view model suppresses the
     /// generic error modal for that error, so a persistent 401 never modals.
-    private func authorizedGETWithAuthRetry(url: URL) async throws -> (Data, URLResponse) {
+    private func timingDelegate(operation: String?) -> URLSessionTaskDelegate? {
+        guard let operation, let requestTimingObserver else {
+            return nil
+        }
+        return ChatRequestTimingRecorder(operation: operation, report: requestTimingObserver)
+    }
+
+    private func authorizedGETWithAuthRetry(
+        url: URL,
+        timeout: TimeInterval? = nil,
+        timedOperation: String? = nil
+    ) async throws -> (Data, URLResponse) {
         // Capture the epoch before the first request so a logout/re-login that
         // completes while the refresh or retried GET is in flight cannot make a
         // stale rejection clear the newly issued credentials.
         let capturedEpoch = authManager.authEpoch
-        let request = try await authManager.authorizedRequest(url: url, method: "GET")
-        let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
+        var request = try await authManager.authorizedRequest(url: url, method: "GET")
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
+        let (data, response) = try await urlSession.dataExpectingJSON(
+            for: request,
+            authWallError: ChatAPIError.authWall,
+            delegate: timingDelegate(operation: timedOperation)
+        )
         try rejectAuthWall(response: response, data: data)
         guard (response as? HTTPURLResponse)?.statusCode == 401 else {
             return (data, response)
@@ -896,8 +1119,11 @@ struct ChatAPIClient {
         let (retryData, retryResponse) = try await urlSession.dataExpectingJSON(for: retryRequest, authWallError: ChatAPIError.authWall)
         try rejectAuthWall(response: retryResponse, data: retryData)
         if (retryResponse as? HTTPURLResponse)?.statusCode == 401 {
-            authManager.markAuthRequiredIfCurrent(capturedEpoch: capturedEpoch)
-            throw AuthError.noCredentials
+            // The refresh endpoint just honoured these credentials, so the session
+            // is not what was rejected (see `AuthManager.sessionEndedAfterRejection`).
+            throw AuthError.transient(
+                underlying: ChatAPIError.server(statusCode: 401, detail: nil, retryAfter: nil)
+            )
         }
         return (retryData, retryResponse)
     }
@@ -931,23 +1157,29 @@ struct ChatAPIClient {
     }
 
     /// A rejected mutation must never be replayed automatically because the server
-    /// may have applied it before returning. Latch re-authentication instead so a
-    /// subsequent user action starts with fresh credentials.
+    /// may have applied it before returning. Refresh instead, so a subsequent user
+    /// action starts with fresh credentials; only a rejected refresh asks the user
+    /// to sign in again.
     private func validateNonIdempotentResponse(
         response: URLResponse,
         data: Data,
         capturedAuthEpoch: Int,
         rejectedAccessToken: String?
-    ) throws {
+    ) async throws {
         try rejectAuthWall(response: response, data: data)
         if let statusCode = (response as? HTTPURLResponse)?.statusCode,
            statusCode == 401 || statusCode == 403
         {
-            if authManager.markAuthRequiredIfCurrent(
-                capturedEpoch: capturedAuthEpoch,
+            if await authManager.sessionEndedAfterRejection(
+                ownerEpoch: capturedAuthEpoch,
                 rejectedAccessToken: rejectedAccessToken
             ) {
                 throw AuthError.noCredentials
+            }
+            if statusCode == 401 {
+                throw AuthError.transient(
+                    underlying: ChatAPIError.server(statusCode: 401, detail: nil, retryAfter: nil)
+                )
             }
         }
         try validate(response: response, data: data)
@@ -1513,10 +1745,11 @@ extension URLSession {
     /// endpoint cannot accidentally accept redirected login markup.
     func dataExpectingJSON<E: Error>(
         for request: URLRequest,
-        authWallError: @autoclosure () -> E
+        authWallError: @autoclosure () -> E,
+        delegate: URLSessionTaskDelegate? = nil
     ) async throws -> (Data, URLResponse) {
         // auth-wall-transport-chokepoint: all expected-JSON requests route here.
-        let (data, response) = try await self.data(for: request)
+        let (data, response) = try await self.data(for: request, delegate: delegate)
         try AuthWallDetection.rejectIfLikely(
             response: response,
             data: data,

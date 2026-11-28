@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from family_assistant.llm import LLMInterface, LLMStreamEvent, StreamEventMetadata
-from family_assistant.llm.base import ContextLengthError
+from family_assistant.llm.base import ContextLengthError, stream_error_to_exception
 from family_assistant.llm.call_context import CallAttribution, attributed_to_profile
 from family_assistant.llm.deferred_tools import activated_tool_names
 from family_assistant.llm.google_types import GeminiProviderMetadata
@@ -48,9 +48,6 @@ from .quiet_turn import (
     QUIET_END_TOOL_RESULT,
     quiet_end_reason,
     quiet_end_record,
-)
-from .utils import (
-    _map_stream_error_to_exception,
 )
 
 if TYPE_CHECKING:
@@ -116,7 +113,7 @@ def _extract_activations_from_result(
             return [], []
         try:
             data = json.loads(content)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return [], []
 
     if not isinstance(data, dict):
@@ -134,6 +131,78 @@ def _extract_activations_from_result(
         else []
     )
     return tool_names, mcp_server_ids
+
+
+async def without_unavailable_thread_tools(
+    defs: list[ToolDefinition],
+    *,
+    db_context: Database,
+    processing_service: ProcessingService | None,
+    interface_type: str,
+    conversation_id: str,
+    subconversation_id: str | None,
+    user_id: str | None,
+) -> list[ToolDefinition]:
+    """*defs* without the thread tools this conversation cannot use.
+
+    Each thread tool belongs to one kind of conversation (Home, or a thread)
+    and refuses every call elsewhere, so it is not offered there: a dead end
+    advertised as a capability.
+    """
+    unavailable: set[str] = set()
+    for definition in defs:
+        name = definition.get("function", {}).get("name")
+        if name not in THREAD_TOOL_NAMES:
+            continue
+        refusal = await thread_tool_refusal(
+            name,
+            db_context,
+            app_config=(
+                processing_service.app_config
+                if processing_service is not None
+                else None
+            ),
+            async_delegation_enabled=(
+                processing_service is not None
+                and processing_service.service_config.tools_config.async_delegation_enabled
+            ),
+            in_script=False,
+            receives_household_context=(
+                processing_service is not None
+                and processing_service.service_config.receives_household_context
+            ),
+            interface_type=interface_type,
+            conversation_id=conversation_id,
+            subconversation_id=subconversation_id,
+            user_id=user_id,
+        )
+        if refusal is not None:
+            unavailable.add(name)
+    if not unavailable:
+        return defs
+    return [
+        definition
+        for definition in defs
+        if definition.get("function", {}).get("name") not in unavailable
+    ]
+
+
+async def collect_turn(
+    stream: AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]],
+) -> tuple[list[LLMMessage], MessageReasoningInfo | None, list[str] | None]:
+    """A turn's messages, final reasoning info and attachment ids, from its stream."""
+    turn_messages: list[LLMMessage] = []
+    final_reasoning_info: MessageReasoningInfo | None = None
+    final_attachment_ids: list[str] | None = None
+    async for event, message in stream:
+        if message is not None:
+            turn_messages.append(message)
+        if event.metadata:
+            if "reasoning_info" in event.metadata:
+                final_reasoning_info = event.metadata["reasoning_info"]
+            if "attachment_ids" in event.metadata:
+                final_attachment_ids = event.metadata["attachment_ids"]
+    return turn_messages, final_reasoning_info, final_attachment_ids
 
 
 class LLMStreamingLoop:
@@ -165,6 +234,94 @@ class LLMStreamingLoop:
         if mime_type == "application/pdf":
             return "document"
         return "file"
+
+    async def build_done_metadata(
+        self,
+        assistant_message: AssistantMessage,
+        reasoning_info: MessageReasoningInfo | None,
+        *,
+        pending_attachment_ids: list[str],
+        messages: Sequence[LLMMessage],
+        db_context: Database,
+        user_id: str | None,
+        llm_client: LLMInterface,
+    ) -> tuple[StreamEventMetadata, list[str]]:
+        """Final event metadata, with any attachments queued so far.
+
+        Returns the metadata and the queued attachment ids, which are narrowed
+        to a selection when more are queued than a response should carry.
+        """
+        if len(pending_attachment_ids) > self.app_config.attachment_selection_threshold:
+            original_query = ""
+            for msg in reversed(messages):
+                if is_turn_scaffolding(msg):
+                    continue
+                if isinstance(msg, UserMessage):
+                    if isinstance(msg.content, str):
+                        original_query = msg.content
+                    elif isinstance(msg.content, list) and msg.content:
+                        for part in msg.content:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                original_query = part.get("text", "")
+                                break
+                    if original_query:
+                        break
+
+            if original_query:
+                try:
+                    pending_attachment_ids = (
+                        await self.attachment_processor.select_for_response(
+                            pending_attachment_ids=pending_attachment_ids,
+                            original_query=original_query,
+                            acting_user_id=user_id,
+                            llm_client=llm_client,
+                        )
+                    )
+                except AttachmentSelectionError as exc:
+                    logger.warning(
+                        "Attachment selection failed; applying deterministic "
+                        "ID-sorted cap to auto-queued attachments. error=%s",
+                        exc,
+                    )
+                    pending_attachment_ids = sorted(pending_attachment_ids)[
+                        : self.app_config.max_response_attachments
+                    ]
+                logger.info(
+                    "Final queued attachments count for response: %d",
+                    len(pending_attachment_ids),
+                )
+
+        done_metadata: StreamEventMetadata = {"message": assistant_message}
+        if reasoning_info:
+            done_metadata["reasoning_info"] = reasoning_info
+        if pending_attachment_ids:
+            attachment_details = []
+            if self.attachment_processor.attachment_registry:
+                for att_id in pending_attachment_ids:
+                    metadata = await self.attachment_processor.attachment_registry.get_attachment(
+                        db_context, att_id, acting_user_id=user_id
+                    )
+                    if metadata is None:
+                        raise ValueError(
+                            f"Missing metadata for pending attachment '{att_id}'"
+                        )
+                    attachment_details.append({
+                        "id": att_id,
+                        "type": self._infer_attachment_type(metadata.mime_type),
+                        "name": metadata.description or "Attachment",
+                        "content": f"/api/attachments/{att_id}",
+                        "mime_type": metadata.mime_type,
+                        "size": metadata.size,
+                    })
+
+            done_metadata["attachment_ids"] = pending_attachment_ids
+            done_metadata["attachments"] = attachment_details
+            logger.info(
+                "Including %d attachment IDs and %d attachment details in done event",
+                len(pending_attachment_ids),
+                len(attachment_details),
+            )
+        return done_metadata, pending_attachment_ids
 
     async def run(
         self,
@@ -203,46 +360,34 @@ class LLMStreamingLoop:
             - A dictionary containing reasoning/usage info from the final LLM call (or None).
             - A list of attachment IDs to send with the response (or None).
         """
-        turn_messages: list[LLMMessage] = []
-        final_reasoning_info: MessageReasoningInfo | None = None
-        final_attachment_ids: list[str] | None = None
-
-        async for event, message in self.run_stream(
-            db_context=db_context,
-            messages=messages,
-            interface_type=interface_type,
-            conversation_id=conversation_id,
-            user_name=user_name,
-            user_id=user_id,
-            turn_id=turn_id,
-            chat_interface=chat_interface,
-            llm_client=llm_client,
-            model_selection=model_selection,
-            chat_interfaces=chat_interfaces,
-            confirmation_ui_managers=confirmation_ui_managers,
-            request_confirmation_callback=request_confirmation_callback,
-            subconversation_id=subconversation_id,
-            processing_service=processing_service,
-            plugins=plugins,
-            event_sources=event_sources,
-            mid_turn_input_provider=mid_turn_input_provider,
-            initial_taint_sources=initial_taint_sources,
-            taint_tracker=taint_tracker,
-            tool_call_review_trigger=tool_call_review_trigger,
-            memory_review=memory_review,
-            allow_quiet_end=allow_quiet_end,
-            context_length_compactor=context_length_compactor,
-        ):
-            if message is not None:
-                turn_messages.append(message)
-
-            if event.metadata:
-                if "reasoning_info" in event.metadata:
-                    final_reasoning_info = event.metadata["reasoning_info"]
-                if "attachment_ids" in event.metadata:
-                    final_attachment_ids = event.metadata["attachment_ids"]
-
-        return turn_messages, final_reasoning_info, final_attachment_ids
+        return await collect_turn(
+            self.run_stream(
+                db_context=db_context,
+                messages=messages,
+                interface_type=interface_type,
+                conversation_id=conversation_id,
+                user_name=user_name,
+                user_id=user_id,
+                turn_id=turn_id,
+                chat_interface=chat_interface,
+                llm_client=llm_client,
+                model_selection=model_selection,
+                chat_interfaces=chat_interfaces,
+                confirmation_ui_managers=confirmation_ui_managers,
+                request_confirmation_callback=request_confirmation_callback,
+                subconversation_id=subconversation_id,
+                processing_service=processing_service,
+                plugins=plugins,
+                event_sources=event_sources,
+                mid_turn_input_provider=mid_turn_input_provider,
+                initial_taint_sources=initial_taint_sources,
+                taint_tracker=taint_tracker,
+                tool_call_review_trigger=tool_call_review_trigger,
+                memory_review=memory_review,
+                allow_quiet_end=allow_quiet_end,
+                context_length_compactor=context_length_compactor,
+            )
+        )
 
     async def run_stream(
         self,
@@ -272,6 +417,7 @@ class LLMStreamingLoop:
         allow_quiet_end: bool = False,
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
+        trailing_instruction: str | None = None,
     ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
         """Run a turn, attributing its telemetry to this profile.
 
@@ -306,6 +452,7 @@ class LLMStreamingLoop:
             allow_quiet_end=allow_quiet_end,
             completed_iterations=completed_iterations,
             context_length_compactor=context_length_compactor,
+            trailing_instruction=trailing_instruction,
         )
         try:
             attribution = CallAttribution(
@@ -313,7 +460,7 @@ class LLMStreamingLoop:
             )
             async for item in attributed_to_profile(attribution, inner):
                 yield item
-        except (asyncio.CancelledError, GeneratorExit):
+        except asyncio.CancelledError, GeneratorExit:
             turn.finish("cancelled")
             raise
         except BaseException:
@@ -352,6 +499,7 @@ class LLMStreamingLoop:
         allow_quiet_end: bool = False,
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
+        trailing_instruction: str | None = None,
         # AsyncGenerator rather than AsyncIterator: run_stream closes this
         # deterministically, and only the generator protocol offers aclose().
     ) -> AsyncGenerator[tuple[LLMStreamEvent, LLMMessage | None]]:
@@ -363,7 +511,18 @@ class LLMStreamingLoop:
         - message: The typed LLMMessage to be saved to history (for assistant/tool messages)
 
         This generator handles the same logic as process_message but yields events incrementally.
+
+        ``trailing_instruction`` is sent after the conversation on every request
+        of this turn and never saved, so it is always the newest thing the model
+        reads and no later turn replays it. Providers that cache the prompt
+        place their breakpoint before it (see ``is_turn_scaffolding``), so
+        dropping it when the turn ends costs nothing that was cached.
         """
+        trailing_messages: list[LLMMessage] = (
+            [UserMessage(content=trailing_instruction, is_turn_scaffolding=True)]
+            if trailing_instruction
+            else []
+        )
         final_content: str | None = None
         final_reasoning_info: MessageReasoningInfo | None = None
         max_iterations = self.config.max_iterations
@@ -460,34 +619,6 @@ class LLMStreamingLoop:
             except ToolPolicyDeniedError as exc:
                 raise TaintedSinkRefusedError(str(exc)) from exc
 
-        thread_tools_available: dict[str, bool] = {}
-
-        async def thread_tool_available(tool_name: str) -> bool:
-            """Whether this turn could use a thread tool, decided once per turn."""
-            if tool_name not in thread_tools_available:
-                thread_tools_available[tool_name] = (
-                    await thread_tool_refusal(
-                        tool_name,
-                        db_context,
-                        app_config=(
-                            processing_service.app_config
-                            if processing_service is not None
-                            else None
-                        ),
-                        async_delegation_enabled=(
-                            processing_service is not None
-                            and processing_service.service_config.tools_config.async_delegation_enabled
-                        ),
-                        in_script=False,
-                        interface_type=interface_type,
-                        conversation_id=conversation_id,
-                        subconversation_id=subconversation_id,
-                        user_id=user_id,
-                    )
-                    is None
-                )
-            return thread_tools_available[tool_name]
-
         async def declared_tools_and_catalog() -> tuple[
             list[ToolDefinition], str | None
         ]:
@@ -521,22 +652,15 @@ class LLMStreamingLoop:
                 if view_addition:
                     additions.append(view_addition)
             addition = "\n\n".join(additions) if additions else None
-            # Each thread tool belongs to one kind of conversation (Home, or a
-            # thread) and refuses every call elsewhere, so it is not offered
-            # there: a dead end advertised as a capability.
-            unavailable = {
-                name
-                for definition in defs
-                if (name := definition.get("function", {}).get("name"))
-                in THREAD_TOOL_NAMES
-                and not await thread_tool_available(name)
-            }
-            if unavailable:
-                defs = [
-                    definition
-                    for definition in defs
-                    if definition.get("function", {}).get("name") not in unavailable
-                ]
+            defs = await without_unavailable_thread_tools(
+                defs,
+                db_context=db_context,
+                processing_service=processing_service,
+                interface_type=interface_type,
+                conversation_id=conversation_id,
+                subconversation_id=subconversation_id,
+                user_id=user_id,
+            )
             if allow_quiet_end:
                 defs = [*defs, END_TURN_QUIETLY_TOOL_DEFINITION]
             return defs, addition
@@ -570,82 +694,15 @@ class LLMStreamingLoop:
         ) -> StreamEventMetadata:
             """Build final event metadata, including any attachments queued so far."""
             nonlocal pending_attachment_ids
-            if (
-                len(pending_attachment_ids)
-                > self.app_config.attachment_selection_threshold
-            ):
-                original_query = ""
-                for msg in reversed(messages):
-                    if is_turn_scaffolding(msg):
-                        continue
-                    if isinstance(msg, UserMessage):
-                        if isinstance(msg.content, str):
-                            original_query = msg.content
-                        elif isinstance(msg.content, list) and msg.content:
-                            for part in msg.content:
-                                if (
-                                    isinstance(part, dict)
-                                    and part.get("type") == "text"
-                                ):
-                                    original_query = part.get("text", "")
-                                    break
-                        if original_query:
-                            break
-
-                if original_query:
-                    try:
-                        pending_attachment_ids = (
-                            await self.attachment_processor.select_for_response(
-                                pending_attachment_ids=pending_attachment_ids,
-                                original_query=original_query,
-                                acting_user_id=user_id,
-                                llm_client=llm_client,
-                            )
-                        )
-                    except AttachmentSelectionError as exc:
-                        logger.warning(
-                            "Attachment selection failed; applying deterministic "
-                            "ID-sorted cap to auto-queued attachments. error=%s",
-                            exc,
-                        )
-                        pending_attachment_ids = sorted(pending_attachment_ids)[
-                            : self.app_config.max_response_attachments
-                        ]
-                    logger.info(
-                        "Final queued attachments count for response: %d",
-                        len(pending_attachment_ids),
-                    )
-
-            done_metadata: StreamEventMetadata = {"message": assistant_message}
-            if reasoning_info:
-                done_metadata["reasoning_info"] = reasoning_info
-            if pending_attachment_ids:
-                attachment_details = []
-                if self.attachment_processor.attachment_registry:
-                    for att_id in pending_attachment_ids:
-                        metadata = await self.attachment_processor.attachment_registry.get_attachment(
-                            db_context, att_id, acting_user_id=user_id
-                        )
-                        if metadata is None:
-                            raise ValueError(
-                                f"Missing metadata for pending attachment '{att_id}'"
-                            )
-                        attachment_details.append({
-                            "id": att_id,
-                            "type": self._infer_attachment_type(metadata.mime_type),
-                            "name": metadata.description or "Attachment",
-                            "content": f"/api/attachments/{att_id}",
-                            "mime_type": metadata.mime_type,
-                            "size": metadata.size,
-                        })
-
-                done_metadata["attachment_ids"] = pending_attachment_ids
-                done_metadata["attachments"] = attachment_details
-                logger.info(
-                    "Including %d attachment IDs and %d attachment details in done event",
-                    len(pending_attachment_ids),
-                    len(attachment_details),
-                )
+            done_metadata, pending_attachment_ids = await self.build_done_metadata(
+                assistant_message,
+                reasoning_info,
+                pending_attachment_ids=pending_attachment_ids,
+                messages=messages,
+                db_context=db_context,
+                user_id=user_id,
+                llm_client=llm_client,
+            )
             return done_metadata
 
         tools_for_llm, system_prompt_addition = await declared_tools_and_catalog()
@@ -772,7 +829,7 @@ class LLMStreamingLoop:
                         # Handle errors -- map to typed exceptions when possible
                         elif event.type == "error":
                             logger.error(f"Stream error: {event.error}")
-                            raise _map_stream_error_to_exception(event)
+                            raise stream_error_to_exception(event)
 
                 def should_retry_empty_response(
                     content_for_attempt: list[str],
@@ -810,7 +867,7 @@ class LLMStreamingLoop:
                     return False
 
                 stream_iterator = stream_events(
-                    messages,
+                    [*messages, *trailing_messages],
                     tools_to_offer,
                     tool_choice_mode,
                     accumulated_content,
@@ -950,6 +1007,7 @@ class LLMStreamingLoop:
                 taint_metadata=taint_tracker.snapshot().to_metadata(),
             )
             messages.append(llm_context_assistant_message)
+            tool_results_start = len(messages)
 
             # Break if no tool calls
             if not tool_calls_from_stream:
@@ -1173,8 +1231,23 @@ class LLMStreamingLoop:
                 if tool_execution_tasks:
                     await asyncio.gather(*tool_execution_tasks, return_exceptions=True)
 
-            # Add tool responses to messages for next iteration
+            # Results are streamed and saved as they finish, but the next
+            # request must carry them in call order: that is the order history
+            # replay emits them in, and Anthropic binds the next thinking block
+            # to the exact history before it.
             messages.extend(tool_response_messages_for_llm)
+            call_index = {
+                tool_call.id: index
+                for index, tool_call in enumerate(tool_calls_from_stream)
+            }
+            messages[tool_results_start:] = sorted(
+                messages[tool_results_start:],
+                key=lambda message: (
+                    call_index.get(message.tool_call_id, len(call_index))
+                    if isinstance(message, ToolMessage)
+                    else len(call_index)
+                ),
+            )
 
             termination_message = (
                 tool_call_review_state.terminal_denial_escalation_message

@@ -32,6 +32,8 @@ export interface ThreadSummary {
   echo_message_id?: number | null;
   /** Messages in the thread the caller has not read. */
   unread_count?: number;
+  /** Waiting, but read and idle for days, so no longer asking for attention. */
+  quiet?: boolean;
   /** The Home tool call that started the thread, if any. */
   source_tool_call_id?: string | null;
   /** The Home message the user continued the thread from, for its "Started from" quote. */
@@ -75,14 +77,20 @@ export interface ChatAppProps {
 /**
  * What is known about the LLM call that produced a message: the serving model
  * and, where the profile offers a choice of them, the model tier it ran at.
- * `model_tier_source` says who chose that tier — the user, the Auto router
- * (`model`), or the profile default.
+ * `model_tier_source` says who chose that tier — the user, another profile
+ * (`model`), the Auto router (`auto`), a live experiment, or the profile
+ * default. An experiment's tier is not shown, so ratings stay blind.
  */
 export interface MessageReasoningInfo {
   model?: string | null;
   model_tier?: string | null;
-  model_tier_source?: 'user' | 'model' | 'default' | null;
+  model_tier_source?: 'user' | 'model' | 'auto' | 'experiment' | 'default' | null;
   model_tier_requested?: string | null;
+  /** The model the provider reported serving, when an alias resolved differently. */
+  resolved_model?: string | null;
+  provider?: string | null;
+  experiment_id?: string | null;
+  experiment_arm?: string | null;
 }
 
 export interface Message {
@@ -108,10 +116,37 @@ export interface Message {
   reasoning_info?: MessageReasoningInfo;
   /** The stored row this message was built from; absent until it is stored. */
   internalId?: number;
+  /** The stored row itself holds attachments, not just the tool rows of its turn. */
+  hasOwnAttachments?: boolean;
   /** On a Home message echoing a thread's outcome: that thread's conversation. */
   echoed_from_thread?: string;
   /** On the Home marker left by a turn moved into a thread: that thread's conversation. */
   moved_to_thread?: string;
+  /** On the Home marker left by a thread the user started: that thread's conversation. */
+  started_thread?: string;
+  /** On a card telling the user script review refused to run an automation. */
+  review_rejection?: ReviewRejectionNotice;
+  /** The user's thumbs up/down on the turn this message belongs to. */
+  feedback?: TurnRating;
+  /** A marker made here with no stored reply behind it, so nothing to rate. */
+  unrateable?: boolean;
+}
+
+export type TurnRating = 'up' | 'down';
+
+/** A firing script review refused to run, and the artifacts to review so it can. */
+export interface ReviewRejectionNotice {
+  /** admission: not approved as it was saved; firing: stopped from running. */
+  stage: 'admission' | 'firing';
+  automation_name: string;
+  reason: string;
+  artifacts: Array<{
+    kind: string;
+    id: number;
+    name: string;
+    /** App-relative link to the artifact review page, opened at this artifact. */
+    review_url: string;
+  }>;
 }
 
 export interface MessageContent {
@@ -191,14 +226,31 @@ export interface BackendConversationMessage extends Record<string, unknown> {
   echoed_from_thread?: string | null;
   /** On the Home marker left by a turn moved into a thread: that thread's conversation. */
   moved_to_thread?: string | null;
+  /** On the Home marker left by a thread the user started: that thread's conversation. */
+  started_thread?: string | null;
+  /** On a card telling the user script review refused to run an automation. */
+  review_rejection?: ReviewRejectionNotice | null;
+  feedback?: TurnRating | null;
 }
 
 export interface ActiveTurnInfo {
   turn_id: string;
   started_at?: string;
+  first_seq?: number;
   latest_seq?: number;
   // 'running' | 'complete' | 'failed'
   status: string;
+}
+
+export interface BrowserViewFrame {
+  frame_id: string;
+  url: string;
+  captured_at: string;
+  tool_name?: string | null;
+  backend_kind?: 'local' | 'remote';
+  width?: number | null;
+  height?: number | null;
+  image_url: string;
 }
 
 export interface ConversationMessagesResponse {
@@ -216,4 +268,6 @@ export interface ConversationMessagesResponse {
   has_more_before?: boolean;
   // Recently retained turn states for this conversation, when the backend has them.
   active_turns?: ActiveTurnInfo[];
+  // Latest ephemeral live browser preview frame, when present.
+  browser_view?: BrowserViewFrame | null;
 }

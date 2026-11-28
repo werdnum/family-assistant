@@ -138,39 +138,76 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(conversations.map(\.conversationID), ["web_conv_1", "web_conv_2"])
     }
 
-    func testSearchConversationsPagesThroughEveryMatch() async throws {
-        var offsets: [String] = []
+    func testSearchConversationsFetchesOnePageWithoutCounting() async throws {
+        var requests: [[String: String]] = []
         ChatMockBackendURLProtocol.respond { request in
             XCTAssertEqual(request.url?.path, "/api/v1/chat/conversations")
-            let queryItems = Self.queryItems(from: request)
-            XCTAssertEqual(queryItems["q"], "passport renewal")
-            XCTAssertEqual(queryItems["interface_type"], "web")
-            let offset = queryItems["offset"] ?? ""
-            offsets.append(offset)
-            let conversationID = offset == "0" ? "web_conv_passport" : "web_conv_old_passport"
+            requests.append(Self.queryItems(from: request))
             return .json(
                 """
                 {
                   "conversations": [
                     {
-                      "conversation_id": "\(conversationID)",
+                      "conversation_id": "web_conv_old_passport",
                       "last_message": "Thanks!",
                       "last_timestamp": "2026-06-08T12:00:00Z",
                       "message_count": 6,
                       "match_excerpt": "…book the passport renewal appointment…"
                     }
                   ],
-                  "count": 2
+                  "count": null
                 }
                 """
             )
         }
 
-        let conversations = try await makeClient().searchConversations(query: "passport renewal")
+        let page = try await makeClient().searchConversations(query: "passport renewal", offset: 50)
 
-        XCTAssertEqual(offsets, ["0", "1"])
-        XCTAssertEqual(conversations.map(\.conversationID), ["web_conv_passport", "web_conv_old_passport"])
-        XCTAssertEqual(conversations.first?.matchExcerpt, "…book the passport renewal appointment…")
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?["q"], "passport renewal")
+        XCTAssertEqual(requests.first?["interface_type"], "web")
+        XCTAssertEqual(requests.first?["offset"], "50")
+        XCTAssertEqual(requests.first?["limit"], String(ChatAPIClient.conversationSearchPageSize))
+        XCTAssertEqual(requests.first?["include_count"], "false")
+        XCTAssertEqual(page.conversations.map(\.conversationID), ["web_conv_old_passport"])
+        XCTAssertEqual(page.conversations.first?.matchExcerpt, "…book the passport renewal appointment…")
+        XCTAssertFalse(page.hasMore)
+    }
+
+    func testSearchConversationsReportsMoreAfterAFullPage() async throws {
+        let pageSize = ChatAPIClient.conversationSearchPageSize
+        ChatMockBackendURLProtocol.respond { _ in
+            let rows = (0..<pageSize).map { index in
+                """
+                {"conversation_id": "web_conv_\(index)", "last_message": "x",
+                 "last_timestamp": "2026-06-08T12:00:00Z", "message_count": 1}
+                """
+            }
+            return .json("{\"conversations\": [\(rows.joined(separator: ","))], \"count\": null}")
+        }
+
+        let page = try await makeClient().searchConversations(query: "the")
+
+        XCTAssertEqual(page.conversations.count, pageSize)
+        XCTAssertTrue(page.hasMore)
+    }
+
+    func testSearchResultsAppendKeepsEachConversationOnce() {
+        func summary(_ id: String) -> ChatConversationSummary {
+            ChatConversationSummary(
+                conversationID: id, lastMessage: "x", lastTimestamp: Date(timeIntervalSince1970: 0), messageCount: 1
+            )
+        }
+        var results = ChatConversationSearchResults(
+            query: "passport",
+            firstPage: ChatConversationSearchPage(conversations: [summary("a"), summary("b")], hasMore: true)
+        )
+
+        results.append(ChatConversationSearchPage(conversations: [summary("b"), summary("c")], hasMore: false))
+
+        XCTAssertEqual(results.conversations.map(\.conversationID), ["a", "b", "c"])
+        XCTAssertEqual(results.nextOffset, 4)
+        XCTAssertFalse(results.hasMore)
     }
 
     func testGetSharedConversationUsesScopedAuthenticatedEndpoint() async throws {
@@ -282,16 +319,51 @@ final class ChatAPIClientTests: XCTestCase {
             errorReporter: ErrorReporter(spoolDirectory: nil)
         )
 
-        await viewModel.loadStatus(conversationID: "web_conv_share/encoded")
+        await viewModel.loadStatus(target: .conversation("web_conv_share/encoded"))
         XCTAssertEqual(viewModel.status, .inactive)
 
-        let url = await viewModel.createShare(conversationID: "web_conv_share/encoded")
+        let url = await viewModel.createShare(target: .conversation("web_conv_share/encoded"))
         XCTAssertEqual(url?.absoluteString, "https://assistant.example.test/shared/conversations/new-token")
         XCTAssertEqual(viewModel.status, .active)
 
-        await viewModel.revokeShare(conversationID: "web_conv_share/encoded")
+        await viewModel.revokeShare(target: .conversation("web_conv_share/encoded"))
         XCTAssertEqual(viewModel.status, .inactive)
         XCTAssertEqual(methods, ["GET", "POST", "DELETE"])
+    }
+
+    func testAMessageIsSharedThroughItsOwnResource() async throws {
+        var requests: [String] = []
+        ChatMockBackendURLProtocol.respond { request in
+            requests.append("\(request.httpMethod ?? "") \(request.url?.path ?? "")")
+            switch request.httpMethod {
+            case "GET":
+                return .json(#"{"active":false}"#)
+            case "POST":
+                return .json(#"{"share_url":"/shared/conversations/message-token"}"#)
+            default:
+                return .json("", statusCode: 204)
+            }
+        }
+        let viewModel = ConversationShareViewModel(
+            apiClient: makeClient(),
+            errorReporter: ErrorReporter(spoolDirectory: nil)
+        )
+        let target = ConversationShareTarget.message(conversationID: "web_conv_home", messageID: 42)
+        let resource = "/api/v1/chat/conversations/web_conv_home/messages/42/share"
+
+        await viewModel.loadStatus(target: target)
+        let url = await viewModel.createShare(target: target)
+        await viewModel.revokeShare(target: target)
+
+        XCTAssertEqual(url?.absoluteString, "https://assistant.example.test/shared/conversations/message-token")
+        XCTAssertEqual(requests, ["GET \(resource)", "POST \(resource)", "DELETE \(resource)"])
+    }
+
+    func testAThreadIsSharedThroughItsConversationsResource() {
+        XCTAssertEqual(
+            ConversationShareTarget.thread("web_conv_thread").path { $0 },
+            "/api/v1/chat/conversations/web_conv_thread/share"
+        )
     }
 
     func testConversationShareStatusFailureCanRetry() async {
@@ -308,10 +380,10 @@ final class ChatAPIClientTests: XCTestCase {
             errorReporter: ErrorReporter(spoolDirectory: nil)
         )
 
-        await viewModel.loadStatus(conversationID: "web_conv_share")
+        await viewModel.loadStatus(target: .conversation("web_conv_share"))
         XCTAssertEqual(viewModel.status, .failed)
 
-        await viewModel.loadStatus(conversationID: "web_conv_share")
+        await viewModel.loadStatus(target: .conversation("web_conv_share"))
         XCTAssertEqual(viewModel.status, .active)
     }
 
@@ -336,15 +408,41 @@ final class ChatAPIClientTests: XCTestCase {
             )
 
             if method == "POST" {
-                let url = await viewModel.createShare(conversationID: "web_conv_share")
+                let url = await viewModel.createShare(target: .conversation("web_conv_share"))
                 XCTAssertNil(url)
             } else {
-                await viewModel.revokeShare(conversationID: "web_conv_share")
+                await viewModel.revokeShare(target: .conversation("web_conv_share"))
             }
             XCTAssertEqual(requestCount.value, 1, "\(method) must not be replayed")
             XCTAssertTrue(authManager.authRequired)
             XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
             XCTAssertNil(viewModel.actionErrorMessage, "the dedicated re-auth flow replaces a sharing alert")
+        }
+    }
+
+    func testConversationShareMutation401WithHonouredRefreshIsTransientWithoutRetry() async throws {
+        seedRefreshToken()
+        let mutationRequests = AtomicCounter()
+        let refreshRequests = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            if request.url?.path == "/api/auth/refresh" {
+                _ = refreshRequests.increment()
+                return .json(#"{"api_token":"rotated","refresh_token":"rotated-refresh","expires_in":7200}"#)
+            }
+            _ = mutationRequests.increment()
+            return .json("Jwks remote fetch is failed", statusCode: 401, headers: ["Content-Type": "text/plain"])
+        }
+        let authManager = makeAuthManager()
+
+        do {
+            _ = try await ChatAPIClient(authManager: authManager)
+                .createShare(target: .conversation("web_conv_share"))
+            XCTFail("Expected the rejected mutation to fail")
+        } catch AuthError.transient {
+            XCTAssertEqual(mutationRequests.value, 1, "a mutation must not be replayed")
+            XCTAssertEqual(refreshRequests.value, 1)
+            XCTAssertFalse(authManager.authRequired)
+            XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "rotated")
         }
     }
 
@@ -360,7 +458,7 @@ final class ChatAPIClientTests: XCTestCase {
 
         do {
             _ = try await ChatAPIClient(authManager: authManager)
-                .createConversationShare(conversationID: "web_conv_share")
+                .createShare(target: .conversation("web_conv_share"))
             XCTFail("Expected the edge auth wall to fail the mutation")
         } catch ChatAPIError.authWall {
             XCTAssertFalse(authManager.authRequired)
@@ -381,10 +479,9 @@ final class ChatAPIClientTests: XCTestCase {
 
         do {
             _ = try await ChatAPIClient(authManager: authManager)
-                .createConversationShare(conversationID: "web_conv_share")
+                .createShare(target: .conversation("web_conv_share"))
             XCTFail("Expected the stale mutation to fail")
-        } catch let ChatAPIError.server(statusCode, _, _) {
-            XCTAssertEqual(statusCode, 401)
+        } catch AuthError.transient {
             XCTAssertEqual(requestCount.value, 1)
             XCTAssertFalse(authManager.authRequired)
             XCTAssertEqual(
@@ -448,6 +545,9 @@ final class ChatAPIClientTests: XCTestCase {
                         {"id": "deep", "label": "Deep", "description": null},
                         {"id": "frontier", "label": "Max"}
                       ],
+                      "model_presets": [
+                        {"id": "kimi_k3", "label": "Kimi K3", "description": null}
+                      ],
                       "default_model_tier": "standard"
                     },
                     {
@@ -478,6 +578,8 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(profiles.first?.modelTiers.first?.tierDescription, "Everyday requests")
         XCTAssertNil(profiles.first?.modelTiers[1].tierDescription)
         XCTAssertEqual(profiles.first?.defaultModelTier, "standard")
+        XCTAssertEqual(profiles.first?.modelPresets.map(\.label), ["Kimi K3"])
+        XCTAssertEqual(profiles.last?.modelPresets, [], "Absent presets decode as none.")
         XCTAssertEqual(profiles.first?.offersModelTierChoice, true)
         XCTAssertEqual(
             profiles.last?.offersModelTierChoice,
@@ -1134,7 +1236,10 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertFalse(authManager.authRequired)
     }
 
-    func testResponse401TwiceLatchesAuthRequiredWithoutFurtherRetry() async throws {
+    func testResponse401AfterHonouredRefreshIsTransientAndKeepsCredentials() async throws {
+        // The edge gateway answers 401 while it cannot fetch the backend's JWKS (a
+        // backend restart). The refresh endpoint is not gated, so it still honours
+        // the credentials: the session is fine and must not be thrown away.
         seedRefreshToken()
         let getRequests = AtomicCounter()
         let refreshRequests = AtomicCounter()
@@ -1146,7 +1251,7 @@ final class ChatAPIClientTests: XCTestCase {
                 return .json(#"{"api_token":"rotated","refresh_token":"rotated-refresh","expires_in":7200}"#)
             case "/api/v1/profiles":
                 _ = getRequests.increment()
-                return .json(#"{"detail":"still expired"}"#, statusCode: 401)
+                return .json("Jwks remote fetch is failed", statusCode: 401, headers: ["Content-Type": "text/plain"])
             default:
                 return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
             }
@@ -1155,17 +1260,11 @@ final class ChatAPIClientTests: XCTestCase {
         do {
             _ = try await ChatAPIClient(authManager: authManager).listProfiles()
             XCTFail("Expected a persistent 401 to throw")
-        } catch AuthError.noCredentials {
+        } catch AuthError.transient {
             XCTAssertEqual(getRequests.value, 2, "the GET is retried exactly once, not repeatedly")
             XCTAssertEqual(refreshRequests.value, 1)
-            XCTAssertTrue(authManager.authRequired, "a persistent 401 latches the terminal auth state")
-            // Finding 6: the freshly-saved (but still-rejected) rotated token must
-            // be cleared, not just have authRequired latched — otherwise other
-            // request paths would keep replaying it.
-            XCTAssertNil(
-                KeychainHelper.readString(key: "fa_api_token"),
-                "a rejected retry token must be cleared so other paths cannot replay it"
-            )
+            XCTAssertFalse(authManager.authRequired, "an honoured refresh means the session is still good")
+            XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "rotated")
         }
     }
 
@@ -1482,6 +1581,24 @@ final class ChatAPIClientTests: XCTestCase {
         return Dictionary(uniqueKeysWithValues: items.compactMap { item in
             item.value.map { (item.name, $0) }
         })
+    }
+}
+
+final class ChatNetworkSessionsTests: XCTestCase {
+    func testStreamsHaveRoomForEveryStreamTheAppCanOpen() {
+        // Two streams per chat model plus overlapping reconnects. The shared
+        // session's per-host limit is the stall this split exists to prevent.
+        XCTAssertGreaterThan(
+            ChatNetworkSessions.streamConfiguration().httpMaximumConnectionsPerHost,
+            URLSessionConfiguration.default.httpMaximumConnectionsPerHost
+        )
+    }
+
+    func testTelemetryStaysOutOfTheStreamPool() {
+        XCTAssertLessThan(
+            ChatNetworkSessions.telemetryConfiguration().httpMaximumConnectionsPerHost,
+            ChatNetworkSessions.streamConfiguration().httpMaximumConnectionsPerHost
+        )
     }
 }
 
