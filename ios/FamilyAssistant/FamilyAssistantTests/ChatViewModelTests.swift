@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import FamilyAssistant
@@ -9991,6 +9992,197 @@ final class ChatViewModelTests: XCTestCase {
 
     func testPastedImageTranscodeRejectsUndecodableData() {
         XCTAssertThrowsError(try PastedChatImage.transcodedToJPEG(data: Data("not an image".utf8)))
+    }
+
+    func testPastedImageLoadsDirectPNGFromItemProvider() async throws {
+        let pngData = try XCTUnwrap(solidImage(size: CGSize(width: 4, height: 4)).pngData())
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+            completion(pngData, nil)
+            return nil
+        }
+
+        XCTAssertTrue(PastedChatImage.canLoad(from: provider))
+        let pasted = try await PastedChatImage.load(from: provider)
+        XCTAssertEqual(pasted.data, pngData)
+        XCTAssertEqual(pasted.mimeType, "image/png")
+        XCTAssertEqual(pasted.filenameExtension, "png")
+    }
+
+    func testPastedImagePreservesPreferredGIFFormatOverPNGFallback() async throws {
+        let gifBytes = Data("GIF89a".utf8)
+        let pngData = try XCTUnwrap(solidImage(size: CGSize(width: 4, height: 4)).pngData())
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.gif.identifier, visibility: .all) { completion in
+            completion(gifBytes, nil)
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+            completion(pngData, nil)
+            return nil
+        }
+
+        let pasted = try await PastedChatImage.load(from: provider)
+        XCTAssertEqual(pasted.data, gifBytes)
+        XCTAssertEqual(pasted.mimeType, "image/gif")
+        XCTAssertEqual(pasted.filenameExtension, "gif")
+    }
+
+    func testPastedImageLoadsImageFromSafariStyleURLPlusJPEGProvider() async throws {
+        let jpegData = try XCTUnwrap(solidImage(size: CGSize(width: 4, height: 4)).jpegData(compressionQuality: 0.9))
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.url.identifier, visibility: .all) { completion in
+            completion(Data("https://example.com/photo.jpg".utf8), nil)
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.jpeg.identifier, visibility: .all) { completion in
+            completion(jpegData, nil)
+            return nil
+        }
+
+        XCTAssertTrue(PastedChatImage.canLoad(from: provider))
+        let pasted = try await PastedChatImage.load(from: provider)
+        XCTAssertEqual(pasted.data, jpegData)
+        XCTAssertEqual(pasted.mimeType, "image/jpeg")
+        XCTAssertEqual(pasted.filenameExtension, "jpg")
+    }
+
+    func testPastedImageTranscodesNonDirectImageRepresentationToJPEG() async throws {
+        let pngData = try XCTUnwrap(solidImage(size: CGSize(width: 4, height: 4)).pngData())
+        let provider = NSItemProvider()
+        // Register under TIFF (e.g. Universal Clipboard from macOS) so it hits
+        // the generic `.image` transcoding fallback rather than direct pass-through.
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.tiff.identifier, visibility: .all) { completion in
+            completion(pngData, nil)
+            return nil
+        }
+
+        let pasted = try await PastedChatImage.load(from: provider)
+        XCTAssertEqual(pasted.mimeType, "image/jpeg")
+        XCTAssertEqual(pasted.filenameExtension, "jpg")
+        XCTAssertNotNil(UIImage(data: pasted.data))
+    }
+
+    func testPastedImageIgnoresPlainTextOnlyProvider() {
+        let provider = NSItemProvider(object: "Hello world" as NSString)
+        XCTAssertFalse(PastedChatImage.canLoad(from: provider))
+    }
+
+    func testComposerTextViewCanPerformPasteForImageOnlyPasteboard() throws {
+        let pasteboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+
+        let textView = ComposerTextView()
+        textView.pasteboard = pasteboard
+        pasteboard.image = solidImage(size: CGSize(width: 4, height: 4))
+
+        textView.allowsImagePaste = true
+        XCTAssertTrue(textView.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+
+        // While streaming (steer mode), image paste is disabled.
+        textView.allowsImagePaste = false
+        XCTAssertFalse(textView.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+    }
+
+    func testComposerTextViewCanPerformPasteForWebPOnlyPasteboard() {
+        let pasteboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+
+        let textView = ComposerTextView()
+        textView.pasteboard = pasteboard
+        pasteboard.setData(Data("RIFF....WEBP".utf8), forPasteboardType: UTType.webP.identifier)
+
+        textView.allowsImagePaste = true
+        XCTAssertTrue(textView.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+    }
+
+    func testComposerTextViewPasteConfigurationTracksAllowsImagePaste() {
+        let textView = ComposerTextView()
+
+        textView.allowsImagePaste = true
+        let imageAllowedTypes = Set(textView.pasteConfiguration?.acceptableTypeIdentifiers ?? [])
+        XCTAssertTrue(imageAllowedTypes.contains(UTType.image.identifier))
+        XCTAssertTrue(imageAllowedTypes.contains(UTType.png.identifier))
+        XCTAssertTrue(imageAllowedTypes.contains(UTType.webP.identifier))
+        XCTAssertTrue(imageAllowedTypes.contains(UTType.plainText.identifier))
+
+        textView.allowsImagePaste = false
+        let textOnlyTypes = Set(textView.pasteConfiguration?.acceptableTypeIdentifiers ?? [])
+        XCTAssertFalse(textOnlyTypes.contains(UTType.image.identifier))
+        XCTAssertFalse(textOnlyTypes.contains(UTType.png.identifier))
+        XCTAssertTrue(textOnlyTypes.contains(UTType.plainText.identifier))
+    }
+
+    func testComposerTextViewPasteItemProvidersRoutesImageThroughPasteDelegateWithoutInsertingText() async throws {
+        let jpegData = try XCTUnwrap(solidImage(size: CGSize(width: 4, height: 4)).jpegData(compressionQuality: 0.9))
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.jpeg.identifier, visibility: .all) { completion in
+            completion(jpegData, nil)
+            return nil
+        }
+        provider.registerDataRepresentation(
+            forTypeIdentifier: UTType.utf8PlainText.identifier,
+            visibility: .all
+        ) { completion in
+            completion(Data("https://example.com/photo.jpg".utf8), nil)
+            return nil
+        }
+
+        let pastedExpectation = expectation(description: "pasted image delivered")
+        var capturedImage: PastedChatImage?
+        let pasteHandler = ComposerImagePasteHandler(
+            allowsImagePaste: { true },
+            onPasteImage: { image in
+                capturedImage = image
+                pastedExpectation.fulfill()
+            },
+            onPasteImageError: { error in
+                XCTFail("Unexpected image paste error: \(error)")
+            }
+        )
+
+        let textView = ComposerTextView()
+        textView.allowsImagePaste = true
+        textView.allowsEditingTextAttributes = false
+        textView.pasteDelegate = pasteHandler
+        textView.text = "Check this out"
+
+        textView.paste(itemProviders: [provider])
+
+        await fulfillment(of: [pastedExpectation], timeout: 5)
+        XCTAssertEqual(capturedImage?.data, jpegData)
+        XCTAssertEqual(capturedImage?.mimeType, "image/jpeg")
+        XCTAssertEqual(textView.text, "Check this out")
+    }
+
+    func testComposerTextViewEnablesScrollingForPrePopulatedLongDraftOnLayout() {
+        let textView = ComposerTextView()
+        textView.font = UIFont.preferredFont(forTextStyle: .body)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        textView.isScrollEnabled = false
+        textView.maxLines = 6
+        textView.text = (1...12).map { "Line \($0)" }.joined(separator: "\n")
+
+        // Before layout, width is 0 so scrolling cannot yet be determined.
+        textView.updateScrollEnabledIfNeeded(maxLines: 6)
+        XCTAssertFalse(textView.isScrollEnabled)
+
+        // Once laid out to a real frame, the pre-populated >6-line draft enables
+        // scrolling without requiring a user edit first.
+        let height = textView.preferredHeight(forWidth: 220, maxLines: 6)
+        textView.frame = CGRect(x: 0, y: 0, width: 220, height: height)
+        textView.layoutIfNeeded()
+        XCTAssertTrue(textView.isScrollEnabled)
+
+        // Repeated layout passes remain stable and short drafts disable scrolling again.
+        textView.layoutSubviews()
+        XCTAssertTrue(textView.isScrollEnabled)
+
+        textView.text = "Short draft"
+        textView.setNeedsLayout()
+        textView.layoutIfNeeded()
+        XCTAssertFalse(textView.isScrollEnabled)
     }
 
     func testCapturedImageEncodesAsSupportedJPEG() throws {

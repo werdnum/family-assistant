@@ -170,7 +170,7 @@ final class FamilyAssistantUITests: XCTestCase {
         relaunch(initialPath: "/chat?conversation_id=web_conv_seed")
 
         openSeededConversationIfNeeded()
-        let composer = app.textFields["chat-composer"]
+        let composer = app.textViews["chat-composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
         composer.tap()
         composer.typeText("Hello")
@@ -219,7 +219,7 @@ final class FamilyAssistantUITests: XCTestCase {
             "Tool-heavy thread did not open/render — main thread likely wedged in layout."
         )
 
-        let composer = app.textFields["chat-composer"]
+        let composer = app.textViews["chat-composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
         typeText("Anything else?", into: composer)
         app.buttons["chat-send-button"].tap()
@@ -294,12 +294,12 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     /// Pasting a copied image via the composer's paste control must create a
-    /// draft attachment (the TextField itself only accepts text pastes).
+    /// draft attachment.
     func testPastingImageAttachesDraftAttachment() {
         UIPasteboard.general.image = solidTestImage()
         relaunch(initialPath: "/chat")
 
-        let composer = app.textFields["chat-composer"]
+        let composer = app.textViews["chat-composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
 
         let pasteButton = app.descendants(matching: .any)
@@ -317,10 +317,45 @@ final class FamilyAssistantUITests: XCTestCase {
         attachScreenshot(named: "pasted-image-draft-attachment")
     }
 
+    /// Pasting a copied image directly into the composer input via the system
+    /// edit menu must attach it as a draft attachment without inserting text.
+    func testPastingImageDirectlyIntoComposerAttachesDraftAttachment() {
+        UIPasteboard.general.image = solidTestImage()
+        relaunch(initialPath: "/chat")
+
+        let composer = app.textViews["chat-composer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
+
+        // Focus the composer, then open the system edit menu and tap Paste.
+        composer.tap()
+        let pasteMenuItem = app.menuItems["Paste"]
+        if !pasteMenuItem.waitForExistence(timeout: 2) {
+            composer.tap()
+        }
+        if !pasteMenuItem.waitForExistence(timeout: 3) {
+            composer.press(forDuration: 1.0)
+        }
+        XCTAssertTrue(
+            pasteMenuItem.waitForExistence(timeout: 5),
+            "System Paste menu item did not appear for a copied image in the composer."
+        )
+        pasteMenuItem.tap()
+
+        let draftChip = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'draft-attachment-'"))
+            .firstMatch
+        XCTAssertTrue(
+            draftChip.waitForExistence(timeout: 20),
+            "Image pasted directly into the composer never appeared as a draft attachment."
+        )
+        XCTAssertEqual((composer.value as? String) ?? "", "")
+        attachScreenshot(named: "pasted-image-directly-in-composer")
+    }
+
     func testChatComposerOffersCameraCapture() {
         relaunch(initialPath: "/chat")
 
-        XCTAssertTrue(app.textFields["chat-composer"].waitForExistence(timeout: Self.readyTimeout))
+        XCTAssertTrue(app.textViews["chat-composer"].waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(
             app.buttons["chat-camera-button"].waitForExistence(timeout: 10),
             "Camera capture control never appeared in the chat composer."
@@ -485,7 +520,7 @@ final class FamilyAssistantUITests: XCTestCase {
     private func openConversationIfNeeded(id: String) {
         // The deep link normally opens the thread directly; in compact width the
         // launch can land on the conversation list, so tap the row if it's shown.
-        if app.textFields["chat-composer"].waitForExistence(timeout: 4) {
+        if app.textViews["chat-composer"].waitForExistence(timeout: 4) {
             return
         }
         let row = app.descendants(matching: .any)["conversation-row-\(id)"]
