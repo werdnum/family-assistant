@@ -1244,7 +1244,7 @@ private struct ChatComposerView: View {
     @State private var capturesPhoto = false
     @State private var importsFiles = false
     @State private var handledFocusRequestID: UUID?
-    @FocusState private var isComposerFocused: Bool
+    @State private var isComposerFocused = false
 
     // While a turn runs the main composer doubles as the steer input: an empty
     // box → Stop, text in the box → Steer. When idle it sends a normal message.
@@ -1330,11 +1330,10 @@ private struct ChatComposerView: View {
                     }
                     .accessibilityLabel("Add File")
 
-                    // The composer's TextField only accepts text pastes, so a
-                    // copied screenshot or photo needs an explicit paste
-                    // target. PasteButton reads the pasteboard without the
-                    // system paste-permission prompt and disables itself while
-                    // the pasteboard holds no image.
+                    // PasteButton reads the pasteboard without the system
+                    // paste-permission prompt and disables itself while the
+                    // pasteboard holds no image, giving a one-tap shortcut
+                    // alongside pasting directly into the composer.
                     PasteButton(payloadType: PastedChatImage.self) { images in
                         Task { @MainActor in
                             for image in images {
@@ -1353,20 +1352,32 @@ private struct ChatComposerView: View {
                     .accessibilityIdentifier("chat-paste-button")
                 }
 
-                TextField(
-                    viewModel.isStreaming ? "Steer the assistant" : "Message",
+                ChatComposerTextInput(
+                    placeholder: viewModel.isStreaming ? "Steer the assistant" : "Message",
                     text: Binding(
                         get: { viewModel.draftText },
                         set: { viewModel.draftText = $0 }
                     ),
-                    axis: .vertical
+                    isFocused: $isComposerFocused,
+                    allowsImagePaste: !viewModel.isStreaming,
+                    accessibilityIdentifier: "chat-composer",
+                    onPasteImage: { image in
+                        Task { @MainActor in
+                            await viewModel.addImageData(
+                                image.data,
+                                filename: "\(UUID().uuidString).\(image.filenameExtension)",
+                                mimeType: image.mimeType
+                            )
+                        }
+                    },
+                    onPasteImageError: { error in
+                        viewModel.reportAttachmentImportError(
+                            "Could not import the pasted image. \(error.localizedDescription)"
+                        )
+                    }
                 )
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...6)
                     .frame(minHeight: 44)
                     .padding(.horizontal, 4)
-                    .accessibilityIdentifier("chat-composer")
-                    .focused($isComposerFocused)
 
                 Button {
                     if viewModel.isStreaming {
@@ -1581,16 +1592,358 @@ private struct CameraImagePicker: UIViewControllerRepresentable {
     }
 }
 
-/// An image imported from the system pasteboard via the composer's
-/// `PasteButton`. Formats the backend accepts are uploaded as-is; anything
-/// else `UIImage` can decode (HEIC from Photos, TIFF via Universal Clipboard,
-/// …) is transcoded to JPEG, mirroring the photo picker's HEIC handling.
-/// Representations are tried in declaration order, so the pass-through
-/// formats win over the generic transcoding fallback.
+/// Multiline text input backed by `UITextView` so standard iOS paste gestures
+/// (edit-menu Paste, hardware-keyboard Cmd+V, three-finger paste, drag/drop)
+/// can import images directly into the composer as draft attachments instead
+/// of being rejected by SwiftUI's text-only `TextField`.
+private struct ChatComposerTextInput: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let allowsImagePaste: Bool
+    let accessibilityIdentifier: String
+    let onPasteImage: (PastedChatImage) -> Void
+    let onPasteImageError: (Error) -> Void
+
+    static let maxLines = 6
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> ComposerTextView {
+        let textView = ComposerTextView()
+        textView.delegate = context.coordinator
+        textView.pasteDelegate = context.coordinator.pasteHandler
+        textView.font = UIFont.preferredFont(forTextStyle: .body)
+        textView.adjustsFontForContentSizeCategory = true
+        textView.textColor = .label
+        textView.backgroundColor = .clear
+        textView.allowsEditingTextAttributes = false
+        textView.isScrollEnabled = false
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textView.accessibilityIdentifier = accessibilityIdentifier
+        textView.placeholder = placeholder
+        textView.allowsImagePaste = allowsImagePaste
+        textView.text = text
+        textView.updatePlaceholderVisibility()
+        return textView
+    }
+
+    func updateUIView(_ uiView: ComposerTextView, context: Context) {
+        context.coordinator.parent = self
+        uiView.placeholder = placeholder
+        uiView.allowsImagePaste = allowsImagePaste
+        uiView.accessibilityIdentifier = accessibilityIdentifier
+        // Skip programmatic writes while IME marked text is active so CJK or
+        // accented composition is not interrupted.
+        if uiView.markedTextRange == nil, uiView.text != text {
+            uiView.text = text
+            uiView.updatePlaceholderVisibility()
+            uiView.updateScrollEnabledIfNeeded(maxLines: Self.maxLines)
+            uiView.invalidateIntrinsicContentSize()
+        }
+        context.coordinator.syncFocus(of: uiView, requested: isFocused)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerTextView, context: Context) -> CGSize? {
+        let width: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            width = proposedWidth
+        } else if uiView.bounds.width > 0 {
+            width = uiView.bounds.width
+        } else {
+            width = 200
+        }
+        let height = uiView.preferredHeight(forWidth: width, maxLines: Self.maxLines)
+        return CGSize(width: width, height: height)
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ChatComposerTextInput
+        private var lastAppliedFocus = false
+        lazy var pasteHandler = ComposerImagePasteHandler(
+            allowsImagePaste: { [weak self] in self?.parent.allowsImagePaste ?? false },
+            onPasteImage: { [weak self] image in self?.parent.onPasteImage(image) },
+            onPasteImageError: { [weak self] error in self?.parent.onPasteImageError(error) }
+        )
+
+        init(parent: ChatComposerTextInput) {
+            self.parent = parent
+        }
+
+        @MainActor
+        func syncFocus(of textView: ComposerTextView, requested: Bool) {
+            guard requested != lastAppliedFocus else {
+                return
+            }
+            lastAppliedFocus = requested
+            if requested {
+                if textView.window != nil {
+                    textView.pendingFocusOnWindowAttach = false
+                    if !textView.isFirstResponder {
+                        textView.becomeFirstResponder()
+                    }
+                } else {
+                    textView.pendingFocusOnWindowAttach = true
+                }
+            } else {
+                textView.pendingFocusOnWindowAttach = false
+                if textView.isFirstResponder {
+                    textView.resignFirstResponder()
+                }
+            }
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            lastAppliedFocus = true
+            if !parent.isFocused {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.isFocused = true
+                }
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            lastAppliedFocus = false
+            if parent.isFocused {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.isFocused = false
+                }
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            if let composer = textView as? ComposerTextView {
+                composer.updatePlaceholderVisibility()
+                composer.updateScrollEnabledIfNeeded(maxLines: ChatComposerTextInput.maxLines)
+            }
+            textView.invalidateIntrinsicContentSize()
+            let updatedText = textView.text ?? ""
+            if parent.text != updatedText {
+                parent.text = updatedText
+            }
+        }
+    }
+}
+
+/// `UITextPasteDelegate` shared by the composer's `UITextView` to intercept
+/// pasted or dropped image items while letting plain text paste normally.
+@MainActor
+final class ComposerImagePasteHandler: NSObject, UITextPasteDelegate {
+    private let allowsImagePaste: () -> Bool
+    private let onPasteImage: (PastedChatImage) -> Void
+    private let onPasteImageError: (Error) -> Void
+
+    init(
+        allowsImagePaste: @escaping () -> Bool,
+        onPasteImage: @escaping (PastedChatImage) -> Void,
+        onPasteImageError: @escaping (Error) -> Void
+    ) {
+        self.allowsImagePaste = allowsImagePaste
+        self.onPasteImage = onPasteImage
+        self.onPasteImageError = onPasteImageError
+    }
+
+    func textPasteConfigurationSupporting(
+        _ textPasteConfigurationSupporting: any UITextPasteConfigurationSupporting,
+        transform item: any UITextPasteItem
+    ) {
+        let provider = item.itemProvider
+        guard allowsImagePaste(), PastedChatImage.canLoad(from: provider) else {
+            item.setDefaultResult()
+            return
+        }
+        // Keep the paste item open while loading bytes from the provider so
+        // UIKit preserves the trusted pasteboard grant (and Universal
+        // Clipboard transfer progress) across the async read, then discard
+        // the item so nothing is inserted into the text view itself.
+        let onPasteImage = onPasteImage
+        let onPasteImageError = onPasteImageError
+        Task { @MainActor in
+            defer { item.setNoResult() }
+            do {
+                let image = try await PastedChatImage.load(from: provider)
+                onPasteImage(image)
+            } catch {
+                onPasteImageError(error)
+            }
+        }
+    }
+}
+
+/// `UITextView` subclass that accepts pasted images alongside plain text and
+/// hands them off to the composer's attachment pipeline via `UITextPasteDelegate`.
+final class ComposerTextView: UITextView {
+    static let imagePasteboardTypeIdentifiers: [String] = [
+        UTType.image.identifier,
+        UTType.png.identifier,
+        UTType.jpeg.identifier,
+        UTType.gif.identifier,
+        UTType.webP.identifier,
+        UTType.heic.identifier,
+        UTType.tiff.identifier,
+    ]
+
+    var pasteboard: UIPasteboard = .general
+    var pendingFocusOnWindowAttach = false
+
+    var allowsImagePaste = true {
+        didSet {
+            if oldValue != allowsImagePaste {
+                updatePasteConfiguration()
+            }
+        }
+    }
+
+    var placeholder = "" {
+        didSet {
+            placeholderLabel.text = placeholder
+            accessibilityLabel = placeholder
+        }
+    }
+
+    private let placeholderLabel: UILabel = {
+        let label = UILabel()
+        label.font = UIFont.preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .placeholderText
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = false
+        return label
+    }()
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        commonInit()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
+        addSubview(placeholderLabel)
+        updatePasteConfiguration()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleDidEnterBackground() {
+        // Resign synchronously before suspension: SwiftUI may defer
+        // `updateUIView` until foreground, leaving the keyboard up on resume.
+        pendingFocusOnWindowAttach = false
+        if isFirstResponder {
+            resignFirstResponder()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, pendingFocusOnWindowAttach {
+            pendingFocusOnWindowAttach = false
+            becomeFirstResponder()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let inset = textContainerInset
+        let padding = textContainer.lineFragmentPadding
+        let x = inset.left + padding
+        let width = max(0, bounds.width - x - inset.right - padding)
+        let height = ceil((placeholderLabel.font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight)
+        placeholderLabel.frame = CGRect(x: x, y: inset.top, width: width, height: height)
+    }
+
+    func updatePlaceholderVisibility() {
+        placeholderLabel.isHidden = !text.isEmpty
+    }
+
+    func preferredHeight(forWidth width: CGFloat, maxLines: Int) -> CGFloat {
+        let lineHeight = (font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight
+        let verticalInset = textContainerInset.top + textContainerInset.bottom
+        let minHeight = max(44, ceil(lineHeight + verticalInset))
+        let maxHeight = max(minHeight, ceil(lineHeight * CGFloat(maxLines) + verticalInset))
+        let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return min(max(ceil(fitting), minHeight), maxHeight)
+    }
+
+    func updateScrollEnabledIfNeeded(maxLines: Int) {
+        let width = bounds.width
+        guard width > 0 else {
+            return
+        }
+        let lineHeight = (font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight
+        let verticalInset = textContainerInset.top + textContainerInset.bottom
+        let minHeight = max(44, ceil(lineHeight + verticalInset))
+        let maxHeight = max(minHeight, ceil(lineHeight * CGFloat(maxLines) + verticalInset))
+        let fitting = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let shouldScroll = fitting > maxHeight + 1
+        if isScrollEnabled != shouldScroll {
+            isScrollEnabled = shouldScroll
+            if shouldScroll {
+                scrollRangeToVisible(selectedRange)
+            }
+        }
+    }
+
+    private func updatePasteConfiguration() {
+        let configuration = UIPasteConfiguration(forAccepting: NSString.self)
+        configuration.addTypeIdentifiers(forAccepting: NSURL.self)
+        if allowsImagePaste {
+            configuration.addTypeIdentifiers(forAccepting: UIImage.self)
+            configuration.addAcceptableTypeIdentifiers(Self.imagePasteboardTypeIdentifiers)
+        }
+        pasteConfiguration = configuration
+    }
+
+    private func pasteboardHasImage() -> Bool {
+        // Metadata queries only — never triggers the iOS 16+ paste-permission prompt.
+        pasteboard.hasImages || pasteboard.contains(pasteboardTypes: Self.imagePasteboardTypeIdentifiers)
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)),
+           allowsImagePaste,
+           pasteboardHasImage()
+        {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+}
+
+/// An image imported from the system pasteboard via either direct composer
+/// paste or the composer's `PasteButton`. Formats the backend accepts are
+/// uploaded as-is; anything else `UIImage` can decode (HEIC from Photos, TIFF
+/// via Universal Clipboard, …) is transcoded to JPEG, mirroring the photo
+/// picker's HEIC handling.
 struct PastedChatImage: Transferable, Equatable {
     let data: Data
     let mimeType: String
     let filenameExtension: String
+
+    private static let directFormats: [(type: UTType, mimeType: String, filenameExtension: String)] = [
+        (.png, "image/png", "png"),
+        (.jpeg, "image/jpeg", "jpg"),
+        (.gif, "image/gif", "gif"),
+        (.webP, "image/webp", "webp"),
+    ]
 
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(importedContentType: .png) {
@@ -1611,12 +1964,103 @@ struct PastedChatImage: Transferable, Equatable {
     }
 
     static func transcodedToJPEG(data: Data) throws -> PastedChatImage {
-        guard let image = UIImage(data: data),
-              let jpegData = image.jpegData(compressionQuality: 0.9)
-        else {
+        guard let image = UIImage(data: data) else {
+            throw ChatAPIError.validation("Pasted image format is not supported.")
+        }
+        return try transcodedToJPEG(image: image)
+    }
+
+    static func transcodedToJPEG(image: UIImage) throws -> PastedChatImage {
+        guard let jpegData = image.jpegData(compressionQuality: 0.9) else {
             throw ChatAPIError.validation("Pasted image format is not supported.")
         }
         return PastedChatImage(data: jpegData, mimeType: "image/jpeg", filenameExtension: "jpg")
+    }
+
+    static func canLoad(from provider: NSItemProvider) -> Bool {
+        provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            || provider.canLoadObject(ofClass: UIImage.self)
+    }
+
+    /// Loads an image from a pasteboard or drop `NSItemProvider`, preserving
+    /// backend-supported formats in the provider's own registered preference
+    /// order (so an animated GIF keeps its GIF bytes rather than degrading to a
+    /// static PNG fallback) and transcoding other decodable images to JPEG.
+    static func load(from provider: NSItemProvider) async throws -> PastedChatImage {
+        if let direct = preferredDirectFormat(for: provider) {
+            let data = try await loadData(from: provider, typeIdentifier: direct.typeIdentifier)
+            return PastedChatImage(
+                data: data,
+                mimeType: direct.mimeType,
+                filenameExtension: direct.filenameExtension
+            )
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            do {
+                let data = try await loadData(from: provider, typeIdentifier: UTType.image.identifier)
+                return try transcodedToJPEG(data: data)
+            } catch {
+                if provider.canLoadObject(ofClass: UIImage.self) {
+                    let image = try await loadUIImage(from: provider)
+                    return try transcodedToJPEG(image: image)
+                }
+                throw error
+            }
+        }
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            let image = try await loadUIImage(from: provider)
+            return try transcodedToJPEG(image: image)
+        }
+        throw ChatAPIError.validation("Pasted image format is not supported.")
+    }
+
+    private static func preferredDirectFormat(
+        for provider: NSItemProvider
+    ) -> (typeIdentifier: String, mimeType: String, filenameExtension: String)? {
+        for identifier in provider.registeredTypeIdentifiers {
+            guard let utType = UTType(identifier) else {
+                continue
+            }
+            if let match = directFormats.first(where: { utType.conforms(to: $0.type) }) {
+                return (identifier, match.mimeType, match.filenameExtension)
+            }
+        }
+        for format in directFormats where provider.hasItemConformingToTypeIdentifier(format.type.identifier) {
+            return (format.type.identifier, format.mimeType, format.filenameExtension)
+        }
+        return nil
+    }
+
+    private static func loadData(from provider: NSItemProvider, typeIdentifier: String) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            _ = provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(
+                        throwing: ChatAPIError.validation("Pasted image data could not be read.")
+                    )
+                }
+            }
+        }
+    }
+
+    private static func loadUIImage(from provider: NSItemProvider) async throws -> UIImage {
+        try await withCheckedThrowingContinuation { continuation in
+            _ = provider.loadObject(ofClass: UIImage.self) { object, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let image = object as? UIImage {
+                    continuation.resume(returning: image)
+                } else {
+                    continuation.resume(
+                        throwing: ChatAPIError.validation("Pasted image format is not supported.")
+                    )
+                }
+            }
+        }
     }
 }
 
