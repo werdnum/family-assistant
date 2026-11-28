@@ -10155,6 +10155,36 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(textView.text, "Check this out")
     }
 
+    func testComposerTextViewEnablesScrollingForPrePopulatedLongDraftOnLayout() {
+        let textView = ComposerTextView()
+        textView.font = UIFont.preferredFont(forTextStyle: .body)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        textView.isScrollEnabled = false
+        textView.maxLines = 6
+        textView.text = (1...12).map { "Line \($0)" }.joined(separator: "\n")
+
+        // Before layout, width is 0 so scrolling cannot yet be determined.
+        textView.updateScrollEnabledIfNeeded(maxLines: 6)
+        XCTAssertFalse(textView.isScrollEnabled)
+
+        // Once laid out to a real frame, the pre-populated >6-line draft enables
+        // scrolling without requiring a user edit first.
+        let height = textView.preferredHeight(forWidth: 220, maxLines: 6)
+        textView.frame = CGRect(x: 0, y: 0, width: 220, height: height)
+        textView.layoutIfNeeded()
+        XCTAssertTrue(textView.isScrollEnabled)
+
+        // Repeated layout passes remain stable and short drafts disable scrolling again.
+        textView.layoutSubviews()
+        XCTAssertTrue(textView.isScrollEnabled)
+
+        textView.text = "Short draft"
+        textView.setNeedsLayout()
+        textView.layoutIfNeeded()
+        XCTAssertFalse(textView.isScrollEnabled)
+    }
+
     func testCapturedImageEncodesAsSupportedJPEG() throws {
         let captured = try CapturedChatImage(image: solidImage(size: CGSize(width: 4, height: 4)))
 

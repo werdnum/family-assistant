@@ -1626,10 +1626,12 @@ private struct ChatComposerTextInput: UIViewRepresentable {
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         textView.accessibilityIdentifier = accessibilityIdentifier
+        textView.maxLines = Self.maxLines
         textView.placeholder = placeholder
         textView.allowsImagePaste = allowsImagePaste
         textView.text = text
         textView.updatePlaceholderVisibility()
+        textView.updateScrollEnabledIfNeeded(maxLines: Self.maxLines, scrollCaretIntoView: false)
         return textView
     }
 
@@ -1643,7 +1645,7 @@ private struct ChatComposerTextInput: UIViewRepresentable {
         if uiView.markedTextRange == nil, uiView.text != text {
             uiView.text = text
             uiView.updatePlaceholderVisibility()
-            uiView.updateScrollEnabledIfNeeded(maxLines: Self.maxLines)
+            uiView.updateScrollEnabledIfNeeded(maxLines: Self.maxLines, scrollCaretIntoView: false)
             uiView.invalidateIntrinsicContentSize()
         }
         context.coordinator.syncFocus(of: uiView, requested: isFocused)
@@ -1719,7 +1721,7 @@ private struct ChatComposerTextInput: UIViewRepresentable {
         func textViewDidChange(_ textView: UITextView) {
             if let composer = textView as? ComposerTextView {
                 composer.updatePlaceholderVisibility()
-                composer.updateScrollEnabledIfNeeded(maxLines: ChatComposerTextInput.maxLines)
+                composer.updateScrollEnabledIfNeeded(maxLines: ChatComposerTextInput.maxLines, scrollCaretIntoView: true)
             }
             textView.invalidateIntrinsicContentSize()
             let updatedText = textView.text ?? ""
@@ -1790,6 +1792,7 @@ final class ComposerTextView: UITextView {
 
     var pasteboard: UIPasteboard = .general
     var pendingFocusOnWindowAttach = false
+    var maxLines = ChatComposerTextInput.maxLines
 
     var allowsImagePaste = true {
         didSet {
@@ -1868,6 +1871,10 @@ final class ComposerTextView: UITextView {
         let width = max(0, bounds.width - x - inset.right - padding)
         let height = ceil((placeholderLabel.font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight)
         placeholderLabel.frame = CGRect(x: x, y: inset.top, width: width, height: height)
+        // Reconcile scrolling once the view has a real width (e.g. a
+        // pre-populated >6-line draft on initial mount, or a rotation/width
+        // change that pushes a draft over or back under the line cap).
+        updateScrollEnabledIfNeeded(maxLines: maxLines, scrollCaretIntoView: false)
     }
 
     func updatePlaceholderVisibility() {
@@ -1883,7 +1890,7 @@ final class ComposerTextView: UITextView {
         return min(max(ceil(fitting), minHeight), maxHeight)
     }
 
-    func updateScrollEnabledIfNeeded(maxLines: Int) {
+    func updateScrollEnabledIfNeeded(maxLines: Int, scrollCaretIntoView: Bool = false) {
         let width = bounds.width
         guard width > 0 else {
             return
@@ -1896,7 +1903,7 @@ final class ComposerTextView: UITextView {
         let shouldScroll = fitting > maxHeight + 1
         if isScrollEnabled != shouldScroll {
             isScrollEnabled = shouldScroll
-            if shouldScroll {
+            if shouldScroll, scrollCaretIntoView {
                 scrollRangeToVisible(selectedRange)
             }
         }
