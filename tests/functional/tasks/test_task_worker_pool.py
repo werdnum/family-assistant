@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncGenerator
+from datetime import timedelta
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
@@ -34,14 +35,20 @@ from family_assistant.assistant import Assistant
 from family_assistant.config_models import AppConfig
 from family_assistant.embeddings import MockEmbeddingGenerator
 from family_assistant.storage.database import Database
+from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.tasks import (
+    STALE_TASK_TIMEOUT_MINUTES,
     TaskPriority,
     register_worker_wake_event,
     tasks_table,
     unregister_worker_wake_event,
 )
-from family_assistant.task_worker import PARKING_TASK_TYPES, TaskWorker
+from family_assistant.task_worker import (
+    WORKER_STUCK_GRACE_SECONDS,
+    TaskWorker,
+)
 from family_assistant.tools.types import ToolExecutionContext
+from family_assistant.utils.clock import MockClock
 from tests.conftest import cleanup_task_worker
 from tests.helpers import wait_for_condition, wait_for_tasks_to_complete
 from tests.mocks.idle_processing_service import make_idle_processing_service
@@ -615,170 +622,6 @@ async def test_reserved_worker_never_claims_a_background_task(
 
 
 @pytest.mark.asyncio
-async def test_reserved_worker_never_claims_a_parking_task_type(
-    db_engine: AsyncEngine, shutdown_event: asyncio.Event
-) -> None:
-    """An interactive task whose handler parks on queued work is left alone."""
-    parking_type = next(iter(PARKING_TASK_TYPES))
-    ran: list[str] = []
-
-    async def recording_handler(
-        exec_context: ToolExecutionContext,
-        payload: TaskPayload,
-    ) -> None:
-        ran.append(str(payload["name"]))
-
-    worker = _make_reserved_worker(db_engine, shutdown_event)
-    worker.register_task_handler(parking_type, recording_handler)
-    worker.register_task_handler("sentinel", recording_handler)
-    assert parking_type not in worker.dequeued_task_types()
-    worker_task = asyncio.create_task(worker.run())
-
-    try:
-        db_context = Database(engine=db_engine)
-        await db_context.tasks.enqueue(
-            task_id="parking-task",
-            task_type=parking_type,
-            payload={"name": "parking"},
-            max_retries_override=0,
-            priority=TaskPriority.INTERACTIVE,
-        )
-        await db_context.tasks.enqueue(
-            task_id="sentinel-task",
-            task_type="sentinel",
-            payload={"name": "sentinel"},
-            max_retries_override=0,
-            priority=TaskPriority.INTERACTIVE,
-        )
-
-        await wait_for_tasks_to_complete(
-            engine=db_engine,
-            task_ids={"sentinel-task"},
-            timeout_seconds=10.0,
-        )
-        assert ran == ["sentinel"]
-        assert await _task_status(db_engine, "parking-task") == "pending"
-    finally:
-        await cleanup_task_worker(worker_task, shutdown_event)
-        await _dispose_worker_engine(worker, db_engine)
-
-
-@pytest.mark.asyncio
-async def test_reserved_worker_serves_the_queue_while_general_workers_park(
-    db_engine: AsyncEngine, shutdown_event: asyncio.Event
-) -> None:
-    """With every general worker parked, the reserved worker keeps working.
-
-    The parked handlers stand in for confirmation-gated delegated runs: each
-    waits on an in-process future that only another queued task resolves. Under
-    the default pool shape the reserved worker runs both the interactive task
-    that came due meanwhile and the task that releases the parked runs.
-    """
-    config = AppConfig()
-    parking_type = next(iter(PARKING_TASK_TYPES))
-    release: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-    parked_count = 0
-    all_parked = asyncio.Event()
-    ran_on: dict[str, str] = {}
-
-    async def parking_handler(
-        exec_context: ToolExecutionContext,
-        payload: TaskPayload,
-    ) -> None:
-        nonlocal parked_count
-        parked_count += 1
-        if parked_count >= config.task_worker_count:
-            all_parked.set()
-        await release
-
-    def make_recording_handler(
-        worker_id: str,
-    ) -> Any:  # noqa: ANN401 - handler signature is declared on registration
-        async def handler(
-            exec_context: ToolExecutionContext,
-            payload: TaskPayload,
-        ) -> None:
-            ran_on[str(payload["name"])] = worker_id
-            if payload["name"] == "release" and not release.done():
-                release.set_result("released")
-
-        return handler
-
-    general_workers = [
-        _make_worker(db_engine, shutdown_event) for _ in range(config.task_worker_count)
-    ]
-    reserved_workers = [
-        _make_reserved_worker(db_engine, shutdown_event)
-        for _ in range(config.reserved_task_worker_count)
-    ]
-    workers = general_workers + reserved_workers
-    for worker in workers:
-        worker.register_task_handler(parking_type, parking_handler)
-        recording_handler = make_recording_handler(worker.worker_id)
-        worker.register_task_handler("ping", recording_handler)
-        worker.register_task_handler("release", recording_handler)
-    pool = _Pool(workers, shutdown_event, db_engine)
-
-    try:
-        db_context = Database(engine=db_engine)
-        for index in range(config.task_worker_count):
-            await db_context.tasks.enqueue(
-                task_id=f"parked-{index}",
-                task_type=parking_type,
-                payload={},
-                max_retries_override=0,
-                priority=TaskPriority.INTERACTIVE,
-            )
-
-        await asyncio.wait_for(all_parked.wait(), timeout=10.0)
-
-        await db_context.tasks.enqueue(
-            task_id="ping-task",
-            task_type="ping",
-            payload={"name": "ping"},
-            max_retries_override=0,
-            priority=TaskPriority.INTERACTIVE,
-        )
-        await db_context.tasks.enqueue(
-            task_id="release-task",
-            task_type="release",
-            payload={"name": "release"},
-            max_retries_override=0,
-            priority=TaskPriority.INTERACTIVE,
-        )
-
-        # Well inside the 5s poll interval: the reserved worker is woken by the
-        # enqueue rather than finding the work on its next poll.
-        await wait_for_tasks_to_complete(
-            engine=db_engine,
-            task_ids={"ping-task", "release-task"},
-            timeout_seconds=4.0,
-            poll_interval_seconds=0.1,
-        )
-        reserved_ids = {worker.worker_id for worker in reserved_workers}
-        assert set(ran_on) == {"ping", "release"}
-        assert set(ran_on.values()) <= reserved_ids
-
-        # Releasing the future lets the parked runs finish on their own workers.
-        await wait_for_tasks_to_complete(
-            engine=db_engine,
-            task_ids={f"parked-{index}" for index in range(config.task_worker_count)},
-            timeout_seconds=10.0,
-        )
-    finally:
-        if not release.done():
-            release.set_result("cleanup")
-        await pool.stop()
-
-
-def test_reserved_task_worker_count_may_be_zero_but_not_negative() -> None:
-    """Reserving nothing is a valid choice; a negative count is not."""
-    assert AppConfig(reserved_task_worker_count=0).reserved_task_worker_count == 0
-    with pytest.raises(ValidationError):
-        AppConfig(reserved_task_worker_count=-1)
-
-
-@pytest.mark.asyncio
 async def test_health_monitor_restarts_a_reserved_worker_as_reserved(
     db_engine: AsyncEngine, shutdown_event: asyncio.Event
 ) -> None:
@@ -826,3 +669,253 @@ async def test_health_monitor_restarts_a_reserved_worker_as_reserved(
             await cleanup_task_worker(task, shutdown_event)
         for worker in workers:
             await _dispose_worker_engine(worker, db_engine)
+
+
+@pytest.mark.asyncio
+async def test_a_long_budget_handler_is_neither_restarted_nor_reclaimed(
+    db_engine: AsyncEngine, shutdown_event: asyncio.Event
+) -> None:
+    """A handler within its own budget outlives the idle watchdog and stale cutoff.
+
+    Twenty minutes into a 32-minute budget is past both the idle threshold and
+    the stale-claim cutoff, so neither may treat the worker as stuck or let a
+    sibling take its task over.
+    """
+    clock = MockClock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def long_handler(
+        exec_context: ToolExecutionContext,
+        payload: TaskPayload,
+    ) -> None:
+        started.set()
+        await release.wait()
+
+    worker = _make_worker(
+        db_engine,
+        shutdown_event,
+        clock=clock,
+        handler_timeout_overrides={"long": 1920.0},
+        claim_renew_seconds=0.05,
+    )
+    worker.register_task_handler("long", long_handler)
+    assistant = Assistant.__new__(Assistant)
+    assistant.task_workers = [worker]
+    assistant.task_worker_tasks = [asyncio.create_task(worker.run())]
+    original_task = assistant.task_worker_tasks[0]
+    tasks = Database(engine=db_engine).tasks
+
+    try:
+        await tasks.enqueue(
+            task_id="long-task",
+            task_type="long",
+            payload={},
+            max_retries_override=0,
+            priority=TaskPriority.BACKGROUND,
+        )
+        await asyncio.wait_for(started.wait(), timeout=10.0)
+
+        clock.advance(timedelta(minutes=20))
+        renewed_at = clock.now()
+
+        async def claim_renewed() -> bool:
+            rows = await Database(engine=db_engine).fetch_all(
+                select(tasks_table.c.locked_at).where(
+                    tasks_table.c.task_id == "long-task"
+                )
+            )
+            locked_at = normalize_datetime(rows[0]["locked_at"])
+            return locked_at is not None and locked_at >= renewed_at
+
+        await wait_for_condition(
+            claim_renewed, timeout=5.0, description="the claim to be renewed"
+        )
+
+        assert worker.stuck_reason() is None
+        await assistant._check_and_restart_workers()
+        assert assistant.task_worker_tasks[0] is original_task
+        assert not original_task.done()
+        assert (
+            await tasks.dequeue(
+                worker_id="sibling", task_types=["long"], current_time=clock.now()
+            )
+            is None
+        )
+
+        release.set()
+        await wait_for_tasks_to_complete(
+            engine=db_engine, task_ids={"long-task"}, timeout_seconds=10.0
+        )
+        assert await _task_status(db_engine, "long-task") == "done"
+    finally:
+        release.set()
+        shutdown_event.set()
+        for task in assistant.task_worker_tasks:
+            await cleanup_task_worker(task, shutdown_event)
+        await _dispose_worker_engine(worker, db_engine)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_past_its_task_deadline_is_restarted(
+    db_engine: AsyncEngine, shutdown_event: asyncio.Event
+) -> None:
+    """A handler running past its own timeout means its worker is stuck."""
+    clock = MockClock()
+    started = asyncio.Event()
+
+    async def hanging_handler(
+        exec_context: ToolExecutionContext,
+        payload: TaskPayload,
+    ) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    worker = _make_worker(
+        db_engine,
+        shutdown_event,
+        clock=clock,
+        handler_timeout_overrides={"hang": 1920.0},
+    )
+    worker.register_task_handler("hang", hanging_handler)
+    assistant = Assistant.__new__(Assistant)
+    assistant.task_workers = [worker]
+    assistant.task_worker_tasks = [asyncio.create_task(worker.run())]
+    original_task = assistant.task_worker_tasks[0]
+
+    try:
+        await Database(engine=db_engine).tasks.enqueue(
+            task_id="hang-task",
+            task_type="hang",
+            payload={},
+            max_retries_override=0,
+            priority=TaskPriority.BACKGROUND,
+        )
+        await asyncio.wait_for(started.wait(), timeout=10.0)
+
+        clock.advance(timedelta(seconds=1920 + WORKER_STUCK_GRACE_SECONDS + 1))
+        reason = worker.stuck_reason()
+        assert reason is not None
+        assert "hang-task" in reason
+
+        await assistant._check_and_restart_workers()
+        assert original_task.done()
+        assert assistant.task_worker_tasks[0] is not original_task
+        assert worker.current_task_deadline is None
+    finally:
+        shutdown_event.set()
+        for task in assistant.task_worker_tasks:
+            await cleanup_task_worker(task, shutdown_event)
+        await _dispose_worker_engine(worker, db_engine)
+
+
+def test_a_claim_renewal_interval_near_the_stale_cutoff_is_refused() -> None:
+    """Renewals must fit several times into the stale-claim cutoff."""
+    with pytest.raises(ValueError, match="stale-claim cutoff"):
+        TaskWorker(
+            processing_service=make_idle_processing_service(),
+            chat_interface=RecordingChatInterface(),
+            calendar_config={},
+            timezone=ZoneInfo("UTC"),
+            embedding_generator=MockEmbeddingGenerator(),
+            claim_renew_seconds=STALE_TASK_TIMEOUT_MINUTES * 60 / 2,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_task_runs_off_the_worker_that_claimed_it(
+    db_engine: AsyncEngine, shutdown_event: asyncio.Event
+) -> None:
+    """While a callback's turn runs, the worker that claimed it keeps serving.
+
+    One worker, so the second task can only run if the first one's turn is not
+    holding it.
+    """
+    turn_started = asyncio.Event()
+    finish_turn = asyncio.Event()
+    ran: list[str] = []
+
+    async def slow_turn(
+        exec_context: ToolExecutionContext, payload: TaskPayload
+    ) -> None:
+        turn_started.set()
+        await finish_turn.wait()
+        ran.append("turn")
+
+    async def quick(exec_context: ToolExecutionContext, payload: TaskPayload) -> None:
+        ran.append("quick")
+
+    worker = _make_worker(db_engine, shutdown_event)
+    worker.register_task_handler("llm_callback", slow_turn)
+    worker.register_task_handler("quick", quick)
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        db_context = Database(engine=db_engine)
+        await db_context.tasks.enqueue(
+            task_id="turn-task",
+            task_type="llm_callback",
+            payload={"interface_type": "web", "conversation_id": "conv-1"},
+            priority=TaskPriority.INTERACTIVE,
+        )
+        await asyncio.wait_for(turn_started.wait(), timeout=10.0)
+        await db_context.tasks.enqueue(
+            task_id="quick-task",
+            task_type="quick",
+            payload={},
+            priority=TaskPriority.INTERACTIVE,
+        )
+
+        await wait_for_tasks_to_complete(
+            engine=db_engine, task_ids={"quick-task"}, timeout_seconds=10.0
+        )
+        assert ran == ["quick"]
+        assert await _task_status(db_engine, "turn-task") == "processing"
+
+        finish_turn.set()
+        await wait_for_tasks_to_complete(
+            engine=db_engine, task_ids={"turn-task"}, timeout_seconds=10.0
+        )
+        assert ran == ["quick", "turn"]
+    finally:
+        finish_turn.set()
+        await worker.background_turns.wait_idle()
+        await cleanup_task_worker(worker_task, shutdown_event)
+        await _dispose_worker_engine(worker, db_engine)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_task_stopped_by_shutdown_goes_back_to_the_queue(
+    db_engine: AsyncEngine, shutdown_event: asyncio.Event
+) -> None:
+    """Cancelling a turn task hands its claim back instead of leaving it to go stale."""
+    turn_started = asyncio.Event()
+
+    async def endless_turn(
+        exec_context: ToolExecutionContext, payload: TaskPayload
+    ) -> None:
+        turn_started.set()
+        await asyncio.Event().wait()
+
+    worker = _make_worker(db_engine, shutdown_event)
+    worker.register_task_handler("llm_callback", endless_turn)
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        db_context = Database(engine=db_engine)
+        await db_context.tasks.enqueue(
+            task_id="turn-task",
+            task_type="llm_callback",
+            payload={"interface_type": "web", "conversation_id": "conv-1"},
+            priority=TaskPriority.INTERACTIVE,
+        )
+        await asyncio.wait_for(turn_started.wait(), timeout=10.0)
+        await cleanup_task_worker(worker_task, shutdown_event)
+
+        await worker.background_turns.cancel_all()
+
+        [task] = await db_context.tasks.get_all(task_type="llm_callback")
+        assert task["status"] == "pending"
+        assert task["locked_by"] is None
+        assert task["retry_count"] == 0
+    finally:
+        await worker.background_turns.cancel_all()
+        await _dispose_worker_engine(worker, db_engine)

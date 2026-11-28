@@ -5,15 +5,13 @@ and their association with function calls.
 """
 
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.genai import types
+from google.genai import types as genai_types
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-    from google.genai import types
-    from google.genai import types as genai_types
 
 from family_assistant.llm import ToolCallFunction, ToolCallItem
 from family_assistant.llm.messages import (
@@ -37,7 +35,9 @@ class TestThoughtSignatureConversion:
     def google_client(self) -> GoogleGenAIClient:
         """Create a GoogleGenAIClient instance for testing."""
         return GoogleGenAIClient(
-            api_key="test_key_for_unit_tests", model="gemini-3.1-pro-preview"
+            api_key="test_key_for_unit_tests",
+            model="gemini-3.1-pro-preview",
+            use_interactions_api=False,
         )
 
     def test_system_message_with_existing_prefix_is_not_double_prefixed(
@@ -284,7 +284,7 @@ class TestThoughtSignatureConversion:
         assert converted_texts == ["Hello", "World", "Test"]
 
     async def test_end_to_end_thought_signature_workflow(
-        self, google_client: GoogleGenAIClient
+        self, google_client: GoogleGenAIClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """End-to-end test: streaming response → tool call → reconstruction.
 
@@ -308,47 +308,50 @@ class TestThoughtSignatureConversion:
         2-part structure [text, function_call], causing index mismatch.
         """
 
-        # Create a mock streaming response that mimics Google's API
         test_reasoning_sig = b"signature_for_reasoning"
         test_function_sig = b"signature_for_weather_call"
 
-        # Part 0: Thought/reasoning part (has signature but no function call)
-        thought_part = MagicMock()
-        thought_part.text = "Let me think about this..."
-        thought_part.thought = True  # This is a thought/reasoning part
-        thought_part.thought_signature = test_reasoning_sig
-        thought_part.function_call = None
+        # One chunk carrying all three parts: its ``text`` is truthy, so a
+        # client that reads ``chunk.text`` instead of the parts drops the call.
+        chunk = genai_types.GenerateContentResponse(
+            candidates=[
+                genai_types.Candidate(
+                    content=genai_types.Content(
+                        role="model",
+                        parts=[
+                            genai_types.Part(
+                                text="Let me think about this...",
+                                thought=True,
+                                thought_signature=test_reasoning_sig,
+                            ),
+                            genai_types.Part(text="I'll check the weather for you."),
+                            genai_types.Part(
+                                function_call=genai_types.FunctionCall(
+                                    name="get_weather", args={"location": "Paris"}
+                                ),
+                                thought_signature=test_function_sig,
+                            ),
+                        ],
+                    )
+                )
+            ]
+        )
 
-        # Part 1: Text part (no signature, no function call)
-        text_part = MagicMock()
-        text_part.text = "I'll check the weather for you."
-        text_part.thought = False
-        text_part.thought_signature = None
-        text_part.function_call = None
+        async def stream() -> "AsyncIterator[genai_types.GenerateContentResponse]":
+            yield chunk
 
-        # Part 2: Function call part (has its own signature)
-        function_call_part = MagicMock()
-        function_call_part.text = None
-        function_call_part.thought = False
-        function_call_part.thought_signature = test_function_sig
-        function_call_part.function_call = MagicMock()
-        function_call_part.function_call.name = "get_weather"
-        function_call_part.function_call.args = {"location": "Paris"}
+        async def generate_content_stream(
+            *,
+            model: str,
+            contents: object,
+            config: object = None,
+        ) -> "AsyncIterator[genai_types.GenerateContentResponse]":
+            return stream()
 
-        # Create mock candidate and chunk
-        mock_candidate = MagicMock()
-        mock_candidate.content.parts = [thought_part, text_part, function_call_part]
-
-        mock_chunk = MagicMock()
-        mock_chunk.text = None
-        mock_chunk.candidates = [mock_candidate]
-
-        # Mock the streaming API call
-        async def mock_stream() -> "AsyncIterator[MagicMock]":
-            yield mock_chunk
-
-        google_client.client.aio.models.generate_content_stream = AsyncMock(
-            return_value=mock_stream()
+        monkeypatch.setattr(
+            google_client.client.aio.models,
+            "generate_content_stream",
+            generate_content_stream,
         )
 
         # Step 1: Process streaming response
@@ -449,3 +452,56 @@ class TestThoughtSignatureConversion:
             f"Thought signature mismatch: expected {test_function_sig}, "
             f"got {fc_part.thought_signature}"
         )
+
+    async def test_stream_reads_only_the_first_candidate(
+        self, google_client: GoogleGenAIClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Alternative candidates are not merged into the answer or run as calls."""
+
+        def candidate(text: str, tool: str) -> genai_types.Candidate:
+            return genai_types.Candidate(
+                content=genai_types.Content(
+                    role="model",
+                    parts=[
+                        genai_types.Part(text=text),
+                        genai_types.Part(
+                            function_call=genai_types.FunctionCall(name=tool, args={})
+                        ),
+                    ],
+                )
+            )
+
+        chunk = genai_types.GenerateContentResponse(
+            candidates=[candidate("First.", "first_tool"), candidate("Second.", "x")]
+        )
+
+        async def stream() -> "AsyncIterator[genai_types.GenerateContentResponse]":
+            yield chunk
+
+        async def generate_content_stream(
+            *,
+            model: str,
+            contents: object,
+            config: object = None,
+        ) -> "AsyncIterator[genai_types.GenerateContentResponse]":
+            return stream()
+
+        monkeypatch.setattr(
+            google_client.client.aio.models,
+            "generate_content_stream",
+            generate_content_stream,
+        )
+
+        events = [
+            event
+            async for event in google_client.generate_response_stream(
+                messages=[UserMessage(role="user", content="Go.")]
+            )
+        ]
+
+        assert [e.content for e in events if e.type == "content"] == ["First."]
+        assert [
+            e.tool_call.function.name
+            for e in events
+            if e.type == "tool_call" and e.tool_call is not None
+        ] == ["first_tool"]

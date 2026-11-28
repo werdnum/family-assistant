@@ -60,7 +60,7 @@ from family_assistant.storage.conversation_threads import (
 )
 from family_assistant.storage.database import DatabaseExecutor, DatabaseTransaction
 from family_assistant.storage.delegation_runs import (
-    historical_delegation_wake_content,
+    delegation_wake_record_content,
     is_delegation_wake_trigger,
 )
 from family_assistant.storage.message_history import (
@@ -71,7 +71,12 @@ from family_assistant.storage.message_history import (
 )
 from family_assistant.storage.repositories.base import BaseRepository
 from family_assistant.storage.tasks import TaskPriority
-from family_assistant.storage.types import ConversationSummaryRow, MessageHistoryRow
+from family_assistant.storage.turn_feedback import turn_feedback_table
+from family_assistant.storage.types import (
+    ConversationSummaryRow,
+    MessageHistoryRow,
+    ReviewRejectionNoticeDict,
+)
 from family_assistant.storage.vector import delete_documents_by_source
 
 logger = logging.getLogger(__name__)
@@ -357,10 +362,20 @@ class MessageHistoryQuery:
     subconversation_id: str | None = None
     limit: int = _DEFAULT_MESSAGE_HISTORY_LIMIT
     include_context: int = 0
+    # Exact lookups: a row matches if it carries any of these ids.
+    message_ids: tuple[int, ...] = ()
+    turn_ids: tuple[str, ...] = ()
+    tool_call_ids: tuple[str, ...] = ()
+    # Pages an exact lookup: only rows written after this message id.
+    after_message_id: int | None = None
     interface_type: str | None = None
     current_conversation_id: str | None = None
     current_user_id: str | None = None
     include_internal: bool = False
+
+    @property
+    def is_exact_lookup(self) -> bool:
+        return bool(self.message_ids or self.turn_ids or self.tool_call_ids)
 
 
 class MessageHistoryAccessDeniedError(ValueError):
@@ -373,6 +388,7 @@ class MessageHistoryToolCallSummary(TypedDict):
     id: str
     name: str
     arguments: str | dict[str, object]
+    arguments_length: NotRequired[int]
 
 
 class MessageHistorySummary(TypedDict):
@@ -395,6 +411,8 @@ class MessageHistorySummary(TypedDict):
     has_error: bool
     has_attachments: bool
     attachment_count: int
+    content_offset: NotRequired[int]
+    content_length: NotRequired[int]
     context: NotRequired[list["MessageHistorySummary"]]
 
 
@@ -427,6 +445,16 @@ class LatestVisibleMessage:
     content: str
     timestamp: datetime
     turn_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class HomeMessage:
+    """A message a reader of Home sees, with its taint resolved."""
+
+    role: str
+    content: str
+    timestamp: datetime
+    taint_metadata: TaintMetadata | None
 
 
 def _nth_copy_time(start: datetime, index: int) -> datetime:
@@ -555,14 +583,22 @@ class MessageHistoryRepository(BaseRepository):
         """Query message history with structured filters and conservative access scope."""
         limit = min(max(query.limit, 1), _MAX_MESSAGE_HISTORY_LIMIT)
         conditions = self._build_history_query_conditions(query)
+        # A lookup by id reads a turn or a call in the order it was written,
+        # which ``after_message_id`` pages through; a search wants the newest
+        # matches first.
+        order = (
+            (message_history_table.c.internal_id.asc(),)
+            if query.is_exact_lookup
+            else (
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+        )
 
         stmt = (
             select(message_history_table)
             .where(*conditions)
-            .order_by(
-                message_history_table.c.timestamp.desc(),
-                message_history_table.c.internal_id.desc(),
-            )
+            .order_by(*order)
             .limit(limit)
         )
 
@@ -984,6 +1020,29 @@ class MessageHistoryRepository(BaseRepository):
                     message_history_table.c.interface_type == query.interface_type
                 )
 
+        id_conditions: list[ColumnElement[bool]] = []
+        if query.message_ids:
+            id_conditions.append(
+                message_history_table.c.internal_id.in_(query.message_ids)
+            )
+        if query.turn_ids:
+            id_conditions.append(message_history_table.c.turn_id.in_(query.turn_ids))
+        if query.tool_call_ids:
+            id_conditions.append(
+                message_history_table.c.tool_call_id.in_(query.tool_call_ids)
+            )
+            id_conditions.extend(
+                sa_cast(message_history_table.c.tool_calls, String).contains(
+                    f'"id": {json.dumps(tool_call_id)}'
+                )
+                for tool_call_id in query.tool_call_ids
+            )
+        if id_conditions:
+            conditions.append(or_(*id_conditions))
+        if query.after_message_id is not None:
+            conditions.append(
+                message_history_table.c.internal_id > query.after_message_id
+            )
         if query.roles:
             conditions.append(message_history_table.c.role.in_(query.roles))
         if query.tool_names:
@@ -1699,6 +1758,37 @@ class MessageHistoryRepository(BaseRepository):
             )
         ]
 
+    async def latest_turn_id(
+        self,
+        *,
+        interface_type: str,
+        conversation_id: str,
+        subconversation_id: str | None,
+        processing_profile_id: str,
+        excluding_turn_id: str,
+    ) -> str | None:
+        """The turn of the newest row in this conversation for this profile.
+
+        Rows of ``excluding_turn_id`` are skipped, so a turn can ask what came
+        before it. None when the newest row has no turn, or there is none.
+        """
+        row = await self._db.fetch_one(
+            select(message_history_table.c.turn_id)
+            .where(
+                message_history_table.c.interface_type == interface_type,
+                message_history_table.c.conversation_id == conversation_id,
+                _exact_subconversation_condition(subconversation_id),
+                message_history_table.c.processing_profile_id == processing_profile_id,
+                or_(
+                    message_history_table.c.turn_id.is_(None),
+                    message_history_table.c.turn_id != excluding_turn_id,
+                ),
+            )
+            .order_by(message_history_table.c.internal_id.desc())
+            .limit(1)
+        )
+        return row["turn_id"] if row is not None else None
+
     async def get_turn_rows_with_metadata(
         self,
         *,
@@ -2106,11 +2196,20 @@ class MessageHistoryRepository(BaseRepository):
         turn_id: str,
     ) -> MessageHistoryRow | None:
         """Retrieves the user message row that started a processing turn."""
+        return await self.get_first_row_by_turn_id(turn_id, role="user")
+
+    async def get_first_row_by_turn_id(
+        self,
+        turn_id: str,
+        *,
+        role: Literal["user", "system"],
+    ) -> MessageHistoryRow | None:
+        """The turn's earliest row with ``role``: the trigger a turn was started by."""
         stmt = (
             select(message_history_table)
             .where(
                 message_history_table.c.turn_id == turn_id,
-                message_history_table.c.role == "user",
+                message_history_table.c.role == role,
             )
             .order_by(message_history_table.c.internal_id.asc())
             .limit(1)
@@ -2186,7 +2285,8 @@ class MessageHistoryRepository(BaseRepository):
         destination has already passed. The originals are then deleted, with
         the attachments recorded against them following their copies and the
         turn's search index record going with them -- the copy is indexed
-        afresh under its own turn id -- and a marker row, under the moved
+        afresh under its own turn id -- ratings of the turn are re-keyed to
+        the copy, and a marker row, under the moved
         turn's id, records in the source where the turn went. Atomic.
 
         Callers go through ``family_assistant.threads.boundary``.
@@ -2240,6 +2340,11 @@ class MessageHistoryRepository(BaseRepository):
             await delete_documents_by_source(
                 txn, MESSAGE_HISTORY_SOURCE_TYPE, f"message_turn:{turn_id}"
             )
+            await txn.execute(
+                update(turn_feedback_table)
+                .where(turn_feedback_table.c.turn_id == turn_id)
+                .values(turn_id=moved_turn_id)
+            )
             result = await txn.execute(
                 insert(message_history_table)
                 .values(
@@ -2269,6 +2374,134 @@ class MessageHistoryRepository(BaseRepository):
             )
 
         return await self._db.atomic(_move)
+
+    async def add_thread_start_marker(
+        self,
+        *,
+        interface_type: str,
+        home_conversation_id: str,
+        thread_conversation_id: str,
+        content: str,
+        now: datetime,
+    ) -> int:
+        """Record in Home that the user started a thread; returns the marker's id.
+
+        The marker belongs to no turn and no profile: no turn can carry it
+        anywhere, and no model's history window reads it.
+        """
+        result = await self._db.execute(
+            insert(message_history_table)
+            .values(
+                interface_type=interface_type,
+                conversation_id=home_conversation_id,
+                turn_id=None,
+                timestamp=now,
+                role="assistant",
+                content=content,
+                processing_profile_id=None,
+                subconversation_id=None,
+                taint_metadata_json=TurnTaintState.empty().to_metadata(),
+                taint_metadata_version=TAINT_METADATA_VERSION,
+                is_internal=False,
+                started_thread_conversation_id=thread_conversation_id,
+            )
+            .returning(message_history_table.c.internal_id)
+        )
+        return cast("int", result.scalar_one())
+
+    async def add_review_rejection_notice(
+        self,
+        *,
+        interface_type: str,
+        conversation_id: str,
+        notice: ReviewRejectionNoticeDict,
+        key: str,
+        content: str,
+        taint_metadata: TaintMetadata,
+        now: datetime,
+    ) -> int | None:
+        """Tell the user review refused to run an automation; returns the card's id.
+
+        Returns ``None`` without writing when the conversation already holds a
+        card with this ``key``: an unchanged automation refused on every firing
+        posts once. Like a thread-start marker the card belongs to no turn and
+        no profile, so no model's history window reads it.
+        """
+
+        async def _add(txn: DatabaseTransaction) -> int | None:
+            existing = await txn.fetch_one(
+                select(message_history_table.c.internal_id)
+                .where(
+                    message_history_table.c.conversation_id == conversation_id,
+                    message_history_table.c.review_rejection_key == key,
+                )
+                .limit(1)
+            )
+            if existing is not None:
+                return None
+            result = await txn.execute(
+                insert(message_history_table)
+                .values(
+                    interface_type=interface_type,
+                    conversation_id=conversation_id,
+                    turn_id=None,
+                    timestamp=now,
+                    role="assistant",
+                    content=content,
+                    processing_profile_id=None,
+                    subconversation_id=None,
+                    taint_metadata_json=taint_metadata,
+                    taint_metadata_version=TAINT_METADATA_VERSION,
+                    is_internal=False,
+                    review_rejection=notice,
+                    review_rejection_key=key,
+                )
+                .returning(message_history_table.c.internal_id)
+            )
+            return cast("int", result.scalar_one())
+
+        return await self._db.atomic(_add)
+
+    async def recent_home_messages(
+        self,
+        *,
+        conversation_id: str,
+        limit: int,
+        history_taint_epoch: datetime | None,
+    ) -> list[HomeMessage]:
+        """The newest messages a reader of Home sees, newest last, at most ``limit``.
+
+        Only what was said: tool rows have no place here, and the markers of
+        moved turns and started threads are not messages. Taint is resolved as
+        every other history read resolves it, so a row with none recorded is
+        not taken for clean.
+        """
+        rows = await self._db.fetch_all(
+            select(message_history_table)
+            .where(
+                message_history_table.c.conversation_id == conversation_id,
+                message_history_table.c.subconversation_id.is_(None),
+                message_history_table.c.is_internal.is_(False),
+                message_history_table.c.role.in_(("user", "assistant")),
+                message_history_table.c.content.isnot(None),
+                message_history_table.c.moved_to_conversation_id.is_(None),
+                message_history_table.c.started_thread_conversation_id.is_(None),
+                message_history_table.c.review_rejection_key.is_(None),
+            )
+            .order_by(message_history_table.c.internal_id.desc())
+            .limit(limit)
+        )
+        return [
+            HomeMessage(
+                role=row["role"],
+                content=row["content"],
+                timestamp=row["timestamp"],
+                taint_metadata=_message_history_taint_metadata(
+                    row, history_taint_epoch=history_taint_epoch
+                ),
+            )
+            for row in reversed(rows)
+        ]
 
     async def moved_turn_conversation(self, turn_id: str) -> str | None:
         """The conversation a turn was moved out of, if ``turn_id`` names a moved turn.
@@ -2321,6 +2554,21 @@ class MessageHistoryRepository(BaseRepository):
             .limit(limit)
         )
         return [row["turn_id"] for row in reversed(rows)]
+
+    async def top_level_turn_rows(
+        self,
+        *,
+        interface_type: str,
+        conversation_id: str,
+        turn_ids: Sequence[str],
+    ) -> list[MessageHistoryRow]:
+        """The rows :meth:`copy_turns` would copy for ``turn_ids``, oldest first."""
+        if not turn_ids:
+            return []
+        rows = await self._top_level_turn_rows(
+            self._db, interface_type, conversation_id, turn_ids
+        )
+        return [self._process_message_row_as_dict(row) for row in rows]
 
     @staticmethod
     async def _top_level_turn_rows(
@@ -2469,6 +2717,24 @@ class MessageHistoryRepository(BaseRepository):
         )
         rows = await self._db.fetch_all(stmt)
         return any(not row["tool_calls"] for row in rows)
+
+    async def turn_has_reply_in_conversation(
+        self, *, conversation_id: str, turn_id: str
+    ) -> bool:
+        """Whether *turn_id* has a reply row in *conversation_id* itself,
+        not in one of its delegated subconversations."""
+        stmt = (
+            select(message_history_table.c.internal_id)
+            .where(
+                message_history_table.c.conversation_id == conversation_id,
+                message_history_table.c.turn_id == turn_id,
+                # A turn that ended in an error is shown as its reply.
+                message_history_table.c.role.in_(["assistant", "error"]),
+                message_history_table.c.subconversation_id.is_(None),
+            )
+            .limit(1)
+        )
+        return await self._db.fetch_one(stmt) is not None
 
     async def get_assistant_reasoning_infos_for_turn(
         self, turn_id: str
@@ -2683,6 +2949,64 @@ class MessageHistoryRepository(BaseRepository):
 
         rows = await self._db.fetch_all(stmt)
         return [self._process_message_row(row) for row in rows]
+
+    async def get_earlier_user_turns(
+        self,
+        *,
+        interface_type: str,
+        conversation_id: str,
+        subconversation_id: str | None,
+        processing_profile_id: str | None,
+        before_turn_id: str,
+        turn_limit: int,
+        max_age: timedelta,
+    ) -> list[list[LLMMessage]]:
+        """The visible user rows of the newest ``turn_limit`` turns before a turn.
+
+        Scoped to one conversation, subconversation and processing profile --
+        the same partition the history window reads, so the reviewer gets no
+        context the delegating model could not see -- and to rows written in
+        the ``max_age`` before ``before_turn_id`` began. Only user rows are read,
+        so a turn's tool activity cannot crowd its request out of the row bound.
+        Internal rows -- material a turn was given rather than anything a person
+        sent -- are left out, as in :meth:`get_by_turn_id`. Turns oldest first,
+        rows in order within each.
+        """
+        first = await self.get_first_row_by_turn_id(before_turn_id, role="user")
+        if first is None or turn_limit <= 0:
+            return []
+        stmt = (
+            select(message_history_table)
+            .where(
+                message_history_table.c.interface_type == interface_type,
+                message_history_table.c.conversation_id == conversation_id,
+                _exact_subconversation_condition(subconversation_id),
+                _visible_message_condition(),
+                message_history_table.c.role == "user",
+                (
+                    message_history_table.c.processing_profile_id.is_(None)
+                    if processing_profile_id is None
+                    else message_history_table.c.processing_profile_id
+                    == processing_profile_id
+                ),
+                message_history_table.c.turn_id.is_not(None),
+                message_history_table.c.turn_id != before_turn_id,
+                message_history_table.c.timestamp < first["timestamp"],
+                message_history_table.c.timestamp >= first["timestamp"] - max_age,
+            )
+            .order_by(
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+            .limit(turn_limit * 20)
+        )
+        turns: dict[str, list[LLMMessage]] = {}
+        for row in await self._db.fetch_all(stmt):
+            turn_id = row["turn_id"]
+            if turn_id not in turns and len(turns) == turn_limit:
+                break
+            turns.setdefault(turn_id, []).append(self._process_message_row(row))
+        return [list(reversed(rows)) for rows in reversed(list(turns.values()))]
 
     async def get_rows_by_turn_id(self, turn_id: str) -> list[MessageHistoryRow]:
         """A turn's rows with every stored field, oldest first.
@@ -2905,12 +3229,15 @@ class MessageHistoryRepository(BaseRepository):
         after: datetime | None = None,
         limit: int = 50,
         include_subconversations: bool = True,
+        before_id: int | None = None,
     ) -> tuple[list[MessageHistoryRow], bool, bool]:
         """
         Get messages for a conversation with timestamp-based pagination.
 
         Args:
             conversation_id: The conversation identifier
+            before_id: Get messages older than this message (for loading
+                earlier by id, which a client holding the message knows exactly)
             before: Get messages before this timestamp (for loading earlier)
             after: Get messages after this timestamp (for loading newer)
             limit: Maximum number of messages to return
@@ -2919,15 +3246,83 @@ class MessageHistoryRepository(BaseRepository):
         Returns:
             Tuple of (messages, has_more_before, has_more_after)
         """
+        subconversation_condition = (
+            None
+            if include_subconversations
+            else message_history_table.c.subconversation_id.is_(None)
+        )
+        return await self._get_messages_paginated(
+            conversation_id=conversation_id,
+            subconversation_condition=subconversation_condition,
+            before=before,
+            after=after,
+            limit=limit,
+            before_id=before_id,
+        )
+
+    async def get_subconversation_messages_paginated(
+        self,
+        conversation_id: str,
+        subconversation_id: str,
+        before: datetime | None = None,
+        after: datetime | None = None,
+        limit: int = 50,
+        before_id: int | None = None,
+    ) -> tuple[list[MessageHistoryRow], bool, bool]:
+        """Get paginated visible messages belonging to a single subconversation."""
+        return await self._get_messages_paginated(
+            conversation_id=conversation_id,
+            subconversation_condition=(
+                message_history_table.c.subconversation_id == subconversation_id
+            ),
+            before=before,
+            after=after,
+            limit=limit,
+            before_id=before_id,
+        )
+
+    async def _get_messages_paginated(
+        self,
+        *,
+        conversation_id: str,
+        subconversation_condition: ColumnElement[bool] | None,
+        before: datetime | None = None,
+        after: datetime | None = None,
+        limit: int = 50,
+        before_id: int | None = None,
+    ) -> tuple[list[MessageHistoryRow], bool, bool]:
         conditions = [
             message_history_table.c.conversation_id == conversation_id,
             _visible_message_condition(),
         ]
-        if not include_subconversations:
-            conditions.append(message_history_table.c.subconversation_id.is_(None))
+        if subconversation_condition is not None:
+            conditions.append(subconversation_condition)
 
         # Add timestamp conditions
-        if before:
+        if before_id is not None:
+            # Page in the same (timestamp, internal_id) order as the latest page,
+            # so a message whose timestamp is out of insertion order is neither
+            # skipped nor repeated.
+            anchor = await self._db.fetch_value(
+                select(message_history_table.c.timestamp).where(
+                    message_history_table.c.internal_id == before_id
+                )
+            )
+            if anchor is None:
+                conditions.append(message_history_table.c.internal_id < before_id)
+            else:
+                conditions.append(
+                    or_(
+                        message_history_table.c.timestamp < anchor,
+                        and_(
+                            message_history_table.c.timestamp == anchor,
+                            message_history_table.c.internal_id < before_id,
+                        ),
+                    )
+                )
+            timestamp_order = message_history_table.c.timestamp.desc()
+            internal_id_order = message_history_table.c.internal_id.desc()
+        elif before:
             conditions.append(message_history_table.c.timestamp < before)
             timestamp_order = message_history_table.c.timestamp.desc()
             internal_id_order = message_history_table.c.internal_id.desc()
@@ -2958,11 +3353,11 @@ class MessageHistoryRepository(BaseRepository):
             messages = messages[:limit]
 
         # If we fetched in DESC order (before or default), reverse for chronological display
-        if before or not after:
+        if before_id is not None or before or not after:
             messages.reverse()
 
         # Determine has_more_before and has_more_after flags
-        if before:
+        if before_id is not None or before:
             has_more_before = has_more
             # If we're loading "before", there are newer messages only if we found any messages
             has_more_after = len(messages) > 0
@@ -2973,10 +3368,8 @@ class MessageHistoryRepository(BaseRepository):
                 message_history_table.c.timestamp < after,
                 _visible_message_condition(),
             ]
-            if not include_subconversations:
-                before_conditions.append(
-                    message_history_table.c.subconversation_id.is_(None)
-                )
+            if subconversation_condition is not None:
+                before_conditions.append(subconversation_condition)
             check_before_stmt = (
                 select(message_history_table.c.internal_id)
                 .where(*before_conditions)
@@ -2991,6 +3384,20 @@ class MessageHistoryRepository(BaseRepository):
             has_more_after = False
 
         return messages, has_more_before, has_more_after
+
+    async def get_subconversation_message_count(
+        self, conversation_id: str, subconversation_id: str
+    ) -> int:
+        """Get the total number of visible messages in a single subconversation."""
+        stmt = select(
+            func.count(message_history_table.c.internal_id).label("count")
+        ).where(
+            message_history_table.c.conversation_id == conversation_id,
+            message_history_table.c.subconversation_id == subconversation_id,
+            _visible_message_condition(),
+        )
+        row = await self._db.fetch_one(stmt)
+        return row["count"] if row else 0
 
     async def get_conversation_message_count(
         self, conversation_id: str, include_subconversations: bool = True
@@ -3487,7 +3894,7 @@ class MessageHistoryRepository(BaseRepository):
         elif role == "system":
             content = msg.get("content") or ""
             if is_delegation_wake_trigger(content):
-                return UserMessage(content=historical_delegation_wake_content(content))
+                content = delegation_wake_record_content(content)
             return SystemMessage(
                 content=content,
             )
@@ -3593,6 +4000,82 @@ class MessageHistoryRepository(BaseRepository):
         )
         return ~disqualifying_owner
 
+    async def owned_conversation_ids(
+        self, conversation_ids: Collection[str], owner_user_ids: set[str]
+    ) -> set[str]:
+        """Which of ``conversation_ids`` are solely owned by ``owner_user_ids``.
+
+        The same predicate as the conversation list, so a conversation is
+        offered to exactly the callers who could list it. A conversation with
+        no rows at all is not returned.
+        """
+        if not conversation_ids:
+            return set()
+        conditions: list[ColumnElement[bool]] = [
+            message_history_table.c.conversation_id.in_(list(conversation_ids))
+        ]
+        ownership = self._sole_owner_condition(owner_user_ids)
+        if ownership is not None:
+            conditions.append(ownership)
+        rows = await self._db.fetch_all(
+            select(message_history_table.c.conversation_id)
+            .where(*conditions)
+            .distinct()
+        )
+        return {row["conversation_id"] for row in rows}
+
+    async def visible_rows_for_turns(
+        self, conversation_ids: Collection[str], turn_ids: Collection[str]
+    ) -> list[MessageHistoryRow]:
+        """Visible rows of ``turn_ids`` in ``conversation_ids``, oldest first."""
+        if not conversation_ids or not turn_ids:
+            return []
+        rows = await self._db.fetch_all(
+            select(message_history_table)
+            .where(
+                message_history_table.c.conversation_id.in_(list(conversation_ids)),
+                message_history_table.c.turn_id.in_(list(turn_ids)),
+                message_history_table.c.subconversation_id.is_(None),
+                _visible_message_condition(),
+            )
+            .order_by(message_history_table.c.internal_id)
+        )
+        return [self._process_message_row_as_dict(row) for row in rows]
+
+    async def rows_changed_between(
+        self,
+        conversation_ids: Collection[str],
+        *,
+        after_cursor: int,
+        through_cursor: int,
+        limit: int,
+    ) -> list[MessageHistoryRow]:
+        """Rows of ``conversation_ids`` written in a cursor range, oldest first.
+
+        Hidden rows are included, because a row that stopped being visible must
+        reach the client as a removal; the caller sorts them out with
+        ``is_internal``. Each row carries its ``sync_cursor``. Delegated
+        subconversation rows are left out, as the messages endpoint leaves them
+        out.
+        """
+        if not conversation_ids:
+            return []
+        rows = await self._db.fetch_all(
+            select(message_history_table)
+            .where(
+                message_history_table.c.conversation_id.in_(list(conversation_ids)),
+                message_history_table.c.subconversation_id.is_(None),
+                message_history_table.c.sync_cursor > after_cursor,
+                message_history_table.c.sync_cursor <= through_cursor,
+            )
+            .order_by(
+                message_history_table.c.sync_cursor,
+                message_history_table.c.internal_id,
+            )
+            .limit(limit)
+        )
+        return [self._process_message_row_as_dict(row) for row in rows]
+
     async def list_distinct_user_message_owner_ids(self) -> set[str]:
         """Return every distinct non-null ``user_id`` stored on a user message.
 
@@ -3652,7 +4135,9 @@ class MessageHistoryRepository(BaseRepository):
         owner_user_ids: set[str] | None = None,
         search_query: str | None = None,
         ordinary_only: bool = False,
-    ) -> tuple[list[ConversationSummaryRow], int]:
+        conversation_ids: Collection[str] | None = None,
+        include_count: bool = True,
+    ) -> tuple[list[ConversationSummaryRow], int | None]:
         """
         Get conversation summaries with pagination, optimized for performance.
 
@@ -3666,6 +4151,7 @@ class MessageHistoryRepository(BaseRepository):
             limit: Maximum number of conversations to return
             offset: Number of conversations to skip for pagination
             conversation_id: Filter by specific conversation ID
+            conversation_ids: Restrict to these conversations
             date_from: Filter conversations with messages after this date
             date_to: Filter conversations with messages before this date
             include_subconversations: Include delegated subconversation rows
@@ -3680,14 +4166,21 @@ class MessageHistoryRepository(BaseRepository):
                 through. The caller passes the equivalence set of stored ids that
                 canonicalize to its own identity (see
                 ``UserIdentityResolver.owner_ids_canonicalizing_to``).
+            include_count: When False, the total is not computed and ``None``
+                is returned in its place. Counting every match costs more than
+                the page itself for a common search term, so a client that
+                pages until a short page skips it.
 
         Returns:
-            Tuple of (summaries list, total count)
+            Tuple of (summaries list, total count or ``None``)
         """
         ownership_condition = self._sole_owner_condition(owner_user_ids)
 
         # Build base conditions
-        base_conditions = []
+        # A thread's marker is not what a conversation last said.
+        base_conditions: list[ColumnElement[bool]] = [
+            message_history_table.c.started_thread_conversation_id.is_(None)
+        ]
         base_conditions.append(_visible_message_condition())
         base_conditions.append(message_history_table.c.role.in_(["user", "assistant"]))
         base_conditions.append(message_history_table.c.content.isnot(None))
@@ -3702,6 +4195,11 @@ class MessageHistoryRepository(BaseRepository):
         if conversation_id:
             base_conditions.append(
                 message_history_table.c.conversation_id == conversation_id
+            )
+
+        if conversation_ids is not None:
+            base_conditions.append(
+                message_history_table.c.conversation_id.in_(list(conversation_ids))
             )
 
         if date_from:
@@ -3887,19 +4385,17 @@ class MessageHistoryRepository(BaseRepository):
             )
         )
 
-        # Count query - count conversations that have messages with content
-        count_subquery = (
-            select(message_history_table.c.conversation_id)
-            .where(*base_conditions)
-            .distinct()
-            .subquery()
-        )
-        count_query = select(func.count().label("count")).select_from(count_subquery)
-
-        # Execute queries
         summaries_rows = await self._db.fetch_all(summaries_query)
-        count_row = await self._db.fetch_one(count_query)
-        total_count = count_row["count"] if count_row else 0
+        total_count = (
+            await self._count_conversations(
+                base_conditions,
+                limit=limit,
+                offset=offset,
+                page_size=len(summaries_rows),
+            )
+            if include_count
+            else None
+        )
 
         excerpts: dict[str, str] = {}
         if search_terms and summaries_rows:
@@ -3925,6 +4421,33 @@ class MessageHistoryRepository(BaseRepository):
             )
 
         return summaries, total_count
+
+    async def _count_conversations(
+        self,
+        base_conditions: list[ColumnElement[bool]],
+        *,
+        limit: int,
+        offset: int,
+        page_size: int,
+    ) -> int:
+        """How many conversations match ``base_conditions`` in all.
+
+        A page shorter than ``limit`` is the last one, so the total follows
+        from it without another scan -- unless it is empty past the first
+        page, where the offset may overshoot the end.
+        """
+        if page_size < limit and (page_size > 0 or offset == 0):
+            return offset + page_size
+        count_subquery = (
+            select(message_history_table.c.conversation_id)
+            .where(*base_conditions)
+            .distinct()
+            .subquery()
+        )
+        count_row = await self._db.fetch_one(
+            select(func.count().label("count")).select_from(count_subquery)
+        )
+        return count_row["count"] if count_row else 0
 
     async def _search_match_excerpts(
         self,

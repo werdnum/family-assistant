@@ -3,6 +3,40 @@ import { useCallback, useRef, useState } from 'react';
 import { generateUUID } from '../utils/uuid';
 import { conversationStreamUrl, redirectToLogin } from './conversationStream';
 
+// A proxy can reset a pooled connection just as the backend closes it for being
+// idle, which surfaces as a 502/503/504 or a network error before the request
+// reached the app. The kickoff is idempotent on turn_id, so one retry is safe.
+const KICKOFF_RETRY_STATUSES = new Set([502, 503, 504]);
+export const kickoffRetryTuning = { delayMs: 250 };
+
+const postTurnKickoff = async (body, signal) => {
+  const post = () =>
+    fetch('/api/v1/chat/turns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      signal,
+    });
+  let response;
+  try {
+    response = await post();
+  } catch (e) {
+    if (signal?.aborted) {
+      throw e;
+    }
+    console.warn('Turn kickoff request failed, retrying once:', e);
+  }
+  if (response && !KICKOFF_RETRY_STATUSES.has(response.status)) {
+    return response;
+  }
+  if (response) {
+    console.warn(`Turn kickoff failed: HTTP ${response.status}, retrying once`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, kickoffRetryTuning.delayMs));
+  signal?.throwIfAborted();
+  return post();
+};
+
 // Resume tuning for a dropped/interrupted reply stream. The producer keeps
 // running server-side and the hub replays events from any seq, so a drop is
 // resumed rather than failed. Give-up is liveness-aware: only an instant
@@ -39,6 +73,7 @@ export const streamResumeTuning = {
  * @param {Function} [options.onUserInput] - Callback when a mid-turn steering message is injected into the running turn (receives the message content and the submitting client's `input_id`, or null when it sent none). Lets the UI render the steering message as a user bubble while the turn continues, and tells a sender that this turn consumed its own submission.
  * @param {Function} [options.onCancelled] - Callback when the turn ends because the user stopped it (no payload). Distinct from onError: a stop is not a failure, so the UI should mark the bubble "stopped" without an error toast.
  * @param {Function} [options.onReloadHistory] - Callback to reload persisted history (receives conversationId, options). Used when the reply is durably complete but not replayable from the live stream (already_complete/410) or when a bounded resume gives up. Pass `{ errorIfNoReply: true }` on a give-up with no durable completion signal so the caller surfaces an error if the reconciled turn has no terminal reply.
+ * @param {Function} [options.onBrowserFrame] - Callback when a live browser preview screenshot frame arrives over SSE.
  * @param {Function} [options.onCheckTurnActive] - Async (conversationId, turnId) => boolean: whether the server still reports this turn running. Used so a held-open resume leg held open by a concurrent turn doesn't reset the give-up streak.
  * @returns {{sendStreamingMessage: Function, cancelStream: Function, stopTurn: Function, steerStream: Function, isStreaming: boolean}}
  */
@@ -52,6 +87,7 @@ export const useStreamingResponse = ({
   onUserInput = () => {},
   onCancelled = () => {},
   onReloadHistory = () => {},
+  onBrowserFrame = () => {},
   // Async (conversationId, turnId) => boolean: does the server still report THIS
   // turn running? Used to decide whether a held-open resume leg that delivered
   // nothing for our turn is real liveness or a concurrent turn holding the shared
@@ -193,12 +229,8 @@ export const useStreamingResponse = ({
         // turn_started event, and starts the background producer.
         const startResponse = existingTurn
           ? null
-          : await fetch('/api/v1/chat/turns', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
+          : await postTurnKickoff(
+              JSON.stringify({
                 turn_id: effectiveTurnId,
                 prompt,
                 conversation_id: conversationId,
@@ -207,8 +239,8 @@ export const useStreamingResponse = ({
                 attachments: attachments,
                 ...(modelTier ? { model_tier: modelTier } : {}),
               }),
-              signal: abortControllerRef.current.signal,
-            });
+              abortControllerRef.current.signal
+            );
 
         // A conversation runs one turn at a time, so the server refuses this one
         // if it already has a running turn (409) and names the turn instead. We
@@ -652,6 +684,17 @@ export const useStreamingResponse = ({
                 continue;
               }
 
+              // Live browser preview frame metadata: surface independently of
+              // message/steer buffering so the viewport stays current.
+              if (
+                (eventType === 'browser_frame' || payload.type === 'browser_frame') &&
+                typeof payload.frame_id === 'string' &&
+                typeof payload.image_url === 'string'
+              ) {
+                onBrowserFrame(payload);
+                continue;
+              }
+
               // A mid-turn steering message the user sent while this turn was
               // running. Render it as a user bubble; the turn continues. Handled
               // before the generic `payload.content` text branch below so it
@@ -987,6 +1030,7 @@ export const useStreamingResponse = ({
       onUserInput,
       onCancelled,
       onReloadHistory,
+      onBrowserFrame,
       onCheckTurnActive,
     ]
   );
@@ -1047,7 +1091,7 @@ export const useStreamingResponse = ({
       }
       const url = `/api/v1/chat/turns/${encodeURIComponent(active.turnId)}/cancel`;
       const body = JSON.stringify({ conversation_id: active.conversationId });
-      let retryable = false;
+      let retryable;
       try {
         const response = await fetch(url, {
           method: 'POST',

@@ -110,6 +110,24 @@ class MessageReasoningInfo(TypedDict, total=False):
     reasoning_tokens: int
     cached_prompt_tokens: int
     cache_write_tokens: int
+    cache_write_1h_tokens: int
+    """The part of ``cache_write_tokens`` written with a one-hour lifetime,
+    where the provider reports the split. Anthropic bills these at twice the
+    input price against 1.25x for the default five minutes, so the two cannot
+    share a price."""
+    service_tier: str
+    """The price class the provider says it served the request at
+    (``standard``, ``flex``, ``priority``...), where it reports one: OpenAI
+    in the response, Gemini as the usage metadata's traffic type."""
+    cache_miss_reason: str
+    """Where this request's prompt diverged from the previous request in the
+    conversation, as the provider diagnosed it (Anthropic: ``system_changed``,
+    ``tools_changed``, ``messages_changed``, ``model_changed``, or a reason no
+    comparison was made). Absent when the provider found no divergence or was
+    not asked."""
+    cache_missed_input_tokens: int
+    """The provider's estimate of the prompt tokens after that divergence --
+    how much cacheable prefix the change cost."""
     tool_use_tokens: int
     """Tokens the provider spent running a server-side tool on its own -- code
     execution, search grounding. Reported by Gemini apart from the prompt and
@@ -159,8 +177,8 @@ class MessageReasoningInfo(TypedDict, total=False):
     """The model tier this call ran at. Absent on a profile pinned to an inline
     model, which has no tier to name."""
     model_tier_source: str
-    """Who chose that tier: ``user``, ``model``, or ``default`` for the
-    profile's own. What was resolved and who asked for it are separate
+    """Who chose that tier: ``user``, ``model``, ``auto``, ``experiment``, or
+    ``default`` for the profile's own. What was resolved and who asked for it are separate
     questions -- the same models can be reached by either."""
     model_tier_requested: str
     """The tier that was actually asked for, where one was. Absent when nobody
@@ -185,6 +203,11 @@ class MessageReasoningInfo(TypedDict, total=False):
     only on the trace span because the evaluation dataset is this column and
     traces expire: a decision whose classifier is unidentifiable cannot be
     re-judged after the classifier has been changed."""
+    experiment_id: str
+    """The live experiment that assigned this row's tier, when
+    ``model_tier_source`` is ``experiment``."""
+    experiment_arm: str
+    """The experiment arm this row ran on: the tier the experiment chose."""
 
 
 # Re-export content part types and helpers for backward compatibility

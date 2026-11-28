@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -27,6 +28,14 @@ class EntityMetadata(TypedDict):
     area_name: str | None
     device_id: str | None
     device_name: str | None
+    device_class: str | None
+
+
+class EntityState(TypedDict):
+    """An entity's current state and the unit it is measured in."""
+
+    state: str
+    unit: str | None
 
 
 # Home Assistant action payloads and entity state dicts have arbitrary,
@@ -64,6 +73,94 @@ class ActionCatalogEntry(TypedDict):
     supports_response: bool
 
 
+# Home Assistant's limit on a rendered template's length (MAX_TEMPLATE_OUTPUT in
+# homeassistant/helpers/template); longer output is rejected as invalid.
+MAX_TEMPLATE_OUTPUT_CHARS = 256 * 1024
+
+# Entities per entity-list render. A row is usually 100-300 characters, so a
+# chunk stays well inside MAX_TEMPLATE_OUTPUT_CHARS even with long names.
+ENTITY_LIST_CHUNK_SIZE = 500
+
+# Short wire keys for each EntityMetadata field and the expression that
+# produces it, keyed off the loop variable ``s``.
+_OPTIONAL_ENTITY_FIELDS: dict[str, tuple[str, str]] = {
+    "area_name": ("a", "area_name(s.entity_id)"),
+    "device_id": ("d", "device_id(s.entity_id)"),
+    "device_name": ("dn", "device_name(s.entity_id)"),
+    "device_class": ("c", "s.attributes.device_class"),
+}
+
+
+def _entity_list_template(start: int, stop: int) -> str:
+    """A template rendering entities ``start`` to ``stop`` as compact JSON.
+
+    No whitespace is emitted, and a field that is empty is left out rather
+    than rendered as ``null``.
+    """
+    optional = "".join(
+        f"{{% set v = {expression} %}}"
+        f'{{% if v %}},"{key}":{{{{ v | tojson }}}}{{% endif %}}'
+        for key, expression in _OPTIONAL_ENTITY_FIELDS.values()
+    )
+    return (
+        f'[{{% for s in (states | sort(attribute="entity_id"))[{start}:{stop}] %}}'
+        "{% if not loop.first %},{% endif %}"
+        '{"e":{{ s.entity_id | tojson }},"n":{{ s.name | tojson }}'
+        f"{optional}}}"
+        "{% endfor %}]"
+    )
+
+
+def _entity_from_row(row: dict[str, str]) -> EntityMetadata:
+    return EntityMetadata(
+        entity_id=row["e"],
+        name=row["n"],
+        area_name=row.get("a"),
+        device_id=row.get("d"),
+        device_name=row.get("dn"),
+        device_class=row.get("c"),
+    )
+
+
+DEFAULT_CAMERA_SNAPSHOT_TIMEOUT_SECONDS = 40.0
+CAMERA_SNAPSHOT_ERROR_BODY_EXCERPT_CHARS = 200
+
+
+class CameraSnapshotTimeoutError(TimeoutError):
+    """A camera snapshot request ran past its time limit."""
+
+    def __init__(
+        self, camera_entity_id: str, elapsed_seconds: float, timeout_seconds: float
+    ) -> None:
+        self.camera_entity_id = camera_entity_id
+        self.elapsed_seconds = elapsed_seconds
+        self.timeout_seconds = timeout_seconds
+        super().__init__(
+            f"Camera {camera_entity_id} did not return a snapshot within "
+            f"{timeout_seconds:g}s (gave up after {elapsed_seconds:.1f}s)"
+        )
+
+
+class CameraSnapshotHTTPError(Exception):
+    """Home Assistant answered a camera snapshot request with a non-2xx status."""
+
+    def __init__(
+        self, camera_entity_id: str, status: int, reason: str | None, body_excerpt: str
+    ) -> None:
+        self.camera_entity_id = camera_entity_id
+        self.status = status
+        self.reason = reason
+        self.body_excerpt = body_excerpt
+        message = (
+            f"Camera {camera_entity_id} snapshot request failed with HTTP {status}"
+        )
+        if reason:
+            message += f" {reason}"
+        if body_excerpt:
+            message += f": {body_excerpt}"
+        super().__init__(message)
+
+
 class HomeAssistantClientWrapper:
     """
     Wrapper around homeassistant_api.Client that provides additional functionality.
@@ -79,6 +176,7 @@ class HomeAssistantClientWrapper:
         client: homeassistant_api.Client,
         verify_ssl: bool = True,
         entity_cache_ttl_seconds: int = 120,
+        camera_snapshot_timeout_seconds: float = DEFAULT_CAMERA_SNAPSHOT_TIMEOUT_SECONDS,
     ) -> None:
         """
         Initialize the wrapper.
@@ -89,12 +187,15 @@ class HomeAssistantClientWrapper:
             client: The underlying homeassistant_api.Client instance
             verify_ssl: Whether to verify SSL certificates
             entity_cache_ttl_seconds: TTL for entity list cache in seconds (default: 120)
+            camera_snapshot_timeout_seconds: Total time allowed for one camera
+                snapshot request
         """
         self.api_url = api_url.rstrip("/")  # Store base URL without trailing slash
         self.token = token
         self._client = client
         self.verify_ssl = verify_ssl
         self._entity_cache_ttl_seconds = entity_cache_ttl_seconds
+        self.camera_snapshot_timeout_seconds = camera_snapshot_timeout_seconds
 
         # Cache for entity list (populated by async_get_entity_list_with_metadata)
         self._entity_cache: list[EntityMetadata] | None = None
@@ -208,22 +309,7 @@ class HomeAssistantClientWrapper:
                     )
                     return self._entity_cache  # type: ignore[return-value]
 
-            # Fetch entities via template rendering
-            template = """[
-{% for state in states %}
-  {
-    "entity_id": "{{ state.entity_id }}",
-    "name": {{ state.name | tojson }},
-    "area_name": {{ area_name(state.entity_id) | default(none, true) | tojson }},
-    "device_id": {{ device_id(state.entity_id) | default(none, true) | tojson }},
-    "device_name": {{ device_name(state.entity_id) | default(none, true) | tojson }}
-  }{% if not loop.last %},{% endif %}
-{% endfor %}
-]"""
-
-            logger.debug("Fetching entity list via template rendering")
-            rendered_json = await self.async_get_rendered_template(template=template)
-            entities = json.loads(rendered_json)
+            entities = await self._fetch_entity_list()
 
             # Update cache
             self._entity_cache = entities
@@ -233,6 +319,56 @@ class HomeAssistantClientWrapper:
             )
 
             return entities
+
+    async def _fetch_entity_list(self) -> list[EntityMetadata]:
+        """Read every entity's metadata, ``ENTITY_LIST_CHUNK_SIZE`` at a time.
+
+        Home Assistant refuses to render a template whose output exceeds
+        ``MAX_TEMPLATE_OUTPUT_CHARS``, so one template over every entity fails
+        on a large installation. Chunks are slices of the states sorted by
+        entity id; an entity added between two renders can shift one into the
+        next slice, so rows are keyed by id to drop the repeat.
+        """
+        entities: dict[str, EntityMetadata] = {}
+        start = 0
+        while True:
+            rendered = await self.async_get_rendered_template(
+                template=_entity_list_template(start, start + ENTITY_LIST_CHUNK_SIZE)
+            )
+            rows = json.loads(rendered)
+            for row in rows:
+                entity = _entity_from_row(row)
+                entities[entity["entity_id"]] = entity
+            if len(rows) < ENTITY_LIST_CHUNK_SIZE:
+                return list(entities.values())
+            start += ENTITY_LIST_CHUNK_SIZE
+
+    async def async_get_current_states(
+        self, entity_ids: list[str]
+    ) -> dict[str, EntityState]:
+        """Return the live state and unit of each of ``entity_ids``.
+
+        Rendered fresh on every call, unlike the entity list: the list says
+        what exists and is cached, while a state is what the caller is asking
+        about right now. An entity Home Assistant does not know reports
+        ``unknown``, as ``states()`` does.
+        """
+        if not entity_ids:
+            return {}
+        # The ids are serialized as JSON, which is also a valid Jinja list
+        # literal, so no id can break out of the template.
+        template = (
+            f"[{{% for id in {json.dumps(entity_ids)} %}}"
+            '{"entity_id": {{ id | tojson }}, '
+            '"state": {{ states(id) | tojson }}, '
+            '"unit": {{ state_attr(id, "unit_of_measurement") | tojson }}}'
+            "{% if not loop.last %},{% endif %}{% endfor %}]"
+        )
+        rendered = await self.async_get_rendered_template(template=template)
+        return {
+            row["entity_id"]: EntityState(state=row["state"], unit=row["unit"])
+            for row in json.loads(rendered)
+        }
 
     async def async_call_action(
         self,
@@ -415,7 +551,10 @@ class HomeAssistantClientWrapper:
             Raw bytes of the camera snapshot image
 
         Raises:
-            aiohttp.ClientError: If the request fails
+            CameraSnapshotTimeoutError: If the request runs past
+                ``camera_snapshot_timeout_seconds``
+            CameraSnapshotHTTPError: If Home Assistant answers with a non-2xx status
+            aiohttp.ClientError: If the request fails otherwise
         """
 
         # Build the full URL for the camera proxy endpoint
@@ -430,18 +569,43 @@ class HomeAssistantClientWrapper:
         if not self.verify_ssl:
             connector = aiohttp.TCPConnector(ssl=False)
 
-        timeout = aiohttp.ClientTimeout(total=30)
+        limit = self.camera_snapshot_timeout_seconds
+        timeout = aiohttp.ClientTimeout(total=limit)
 
-        async with (
-            aiohttp.ClientSession(connector=connector, timeout=timeout) as session,
-            session.get(url, headers=headers) as response,
-        ):
-            response.raise_for_status()
-            return await response.read()
+        started = time.monotonic()
+        try:
+            async with (
+                aiohttp.ClientSession(connector=connector, timeout=timeout) as session,
+                session.get(url, headers=headers) as response,
+            ):
+                if response.status >= 400:
+                    body = await response.text(errors="replace")
+                    raise CameraSnapshotHTTPError(
+                        camera_entity_id,
+                        response.status,
+                        response.reason,
+                        _body_excerpt(body),
+                    )
+                return await response.read()
+        except TimeoutError as e:
+            raise CameraSnapshotTimeoutError(
+                camera_entity_id, time.monotonic() - started, limit
+            ) from e
+
+
+def _body_excerpt(body: str) -> str:
+    """The start of a response body, on one line, for an error message."""
+    collapsed = " ".join(body.split())
+    if len(collapsed) <= CAMERA_SNAPSHOT_ERROR_BODY_EXCERPT_CHARS:
+        return collapsed
+    return collapsed[:CAMERA_SNAPSHOT_ERROR_BODY_EXCERPT_CHARS] + "…"
 
 
 def create_home_assistant_client(
-    api_url: str, token: str, verify_ssl: bool = True
+    api_url: str,
+    token: str,
+    verify_ssl: bool = True,
+    camera_snapshot_timeout_seconds: float = DEFAULT_CAMERA_SNAPSHOT_TIMEOUT_SECONDS,
 ) -> HomeAssistantClientWrapper:
     """Create the wrapped client for a Home Assistant base URL (without ``/api``)."""
     client = homeassistant_api.Client(
@@ -451,5 +615,9 @@ def create_home_assistant_client(
         verify_ssl=verify_ssl,
     )
     return HomeAssistantClientWrapper(
-        api_url=api_url, token=token, client=client, verify_ssl=verify_ssl
+        api_url=api_url,
+        token=token,
+        client=client,
+        verify_ssl=verify_ssl,
+        camera_snapshot_timeout_seconds=camera_snapshot_timeout_seconds,
     )

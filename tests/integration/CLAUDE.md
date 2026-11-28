@@ -38,18 +38,15 @@ LLM_RECORD_MODE=record pytest tests/integration/llm/test_tool_calling.py::test_p
   -xq -m llm_integration
 ```
 
-Providers use different mechanisms under the hood, so recordings land in different places:
+Where recordings land:
 
-- **OpenAI/Anthropic and other HTTP providers**: VCR.py YAML cassettes in `tests/cassettes/llm/`.
-- **Google Gemini**: the SDK's `DebugConfig` replay (JSON, with native streaming support) in
-  `tests/cassettes/gemini/`, keyed by `<module>/<test name>/mldev` — see the `llm_replay_config`
-  fixture in `tests/conftest.py`, which selects the mechanism from the test's `provider` parameter.
-- **Google's Interactions API** (Deep Research and Antigravity agents): VCR, not the `DebugConfig`
-  replay. These endpoints are served by a separate `_gaos` client inside the SDK, which the replay
-  layer wrapping `models.generate_content` does not intercept; VCR sits at the HTTP transport and
-  catches both. Such a test takes `@pytest.mark.vcr` and no `provider` parameter, so
-  `llm_replay_config` leaves it to VCR — see
-  `tests/integration/llm/test_google_antigravity_integration.py`.
+- **Every LLM provider, Gemini included**: VCR.py YAML cassettes in `tests/cassettes/llm/`. Gemini
+  chat runs on the Interactions API, which the SDK's own `DebugConfig` replay (it wraps only
+  `models.generate_content`) does not intercept, while VCR sits at the HTTP transport and catches
+  both.
+- **A test kept on generateContent** (`use_interactions_api: false`, e.g. the thought-signature
+  tests and the streaming conversion reproducer) may still use `DebugConfig` replay, with JSON
+  recordings under `tests/cassettes/gemini/` keyed by `<module>/<test name>/mldev`.
 
 ### Home Assistant Integration Tests
 
@@ -90,21 +87,12 @@ hook drops fixture-setup requests and transient 404s. Both configs filter the `a
 `x-api-key`, `api-key`, `x-goog-api-key`, and `openai-api-key` headers plus the `api_key` and `key`
 query parameters, and neither records on exception.
 
-## VCR Compatibility Patches
+## VCR and aiohttp Streaming
 
-VCR.py 8.3.0 and earlier define `MockClientResponse.content` as a read-only property, but
-`homeassistant_api`'s async client assigns to it (its aiohttp-client-cache session does, when it
-caches a response), giving
-`AttributeError: "property 'content' of 'MockClientResponse' object has no setter"`. A
-session-scoped autouse fixture in `tests/integration/home_assistant/vcr_patches.py` swaps in a
-property with a no-op setter (VCR reconstructs content from `_body` anyway) and restores the
-original at teardown. VCR.py releases that include
-[kevin1024/vcrpy#1055](https://github.com/kevin1024/vcrpy/pull/1055) make `content` a plain
-attribute, which can be assigned, so the fixture detects them and patches nothing. Delete the
-fixture (and its import in `conftest.py`) once `uv.lock` has such a release.
-
-`tests/integration/llm/streaming_mocks.py` carries a related workaround: VCR's MockStream lacks
-`readany()`, which aiohttp 3.12+ requires, so streaming tests use a custom stream reader. Tests that
+VCR.py 8.5.0 replays aiohttp responses with aiohttp's own `StreamReader` as `content`, which can be
+assigned (as `homeassistant_api`'s aiohttp-client-cache session does) and supports `readany()`.
+Older releases needed workarounds: `tests/integration/llm/streaming_mocks.py` was written because
+their `MockStream` lacked `readany()`, so streaming tests use a custom stream reader. Tests that
 can't be made to work under VCR at all can be marked `@pytest.mark.no_vcr`, which the
 `vcr_bypass_for_streaming` autouse fixture honours.
 
@@ -133,8 +121,8 @@ isn't being normalized, query parameter order or encoding, and (for LLM tests) a
 
 **HA connection refused / timeout waiting for entity** — HA didn't start or was too slow. The
 fixture dumps the last 50 log lines on timeout; the full log is at
-`/tmp/ha_test_*/config/home-assistant.log`. Check `hass --version` is on PATH, and raise the
-deadline in `conftest.py` on a slow machine.
+`/tmp/ha_test_*/config/home-assistant.log`. The fixture runs `hass` through `uvx` (`HASS_COMMAND`),
+so check that command starts on its own, and raise the deadline in `conftest.py` on a slow machine.
 
 **401 when recording** — the API key is missing or expired. Confirm `OPENAI_API_KEY` /
 `GEMINI_API_KEY` are exported, and narrow the recording to a single test rather than re-recording
@@ -143,8 +131,8 @@ the whole suite.
 ## File Organization
 
 Cassettes live under `tests/cassettes/` (not inside `tests/integration/`): `llm/` for VCR YAML,
-`gemini/` for SDK replays. The shared VCR fixtures (`llm_record_mode`, `vcr_config`,
-`llm_replay_config`) are in the top-level `tests/conftest.py`.
+`gemini/` for SDK replays. The shared VCR fixtures (`llm_record_mode`, `vcr_config`) are in the
+top-level `tests/conftest.py`.
 
 ## See Also
 

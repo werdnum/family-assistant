@@ -24,6 +24,12 @@ export const MOCK_MODEL_TIERS = [
   { id: 'frontier', label: 'Max', description: 'The strongest configured recipe.' },
 ];
 
+// Specific models a profile may also run on, offered apart from the tiers.
+export const MOCK_MODEL_PRESETS = [
+  { id: 'gemini_4_argon', label: 'Gemini 4 Argon', description: "Google's strongest model." },
+  { id: 'kimi_k3', label: 'Kimi K3', description: null },
+];
+
 export const handlers = [
   // Mock profiles endpoint
   http.get('/api/v1/profiles', () => {
@@ -50,6 +56,7 @@ export const handlers = [
           available_tools: [],
           enabled_mcp_servers: [],
           model_tiers: MOCK_MODEL_TIERS,
+          model_presets: MOCK_MODEL_PRESETS,
           default_model_tier: 'standard',
           receives_household_context: true,
         },
@@ -192,6 +199,35 @@ export const handlers = [
   http.get('/api/v1/chat/conversations/:conversationId/pending-delegations', ({ params }) => {
     return HttpResponse.json({ conversation_id: params.conversationId, delegations: [] });
   }),
+
+  http.get(
+    '/api/v1/chat/conversations/:conversationId/subconversations/:subconversationId/messages',
+    ({ params }) => {
+      return HttpResponse.json({
+        conversation_id: params.conversationId,
+        subconversation_id: params.subconversationId,
+        delegation: null,
+        delegation_error: null,
+        request_text: null,
+        child_delegations: [],
+        messages: [],
+        count: 0,
+        total_messages: 0,
+        has_more_before: false,
+        has_more_after: false,
+        active_turns: [],
+      });
+    }
+  ),
+
+  http.get(
+    '/api/v1/chat/conversations/:conversationId/subconversations/:subconversationId/stream',
+    () => {
+      return new HttpResponse('event: heartbeat\ndata: {}\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+  ),
 
   // Mock pending durable confirmations endpoint
   http.get('/api/v1/chat/confirmations/pending', () => {
@@ -661,6 +697,41 @@ export const handlers = [
 
   // Mock Google integration disconnect endpoint
   http.delete('/api/integrations/google', () => {
+    return new HttpResponse(null, { status: 204 });
+  }),
+
+  // Mock ChatGPT plan sign-in status (default: available, never signed in)
+  http.get('/api/integrations/chatgpt', () => {
+    return HttpResponse.json({
+      enabled: true,
+      reason: null,
+      status: null,
+      email: null,
+      connected_by_user_id: null,
+      last_used_at: null,
+      redirect_uri: 'http://127.0.0.1:1455/auth/callback',
+      usage_url: 'https://chatgpt.com/settings/usage',
+    });
+  }),
+
+  // Mock Link Agent Wallet integration status (default: disabled so Google card tests
+  // do not see extra Connect/Disconnect buttons unless explicitly overridden)
+  http.get('/api/integrations/link', () => {
+    return HttpResponse.json({
+      enabled: false,
+      reason: 'Link Agent Wallet is not configured on this server.',
+      require_taint_enforcement_waived: false,
+      connected: false,
+      provider_account_email: null,
+      status: null,
+      granted_scopes: [],
+      configured_scopes: ['payment_methods.agentic', 'userinfo:read'],
+      missing_configured_scopes: [],
+      last_used_at: null,
+    });
+  }),
+
+  http.delete('/api/integrations/link', () => {
     return new HttpResponse(null, { status: 204 });
   }),
 ];

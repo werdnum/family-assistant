@@ -30,6 +30,7 @@ import yaml
 from pydantic import BaseModel, SecretStr, ValidationError
 
 from family_assistant import config_loader
+from family_assistant.assistant import Assistant
 from family_assistant.config_loader import (
     ENV_VAR_MAPPINGS,
     PROFILE_OVERRIDABLE_PROCESSING_KEYS,
@@ -52,6 +53,7 @@ from family_assistant.config_models import (
     AppConfig,
     ModelTierConfig,
     ProcessingConfig,
+    RetryConfig,
     RetryModelConfig,
     ServiceProfile,
 )
@@ -929,6 +931,52 @@ class TestResolveServiceProfile:
         assert result["processing_config"]["timezone"] == "UTC"
 
     @pytest.mark.parametrize(
+        ("override", "via_prompts_yaml", "expected_docs"),
+        [
+            pytest.param({}, False, "App help", id="inherits-both"),
+            pytest.param({"note_item_format": "- {title}"}, False, "App help"),
+            pytest.param({"system_prompt": "Own prompt"}, False, None),
+            pytest.param({"system_prompt": "Own prompt"}, True, None),
+            pytest.param(
+                {"system_prompt": "Own prompt", "system_prompt_docs": "Own docs"},
+                False,
+                "Own docs",
+            ),
+        ],
+    )
+    def test_system_prompt_docs_follow_the_system_prompt(
+        self,
+        override: dict[str, str],
+        via_prompts_yaml: bool,
+        expected_docs: str | None,
+    ) -> None:
+        """A profile replacing the system prompt does not inherit its docs."""
+        default_settings: dict[str, Any] = {
+            "processing_config": {
+                "prompts": {
+                    "system_prompt": "Base prompt",
+                    "system_prompt_docs": "App help",
+                },
+            },
+            "tools_config": {},
+        }
+        profile_def: dict[str, Any] = {"id": "test_profile"}
+        prompts_yaml_profiles: dict[str, dict[str, Any]] = {}
+        if via_prompts_yaml:
+            prompts_yaml_profiles["test_profile"] = override
+        else:
+            profile_def["processing_config"] = {"prompts": override}
+
+        result = resolve_service_profile(
+            profile_def, default_settings, prompts_yaml_profiles
+        )
+
+        assert (
+            result["processing_config"]["prompts"].get("system_prompt_docs")
+            == expected_docs
+        )
+
+    @pytest.mark.parametrize(
         ("key", "default_value", "override"),
         [
             ("history_budget_chars", 100_000, 0),
@@ -1736,6 +1784,46 @@ class TestLoadConfig:
             "operator_added": False,
         }
 
+    def test_experiment_on_a_shipped_profile_loads_beside_operator_profiles(
+        self, tmp_path: Path
+    ) -> None:
+        """Operator profiles merge by id, so the shipped ones still exist."""
+        defaults_file = tmp_path / "defaults.yaml"
+        defaults_file.write_text(
+            yaml.dump({
+                "model_tiers": {
+                    tier: {"chain": [{"provider": "openai", "model": tier}]}
+                    for tier in ("standard", "argon")
+                },
+                "service_profiles": [
+                    {"id": "default_assistant"},
+                    {"id": "coder"},
+                ],
+            })
+        )
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            yaml.dump({
+                "service_profiles": [{"id": "coder", "description": "Operator coder"}],
+                "experiments": [
+                    {
+                        "id": "exp",
+                        "profiles": ["default_assistant"],
+                        "arms": {"standard": 1, "argon": 1},
+                    }
+                ],
+            })
+        )
+
+        config = load_config(
+            defaults_file_path=str(defaults_file),
+            config_file_path=str(config_file),
+            prompts_file_path=str(tmp_path / "prompts.yaml"),
+            load_dotenv_file=False,
+        )
+
+        assert [e.profiles for e in config.experiments] == [["default_assistant"]]
+
     def test_reviewer_model_override_is_not_shadowed_by_shipped_retry(
         self, tmp_path: Path
     ) -> None:
@@ -2045,6 +2133,111 @@ class TestLoadConfig:
             is ToolPolicyDecision.ALLOW
         )
         assert engine.evaluate(code_execution_tool).decision is ToolPolicyDecision.ALLOW
+
+    def test_operator_global_tools_policy_rules_add_to_shipped_ones(
+        self, tmp_path: Path
+    ) -> None:
+        """A deployment's global deny must not delete the shipped global grants."""
+        shipped_rule = {
+            "match": {"names": ["read_text_attachment"]},
+            "decision": "allow",
+            "priority": 50,
+        }
+        operator_rule = {
+            "match": {"names": ["redundant_overview"]},
+            "decision": "deny",
+            "priority": 60,
+        }
+        defaults_file = tmp_path / "defaults.yaml"
+        defaults_file.write_text(
+            yaml.dump({"global_tools_policy": {"rules": [shipped_rule]}})
+        )
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            yaml.dump({"global_tools_policy": {"rules": [operator_rule]}})
+        )
+
+        config = load_config(
+            defaults_file_path=str(defaults_file),
+            config_file_path=str(config_file),
+            prompts_file_path=str(tmp_path / "nonexistent_prompts.yaml"),
+            load_dotenv_file=False,
+        )
+
+        assert config.global_tools_policy is not None
+        assert [rule.match.names for rule in config.global_tools_policy.rules] == [
+            ["read_text_attachment"],
+            ["redundant_overview"],
+        ]
+
+    def test_operator_profile_override_tools_policy_rules_add_to_shipped_ones(
+        self, tmp_path: Path
+    ) -> None:
+        """Granting a confined profile one tool must not delete its shipped rules."""
+        shipped_rules = [
+            {
+                "match": {"tags_any": ["destructive"]},
+                "decision": "deny",
+                "priority": 90,
+            },
+            {
+                "match": {"names": ["read_error_logs"]},
+                "decision": "allow",
+                "priority": 10,
+            },
+        ]
+        operator_rule = {
+            "match": {"names": ["tuit_create_task"]},
+            "decision": "review",
+            "priority": 20,
+        }
+        defaults_file = tmp_path / "defaults.yaml"
+        defaults_file.write_text(
+            yaml.dump({
+                "service_profiles": [
+                    {
+                        "id": "engineer",
+                        "tools_policy": {
+                            "default_decision": "deny",
+                            "rules": shipped_rules,
+                        },
+                    }
+                ]
+            })
+        )
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            yaml.dump({
+                "service_profiles": [
+                    {
+                        "id": "engineer",
+                        # A full restatement of the shipped rules, as overrides
+                        # were written before rules were additive, plus one new.
+                        "tools_policy": {"rules": [*shipped_rules, operator_rule]},
+                    }
+                ]
+            })
+        )
+
+        config = load_config(
+            defaults_file_path=str(defaults_file),
+            config_file_path=str(config_file),
+            prompts_file_path=str(tmp_path / "nonexistent_prompts.yaml"),
+            load_dotenv_file=False,
+        )
+
+        (engineer,) = [p for p in config.service_profiles if p.id == "engineer"]
+        assert engineer.tools_policy is not None
+        assert engineer.tools_policy.default_decision is ToolPolicyDecision.DENY
+        assert [
+            (rule.match.names, rule.match.tags_any, rule.decision)
+            for rule in engineer.tools_policy.rules
+        ] == [
+            (None, ["destructive"], ToolPolicyDecision.DENY),
+            (["read_error_logs"], None, ToolPolicyDecision.ALLOW),
+            (["tuit_create_task"], None, ToolPolicyDecision.REVIEW),
+        ]
+        assert engineer.operator_tools_policy is None
 
     def test_operator_default_profile_tools_policy_overrides_defaults(
         self, tmp_path: Path
@@ -2718,6 +2911,98 @@ def test_shipped_telephone_profile_keeps_its_greeting() -> None:
     )
 
 
+def test_shipped_browser_models_use_hydrogen_medium_for_fallback_and_visual() -> None:
+    """Browser tier fallback and all visual profiles run Hydrogen at medium thinking."""
+    config = load_config(
+        config_file_path="nonexistent-so-only-defaults.yaml",
+        load_dotenv_file=False,
+    )
+
+    browser_chain = config.model_tiers["browser"].chain
+    assert len(browser_chain) == 2
+    assert browser_chain[0].provider == "openai"
+    assert browser_chain[0].model == "gpt-6.2-sol"
+    assert browser_chain[0].llm_parameters == {"reasoning_effort": "medium"}
+    assert browser_chain[1].provider == "google"
+    assert browser_chain[1].model == "gemini-4-hydrogen"
+    assert browser_chain[1].llm_parameters == {
+        "thinking_config": {"thinking_level": "medium"}
+    }
+
+    # Global llm_parameters and the general-purpose Hydrogen preset stay at default thinking.
+    assert "gemini-4-hydrogen" not in config.llm_parameters
+    assert config.model_tiers["gemini_4_hydrogen"].chain[0].llm_parameters is None
+
+    for profile_id in (
+        "browser_visual_profile",
+        "credential_browser_visual_profile",
+        "authenticated_browser_visual_profile",
+    ):
+        profile = next(p for p in config.service_profiles if p.id == profile_id)
+        proc = profile.processing_config
+        assert proc.provider == "google"
+        assert proc.llm_model == "gemini-4-hydrogen"
+        assert proc.enable_computer_use is True
+        assert proc.llm_parameters == {"thinking_config": {"thinking_level": "medium"}}
+
+
+def test_inline_processing_config_llm_parameters_validation_and_override(
+    tmp_path: Path,
+) -> None:
+    """Inline llm_parameters rejects tier/retry combos and drops when operator swaps model."""
+    with pytest.raises(ValueError, match="cannot be combined with model_tier"):
+        ProcessingConfig(
+            model_tier="browser",
+            llm_parameters={"thinking_config": {"thinking_level": "medium"}},
+        )
+
+    with pytest.raises(ValueError, match="cannot be combined with retry_config"):
+        ProcessingConfig(
+            retry_config=RetryConfig(
+                primary=RetryModelConfig(provider="google", model="gemini-4-hydrogen")
+            ),
+            llm_parameters={"thinking_config": {"thinking_level": "medium"}},
+        )
+
+    override_file = tmp_path / "config.yaml"
+    override_file.write_text(
+        "service_profiles:\n"
+        "  - id: browser_visual_profile\n"
+        "    processing_config:\n"
+        "      llm_model: gemini-3.8-flash\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file_path=str(override_file), load_dotenv_file=False)
+    visual = next(
+        p for p in config.service_profiles if p.id == "browser_visual_profile"
+    )
+    assert visual.processing_config.llm_model == "gemini-3.8-flash"
+    assert visual.processing_config.llm_parameters is None
+
+
+def test_assistant_overlays_inline_profile_llm_parameters() -> None:
+    """Assistant._build_profile_llm_client_config overlays inline llm_parameters per profile."""
+    config = load_config(
+        config_file_path="nonexistent-so-only-defaults.yaml",
+        load_dotenv_file=False,
+    )
+    visual = next(
+        p for p in config.service_profiles if p.id == "browser_visual_profile"
+    )
+    assistant = Assistant(config=config)
+    client_config = assistant._build_profile_llm_client_config(
+        visual, "gemini-4-hydrogen", model_tier=None
+    )
+    assert client_config["provider"] == "google"
+    assert client_config["model"] == "gemini-4-hydrogen"
+    assert client_config["enable_computer_use"] is True
+    assert client_config["model_parameters"]["gemini-4-hydrogen"] == {
+        "thinking_config": {"thinking_level": "medium"}
+    }
+    # Global map must remain untouched.
+    assert "gemini-4-hydrogen" not in config.llm_parameters
+
+
 def test_every_service_profile_field_is_accounted_for() -> None:
     """A top-level ServiceProfile field also needs explicit copying.
 
@@ -2925,18 +3210,18 @@ def test_operator_retry_chain_drops_the_shipped_model_tier(tmp_path: Path) -> No
 def test_operator_model_tier_drops_a_shipped_inline_model(tmp_path: Path) -> None:
     """The reverse direction: the operator's tier wins over the shipped model.
 
-    `artist` ships `google`/`gemini-3.8-flash` inline. Left in place, the
+    `media_analyst` ships `google`/`gemini-3.8-flash` inline. Left in place, the
     merged definition would name both kinds of selection, which is refused.
     """
     config = _loaded_with_operator_config(
         tmp_path,
         "service_profiles:\n"
-        '  - id: "artist"\n'
+        '  - id: "media_analyst"\n'
         "    processing_config:\n"
         '      model_tier: "deep"\n',
     )
 
-    profile = next(p for p in config.service_profiles if p.id == "artist")
+    profile = next(p for p in config.service_profiles if p.id == "media_analyst")
     processing_config = profile.processing_config
     assert processing_config.model_tier == "deep"
     assert processing_config.llm_model is None

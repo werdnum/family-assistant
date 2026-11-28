@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -76,6 +76,7 @@ from family_assistant.web.routers.vite_pages import (
 from family_assistant.web.routers.webhooks import webhooks_router
 from family_assistant.web.template_utils import get_static_asset
 from family_assistant.web.turn_resumption import WEB_STREAM_RESUMER, WebTurnResumer
+from family_assistant.web.unhandled_errors import install_unhandled_exception_logging
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +158,7 @@ middleware.append(Middleware(AuthMiddlewareWrapper))
 
 # --- Lifespan context manager for startup/shutdown ---
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Manage application lifecycle events."""
     # Startup
     logger.info("Application starting up...")
@@ -203,13 +204,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # The MCP adapter's conversations live in their own history partition.
         # Registering an interface for it gives deferred work (approved
         # confirmations, reminders) a delivery path into that partition.
-        app.state.chat_interfaces[MCP_INTERFACE_TYPE] = WebChatInterface(
-            app.state.database_engine,
-            notifier=notifier,
-            stream_hub=getattr(app.state, "conversation_stream_hub", None),
-            identity_resolver=identity_resolver,
-            interface_type=MCP_INTERFACE_TYPE,
-        )
+        # The chat API's ``api`` and ``ios`` conversations are history-only in
+        # the same way, so they get one too.
+        for history_interface_type in (MCP_INTERFACE_TYPE, "api", "ios"):
+            app.state.chat_interfaces[history_interface_type] = WebChatInterface(
+                app.state.database_engine,
+                notifier=notifier,
+                stream_hub=getattr(app.state, "conversation_stream_hub", None),
+                identity_resolver=identity_resolver,
+                interface_type=history_interface_type,
+            )
         logger.info("WebChatInterface initialized with database engine")
     else:
         # For development or when database is not yet initialized
@@ -250,6 +254,8 @@ def create_app() -> FastAPI:
         middleware=middleware,
         lifespan=lifespan,
     )
+
+    install_unhandled_exception_logging(new_app)
 
     # --- Store shared objects on app.state ---
     new_app.state.templates = templates

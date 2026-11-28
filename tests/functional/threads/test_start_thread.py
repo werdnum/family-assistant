@@ -42,6 +42,7 @@ from family_assistant.tools.policy import (
     ToolPolicyConfig,
     ToolPolicyDecision,
 )
+from tests.functional.threads.test_thread_close import RecordingPublisher
 from tests.helpers import wait_for_condition
 from tests.mocks.mock_llm import LLMOutput, MatcherArgs, RuleBasedMockLLMClient
 from tests.mocks.recording_chat_interface import RecordingChatInterface
@@ -288,6 +289,29 @@ async def world(
 
 
 @pytest.mark.asyncio
+async def test_starting_a_thread_tells_clients_before_the_home_turn_ends(
+    world: ThreadWorld,
+) -> None:
+    publisher = RecordingPublisher()
+    world.home_service.home_activity_publisher = publisher
+    seen_when_the_turn_resumed: list[list[tuple[str, str]]] = []
+
+    def records_when_the_turn_resumes(kwargs: MatcherArgs) -> bool:
+        if _has_tool_result(kwargs.get("messages", [])):
+            seen_when_the_turn_resumed.append(list(publisher.activity))
+        return False
+
+    assert world.home_llm is not None
+    world.home_llm.rules.insert(
+        0, (records_when_the_turn_resumes, lambda _kwargs: LLMOutput(content="unused"))
+    )
+
+    await world.say_in(HOME, "please start a thread for the quotes")
+
+    assert seen_when_the_turn_resumed == [[(HOME, f"{USER}:thread_started")]]
+
+
+@pytest.mark.asyncio
 async def test_a_started_thread_runs_on_its_own_profile(world: ThreadWorld) -> None:
     await world.say_in(HOME, "please start a thread for the quotes")
     await world.wait_for_thread_run_to_finish()
@@ -417,3 +441,21 @@ async def test_a_thread_records_the_tool_call_that_started_it(
     ]
     assert thread is not None
     assert [thread.source_tool_call_id] == tool_call_ids
+
+
+@pytest.mark.asyncio
+async def test_a_thread_run_records_the_requests_its_review_answers_to(
+    world: ThreadWorld,
+) -> None:
+    await world.say_in(HOME, "Our hot water system died; budget is about $3000.")
+    await world.say_in(HOME, "please start a thread for the quotes")
+
+    [run] = await world.db.fetch_all(
+        select(delegation_runs_table).where(
+            delegation_runs_table.c.run_kind == "thread"
+        )
+    )
+    assert run["originating_request"] == "please start a thread for the quotes"
+    assert [entry["text"] for entry in run["earlier_requests_json"]] == [
+        "Our hot water system died; budget is about $3000."
+    ]

@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -41,14 +42,22 @@ from family_assistant.llm import (
     UserMessageDict,
     describe_attachment_for_fallback,
 )
-from family_assistant.llm.deferred_tools import resolve_deferred_tools
+from family_assistant.llm.call_context import current_service_tier
+from family_assistant.llm.connections import ConnectionKey, ProviderConnections
+from family_assistant.llm.deferred_tools import (
+    is_deferred,
+    resolve_deferred_tools,
+    tool_name,
+)
 from family_assistant.llm.messages import (
     AssistantMessage,
     ContentPart,
     ImageUrlContentPart,
     LLMMessage,
     MessageReasoningInfo,
+    SystemMessage,
     TextContentPart,
+    ToolMessage,
     UserMessage,
     message_to_json_dict,
 )
@@ -99,6 +108,21 @@ _CHAT_PARSE_PARAMS = _sdk_params(AsyncCompletions.parse)
 _RESPONSES_PARAMS = _sdk_params(AsyncResponses.create)
 
 
+def _stamp_served_service_tier(
+    reasoning_info: MessageReasoningInfo | None, service_tier: object
+) -> MessageReasoningInfo | None:
+    """Record the price class OpenAI says it served a response at.
+
+    OpenAI calls Standard ``default``; it is recorded under the name the rest of
+    the application uses for it.
+    """
+    if reasoning_info is not None and isinstance(service_tier, str) and service_tier:
+        reasoning_info["service_tier"] = (
+            "standard" if service_tier == "default" else service_tier
+        )
+    return reasoning_info
+
+
 def _with_extra_body(
     # ast-grep-ignore: no-dict-any - SDK create() kwargs have heterogeneous types
     params: dict[str, Any],
@@ -126,6 +150,20 @@ def _with_extra_body(
 # implements Chat Completions but not necessarily Responses.
 _OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 
+# GPT-5.6 and later accept explicit cache breakpoints, cache lifetimes and
+# `additional_tools` input items on the Responses API. Earlier models reject
+# them, so they are gated on the model id the request is sent with.
+_CACHE_CONTROLS_MIN_VERSION = (5, 6)
+_GPT_VERSION = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?![\d.])")
+
+# The tools and the stable system prompt are shared by every turn of every
+# conversation on a profile, and change only when a note, skill or config
+# value does. Half a day costs 2.5x input to write instead of 1.25x for the
+# 30-minute default, which the first turn arriving after that default expired
+# repays. The breakpoint never moves, so nothing written at the shorter
+# lifetime is ever re-written at this one.
+_STABLE_PREFIX_CACHE_TTL = "12h"
+
 # What the Responses API will actually accept as a non-text user input part.
 # Images become `input_image`; PDFs become `input_file`, which the API parses for
 # both text and page images on a vision-capable model. Everything else -- audio
@@ -151,14 +189,29 @@ def _is_media_mime_type(mime_type: str) -> bool:
     )
 
 
+_STREAM_ERROR_TYPES: dict[type[LLMProviderError], str] = {
+    InvalidRequestError: "invalid_request",
+    AuthenticationError: "authentication",
+    RateLimitError: "rate_limit",
+    ModelNotFoundError: "model_not_found",
+    ContextLengthError: "context_length",
+    ProviderConnectionError: "connection",
+    ProviderTimeoutError: "timeout",
+}
+
+
 class OpenAIClient(BaseLLMClient):
     """Direct OpenAI API implementation."""
+
+    # The provider name errors and telemetry are labelled with.
+    _provider_name = "openai"
 
     def __init__(
         self,
         api_key: str,
         model: str,
         model_parameters: dict[str, dict[str, object]] | None = None,
+        connections: ProviderConnections | None = None,
         **kwargs: Any,  # noqa: ANN401 # Accepts arbitrary OpenAI API parameters
     ) -> None:
         """
@@ -168,10 +221,13 @@ class OpenAIClient(BaseLLMClient):
             api_key: OpenAI API key
             model: Model identifier (e.g., "gpt-4", "gpt-3.5-turbo")
             model_parameters: Pattern-based parameters matching existing config format
+            connections: Registry to borrow the SDK client from; the client
+                owns a private one when omitted
             **kwargs: Default parameters for completions
         """
         base_url = kwargs.pop("base_url", None)
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self._owns_client = connections is None
+        self.client = self._sdk_client(api_key, base_url, model, connections)
         # Read the URL the SDK actually resolved, not the argument we passed.
         # `OPENAI_BASE_URL` in the environment redirects the client without ever
         # reaching this constructor, so trusting the argument would classify a
@@ -192,9 +248,27 @@ class OpenAIClient(BaseLLMClient):
             f"model-specific parameters: {model_parameters}"
         )
 
+    @staticmethod
+    def _sdk_client(
+        api_key: str,
+        base_url: str | None,
+        model: str,
+        connections: ProviderConnections | None,
+    ) -> AsyncOpenAI:
+        """The SDK client for this endpoint, borrowed when a registry is given."""
+        del model  # every model on one endpoint and key shares a client
+        if connections is None:
+            return AsyncOpenAI(api_key=api_key, base_url=base_url)
+        return connections.get(
+            ConnectionKey("openai", base_url, api_key),
+            lambda: AsyncOpenAI(api_key=api_key, base_url=base_url),
+            AsyncOpenAI.close,
+        )
+
     async def close(self) -> None:
-        """Close the owned asynchronous OpenAI SDK client."""
-        await self.client.close()
+        """Close the asynchronous OpenAI SDK client, unless it was borrowed."""
+        if self._owns_client:
+            await self.client.close()
 
     def _supports_multimodal_tools(self) -> bool:
         """OpenAI doesn't support multimodal tool responses"""
@@ -328,13 +402,17 @@ class OpenAIClient(BaseLLMClient):
         Control keys steer this client rather than the request, so they are
         filtered here -- at the single accessor every request-building path
         already goes through -- instead of being popped at each call site,
-        where one missed spot would send an unknown field to the API.
+        where one missed spot would send an unknown field to the API. The
+        in-flight call's price class is added here for the same reason.
         """
-        return {
+        params = {
             key: value
             for key, value in self._resolve_model_parameters(model).items()
             if key not in _CONTROL_PARAMS
         }
+        if current_service_tier() == "flex":
+            params["service_tier"] = "flex"
+        return params
 
     def _uses_responses_api(self) -> bool:
         """Return whether this model should be driven through the Responses API.
@@ -366,10 +444,73 @@ class OpenAIClient(BaseLLMClient):
             raise InvalidRequestError(
                 "Invalid use_responses_api configuration for model "
                 f"'{self.model}': expected a boolean, got {configured!r}",
-                provider="openai",
+                provider=self._provider_name,
                 model=self.model,
             )
         return configured
+
+    def _supports_cache_controls(self) -> bool:
+        """Whether a request may carry cache breakpoints and ``additional_tools``.
+
+        Both are Responses API features of GPT-5.6 and later. An earlier model
+        rejects them, and so would an OpenAI-compatible backend, which never
+        reaches the Responses API here at all.
+        """
+        if not self._uses_responses_api():
+            return False
+        match = _GPT_VERSION.match(self._api_model)
+        if match is None:
+            return False
+        version = (int(match[1]), int(match[2] or 0))
+        return version >= _CACHE_CONTROLS_MIN_VERSION
+
+    @staticmethod
+    def _responses_tool(tool: "ToolDefinition") -> dict[str, object]:
+        """One tool definition in the Responses API's flat shape."""
+        return {
+            "type": "function",
+            "name": tool["function"]["name"],
+            "description": tool["function"].get("description"),
+            "parameters": tool["function"].get("parameters", {}),
+            "strict": False,
+        }
+
+    @classmethod
+    def _insert_additional_tools(
+        cls,
+        input_items: list[dict[str, object]],
+        activations: Mapping[str, Sequence[str]],
+        deferred: Mapping[str, "ToolDefinition"],
+    ) -> list[dict[str, object]]:
+        """Surface each activated tool after the tool outputs that activated it.
+
+        The OpenAI counterpart of Anthropic's ``tool_addition`` blocks: the
+        ``tools`` array keeps only the always-available tools and never changes
+        within a conversation, and an activation appends an ``additional_tools``
+        item instead, so loading a tool leaves every earlier byte of the prompt
+        -- and its cache -- untouched. The item goes after the whole run of
+        outputs a batch of parallel calls produced, before the next model item.
+        """
+        result: list[dict[str, object]] = []
+        pending: list[str] = []
+        for index, item in enumerate(input_items):
+            result.append(item)
+            if item.get("type") != "function_call_output":
+                continue
+            for name in activations.get(str(item.get("call_id")), ()):
+                if name in deferred and name not in pending:
+                    pending.append(name)
+            following = input_items[index + 1] if index + 1 < len(input_items) else None
+            if pending and (
+                following is None or following.get("type") != "function_call_output"
+            ):
+                result.append({
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [cls._responses_tool(deferred[name]) for name in pending],
+                })
+                pending = []
+        return result
 
     def _build_responses_params(
         self,
@@ -379,7 +520,20 @@ class OpenAIClient(BaseLLMClient):
         *,
         stream: bool,
     ) -> dict[str, object]:
-        """Translate the shared client request shape to the Responses API."""
+        """Translate the shared client request shape to the Responses API.
+
+        On a model that takes cache controls, the request carries a long-lived
+        breakpoint on the tools and stable system prompt and keeps its ``tools``
+        array fixed, surfacing activated deferred tools through
+        ``additional_tools`` items. A streamed request -- the agent loop, whose
+        next request extends this one -- keeps OpenAI's implicit breakpoint on
+        its latest message as well. A non-streamed one is one-shot, so it runs
+        in explicit-only mode and writes nothing past the shared prefix: a write
+        of its unique tail would be billed at 1.25x and never read.
+
+        ``tools`` arrive with deferred ones still marked; on a model without
+        ``additional_tools`` they are narrowed to the activated ones here.
+        """
         model_params = {
             **self.default_kwargs,
             **self._get_model_specific_params(self.model),
@@ -389,15 +543,40 @@ class OpenAIClient(BaseLLMClient):
         if not isinstance(store, bool):
             raise InvalidRequestError(
                 "Invalid OpenAI Responses store configuration: expected a boolean",
-                provider="openai",
+                provider=self._provider_name,
                 model=self.model,
             )
+        cache_controls = self._supports_cache_controls()
+        input_items = self._messages_to_responses_input(
+            messages, cache_controls=cache_controls
+        )
+        if cache_controls:
+            deferred = {
+                name: tool
+                for tool in tools or ()
+                if is_deferred(tool) and (name := tool_name(tool)) is not None
+            }
+            activations = {
+                message.tool_call_id: message.activated_tools
+                for message in messages
+                if isinstance(message, ToolMessage) and message.activated_tools
+            }
+            input_items = self._insert_additional_tools(
+                input_items, activations, deferred
+            )
+            tools = [tool for tool in tools or () if not is_deferred(tool)] or None
+        else:
+            tools = resolve_deferred_tools(tools, messages)
         params: dict[str, object] = {
             "model": self._api_model,
-            "input": self._messages_to_responses_input(messages),
+            "input": input_items,
             "include": ["reasoning.encrypted_content"],
             "stream": stream,
         }
+        if cache_controls:
+            params["prompt_cache_options"] = {
+                "mode": "implicit" if stream else "explicit"
+            }
 
         if reasoning_effort is not None:
             params["reasoning"] = {"effort": reasoning_effort}
@@ -409,16 +588,7 @@ class OpenAIClient(BaseLLMClient):
         params.update(model_params)
 
         if tools:
-            params["tools"] = [
-                {
-                    "type": "function",
-                    "name": tool["function"]["name"],
-                    "description": tool["function"].get("description"),
-                    "parameters": tool["function"].get("parameters", {}),
-                    "strict": False,
-                }
-                for tool in tools
-            ]
+            params["tools"] = [self._responses_tool(tool) for tool in tools]
             params["tool_choice"] = tool_choice
 
         return _with_extra_body(params, _RESPONSES_PARAMS)
@@ -472,7 +642,7 @@ class OpenAIClient(BaseLLMClient):
     ) -> LLMStreamEvent:
         """Build a stream error event carrying the metadata consumers rely on.
 
-        Without `error_type`/`provider`/`model`, `_map_stream_error_to_exception`
+        Without `error_type`/`provider`/`model`, `stream_error_to_exception`
         can only produce a bare ``RuntimeError``, losing the distinction between
         a rate limit and a bad request. The Chat Completions path has always
         attached this; the Responses path did not, which stopped mattering only
@@ -486,7 +656,7 @@ class OpenAIClient(BaseLLMClient):
         metadata: StreamEventMetadata = {
             "error_id": error_id,
             "error_type": error_type or self._classify_stream_error_type(error_message),
-            "provider": "openai",
+            "provider": self._provider_name,
             "model": self.model,
         }
         response_id = getattr(response, "id", None)
@@ -559,7 +729,7 @@ class OpenAIClient(BaseLLMClient):
             f"Cannot send content part of type '{part.type}' to the OpenAI "
             "Responses API; it should have been resolved before reaching the "
             "provider",
-            provider="openai",
+            provider=self._provider_name,
             model=self.model,
         )
 
@@ -633,13 +803,125 @@ class OpenAIClient(BaseLLMClient):
             ),
         }
 
+    @staticmethod
+    def _cached_system_item(message: SystemMessage) -> dict[str, object]:
+        """The opening system prompt with a long-lived breakpoint after its stable part.
+
+        The text is split at ``stable_prefix_len`` into two ``input_text``
+        blocks whose concatenation is the original prompt, and only the stable
+        block is marked. Because every request opens with this item and marks
+        it, it has the same shape on every request -- a string on one and a
+        block list on the next would differ under the cache.
+        """
+        stable = message.stable_prefix_len or 0
+        blocks: list[dict[str, object]] = [
+            {
+                "type": "input_text",
+                "text": message.content[:stable],
+                "prompt_cache_breakpoint": {
+                    "mode": "explicit",
+                    "ttl": _STABLE_PREFIX_CACHE_TTL,
+                },
+            }
+        ]
+        if message.content[stable:]:
+            blocks.append({"type": "input_text", "text": message.content[stable:]})
+        return {"role": "system", "content": blocks}
+
+    def _assistant_message_to_responses_input(
+        self, message: AssistantMessage
+    ) -> list[dict[str, object]]:
+        """Replay an assistant turn, preferring the provider's own output items.
+
+        The stored ``openai_response_output`` is replayed verbatim because it
+        carries reasoning items and ids the provider wants back. It is not
+        trusted to be complete, though: a stream has been seen to finish with
+        an empty ``response.completed`` output after emitting tool calls, and
+        replaying that as authoritative leaves the following tool outputs
+        without a matching call, which the API rejects on every later request
+        in the thread. So the text and tool calls the message itself records
+        are added for whatever the stored output does not cover.
+        """
+        items: list[dict[str, object]] = []
+        provider_metadata = message.provider_metadata
+        if isinstance(provider_metadata, dict) and isinstance(
+            provider_metadata.get("openai_response_output"), list
+        ):
+            originating_response_stored = (
+                provider_metadata.get("openai_response_stored") is True
+            )
+            for output_item in provider_metadata["openai_response_output"]:
+                if not isinstance(output_item, dict):
+                    raise TypeError(
+                        "OpenAI Responses output metadata must contain objects"
+                    )
+                if not self._is_replayable_reasoning_item(
+                    output_item,
+                    originating_response_stored=originating_response_stored,
+                ):
+                    logger.debug(
+                        "Dropping reasoning item %s with no encrypted_content",
+                        output_item.get("id"),
+                    )
+                    continue
+                items.append({
+                    key: value for key, value in output_item.items() if key != "status"
+                })
+
+        if message.content and not any(item.get("type") == "message" for item in items):
+            # No synthesized `id`. A fabricated one matches nothing server-side,
+            # and because it differs on every request it changes the input
+            # prefix each time, defeating OpenAI's automatic prompt caching for
+            # the whole conversation after this point.
+            items.append({
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": message.content,
+                        "annotations": [],
+                    }
+                ],
+            })
+        replayed_call_ids = {
+            item.get("call_id") for item in items if item.get("type") == "function_call"
+        }
+        for tool_call in message.tool_calls or []:
+            if tool_call.id in replayed_call_ids:
+                continue
+            arguments = tool_call.function.arguments
+            if isinstance(arguments, dict):
+                arguments = json.dumps(arguments)
+            items.append({
+                "type": "function_call",
+                "call_id": tool_call.id,
+                "name": tool_call.function.name,
+                "arguments": arguments,
+            })
+        return items
+
     def _messages_to_responses_input(
         self,
         messages: Sequence[LLMMessage],
+        *,
+        cache_controls: bool = False,
     ) -> list[dict[str, object]]:
-        """Convert application messages to stateless Responses API input items."""
+        """Convert application messages to stateless Responses API input items.
+
+        ``cache_controls`` marks the opening system prompt's stable prefix as a
+        long-lived cache breakpoint; see :meth:`_cached_system_item`.
+        """
         input_items: list[dict[str, object]] = []
-        for message in messages:
+        for index, message in enumerate(messages):
+            if (
+                cache_controls
+                and index == 0
+                and isinstance(message, SystemMessage)
+                and message.stable_prefix_len
+            ):
+                input_items.append(self._cached_system_item(message))
+                continue
             if isinstance(message, (UserMessage,)):
                 content: object
                 if isinstance(message.content, str):
@@ -653,60 +935,7 @@ class OpenAIClient(BaseLLMClient):
             elif message.role == "system":
                 input_items.append({"role": "system", "content": message.content})
             elif message.role == "assistant":
-                provider_metadata = message.provider_metadata
-                if isinstance(provider_metadata, dict) and isinstance(
-                    provider_metadata.get("openai_response_output"), list
-                ):
-                    originating_response_stored = (
-                        provider_metadata.get("openai_response_stored") is True
-                    )
-                    for output_item in provider_metadata["openai_response_output"]:
-                        if not isinstance(output_item, dict):
-                            raise TypeError(
-                                "OpenAI Responses output metadata must contain objects"
-                            )
-                        if not self._is_replayable_reasoning_item(
-                            output_item,
-                            originating_response_stored=originating_response_stored,
-                        ):
-                            logger.debug(
-                                "Dropping reasoning item %s with no encrypted_content",
-                                output_item.get("id"),
-                            )
-                            continue
-                        input_items.append({
-                            key: value
-                            for key, value in output_item.items()
-                            if key != "status"
-                        })
-                else:
-                    if message.content:
-                        # No synthesized `id`. A fabricated one matches nothing
-                        # server-side, and because it differs on every request
-                        # it changes the input prefix each time, defeating
-                        # OpenAI's automatic prompt caching for the whole
-                        # conversation after this point.
-                        input_items.append({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": message.content,
-                                    "annotations": [],
-                                }
-                            ],
-                        })
-                    for tool_call in message.tool_calls or []:
-                        arguments = tool_call.function.arguments
-                        if isinstance(arguments, dict):
-                            arguments = json.dumps(arguments)
-                        input_items.append({
-                            "type": "function_call",
-                            "call_id": tool_call.id,
-                            "name": tool_call.function.name,
-                            "arguments": arguments,
-                        })
+                input_items.extend(self._assistant_message_to_responses_input(message))
             elif message.role == "tool":
                 input_items.append({
                     "type": "function_call_output",
@@ -781,6 +1010,10 @@ class OpenAIClient(BaseLLMClient):
             reasoning_info["cache_write_tokens"] = cache_write
         return reasoning_info
 
+    def _structured_usage(self, response: object) -> MessageReasoningInfo | None:
+        """Token usage of a structured-output response (Chat Completions here)."""
+        return self._reasoning_info_from_chat_usage(getattr(response, "usage", None))
+
     async def _instrumented_structured_request[R](
         self,
         messages: Sequence[LLMMessage],
@@ -796,7 +1029,7 @@ class OpenAIClient(BaseLLMClient):
         span = tracer.start_span("llm.provider.structured")
         telemetry = LLMCallTelemetry(
             span,
-            provider="openai",
+            provider=self._provider_name,
             system="openai",
             requested_model=self.model,
             messages=messages,
@@ -812,9 +1045,7 @@ class OpenAIClient(BaseLLMClient):
                 resolved_model=getattr(response, "model", None),
                 response_id=getattr(response, "id", None),
             )
-            telemetry.record_usage(
-                self._reasoning_info_from_chat_usage(getattr(response, "usage", None))
-            )
+            telemetry.record_usage(self._structured_usage(response))
             telemetry.finish_success(None)
         except Exception as e:
             telemetry.finish_error(e)
@@ -869,7 +1100,9 @@ class OpenAIClient(BaseLLMClient):
         cache_write = OpenAIClient._cache_write_tokens(usage)
         if cache_write is not None:
             reasoning_info["cache_write_tokens"] = cache_write
-        return reasoning_info
+        return _stamp_served_service_tier(
+            reasoning_info, getattr(response, "service_tier", None)
+        )
 
     @staticmethod
     def _responses_tool_calls(response: Response) -> list[ToolCallItem] | None:
@@ -885,44 +1118,60 @@ class OpenAIClient(BaseLLMClient):
         ]
         return tool_calls or None
 
+    def _typed_error_for(self, error: Exception) -> LLMProviderError | None:
+        """A provider-specific typing of *error*, consulted before message matching."""
+        del error
+        return None
+
+    def _error_type_for_code(self, code: str | None) -> str | None:
+        """The stream error type for a failed response's ``error.code``, if known."""
+        del code
+        return None
+
     def _map_error_to_typed_exception(self, e: Exception) -> LLMProviderError:
         """Map a raw OpenAI exception to the typed provider error hierarchy."""
         if isinstance(e, LLMProviderError):
             return e
+        if (typed := self._typed_error_for(e)) is not None:
+            return typed
         error_message = str(e)
 
         if "401" in error_message or "authentication" in error_message.lower():
             return AuthenticationError(
-                error_message, provider="openai", model=self.model
+                error_message, provider=self._provider_name, model=self.model
             )
         if "429" in error_message or "rate limit" in error_message.lower():
-            return RateLimitError(error_message, provider="openai", model=self.model)
+            return RateLimitError(
+                error_message, provider=self._provider_name, model=self.model
+            )
         if "404" in error_message or "model not found" in error_message.lower():
             return ModelNotFoundError(
-                error_message, provider="openai", model=self.model
+                error_message, provider=self._provider_name, model=self.model
             )
         if (
             "context length" in error_message.lower()
             or "maximum" in error_message.lower()
         ):
             return ContextLengthError(
-                error_message, provider="openai", model=self.model
+                error_message, provider=self._provider_name, model=self.model
             )
         if "invalid" in error_message.lower() or "400" in error_message:
             return InvalidRequestError(
-                error_message, provider="openai", model=self.model
+                error_message, provider=self._provider_name, model=self.model
             )
         if "connection" in error_message.lower() or "network" in error_message.lower():
             return ProviderConnectionError(
-                error_message, provider="openai", model=self.model
+                error_message, provider=self._provider_name, model=self.model
             )
         if "timeout" in error_message.lower():
             return ProviderTimeoutError(
-                error_message, provider="openai", model=self.model
+                error_message, provider=self._provider_name, model=self.model
             )
 
         logger.error(f"OpenAI API error: {e}", exc_info=e)
-        return LLMProviderError(error_message, provider="openai", model=self.model)
+        return LLMProviderError(
+            error_message, provider=self._provider_name, model=self.model
+        )
 
     async def generate_response(
         self,
@@ -933,16 +1182,15 @@ class OpenAIClient(BaseLLMClient):
         """Generate response using OpenAI API."""
         # Validate user input before processing
         self._validate_user_input(messages)
-        tools = resolve_deferred_tools(tools, messages)
 
         with tracer.start_as_current_span("llm.provider.generate") as span:
             telemetry = LLMCallTelemetry(
                 span,
-                provider="openai",
+                provider=self._provider_name,
                 system="openai",
                 requested_model=self.model,
                 messages=messages,
-                tools=tools,
+                tools=resolve_deferred_tools(tools, messages),
                 tool_choice=tool_choice,
                 streaming=False,
             )
@@ -960,6 +1208,10 @@ class OpenAIClient(BaseLLMClient):
                 # terminal path has recorded the call.
                 telemetry.finish_abandoned()
 
+    async def _create_response(self, params: dict[str, object]) -> Response:
+        """Issue one non-streamed Responses API request."""
+        return await cast("Any", self.client.responses.create)(**params)
+
     async def _generate_response_inner(
         self,
         messages: Sequence[LLMMessage],
@@ -975,7 +1227,7 @@ class OpenAIClient(BaseLLMClient):
             params = self._build_responses_params(
                 processed_messages, tools, tool_choice, stream=False
             )
-            response = await cast("Any", self.client.responses.create)(**params)
+            response = await self._create_response(params)
             telemetry.record_response_metadata(
                 resolved_model=response.model,
                 response_id=response.id,
@@ -1011,6 +1263,7 @@ class OpenAIClient(BaseLLMClient):
                 )
             return llm_output
 
+        tools = resolve_deferred_tools(tools, processed_messages)
         # Convert typed messages to dicts for API call
         api_message_dicts = [
             self._to_chat_completions_message(msg) for msg in processed_messages
@@ -1054,7 +1307,10 @@ class OpenAIClient(BaseLLMClient):
             ]
 
         # Extract usage information
-        reasoning_info = self._reasoning_info_from_chat_usage(response.usage)
+        reasoning_info = _stamp_served_service_tier(
+            self._reasoning_info_from_chat_usage(response.usage),
+            getattr(response, "service_tier", None),
+        )
 
         telemetry.record_response_metadata(
             resolved_model=response.model,
@@ -1156,7 +1412,7 @@ class OpenAIClient(BaseLLMClient):
 
         raise StructuredOutputError(
             message=f"Failed to generate valid structured output after {max_retries + 1} attempts",
-            provider="openai",
+            provider=self._provider_name,
             model=self.model,
             raw_response=raw_response,
             validation_error=last_error,
@@ -1246,7 +1502,7 @@ class OpenAIClient(BaseLLMClient):
 
         raise StructuredOutputError(
             message=f"Failed to generate valid JSON output after {max_retries + 1} attempts",
-            provider="openai",
+            provider=self._provider_name,
             model=self.model,
             raw_response=raw_response,
             validation_error=last_error,
@@ -1316,7 +1572,6 @@ class OpenAIClient(BaseLLMClient):
         """Generate streaming response using OpenAI API."""
         # Validate user input before processing
         self._validate_user_input(messages)
-        tools = resolve_deferred_tools(tools, messages)
         return self._generate_response_stream(messages, tools, tool_choice)
 
     async def _generate_response_stream(
@@ -1329,11 +1584,11 @@ class OpenAIClient(BaseLLMClient):
         span = tracer.start_span("llm.provider.generate_stream")
         telemetry = LLMCallTelemetry(
             span,
-            provider="openai",
+            provider=self._provider_name,
             system="openai",
             requested_model=self.model,
             messages=messages,
-            tools=tools,
+            tools=resolve_deferred_tools(tools, messages),
             tool_choice=tool_choice,
             streaming=True,
         )
@@ -1391,6 +1646,7 @@ class OpenAIClient(BaseLLMClient):
                     telemetry.finish_success({"streaming": True})
                 return
 
+            chat_tools = resolve_deferred_tools(tools, processed_messages)
             # Convert typed messages to dicts for SDK boundary
             api_message_dicts = [
                 self._to_chat_completions_message(msg) for msg in processed_messages
@@ -1418,8 +1674,8 @@ class OpenAIClient(BaseLLMClient):
             }
 
             # Add tools if provided
-            if tools:
-                params["tools"] = tools
+            if chat_tools:
+                params["tools"] = chat_tools
                 params["tool_choice"] = tool_choice
 
             # Make streaming API call
@@ -1573,6 +1829,10 @@ class OpenAIClient(BaseLLMClient):
                 reasoning_tokens = getattr(completion_details, "reasoning_tokens", None)
                 if reasoning_tokens is not None:
                     stream_reasoning_info["reasoning_tokens"] = reasoning_tokens
+                _stamp_served_service_tier(
+                    stream_reasoning_info,
+                    getattr(last_chunk_with_usage, "service_tier", None),
+                )
                 metadata["reasoning_info"] = stream_reasoning_info
 
             if telemetry.resolved_model:
@@ -1597,8 +1857,12 @@ class OpenAIClient(BaseLLMClient):
 
             # Categorize the error type for metadata
             error_type = "unknown"
-            if isinstance(e, InvalidRequestError):
-                error_type = "invalid_request"
+            typed = e if isinstance(e, LLMProviderError) else self._typed_error_for(e)
+            if typed is not None:
+                # Already typed, so its message need not happen to say what it
+                # is. A class without a short name goes by the class name,
+                # which `stream_error_to_exception` also understands.
+                error_type = _STREAM_ERROR_TYPES.get(type(typed), type(typed).__name__)
             elif "401" in error_message or "authentication" in error_message.lower():
                 error_type = "authentication"
             elif "429" in error_message or "rate limit" in error_message.lower():
@@ -1627,7 +1891,7 @@ class OpenAIClient(BaseLLMClient):
                 metadata={
                     "error_id": str(e.__class__.__name__),
                     "error_type": error_type,
-                    "provider": "openai",
+                    "provider": self._provider_name,
                     "model": self.model,
                 },
             )
@@ -1653,6 +1917,7 @@ class OpenAIClient(BaseLLMClient):
         stream = await cast("Any", self.client.responses.create)(**params)
         originating_response_stored = params["store"] is True
         response: Any | None = None
+        streamed_output: list[dict[str, object]] = []
         vcr_events = await self._maybe_parse_vcr_stream(stream)
         if vcr_events is not None:
             async for event in self._emit_events_from_responses_dicts(
@@ -1663,6 +1928,8 @@ class OpenAIClient(BaseLLMClient):
             return
 
         async for event in stream:
+            if event.type == "response.output_item.done":
+                streamed_output.append(event.item.model_dump(mode="json"))
             if event.type == "response.output_text.delta":
                 yield LLMStreamEvent(type="content", content=event.delta)
             elif (
@@ -1690,6 +1957,7 @@ class OpenAIClient(BaseLLMClient):
                 yield self._stream_error_event(
                     message or f"OpenAI Responses request {event.type}",
                     error_id=event.type,
+                    error_type=self._error_type_for_code(getattr(error, "code", None)),
                     response=event.response,
                 )
                 return
@@ -1713,12 +1981,40 @@ class OpenAIClient(BaseLLMClient):
             if response.status:
                 metadata["finish_reason"] = response.status
             metadata["provider_metadata"] = {
-                "openai_response_output": [
-                    item.model_dump(mode="json") for item in response.output
-                ],
+                "openai_response_output": self._complete_response_output(
+                    [item.model_dump(mode="json") for item in response.output],
+                    streamed_output,
+                ),
                 "openai_response_stored": originating_response_stored,
             }
         yield LLMStreamEvent(type="done", metadata=metadata)
+
+    @staticmethod
+    def _complete_response_output(
+        final_output: list[dict[str, object]],
+        streamed_output: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        """Restore streamed output items the terminal response left out.
+
+        ``response.completed`` normally repeats every item the stream already
+        finished, but it has been seen to arrive with an empty ``output`` after
+        several ``function_call`` items were streamed. The result follows the
+        stream's order, because replayed history must keep output items where
+        the model produced them (a reasoning item before the calls it led to),
+        taking the terminal copy of each item it has and appending any terminal
+        item the stream never finished.
+        """
+        if not streamed_output:
+            return final_output
+        if any(item.get("id") is None for item in streamed_output):
+            # Without ids the two lists cannot be matched item by item.
+            return final_output or list(streamed_output)
+        final_by_id = {item.get("id"): item for item in final_output}
+        streamed_ids = {item.get("id") for item in streamed_output}
+        return [
+            *(final_by_id.get(item.get("id"), item) for item in streamed_output),
+            *(item for item in final_output if item.get("id") not in streamed_ids),
+        ]
 
     async def _emit_events_from_responses_dicts(
         self,
@@ -1728,6 +2024,7 @@ class OpenAIClient(BaseLLMClient):
     ) -> AsyncIterator[LLMStreamEvent]:
         """Emit common stream events from VCR-replayed Responses API frames."""
         metadata: StreamEventMetadata = {}
+        streamed_output: list[dict[str, object]] = []
         for event in event_dicts:
             event_type = event.get("type")
             if event_type == "response.output_text.delta":
@@ -1736,6 +2033,8 @@ class OpenAIClient(BaseLLMClient):
                     yield LLMStreamEvent(type="content", content=delta)
             elif event_type == "response.output_item.done":
                 item = event.get("item")
+                if isinstance(item, dict):
+                    streamed_output.append(item)
                 if isinstance(item, dict) and item.get("type") == "function_call":
                     call_id = item.get("call_id")
                     name = item.get("name")
@@ -1771,11 +2070,16 @@ class OpenAIClient(BaseLLMClient):
                         cache_write = self._cache_write_tokens(usage)
                         if cache_write is not None:
                             responses_reasoning_info["cache_write_tokens"] = cache_write
+                        _stamp_served_service_tier(
+                            responses_reasoning_info, response.get("service_tier")
+                        )
                         metadata["reasoning_info"] = responses_reasoning_info
                     output = response.get("output")
                     if isinstance(output, list):
                         metadata["provider_metadata"] = {
-                            "openai_response_output": output,
+                            "openai_response_output": self._complete_response_output(
+                                output, streamed_output
+                            ),
                             "openai_response_stored": originating_response_stored,
                         }
             elif event_type in {"response.failed", "response.incomplete"}:

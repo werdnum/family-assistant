@@ -14,7 +14,9 @@ profile's ordinary provider chain, so ``call_tool`` dispatches the inner call
 back into that chain and inherits policy evaluation, taint tracking, tool-call
 review and metrics unchanged. Any name that is not a meta-tool is delegated
 untouched, which is what lets a single provider serve both the declaration list
-and every execution a live session performs.
+and every execution a live session performs. The one result it rewrites is a
+skill's ``get_note``: a skill cannot activate its tools here, so it hands over
+what the model needs to run them through ``call_tool`` instead.
 
 See docs/design/voice-mode-on-demand-tools.md.
 """
@@ -24,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from family_assistant.tools.argument_schema import argument_schema_errors
@@ -31,6 +34,7 @@ from family_assistant.tools.infrastructure import (
     ToolDescriptorProvider,
     get_tool_definitions_for_advertisement,
 )
+from family_assistant.tools.metadata import extract_tool_summary
 from family_assistant.tools.types import ToolResult
 
 if TYPE_CHECKING:
@@ -48,6 +52,17 @@ LIVE_META_TOOL_NAMES = frozenset({SEARCH_TOOLS_TOOL_NAME, CALL_TOOL_TOOL_NAME})
 DEFAULT_SEARCH_RESULT_LIMIT = 5
 MAX_SEARCH_RESULT_LIMIT = 15
 
+GET_NOTE_TOOL_NAME = "get_note"
+SKILL_ACTIVATION_KEYS = frozenset({"activate_tools", "activate_mcp_servers"})
+SKILL_TOOLS_KEY = "skill_tools"
+SKILL_TOOLS_INSTRUCTION = (
+    "Run these with `call_tool`, or directly if already_declared is true. One "
+    "listed with only a summary needs `search_tools` with its exact name first."
+)
+# A Live model prefills the whole result before it speaks, so a skill with a
+# long tool list hands over the schemas it leads with and summarises the rest.
+SKILL_SCHEMA_BUDGET_CHARS = 8000
+
 CATALOG_HEADING = "## Tools you can reach with search_tools"
 # Names only, no summaries: `search_tools` returns each tool's full description
 # alongside its schema, so a summary here would be paid for twice — once in
@@ -59,6 +74,8 @@ CATALOG_INSTRUCTION = (
     "first call `search_tools` with its exact name from this list, then read "
     "the argument schema it returns, then call `call_tool` with "
     "`arguments_json` holding only the argument names that schema declares. "
+    "A search that is not an exact name gives only its first match a schema; "
+    "search again by exact name before calling any other match. "
     "Never invent an argument name, and never fold the request into a made-up "
     "argument value: a call whose arguments do not match the schema is "
     "rejected without running and the rejection carries the schema, so a "
@@ -70,9 +87,12 @@ SEARCH_TOOLS_DEFINITION: ToolDefinition = {
     "function": {
         "name": SEARCH_TOOLS_TOOL_NAME,
         "description": (
-            "Find tools that are not declared in this session. Returns each "
-            "match's name, description and the full JSON Schema of its "
-            "arguments, which is what you need to run it with call_tool."
+            "Find tools that are not declared in this session. Searching an "
+            "exact tool name returns that tool's description and the full JSON "
+            "Schema of its arguments, which is what you need to run it with "
+            "call_tool. A keyword search returns the best match with its schema "
+            "and the other matches as name and summary only: to run one of "
+            "those, search again with its exact name first."
         ),
         "parameters": {
             "type": "object",
@@ -155,6 +175,34 @@ def _score(name: str, description: str, query_tokens: list[str]) -> int:
     return score
 
 
+def _search_entry(
+    name: str,
+    definition: ToolDefinition,
+    *,
+    already_declared: bool,
+    with_schema: bool,
+) -> dict[str, object]:
+    """One search hit: the full definition, or only enough to choose by.
+
+    Some tools carry descriptions and schemas several kilobytes long, and a
+    Live model prefills every byte of a result before it speaks, so a search
+    hands over one schema rather than one per hit.
+    """
+    function = definition.get("function", {})
+    if not with_schema:
+        return {
+            "name": name,
+            "summary": extract_tool_summary(definition),
+            "already_declared": already_declared,
+        }
+    return {
+        "name": name,
+        "description": function.get("description", ""),
+        "parameters": function.get("parameters", {"type": "object", "properties": {}}),
+        "already_declared": already_declared,
+    }
+
+
 class LiveMetaToolsProvider:
     """Provider that adds ``search_tools``/``call_tool`` to a live session.
 
@@ -171,9 +219,11 @@ class LiveMetaToolsProvider:
         on_demand_view: OnDemandToolsView,
         *,
         search_result_limit: int = DEFAULT_SEARCH_RESULT_LIMIT,
+        excluded_tool_names: frozenset[str] = frozenset(),
     ) -> None:
         self._view = on_demand_view
         self._wrapped_provider = on_demand_view.wrapped_provider
+        self._excluded_tool_names = excluded_tool_names
         self._search_result_limit = max(
             1, min(search_result_limit, MAX_SEARCH_RESULT_LIMIT)
         )
@@ -197,15 +247,27 @@ class LiveMetaToolsProvider:
         afford the tighter test because it rebuilds its list every turn.
         """
         visible = await self._view.get_visible_definitions(can_confirm=False)
+        definitions = [
+            definition
+            for definition in visible.definitions
+            if (name := definition.get("function", {}).get("name")) is None
+            or name not in self._excluded_tool_names
+        ]
         if not self._view.has_on_demand_tools():
-            return visible.definitions
-        return [*visible.definitions, SEARCH_TOOLS_DEFINITION, CALL_TOOL_DEFINITION]
+            return definitions
+        return [*definitions, SEARCH_TOOLS_DEFINITION, CALL_TOOL_DEFINITION]
 
     async def get_system_prompt_addition(self) -> str | None:
         """Return the catalog of reachable-but-undeclared tools, or None."""
         catalog = await self._view.get_on_demand_catalog(can_confirm=False)
-        if not catalog.entries:
+        filtered_entries = [
+            entry
+            for entry in catalog.entries
+            if entry.name not in self._excluded_tool_names
+        ]
+        if not filtered_entries:
             return None
+        catalog = replace(catalog, entries=filtered_entries)
         return catalog.render_for_system_prompt(
             heading=CATALOG_HEADING,
             instruction=CATALOG_INSTRUCTION,
@@ -233,9 +295,78 @@ class LiveMetaToolsProvider:
             if name == SEARCH_TOOLS_TOOL_NAME:
                 return await self._search_tools(arguments)
             return await self._call_tool(arguments, context, call_id)
-        return await self._wrapped_provider.execute_tool(
+        return await self._run_wrapped(name, arguments, context, call_id)
+
+    async def _run_wrapped(
+        self,
+        name: str,
+        # ast-grep-ignore: no-dict-any - Tool arguments are dynamic JSON from the LLM
+        arguments: dict[str, Any],
+        context: ToolExecutionContext,
+        call_id: str | None,
+    ) -> str | ToolResult:
+        result = await self._wrapped_provider.execute_tool(
             name, arguments, context, call_id
         )
+        if name == GET_NOTE_TOOL_NAME and isinstance(result, ToolResult):
+            return await self._with_skill_tools(result)
+        return result
+
+    async def _with_skill_tools(self, result: ToolResult) -> ToolResult:
+        """Swap a skill's activation keys for what running its tools takes."""
+        data = result.data
+        if not isinstance(data, dict) or not SKILL_ACTIVATION_KEYS & data.keys():
+            return result
+        payload = {
+            key: value
+            for key, value in data.items()
+            if key not in SKILL_ACTIVATION_KEYS
+        }
+        entries = await self._skill_tool_entries(
+            tool_names=data.get("activate_tools", []),
+            mcp_server_ids=data.get("activate_mcp_servers", []),
+        )
+        if entries:
+            payload[SKILL_TOOLS_KEY] = entries
+            payload["how_to_run_skill_tools"] = SKILL_TOOLS_INSTRUCTION
+        return replace(result, data=payload)
+
+    async def _skill_tool_entries(
+        self, *, tool_names: list[str], mcp_server_ids: list[str]
+    ) -> list[dict[str, object]]:
+        """The tools a skill brings, schemas first and as far as the budget goes.
+
+        A skill names its own tools, so they get their schemas in the order it
+        lists them. A whole MCP server is named without its contents being
+        chosen, so its tools are only summarised.
+        """
+        advertised = await self._advertised_definitions()
+        visible = await self._view.get_visible_definitions(can_confirm=False)
+        server_tool_names = [
+            descriptor.name
+            for descriptor in await self.get_tool_descriptors()
+            if descriptor.mcp_server_id in mcp_server_ids
+        ]
+        entries: list[dict[str, object]] = []
+        budget = SKILL_SCHEMA_BUDGET_CHARS
+        for name in dict.fromkeys([*tool_names, *server_tool_names]):
+            definition = advertised.get(name)
+            if definition is None:
+                continue
+            declared = name not in visible.hidden_names
+            size = len(json.dumps(definition.get("function", {})))
+            with_schema = not declared and name in tool_names and size <= budget
+            if with_schema:
+                budget -= size
+            entries.append(
+                _search_entry(
+                    name,
+                    definition,
+                    already_declared=declared,
+                    with_schema=with_schema,
+                )
+            )
+        return entries
 
     async def _advertised_definitions(self) -> dict[str, ToolDefinition]:
         """Every tool this live session may run, keyed by name."""
@@ -246,6 +377,7 @@ class LiveMetaToolsProvider:
             name: definition
             for definition in definitions
             if (name := definition.get("function", {}).get("name")) is not None
+            and name not in self._excluded_tool_names
         }
 
     # ast-grep-ignore: no-dict-any - Tool arguments are dynamic JSON from the LLM
@@ -259,24 +391,25 @@ class LiveMetaToolsProvider:
         query_tokens = _tokenize(query)
 
         scored: list[tuple[int, str, ToolDefinition]] = []
-        for name, definition in advertised.items():
-            function = definition.get("function", {})
-            description = function.get("description", "")
-            score = _score(name, description, query_tokens) if query_tokens else 1
-            if score:
-                scored.append((score, name, definition))
-        scored.sort(key=lambda item: (-item[0], item[1]))
+        if query in advertised:
+            scored.append((1, query, advertised[query]))
+        else:
+            for name, definition in advertised.items():
+                function = definition.get("function", {})
+                description = function.get("description", "")
+                score = _score(name, description, query_tokens) if query_tokens else 1
+                if score:
+                    scored.append((score, name, definition))
+            scored.sort(key=lambda item: (-item[0], item[1]))
 
         results = [
-            {
-                "name": name,
-                "description": definition.get("function", {}).get("description", ""),
-                "parameters": definition.get("function", {}).get(
-                    "parameters", {"type": "object", "properties": {}}
-                ),
-                "already_declared": name not in visible.hidden_names,
-            }
-            for _, name, definition in scored[:limit]
+            _search_entry(
+                name,
+                definition,
+                already_declared=name not in visible.hidden_names,
+                with_schema=index == 0,
+            )
+            for index, (_, name, definition) in enumerate(scored[:limit])
         ]
         # ast-grep-ignore: no-dict-any - JSON tool result handed straight to the model
         payload: dict[str, Any] = {
@@ -288,6 +421,11 @@ class LiveMetaToolsProvider:
             payload["hint"] = (
                 "No tool matched. Search again with a single keyword, or with "
                 "no query at all to list everything available."
+            )
+        elif len(results) > 1:
+            payload["hint"] = (
+                "Only the first match carries its argument schema. To use "
+                "another, search again with its exact name."
             )
         logger.info(
             "search_tools(query=%r) matched %d tools, returned %d",
@@ -322,6 +460,10 @@ class LiveMetaToolsProvider:
                     "tool that search_tools returned."
                 )
             )
+        if inner_name in self._excluded_tool_names:
+            return ToolResult(
+                text=f"Tool '{inner_name}' is not available in voice sessions."
+            )
 
         parsed = _parse_arguments_json(arguments.get("arguments_json"))
         if isinstance(parsed, str):
@@ -342,9 +484,7 @@ class LiveMetaToolsProvider:
             return rejection
 
         logger.info("call_tool dispatching to '%s'", inner_name)
-        return await self._wrapped_provider.execute_tool(
-            inner_name, parsed, context, call_id
-        )
+        return await self._run_wrapped(inner_name, parsed, context, call_id)
 
     # --- Delegation -------------------------------------------------------
 

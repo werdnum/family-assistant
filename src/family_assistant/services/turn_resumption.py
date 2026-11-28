@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
@@ -52,7 +52,11 @@ HEARTBEAT_SECONDS = 30.0
 
 # How long a graceful shutdown waits for turns to reach a loop boundary before
 # cancelling them. Kept well inside Kubernetes' termination grace period.
-SUSPEND_GRACE_SECONDS = 15.0
+SUSPEND_GRACE_SECONDS = 60.0
+# When a turn that can be interrupted cleanly -- a Claude Agent SDK session --
+# stops waiting for its running tools and interrupts them, leaving the rest of
+# the grace for the session to wind down and be recorded for resuming.
+SUSPEND_INTERRUPT_AFTER_SECONDS = 45.0
 # After cancelling stragglers, how long to let their teardown run.
 CANCEL_TEARDOWN_SECONDS = 5.0
 
@@ -63,6 +67,14 @@ MAX_RESUME_ATTEMPTS = 3
 INTERRUPTED_TURN_MARKER = (
     "_Interrupted: the assistant restarted while working on this and could not "
     "pick it back up. Ask again if you still need it._"
+)
+# Closes a turn whose process went away while it waited on a confirmation. The
+# durable request outlives the turn, and approving it runs the action and posts
+# its result in the conversation, but nothing carries on from that result.
+AWAITING_CONFIRMATION_INTERRUPTED_MARKER = (
+    "_Interrupted: the assistant restarted while waiting for your approval. The "
+    "request is still open: if you approve it, the action runs and its result is "
+    "posted here. Ask again if you need anything done with that result._"
 )
 
 
@@ -84,6 +96,11 @@ class TurnResumePayload(BaseModel):
     model_selection: dict[str, str | None] | None = None
     # How many times this turn has been relaunched before this run.
     attempt: int = 0
+    # The delegation a wake turn reports on, for the resumer that redelivers it.
+    delegation_id: str | None = None
+    # Which of a delegated run's turns this is: the one answering its request,
+    # or the one that follows its own delegations finishing.
+    delegated_turn: Literal["request", "continuation"] | None = None
 
     def next_attempt(self) -> TurnResumePayload:
         return self.model_copy(update={"attempt": self.attempt + 1})
@@ -116,6 +133,20 @@ class TurnResumer(Protocol):
         that pushes replies out (a chat bot) sends it if it was not delivered.
         """
         ...
+
+
+class SelfDecidingTurnResumer(Protocol):
+    """Relaunches turns whose own records, not history alone, say what is left.
+
+    A delegated run's turn lives in its run's subconversation, where the
+    history-based decision does not apply: the main conversation moving on
+    does not supersede it, and its run's status -- not a terminal reply --
+    says whether it finished. A resumer like this gets the due lease as is.
+    """
+
+    async def resume_interrupted(
+        self, payload: TurnResumePayload, registry: TurnLeaseRegistry
+    ) -> None: ...
 
 
 class ResumeDecision(Enum):
@@ -159,6 +190,7 @@ class TurnLeaseRegistry:
         self._max_resume_attempts = max_resume_attempts
         self._tracked: dict[str, _TrackedTurn] = {}
         self._resumers: dict[str, TurnResumer] = {}
+        self._self_deciding_resumers: dict[str, SelfDecidingTurnResumer] = {}
         self._release_tasks: set[asyncio.Task[None]] = set()
         self._suspending = False
 
@@ -168,6 +200,11 @@ class TurnLeaseRegistry:
 
     def register_resumer(self, name: str, resumer: TurnResumer) -> None:
         self._resumers[name] = resumer
+
+    def register_self_deciding_resumer(
+        self, name: str, resumer: SelfDecidingTurnResumer
+    ) -> None:
+        self._self_deciding_resumers[name] = resumer
 
     async def arm(
         self, tasks: TasksRepository, payload: TurnResumePayload
@@ -233,6 +270,16 @@ class TurnLeaseRegistry:
             return False
         del self._tracked[turn_id]
         return True
+
+    def abandon(self, lease: TurnLease) -> None:
+        """Stop renewing a lease without deleting it, so it comes due.
+
+        For a turn whose task ended without recording an outcome: once the
+        lease expires, its resumer decides from durable state what is left.
+        """
+        entry = self._tracked.get(lease.payload.turn_id)
+        if entry is not None and entry.lease is lease:
+            self._untrack(entry)
 
     async def release(self, lease: TurnLease) -> None:
         """Delete the lease of a turn that has ended, ahead of its task ending.
@@ -389,6 +436,11 @@ class TurnLeaseRegistry:
             )
             return
 
+        self_deciding = self._self_deciding_resumers.get(payload.resumer)
+        if self_deciding is not None:
+            await self_deciding.resume_interrupted(payload, self)
+            return
+
         decision = await self.decide(db, payload)
         logger.info(
             "Interrupted turn %s (conversation %s, attempt %d): %s",
@@ -410,7 +462,16 @@ class TurnLeaseRegistry:
         if decision is ResumeDecision.FINISHED and payload.resumer in self._resumers:
             await self._resumers[payload.resumer].deliver_pending_reply(payload)
             return
-        if decision is not ResumeDecision.RESUME:
+        if decision in {ResumeDecision.SUPERSEDED, ResumeDecision.UNKNOWN_TURN}:
+            await _close_abandoned_turn(db, payload)
+            return
+        if decision is ResumeDecision.AWAITING_CONFIRMATION:
+            # The confirmation's own approval path runs the action and reports
+            # its result; nothing will run this turn again, so close it now
+            # rather than leave it reading as pending for good.
+            await persist_interrupted_marker(
+                db, payload, content=AWAITING_CONFIRMATION_INTERRUPTED_MARKER
+            )
             return
 
         try:
@@ -420,26 +481,55 @@ class TurnLeaseRegistry:
                 await persist_interrupted_marker(db, payload)
             raise
         if not launched:
+            # Another turn is running in the conversation. Come back once it
+            # has had time to move the conversation past this one; the attempt
+            # count bounds how often, should it never do so.
+            await self.arm(db.tasks, payload.next_attempt())
             logger.info(
-                "Not resuming turn %s: conversation %s already has a running turn",
+                "Not resuming turn %s yet: conversation %s already has a running turn",
                 payload.turn_id,
                 payload.conversation_id,
             )
 
 
-async def persist_interrupted_marker(db: Database, payload: TurnResumePayload) -> None:
+async def _close_abandoned_turn(db: Database, payload: TurnResumePayload) -> None:
+    """Close a turn the conversation has moved on from, where it stands.
+
+    Nothing will run the turn again. Its marker is recorded rather than
+    delivered, and stamped with the turn's own last activity so it reads as
+    the end of that turn rather than as news after the later ones.
+    """
+    rows = await db.message_history.get_rows_by_turn_id(payload.turn_id)
+    if not rows or await db.message_history.has_terminal_reply_for_turn(
+        payload.turn_id
+    ):
+        return
+    last_activity = max(row["timestamp"] for row in rows)
+    # SQLite round-trips drop the zone; stored timestamps are UTC.
+    if last_activity.tzinfo is None:
+        last_activity = last_activity.replace(tzinfo=UTC)
+    await persist_interrupted_marker(db, payload, timestamp=last_activity)
+
+
+async def persist_interrupted_marker(
+    db: Database,
+    payload: TurnResumePayload,
+    *,
+    timestamp: datetime | None = None,
+    content: str = INTERRUPTED_TURN_MARKER,
+) -> None:
     """Close a turn that will not be resumed, so it doesn't read as still pending."""
     turn_rows = await db.message_history.get_by_turn_id(payload.turn_id)
     await db.message_history.add_message(
         AssistantMessage(
-            content=INTERRUPTED_TURN_MARKER,
+            content=content,
             taint_metadata=merge_history_taint(
                 turn_rows, preserve_origin=True
             ).to_metadata(),
         ),
         interface_type=payload.interface_type,
         conversation_id=payload.conversation_id,
-        timestamp=datetime.now(UTC),
+        timestamp=timestamp if timestamp is not None else datetime.now(UTC),
         turn_id=payload.turn_id,
         user_id=payload.user_id,
         processing_profile_id=payload.processing_profile_id,

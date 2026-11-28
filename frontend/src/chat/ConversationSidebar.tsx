@@ -9,12 +9,23 @@ import {
   ThreadUnreadBadge,
   threadStatusText,
 } from './ThreadStateDot';
-import { Conversation, ConversationSidebarProps, ThreadState } from './types';
+import { Conversation, ConversationSidebarProps, ThreadState, ThreadSummary } from './types';
 
 const SEARCH_DEBOUNCE_MS = 300;
+const SEARCH_PAGE_SIZE = 50;
 
 // Threads that need the user come first.
-const THREAD_GROUPS: ThreadState[] = ['waiting', 'working', 'failed', 'done'];
+type ThreadGroup = ThreadState | 'quiet';
+
+/** What is moving comes first, and what has settled last. */
+const THREAD_GROUPS: ThreadGroup[] = ['working', 'waiting', 'failed', 'quiet', 'done'];
+const THREAD_GROUP_LABELS: Record<ThreadGroup, string> = {
+  ...THREAD_STATE_LABELS,
+  quiet: 'Quiet',
+};
+
+const threadGroup = (thread: ThreadSummary): ThreadGroup =>
+  thread.state === 'waiting' && thread.quiet ? 'quiet' : thread.state;
 
 interface SearchResults {
   query: string;
@@ -48,14 +59,20 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
     const abortController = new AbortController();
     const timer = setTimeout(async () => {
       try {
+        // Each page is shown as it lands, so the first matches appear without
+        // waiting for the rest. The server is not asked to count every match,
+        // which costs more than a page for a common word: a short page is the
+        // last one.
         const matches: Conversation[] = [];
+        let offset = 0;
         let hasMore = true;
         while (hasMore) {
           const params = new URLSearchParams({
             interface_type: 'web',
-            limit: '100',
-            offset: String(matches.length),
+            limit: String(SEARCH_PAGE_SIZE),
+            offset: String(offset),
             q: trimmedQuery,
+            include_count: 'false',
           });
           const response = await fetch(`/api/v1/chat/conversations?${params}`, {
             signal: abortController.signal,
@@ -63,11 +80,13 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
           if (!response.ok) {
             throw new Error(`Conversation search failed with status ${response.status}`);
           }
-          const data: { conversations: Conversation[]; count: number } = await response.json();
-          matches.push(...data.conversations);
-          hasMore = data.conversations.length > 0 && matches.length < data.count;
+          const data: { conversations: Conversation[] } = await response.json();
+          const known = new Set(matches.map((conv) => conv.conversation_id));
+          matches.push(...data.conversations.filter((conv) => !known.has(conv.conversation_id)));
+          offset += data.conversations.length;
+          hasMore = data.conversations.length >= SEARCH_PAGE_SIZE;
+          setSearchResults({ query: trimmedQuery, conversations: [...matches] });
         }
-        setSearchResults({ query: trimmedQuery, conversations: matches });
       } catch (error) {
         if (!abortController.signal.aborted) {
           console.error('Conversation search failed:', error);
@@ -166,7 +185,7 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
   };
 
   const waitingCount = home
-    ? home.threads.filter((thread) => thread.state === 'waiting').length
+    ? home.threads.filter((thread) => threadGroup(thread) === 'waiting').length
     : 0;
   const homeContent = home && (
     <div className="space-y-3" data-testid="home-sidebar">
@@ -212,15 +231,15 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
           </Button>
         </div>
       )}
-      {THREAD_GROUPS.map((state) => {
-        const threads = home.threads.filter((thread) => thread.state === state);
+      {THREAD_GROUPS.map((group) => {
+        const threads = home.threads.filter((thread) => threadGroup(thread) === group);
         if (threads.length === 0) {
           return null;
         }
         return (
-          <section key={state} data-testid={`thread-group-${state}`}>
+          <section key={group} data-testid={`thread-group-${group}`}>
             <h3 className="flex items-center justify-between px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              <span>{THREAD_STATE_LABELS[state]}</span>
+              <span>{THREAD_GROUP_LABELS[group]}</span>
               <span>{threads.length}</span>
             </h3>
             <div className="space-y-0.5">
@@ -242,7 +261,7 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
                     <ThreadStateDot state={thread.state} />
                     <span
                       className={`min-w-0 flex-1 truncate ${
-                        state === 'done' ? 'text-muted-foreground' : ''
+                        group === 'done' ? 'text-muted-foreground' : ''
                       }`}
                     >
                       {thread.title}
@@ -260,7 +279,7 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
                     thread.preview && (
                       <span
                         className={`mt-0.5 block truncate pl-4 text-xs ${
-                          state === 'failed' ? 'text-destructive/80' : 'text-muted-foreground'
+                          group === 'failed' ? 'text-destructive/80' : 'text-muted-foreground'
                         }`}
                       >
                         {thread.preview}
@@ -285,15 +304,17 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
         <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider flex-1">
           Conversations
         </h2>
+        {/* With Home, new work starts as a thread of it, never as a conversation of its own. */}
         <Button
-          onClick={onNewChat}
-          aria-label="Start new chat"
+          onClick={home ? home.onNewThread : onNewChat}
+          aria-label={home ? 'Start new thread' : 'Start new chat'}
+          title={home ? 'New thread' : 'New chat'}
           data-testid="new-chat-button"
           variant="ghost"
           size="sm"
           className="h-8 w-8 p-0 rounded-lg hover:bg-primary/10 hover:text-primary"
         >
-          <MessageSquarePlusIcon size={18} />
+          {home ? <GitBranchPlusIcon size={18} /> : <MessageSquarePlusIcon size={18} />}
         </Button>
       </div>
 
@@ -309,7 +330,7 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
             placeholder="Search..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full h-8 pl-8 pr-3 text-sm rounded-lg border border-border/60 bg-muted/30 placeholder:text-muted-foreground/40 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary/40 transition-all"
+            className="w-full h-8 pl-8 pr-3 text-sm rounded-lg border border-border/60 bg-muted/30 placeholder:text-muted-foreground/40 focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary/40 transition-all"
           />
         </div>
       </div>

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from playwright.async_api import ViewportSize, expect
+from playwright.async_api import Route, ViewportSize, expect
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.llm.messages import AssistantMessage, ToolMessage, UserMessage
@@ -245,9 +245,9 @@ async def test_a_card_opens_its_thread_beside_home_and_each_pane_answers_for_its
     )
     await expect(home_input).to_have_value("Is the bin out?")
     await home_input.press("Enter")
-    await expect(home_pane.get_by_text("Yes, it went out at seven.")).to_be_visible(
-        timeout=20000
-    )
+    # Sending in Home starts a thread, which takes the panel and leaves its card.
+    card = home_pane.get_by_test_id("started-thread-marker")
+    await expect(card).to_contain_text("Yes, it went out at seven.", timeout=20000)
 
     # Each reply is only in its own transcript (Home's card previews the
     # thread's latest message, so look at the transcripts' text, not the card).
@@ -625,6 +625,70 @@ async def test_a_new_thread_opens_in_the_panel_and_streams_its_first_reply(
 
 @pytest.mark.playwright
 @pytest.mark.asyncio
+async def test_the_sidebar_compose_button_starts_a_thread(
+    web_test_fixture: WebTestFixture,
+) -> None:
+    home = await _home_conversation_id(web_test_fixture.base_url)
+    await web_test_fixture.page.set_viewport_size(WIDE_VIEWPORT)
+    await _open_home(web_test_fixture, home)
+    page = web_test_fixture.page
+
+    await page.get_by_role("button", name="Start new thread").click()
+
+    await expect(page.get_by_test_id("start-thread-dialog")).to_be_visible()
+
+
+@pytest.mark.playwright
+@pytest.mark.asyncio
+async def test_a_send_to_another_assistant_can_pick_its_model(
+    web_test_fixture: WebTestFixture,
+) -> None:
+    """The per-assistant submenu opens and takes a choice under a real pointer."""
+    home = await _home_conversation_id(web_test_fixture.base_url)
+    page = web_test_fixture.page
+    started_tiers: list[object] = []
+
+    async def offer_models(route: Route) -> None:
+        response = await route.fetch()
+        body = await response.json()
+        for profile in body["profiles"]:
+            if profile["id"] == THREAD_PROFILE:
+                profile["model_tiers"] = [
+                    {"id": "standard", "label": "Standard", "description": None},
+                    {"id": "deep", "label": "Deep", "description": None},
+                ]
+                profile["model_presets"] = [
+                    {"id": "kimi_k3", "label": "Kimi K3", "description": None},
+                ]
+                profile["default_model_tier"] = "standard"
+        await route.fulfill(response=response, json=body)
+
+    async def record_start(route: Route) -> None:
+        if route.request.method != "POST":
+            await route.continue_()
+            return
+        # The test profile has no such tier, so it is recorded and not
+        # forwarded: what is under test is what the client sends.
+        body = dict(route.request.post_data_json or {})
+        started_tiers.append(body.pop("model_tier", None))
+        await route.continue_(post_data=json.dumps(body))
+
+    await page.route("**/api/v1/profiles", offer_models)
+    await page.route("**/api/v1/chat/home/threads", record_start)
+    await page.set_viewport_size(WIDE_VIEWPORT)
+    chat = await _open_home(web_test_fixture, home)
+
+    await chat.pane(home).get_by_test_id("chat-input").fill("Compare heat pump quotes")
+    await chat.pane(home).get_by_test_id("send-as-thread-button").click()
+    await page.get_by_test_id(f"send-as-thread-{THREAD_PROFILE}").hover()
+    await page.get_by_test_id(f"send-as-thread-{THREAD_PROFILE}-kimi_k3").click()
+
+    await expect(chat.side_pane()).to_be_visible(timeout=20000)
+    assert started_tiers == ["kimi_k3"]
+
+
+@pytest.mark.playwright
+@pytest.mark.asyncio
 async def test_continue_in_a_thread_with_context_shows_the_copied_turn_and_where_it_started(
     web_test_fixture: WebTestFixture,
     db_engine: AsyncEngine,
@@ -665,6 +729,63 @@ async def test_continue_in_a_thread_with_context_shows_the_copied_turn_and_where
     )
     # Continuing copies; Home keeps its own exchange.
     await expect(reply).to_be_visible()
+
+
+@pytest.mark.playwright
+@pytest.mark.asyncio
+async def test_a_shared_home_reply_shows_that_reply_and_nothing_else(
+    web_test_fixture: WebTestFixture,
+    db_engine: AsyncEngine,
+) -> None:
+    db = Database(engine=db_engine)
+    home = await _home_conversation_id(web_test_fixture.base_url)
+    await _seed_home_exchange(db, home)
+    page = web_test_fixture.page
+    await page.set_viewport_size(WIDE_VIEWPORT)
+    chat = await _open_home(web_test_fixture, home)
+
+    reply = chat.reply_in(home, GUTTER_REPLY)
+    await expect(reply).to_be_visible(timeout=15000)
+    await chat.message_action(reply, "share-message")
+    dialog = page.get_by_role("dialog", name="Share message")
+    await dialog.get_by_role("button", name="Create and copy link").click()
+    link = dialog.get_by_role("textbox", name="Share link")
+    await expect(link).not_to_have_value("", timeout=15000)
+    share_url = await link.input_value()
+
+    await page.goto(share_url)
+
+    await expect(page.get_by_role("heading", name="Shared message")).to_be_visible(
+        timeout=15000
+    )
+    await expect(page.get_by_text(GUTTER_REPLY)).to_be_visible()
+    await expect(page.get_by_text(GUTTER_QUESTION)).to_have_count(0)
+
+
+@pytest.mark.playwright
+@pytest.mark.asyncio
+async def test_a_thread_is_shared_from_its_home_card_without_opening_it(
+    web_test_fixture: WebTestFixture,
+    db_engine: AsyncEngine,
+) -> None:
+    db = Database(engine=db_engine)
+    home = await _home_conversation_id(web_test_fixture.base_url)
+    seeded = await _seed_thread(db, home)
+    page = web_test_fixture.page
+    await page.set_viewport_size(WIDE_VIEWPORT)
+    await _open_home(web_test_fixture, home)
+
+    card = page.locator(
+        f'[data-testid="thread-card"][data-conversation-id="{seeded.thread}"]'
+    )
+    await expect(card).to_be_visible(timeout=15000)
+    await card.locator("xpath=..").get_by_test_id("thread-card-share").click()
+
+    dialog = page.get_by_role("dialog", name="Share thread")
+    await expect(
+        dialog.get_by_role("button", name="Create and copy link")
+    ).to_be_visible(timeout=15000)
+    await expect(page.locator('[data-presentation="side"]')).to_have_count(0)
 
 
 @pytest.mark.playwright

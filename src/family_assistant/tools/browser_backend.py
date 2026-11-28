@@ -23,10 +23,14 @@ reachable and behavior is byte-for-byte the previous local path.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
+import json
 import logging
+import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -37,15 +41,31 @@ from typing import (
     get_args,
     runtime_checkable,
 )
+from urllib.parse import urlsplit
 
 import httpx
 from rebrowser_playwright.async_api import Error as PlaywrightError
+from rebrowser_playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from family_assistant.tools.browser_session import (
     BrowserSession,
+    ScreenshotGeometry,
     browser_scope_key,
     close_browser_session,
     get_browser_session,
+    parse_png_dimensions,
+)
+from family_assistant.tools.browser_webmcp import (
+    WEBMCP_CALL_DEFAULT_TIMEOUT_SECONDS,
+    WEBMCP_CALL_JS,
+    WEBMCP_LIST_JS,
+    WEBMCP_LIST_TIMEOUT_SECONDS,
+    WEBMCP_MAX_ARGS_BYTES,
+    WebMCPCallResult,
+    WebMCPToolDescriptor,
+    bound_webmcp_result,
+    is_webmcp_eligible_origin,
+    sanitize_webmcp_tools,
 )
 from family_assistant.tools.taint_helpers import record_sensitive_read
 
@@ -53,6 +73,7 @@ if TYPE_CHECKING:
     from rebrowser_playwright.async_api import Locator, Page
 
     from family_assistant.config_models import BrowserHandoffConfig
+    from family_assistant.services.link_wallet import RetrievedLinkCard
     from family_assistant.tools.browser_dom import Snapshot
     from family_assistant.tools.types import ToolExecutionContext
 
@@ -66,6 +87,23 @@ JsonDict = dict[str, Any]
 LoadState = Literal["load", "domcontentloaded", "networkidle"]
 _VALID_LOAD_STATES: tuple[LoadState, ...] = get_args(LoadState)
 
+
+def _origin_of_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    default_port = 443 if parts.scheme == "https" else 80
+    suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{parts.scheme}://{host}{suffix}"
+
+
 # In-page accessibility walker and ref resolver, shared VERBATIM with
 # browser-server (``browser_handoff_service.runtime``). A unit test asserts the
 # two copies are equal, so edit both or neither.
@@ -75,6 +113,7 @@ _VALID_LOAD_STATES: tuple[LoadState, ...] = get_args(LoadState)
 # caller-supplied counter, which the conversation's ``BrowserSession`` holds.
 # The ref ``e12`` always resolves to ``[data-fa-ref="e12"]``, and
 # ``CHECK_REF_JS`` decides whether it still names the node it was issued for.
+
 
 _WALKER_HELPERS_JS = r"""
   const REF_ATTR = 'data-fa-ref';
@@ -329,6 +368,54 @@ def wrap_exec_code(code: str) -> str:
     return f"async () => ({stripped})"
 
 
+def _coerce_positive_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        if math.isfinite(fval) and fval > 0:
+            return fval
+    return None
+
+
+def _coerce_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        if math.isfinite(fval):
+            return fval
+    return None
+
+
+def _build_screenshot_geometry(
+    *,
+    url: str,
+    image_width: int,
+    image_height: int,
+    raw_geometry: JsonDict | None,
+) -> ScreenshotGeometry:
+    """Build :class:`ScreenshotGeometry` from PNG dimensions and optional page metadata."""
+    data = raw_geometry or {}
+    dpr = _coerce_positive_float(data.get("device_pixel_ratio")) or 1.0
+    viewport_width = (
+        _coerce_positive_float(data.get("viewport_width")) or image_width / dpr
+    )
+    viewport_height = (
+        _coerce_positive_float(data.get("viewport_height")) or image_height / dpr
+    )
+    scroll_x = _coerce_float(data.get("scroll_x"))
+    scroll_y = _coerce_float(data.get("scroll_y"))
+    scroll_known = scroll_x is not None and scroll_y is not None
+    return ScreenshotGeometry(
+        url=url,
+        image_width=image_width,
+        image_height=image_height,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        device_pixel_ratio=dpr,
+        scroll_x=scroll_x if scroll_x is not None else 0.0,
+        scroll_y=scroll_y if scroll_y is not None else 0.0,
+        scroll_known=scroll_known,
+    )
+
+
 class BrowserBackendError(RuntimeError):
     """Raised when a backend operation fails (remote HTTP error, JS error, …)."""
 
@@ -380,10 +467,21 @@ class BrowserBackend(Protocol):
     def current_url(self) -> str: ...
 
     @property
+    def backend_kind(self) -> Literal["local", "remote"]: ...
+
+    @property
     def screen_width(self) -> int: ...
 
     @property
     def screen_height(self) -> int: ...
+
+    @property
+    def last_screenshot(self) -> ScreenshotGeometry | None: ...
+
+    @property
+    def last_screenshot_invalidation_reason(self) -> str | None: ...
+
+    def invalidate_screenshot(self, reason: str = "page changed") -> None: ...
 
     async def goto(self, url: str) -> None: ...
 
@@ -392,6 +490,8 @@ class BrowserBackend(Protocol):
     async def settle(self, timeout_ms: int = 5000) -> None: ...
 
     async def click(self, ref: str) -> None: ...
+
+    async def hover(self, ref: str) -> None: ...
 
     async def fill(self, ref: str, text: str, submit: bool) -> None: ...
 
@@ -403,8 +503,21 @@ class BrowserBackend(Protocol):
 
     async def screenshot_png(self) -> bytes: ...
 
+    async def capture_screenshot(self) -> tuple[bytes, ScreenshotGeometry]: ...
+
+    async def current_scroll(self) -> tuple[float, float] | None: ...
+
     # ast-grep-ignore: no-dict-any - JS return values are genuinely arbitrary JSON
     async def evaluate(self, code: str) -> Any: ...  # noqa: ANN401
+
+    async def webmcp_call(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+        *,
+        expected_origin: str,
+        timeout_seconds: float = WEBMCP_CALL_DEFAULT_TIMEOUT_SECONDS,
+    ) -> WebMCPCallResult: ...
 
     async def mouse_click(
         self, x: float, y: float, *, button: str = "left", click_count: int = 1
@@ -458,12 +571,28 @@ class LocalPlaywrightBackend:
         return page.url if page is not None else ""
 
     @property
+    def backend_kind(self) -> Literal["local", "remote"]:
+        return "local"
+
+    @property
     def screen_width(self) -> int:
         return self._session.screen_width
 
     @property
     def screen_height(self) -> int:
         return self._session.screen_height
+
+    @property
+    def last_screenshot(self) -> ScreenshotGeometry | None:
+        return self._session.last_screenshot
+
+    @property
+    def last_screenshot_invalidation_reason(self) -> str | None:
+        return self._session.last_screenshot_invalidation_reason
+
+    def invalidate_screenshot(self, reason: str = "page changed") -> None:
+        self._session.last_screenshot = None
+        self._session.last_screenshot_invalidation_reason = reason
 
     async def _page(self) -> Page:
         return await self._session.ensure_page()
@@ -486,11 +615,28 @@ class LocalPlaywrightBackend:
     async def goto(self, url: str) -> None:
         page = await self._page()
         await page.goto(url)
+        self.invalidate_screenshot("page navigated")
 
     async def raw_snapshot(self, next_ref: int) -> Snapshot:
         page = await self._page()
-        raw = await page.evaluate(SNAPSHOT_JS, next_ref)
-        return cast("Snapshot", raw)
+        raw = cast("Snapshot", await page.evaluate(SNAPSHOT_JS, next_ref))
+        webmcp_tools = await self._list_webmcp_tools(page, raw.get("url") or page.url)
+        if webmcp_tools:
+            raw["webmcp_tools"] = webmcp_tools
+        return raw
+
+    async def _list_webmcp_tools(
+        self, page: Page, raw_url: str
+    ) -> list[WebMCPToolDescriptor]:
+        page_origin = _origin_of_url(raw_url)
+        if not is_webmcp_eligible_origin(page_origin):
+            return []
+        try:
+            async with asyncio.timeout(WEBMCP_LIST_TIMEOUT_SECONDS):
+                raw = await page.evaluate(WEBMCP_LIST_JS)
+        except PlaywrightError, TimeoutError:
+            return []
+        return sanitize_webmcp_tools(raw, page_origin)
 
     async def settle(self, timeout_ms: int = 5000) -> None:
         page = await self._page()
@@ -500,6 +646,10 @@ class LocalPlaywrightBackend:
     async def click(self, ref: str) -> None:
         locator = await self._locator_for_ref(ref)
         await locator.click()
+
+    async def hover(self, ref: str) -> None:
+        locator = await self._locator_for_ref(ref)
+        await locator.hover()
 
     async def fill(self, ref: str, text: str, submit: bool) -> None:
         locator = await self._locator_for_ref(ref)
@@ -528,7 +678,67 @@ class LocalPlaywrightBackend:
 
     async def screenshot_png(self) -> bytes:
         page = await self._page()
-        return await page.screenshot(type="png")
+        return await page.screenshot(type="png", full_page=False)
+
+    async def _read_viewport_geometry(self, page: Page) -> JsonDict | None:
+        raw_geom: object = None
+        with contextlib.suppress(PlaywrightError):
+            raw_geom = await page.evaluate(
+                "() => ({"
+                "viewport_width: window.innerWidth, "
+                "viewport_height: window.innerHeight, "
+                "device_pixel_ratio: window.devicePixelRatio || 1, "
+                "scroll_x: window.scrollX, "
+                "scroll_y: window.scrollY"
+                "})"
+            )
+        return raw_geom if isinstance(raw_geom, dict) else None
+
+    async def capture_screenshot(self) -> tuple[bytes, ScreenshotGeometry]:
+        page = await self._page()
+        url_before = page.url
+        geom_before = await self._read_viewport_geometry(page)
+        png = await page.screenshot(type="png", full_page=False)
+        url_after = page.url
+        geom_after = await self._read_viewport_geometry(page)
+        image_width, image_height = parse_png_dimensions(png)
+        stable = (
+            url_before == url_after
+            and geom_before is not None
+            and geom_before == geom_after
+        )
+        geometry = _build_screenshot_geometry(
+            url=url_after,
+            image_width=image_width,
+            image_height=image_height,
+            raw_geometry=geom_after if stable else None,
+        )
+        self._session.last_screenshot = geometry
+        self._session.last_screenshot_invalidation_reason = None
+        return png, geometry
+
+    async def current_scroll(self) -> tuple[float, float] | None:
+        page = self._session.page
+        if page is None:
+            return None
+        try:
+            raw = await page.evaluate(
+                "() => ({scroll_x: window.scrollX, scroll_y: window.scrollY})"
+            )
+        except PlaywrightError:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        sx = raw.get("scroll_x")
+        sy = raw.get("scroll_y")
+        if (
+            isinstance(sx, (int, float))
+            and not isinstance(sx, bool)
+            and isinstance(sy, (int, float))
+            and not isinstance(sy, bool)
+        ):
+            return float(sx), float(sy)
+        return None
 
     # ast-grep-ignore: no-dict-any - JS return values are genuinely arbitrary JSON
     async def evaluate(self, code: str) -> Any:  # noqa: ANN401
@@ -537,6 +747,181 @@ class LocalPlaywrightBackend:
             return await page.evaluate(wrap_exec_code(code))
         except PlaywrightError as exc:
             raise BrowserBackendError(str(exc)) from exc
+
+    async def webmcp_call(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+        *,
+        expected_origin: str,
+        timeout_seconds: float = WEBMCP_CALL_DEFAULT_TIMEOUT_SECONDS,
+    ) -> WebMCPCallResult:
+        page = await self._page()
+        norm_expected = _origin_of_url(expected_origin)
+        current_origin = _origin_of_url(page.url)
+        if (
+            norm_expected is None
+            or not is_webmcp_eligible_origin(norm_expected)
+            or current_origin != norm_expected
+        ):
+            return WebMCPCallResult(
+                status="refused",
+                tool_name=tool_name,
+                reason="wrong_origin",
+                detail=(
+                    f"current document origin ({current_origin}) does not match "
+                    f"expected origin ({expected_origin})"
+                ),
+                url=page.url,
+            )
+        encoded_args = json.dumps(arguments, ensure_ascii=False).encode("utf-8")
+        if len(encoded_args) > WEBMCP_MAX_ARGS_BYTES:
+            return WebMCPCallResult(
+                status="refused",
+                tool_name=tool_name,
+                reason="arguments_too_large",
+                detail=f"arguments exceed {WEBMCP_MAX_ARGS_BYTES} bytes",
+                url=page.url,
+            )
+        url_before = page.url
+        nav_seen = False
+        nav_event = asyncio.Event()
+        main_frame = page.main_frame
+
+        def _on_frame_navigated(frame: object) -> None:
+            nonlocal nav_seen
+            if frame == main_frame:
+                nav_seen = True
+                nav_event.set()
+
+        page.on("framenavigated", _on_frame_navigated)
+        try:
+            return await self._run_local_webmcp_call(
+                page,
+                tool_name=tool_name,
+                arguments=arguments,
+                expected_origin=norm_expected,
+                timeout_seconds=timeout_seconds,
+                url_before=url_before,
+                nav_event=nav_event,
+                nav_seen_fn=lambda: nav_seen,
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                page.remove_listener("framenavigated", _on_frame_navigated)
+
+    async def _run_local_webmcp_call(
+        self,
+        page: Page,
+        *,
+        tool_name: str,
+        arguments: dict[str, object],
+        expected_origin: str,
+        timeout_seconds: float,
+        url_before: str,
+        nav_event: asyncio.Event,
+        nav_seen_fn: Callable[[], bool],
+    ) -> WebMCPCallResult:
+        try:
+            raw_res = cast(
+                "JsonDict",
+                await asyncio.wait_for(
+                    page.evaluate(
+                        WEBMCP_CALL_JS,
+                        {
+                            "toolName": tool_name,
+                            "arguments": arguments,
+                            "expectedOrigin": expected_origin,
+                            "timeoutMs": int(timeout_seconds * 1000),
+                        },
+                    ),
+                    timeout=timeout_seconds + 1.0,
+                ),
+            )
+        except TimeoutError:
+            return WebMCPCallResult(
+                status="timeout",
+                tool_name=tool_name,
+                reason="timeout",
+                detail=f"WebMCP tool {tool_name!r} timed out after {timeout_seconds:.1f}s",
+                url=page.url,
+                navigated=bool(nav_seen_fn()) or page.url != url_before,
+            )
+        except PlaywrightError as exc:
+            msg = str(exc).lower()
+            if (
+                "context was destroyed" in msg
+                or "cannot find context" in msg
+                or "frame was detached" in msg
+            ):
+                if not nav_seen_fn() and page.url == url_before:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(nav_event.wait(), timeout=2.0)
+                with contextlib.suppress(PlaywrightTimeoutError, PlaywrightError):
+                    await page.wait_for_load_state("domcontentloaded", timeout=2000)
+                self.invalidate_screenshot("webmcp tool navigated")
+                return WebMCPCallResult(
+                    status="navigated",
+                    tool_name=tool_name,
+                    navigated=True,
+                    url=page.url,
+                    detail="tool execution triggered a page navigation",
+                )
+            return WebMCPCallResult(
+                status="error",
+                tool_name=tool_name,
+                reason="tool_error",
+                detail=str(exc),
+                url=page.url,
+            )
+
+        self.invalidate_screenshot("webmcp tool executed")
+        if not isinstance(raw_res, dict) or not raw_res.get("ok"):
+            reason = (
+                str(raw_res.get("reason") or "tool_error")
+                if isinstance(raw_res, dict)
+                else "tool_error"
+            )
+            detail = (
+                str(raw_res.get("detail") or "WebMCP tool call failed")
+                if isinstance(raw_res, dict)
+                else "WebMCP tool call failed"
+            )
+            return WebMCPCallResult(
+                status=(
+                    "timeout"
+                    if reason == "timeout"
+                    else "refused"
+                    if reason == "wrong_origin"
+                    else "error"
+                ),
+                tool_name=tool_name,
+                reason=reason,
+                detail=detail,
+                url=page.url,
+                navigated=bool(nav_seen_fn()) or page.url != url_before,
+            )
+
+        if not nav_seen_fn() and page.url == url_before:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(nav_event.wait(), timeout=0.35)
+        if nav_seen_fn() or page.url != url_before:
+            with contextlib.suppress(PlaywrightTimeoutError, PlaywrightError):
+                await page.wait_for_load_state("domcontentloaded", timeout=2000)
+
+        bounded, py_truncated = bound_webmcp_result(raw_res.get("result"))
+        title = ""
+        with contextlib.suppress(PlaywrightError):
+            title = await page.title()
+        return WebMCPCallResult(
+            status="ok",
+            tool_name=tool_name,
+            result=bounded,
+            truncated=bool(raw_res.get("truncated")) or py_truncated,
+            navigated=bool(nav_seen_fn()) or page.url != url_before,
+            url=page.url,
+            title=title or None,
+        )
 
     async def mouse_click(
         self, x: float, y: float, *, button: str = "left", click_count: int = 1
@@ -569,6 +954,12 @@ class LocalPlaywrightBackend:
     async def mouse_wheel(self, delta_x: float, delta_y: float) -> None:
         page = await self._page()
         await page.mouse.wheel(delta_x, delta_y)
+        # Wait two animation frames so Chromium commits the compositor scroll
+        # and fires ``scroll`` listeners before the next snapshot/screenshot.
+        with contextlib.suppress(PlaywrightError):
+            await page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
 
     async def keyboard_type(self, text: str) -> None:
         page = await self._page()
@@ -684,6 +1075,8 @@ class RemoteBrowserBackend:
         # ``client`` is an injection seam for tests (e.g. httpx.MockTransport).
         self._client = client or httpx.AsyncClient(timeout=config.timeout_seconds)
         self._last_url: str = ""
+        self._last_screenshot: ScreenshotGeometry | None = None
+        self._last_screenshot_invalidation_reason: str | None = None
         self._authenticated = authenticated
         self._autofill_enabled = autofill_enabled or authenticated is not None
         self.autofill_step_keys: dict[str, str] = {}
@@ -691,6 +1084,10 @@ class RemoteBrowserBackend:
     @property
     def current_url(self) -> str:
         return self._last_url
+
+    @property
+    def backend_kind(self) -> Literal["local", "remote"]:
+        return "remote"
 
     @property
     def autofill_enabled(self) -> bool:
@@ -910,6 +1307,89 @@ class RemoteBrowserBackend:
         self._raise_for_status(resp, "autofill")
         return cast("JsonDict", resp.json())
 
+    async def fill_payment(
+        self,
+        *,
+        expected_origin: str,
+        card: RetrievedLinkCard,
+        include_billing_address: bool = True,
+        fields: list[JsonDict] | None = None,
+    ) -> JsonDict:
+        """Ask browser-server to blindly fill payment card controls on the active page.
+
+        Posts credentials directly to ``POST /v1/sessions/{id}/fill-payment`` without
+        logging or attaching request payloads to exceptions, clears transient dicts
+        immediately, invalidates cached screenshots on fill, and leaves
+        ``autofill_enabled`` unchanged while browser-server latches read-back protection.
+        """
+        session_id = self._session_id
+        if session_id is None:
+            raise BrowserBackendError(
+                "No active browser-server session exists for payment fill. "
+                "Open the merchant checkout page first with browser_open."
+            )
+        card_payload: JsonDict = {
+            "number": card.number.get_secret_value(),
+            "exp_month": card.exp_month,
+            "exp_year": card.exp_year,
+            "cvc": card.cvc.get_secret_value(),
+        }
+        if card.cardholder_name:
+            card_payload["cardholder_name"] = card.cardholder_name
+        payload: JsonDict = {
+            "expected_origin": expected_origin,
+            "card": card_payload,
+        }
+        if include_billing_address and card.billing_address is not None:
+            billing_data = card.billing_address.model_dump(exclude_none=True)
+            if billing_data:
+                payload["billing_address"] = billing_data
+        if fields is not None:
+            payload["fields"] = fields
+
+        try:
+            resp = await self._client.post(
+                f"{self._base_url}/v1/sessions/{session_id}/fill-payment",
+                headers=self._headers(),
+                json=payload,
+            )
+        except httpx.TimeoutException:
+            raise BrowserBackendError(
+                "browser-server did not respond to fill-payment within "
+                f"{self._config.timeout_seconds:g}s. Take a snapshot to check the "
+                "checkout page before retrying."
+            ) from None
+        except httpx.HTTPError as exc:
+            raise BrowserBackendError(
+                f"browser-server fill-payment transport error ({type(exc).__name__})."
+            ) from None
+        finally:
+            card_payload.clear()
+            payload.clear()
+
+        if self._is_session_gone_response(resp) or self._is_lease_lost_response(resp):
+            raise self._session_lost_error("fill-payment", session_id)
+        if not resp.is_success:
+            detail_str = ""
+            with contextlib.suppress(ValueError):
+                err_body = resp.json()
+                if isinstance(err_body, dict) and isinstance(
+                    err_body.get("detail"), str
+                ):
+                    detail_str = f": {err_body['detail'][:200]}"
+            raise BrowserBackendError(
+                f"browser-server fill-payment failed ({resp.status_code}){detail_str}"
+            )
+        try:
+            result = cast("JsonDict", resp.json())
+        except ValueError:
+            raise BrowserBackendError(
+                "browser-server fill-payment returned invalid JSON"
+            ) from None
+        if result.get("status") == "filled":
+            self.invalidate_screenshot("payment filled")
+        return result
+
     async def discard_session(self) -> None:
         """Discard a failed browser session while keeping this backend reusable."""
         session_id = self._session_id
@@ -970,6 +1450,8 @@ class RemoteBrowserBackend:
         )
         self._session_id = None
         self._last_url = ""
+        self._last_screenshot = None
+        self._last_screenshot_invalidation_reason = "session reset"
         self.autofill_step_keys.clear()
 
     def _is_unknown_session_response(self, resp: httpx.Response) -> bool:
@@ -1092,8 +1574,21 @@ class RemoteBrowserBackend:
             f"browser-server {action} failed ({resp.status_code}): {detail}"
         )
 
+    @property
+    def last_screenshot(self) -> ScreenshotGeometry | None:
+        return self._last_screenshot
+
+    @property
+    def last_screenshot_invalidation_reason(self) -> str | None:
+        return self._last_screenshot_invalidation_reason
+
+    def invalidate_screenshot(self, reason: str = "page changed") -> None:
+        self._last_screenshot = None
+        self._last_screenshot_invalidation_reason = reason
+
     async def goto(self, url: str) -> None:
         await self._command("navigate", {"url": url})
+        self.invalidate_screenshot("page navigated")
 
     async def raw_snapshot(self, next_ref: int) -> Snapshot:
         result = await self._command("snapshot", {"next_ref": next_ref})
@@ -1133,6 +1628,9 @@ class RemoteBrowserBackend:
     async def click(self, ref: str) -> None:
         self._raise_for_ref_error(await self._command("click", {"ref": ref}), ref)
 
+    async def hover(self, ref: str) -> None:
+        self._raise_for_ref_error(await self._command("hover", {"ref": ref}), ref)
+
     async def fill(self, ref: str, text: str, submit: bool) -> None:
         result = await self._command("type_text", {"ref": ref, "text": text})
         self._raise_for_ref_error(result, ref)
@@ -1164,12 +1662,109 @@ class RemoteBrowserBackend:
             )
         return base64.b64decode(encoded)
 
+    async def capture_screenshot(self) -> tuple[bytes, ScreenshotGeometry]:
+        result = await self._command("screenshot")
+        encoded = result.get("image_base64")
+        if not isinstance(encoded, str):
+            raise BrowserBackendError(
+                "browser-server screenshot returned no image data"
+            )
+        png = base64.b64decode(encoded)
+        image_width, image_height = parse_png_dimensions(png)
+        geometry = _build_screenshot_geometry(
+            url=self.current_url,
+            image_width=image_width,
+            image_height=image_height,
+            raw_geometry=result,
+        )
+        self._last_screenshot = geometry
+        self._last_screenshot_invalidation_reason = None
+        return png, geometry
+
+    async def current_scroll(self) -> tuple[float, float] | None:
+        # Remote credential sessions deny ``exec``, so live scroll is not probed here.
+        return None
+
     # ast-grep-ignore: no-dict-any - JS return values are genuinely arbitrary JSON
     async def evaluate(self, code: str) -> Any:  # noqa: ANN401
         result = await self._command("exec", {"code": wrap_exec_code(code)})
         if "error" in result:
             raise BrowserBackendError(str(result["error"]))
         return result.get("result")
+
+    async def webmcp_call(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+        *,
+        expected_origin: str,
+        timeout_seconds: float = WEBMCP_CALL_DEFAULT_TIMEOUT_SECONDS,
+    ) -> WebMCPCallResult:
+        session_id = await self._ensure_session()
+        resp = await self._post_webmcp_call(
+            session_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            expected_origin=expected_origin,
+            timeout_seconds=timeout_seconds,
+        )
+        if self._is_session_gone_response(resp) or self._is_lease_lost_response(resp):
+            if self._authenticated is not None:
+                raise AuthenticatedSessionUnavailableError(
+                    f"browser-server refused webmcp-call on the authenticated session "
+                    f"for site {self._authenticated.site_id!r}: the session is gone or "
+                    "the agent no longer holds its lease. Authenticated sessions are "
+                    "never replaced with a fresh one, so this run ends here."
+                )
+            raise self._session_lost_error("webmcp-call", session_id)
+        self._raise_for_status(resp, "webmcp-call")
+        try:
+            payload = cast("WebMCPCallResult", resp.json())
+        except ValueError as exc:
+            raise BrowserBackendError(
+                "browser-server webmcp-call returned invalid JSON"
+            ) from exc
+        url = payload.get("url")
+        if isinstance(url, str) and url:
+            self._last_url = url
+        self.invalidate_screenshot("webmcp tool executed")
+        return payload
+
+    async def _post_webmcp_call(
+        self,
+        session_id: str,
+        *,
+        tool_name: str,
+        arguments: dict[str, object],
+        expected_origin: str,
+        timeout_seconds: float,
+    ) -> httpx.Response:
+        # Ensure the HTTP transport timeout covers the server-side WebMCP deadline
+        # plus settle/transport margin even when ``browser_handoff_config.timeout_seconds``
+        # is configured lower than ``timeout_seconds``.
+        http_timeout = max(self._config.timeout_seconds, timeout_seconds + 5.0)
+        try:
+            return await self._client.post(
+                f"{self._base_url}/v1/sessions/{session_id}/webmcp-call",
+                headers=self._headers(),
+                json={
+                    "tool_name": tool_name,
+                    "expected_origin": expected_origin,
+                    "arguments": arguments,
+                    "timeout_seconds": timeout_seconds,
+                },
+                timeout=http_timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise BrowserBackendError(
+                f"browser-server did not respond to webmcp-call ({tool_name}) within "
+                f"{http_timeout:g}s. Take a snapshot to check the page "
+                "before retrying."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise BrowserBackendError(
+                f"browser-server webmcp-call transport error ({type(exc).__name__})."
+            ) from exc
 
     @property
     def screen_width(self) -> int:
@@ -1501,6 +2096,21 @@ def _record_protected_session_read(
     )
 
 
+async def is_protected_browser_session(exec_context: ToolExecutionContext) -> bool:
+    """Whether this context drives a credential-autofill or authenticated-site browser."""
+    if await resolve_authenticated_binding(exec_context) is not None:
+        return True
+    if _requires_authenticated_binding(exec_context):
+        return True
+    service = getattr(exec_context, "processing_service", None)
+    app_config = getattr(service, "app_config", None) if service is not None else None
+    handoff = app_config.browser_handoff_config if app_config else None
+    return bool(
+        handoff
+        and exec_context.processing_profile_id in handoff.autofill_capable_profiles
+    )
+
+
 async def get_browser_backend(exec_context: ToolExecutionContext) -> BrowserBackend:
     """Resolve the browser backend for this execution context.
 
@@ -1558,6 +2168,53 @@ async def get_browser_backend(exec_context: ToolExecutionContext) -> BrowserBack
         return backend
     session: BrowserSession = await get_browser_session(exec_context)
     return LocalPlaywrightBackend(session)
+
+
+async def get_existing_browser_backend(
+    exec_context: ToolExecutionContext,
+) -> BrowserBackend | None:
+    """Return the already-active backend for this context without provisioning one.
+
+    Used by live browser preview capture so a read-only screenshot hook never
+    spins up a headless Playwright process, provisions a remote browser-server
+    session, or records an extra protected-session taint read.
+    """
+    binding = await resolve_authenticated_binding(exec_context)
+    if binding is not None:
+        return binding.backend if binding.backend.session_id is not None else None
+    if _requires_authenticated_binding(exec_context):
+        return None
+    service = getattr(exec_context, "processing_service", None)
+    app_config = getattr(service, "app_config", None) if service is not None else None
+    handoff = app_config.browser_handoff_config if app_config else None
+    autofill_enabled = bool(
+        handoff
+        and exec_context.processing_profile_id in handoff.autofill_capable_profiles
+    )
+    config = _remote_enabled(exec_context)
+    if config is not None:
+        session_key = (await browser_scope_key(exec_context), autofill_enabled)
+        backend = _remote_backends.get(session_key)
+        if backend is None or backend.session_id is None:
+            return None
+        return backend
+    if autofill_enabled:
+        return None
+    session = await get_browser_session(exec_context)
+    if session.page is None:
+        return None
+    return LocalPlaywrightBackend(session)
+
+
+def infer_browser_backend_kind(
+    exec_context: ToolExecutionContext,
+) -> Literal["local", "remote"]:
+    """Best-effort backend kind when a tool already returned screenshot bytes."""
+    if authenticated_binding_for(exec_context.subconversation_id) is not None:
+        return "remote"
+    if _remote_enabled(exec_context) is not None:
+        return "remote"
+    return "local"
 
 
 async def close_browser_backend(exec_context: ToolExecutionContext) -> None:

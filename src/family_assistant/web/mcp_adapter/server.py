@@ -1,13 +1,14 @@
 """The mounted MCP endpoint: transport, enablement gate and lifecycle."""
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -77,7 +78,7 @@ class MCPAdapter:
         await self._session_manager.handle_request(scope, receive, send)
 
     @asynccontextmanager
-    async def run(self) -> AsyncIterator[None]:
+    async def run(self) -> AsyncGenerator[None]:
         """Serve requests for the duration of the context; enter it for the app's lifespan."""
         if self._session_manager is not None:
             raise RuntimeError("MCPAdapter.run() is already active.")
@@ -86,6 +87,13 @@ class MCPAdapter:
             instructions=SERVER_INSTRUCTIONS,
             stateless_http=True,
             json_response=True,
+            # FastMCP's default host turns on DNS-rebinding protection that
+            # accepts only localhost Host headers. This endpoint is mounted in
+            # the public app behind the edge's auth and bearer tokens, where
+            # Host is the deployment's own domain.
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            ),
         )
         running_turns = RunningTurns()
         register_tools(mcp, running_turns)

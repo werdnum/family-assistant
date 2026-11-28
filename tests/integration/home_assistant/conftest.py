@@ -16,15 +16,13 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import pytest
 import requests
 
-# Import VCR compatibility patch (autouse fixture activates automatically)
-from tests.integration.home_assistant.vcr_patches import (
-    patch_vcr_mock_client_response,
-)
-
-# Prevent unused import warning
-_ = patch_vcr_mock_client_response
+from tests.integration.home_assistant.bulk_entities import BULK_ENTITY_ID_PREFIX
 
 logger = logging.getLogger(__name__)
+
+# Home Assistant pins SQLAlchemy exactly, so it runs from its own environment
+# rather than constraining ours.
+HASS_COMMAND = ["uvx", "--python", "3.14", "--from", "homeassistant==2026.10.4", "hass"]
 
 
 class OnboardingResponse(TypedDict, total=False):
@@ -53,6 +51,11 @@ def vcr_config() -> dict[str, Any]:
             request.host == "localhost"
             and request.port == 8123
             and request.path in {"/api/", "/api/onboarding/users", "/auth/token"}
+        ):
+            return None
+        # Bulk entities a test creates and removes around its own requests
+        if request.path.startswith(f"/api/states/{BULK_ENTITY_ID_PREFIX}") and (
+            request.method in {"POST", "DELETE"}
         ):
             return None
 
@@ -404,11 +407,12 @@ def home_assistant_service(
         # Validate configuration before starting
         logger.info("Validating Home Assistant configuration...")
         validate_process = subprocess.run(
-            ["hass", "--script", "check_config", "-c", str(config_dir)],
+            [*HASS_COMMAND, "--script", "check_config", "-c", str(config_dir)],
             check=False,
             capture_output=True,
             text=True,
-            timeout=30,
+            # The first run installs Home Assistant into uvx's cache.
+            timeout=600,
         )
         if validate_process.returncode != 0:
             logger.error(
@@ -423,7 +427,7 @@ def home_assistant_service(
         log_file_path = config_dir / "home-assistant.log"
         logger.info(f"Starting Home Assistant with config dir: {config_dir}")
         process = subprocess.Popen(
-            ["hass", "-c", str(config_dir), "--log-file", str(log_file_path)],
+            [*HASS_COMMAND, "-c", str(config_dir), "--log-file", str(log_file_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

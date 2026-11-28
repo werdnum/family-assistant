@@ -4,11 +4,10 @@ Unit tests for LLM provider multimodal message processing.
 
 import base64
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
-from family_assistant.llm import BaseLLMClient
+from family_assistant.llm import BaseLLMClient, describe_attachment_for_fallback
 from family_assistant.llm.base import InvalidRequestError
 from family_assistant.llm.messages import (
     AssistantMessage,
@@ -20,6 +19,20 @@ from family_assistant.llm.providers.google_genai_client import GoogleGenAIClient
 from family_assistant.llm.providers.openai_client import OpenAIClient
 from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.tools.types import ToolAttachment
+
+
+def test_fallback_description_omits_size_of_a_reference_without_bytes() -> None:
+    reference = ToolAttachment(mime_type="image/jpeg", attachment_id="att-1")
+
+    assert describe_attachment_for_fallback(reference) == (
+        "[System: File from previous tool response: image/jpeg, attachment_id=att-1]"
+    )
+
+
+def test_fallback_description_reports_the_size_of_the_bytes_carried() -> None:
+    attachment = ToolAttachment(mime_type="image/jpeg", content=b"0" * 3 * 1024 * 1024)
+
+    assert "image/jpeg, 3.0MB" in describe_attachment_for_fallback(attachment)
 
 
 class TestBaseLLMClient:
@@ -125,36 +138,10 @@ class TestBaseLLMClient:
 class TestGoogleGenAIClient:
     """Test Google GenAI client multimodal handling"""
 
-    def test_older_model_injects_tool_attachment(self) -> None:
-        """Older Gemini models receive tool images in a following user message."""
-        with patch("family_assistant.llm.providers.google_genai_client.genai"):
-            client = GoogleGenAIClient(api_key="test", model="gemini-pro")
-
-        attachment = ToolAttachment(
-            mime_type="image/png", content=b"image bytes", description="Chart"
-        )
-        tool_message = ToolMessage(
-            tool_call_id="call_123",
-            content="Chart ready",
-            name="create_chart",
-            _attachments=[attachment],
-        )
-
-        result = client._process_tool_messages([tool_message])
-
-        assert len(result) == 2
-        assert isinstance(result[0], ToolMessage)
-        assert result[0].tool_call_id == "call_123"
-        assert result[0].transient_attachments is None
-        assert isinstance(result[1], UserMessage)
-        assert result[1].parts is not None
-        assert result[1].parts[1].inline_data.mime_type == "image/png"
-        assert result[1].parts[1].inline_data.data == b"image bytes"
-
-    def test_gemini_3_keeps_tool_attachment_inline(self) -> None:
-        """Gemini 3 receives tool images with the tool response."""
-        with patch("family_assistant.llm.providers.google_genai_client.genai"):
-            client = GoogleGenAIClient(api_key="test", model="gemini-3.8-flash")
+    @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-3.8-flash"])
+    def test_keeps_tool_attachment_inline(self, model: str) -> None:
+        """Gemini receives tool images with the tool response, whatever the model."""
+        client = GoogleGenAIClient(api_key="test", model=model)
 
         attachment = ToolAttachment(mime_type="image/png", content=b"image bytes")
         tool_message = ToolMessage(
@@ -173,106 +160,98 @@ class TestGoogleGenAIClient:
 
     def test_create_attachment_injection_image(self) -> None:
         """Test Gemini attachment injection for images"""
-        with patch("family_assistant.llm.providers.google_genai_client.genai"):
-            client = GoogleGenAIClient(api_key="test", model="gemini-pro")
+        client = GoogleGenAIClient(api_key="test", model="gemini-pro")
 
-            attachment = ToolAttachment(
-                mime_type="image/png", content=b"fake png data", description="Test PNG"
-            )
+        attachment = ToolAttachment(
+            mime_type="image/png", content=b"fake png data", description="Test PNG"
+        )
 
-            result = client.create_attachment_injection(attachment)
+        result = client.create_attachment_injection(attachment)
 
-            assert result.role == "user"
-            assert result.parts is not None
-            assert len(result.parts) == 2
+        assert result.role == "user"
+        assert result.parts is not None
+        assert len(result.parts) == 2
 
-            # First part should be system message
-            assert (
-                result.parts[0]["text"] == "[System: File from previous tool response]"
-            )
+        # First part should be system message
+        assert result.parts[0]["text"] == "[System: File from previous tool response]"
 
-            # Second part should be a types.Part object with inline_data
-            part = result.parts[1]
-            assert hasattr(part, "inline_data")
-            assert part.inline_data.mime_type == "image/png"
-            assert part.inline_data.data == b"fake png data"
+        # Second part should be a types.Part object with inline_data
+        part = result.parts[1]
+        assert hasattr(part, "inline_data")
+        assert part.inline_data.mime_type == "image/png"
+        assert part.inline_data.data == b"fake png data"
 
     def test_create_attachment_injection_pdf_with_content(self) -> None:
         """Test Gemini attachment injection for PDF content"""
-        with patch("family_assistant.llm.providers.google_genai_client.genai"):
-            client = GoogleGenAIClient(api_key="test", model="gemini-pro")
+        client = GoogleGenAIClient(api_key="test", model="gemini-pro")
 
-            # 1KB of fake PDF data
-            fake_data = b"x" * 1024
-            attachment = ToolAttachment(
-                mime_type="application/pdf",
-                content=fake_data,
-                description="Test PDF document",
-            )
+        # 1KB of fake PDF data
+        fake_data = b"x" * 1024
+        attachment = ToolAttachment(
+            mime_type="application/pdf",
+            content=fake_data,
+            description="Test PDF document",
+        )
 
-            result = client.create_attachment_injection(attachment)
+        result = client.create_attachment_injection(attachment)
 
-            assert result.role == "user"
-            assert result.parts is not None
-            assert len(result.parts) == 2
+        assert result.role == "user"
+        assert result.parts is not None
+        assert len(result.parts) == 2
 
-            # First part should be system message
-            assert (
-                result.parts[0]["text"] == "[System: File from previous tool response]"
-            )
+        # First part should be system message
+        assert result.parts[0]["text"] == "[System: File from previous tool response]"
 
-            # Second part should be a types.Part object with inline_data for PDF
-            part = result.parts[1]
-            assert hasattr(part, "inline_data")
-            assert part.inline_data.mime_type == "application/pdf"
-            assert part.inline_data.data == fake_data
+        # Second part should be a types.Part object with inline_data for PDF
+        part = result.parts[1]
+        assert hasattr(part, "inline_data")
+        assert part.inline_data.mime_type == "application/pdf"
+        assert part.inline_data.data == fake_data
 
     def test_create_attachment_injection_non_pdf_binary_content(self) -> None:
         """Test Gemini attachment injection for non-PDF binary content"""
-        with patch("family_assistant.llm.providers.google_genai_client.genai"):
-            client = GoogleGenAIClient(api_key="test", model="gemini-pro")
+        client = GoogleGenAIClient(api_key="test", model="gemini-pro")
 
-            # 1KB of fake ZIP data
-            fake_data = b"x" * 1024
-            attachment = ToolAttachment(
-                mime_type="application/zip",
-                content=fake_data,
-                description="Test ZIP archive",
-            )
+        # 1KB of fake ZIP data
+        fake_data = b"x" * 1024
+        attachment = ToolAttachment(
+            mime_type="application/zip",
+            content=fake_data,
+            description="Test ZIP archive",
+        )
 
-            result = client.create_attachment_injection(attachment)
+        result = client.create_attachment_injection(attachment)
 
-            assert result.role == "user"
-            assert result.parts is not None
-            assert len(result.parts) == 2
+        assert result.role == "user"
+        assert result.parts is not None
+        assert len(result.parts) == 2
 
-            # Should describe the non-PDF binary content
-            text_part = result.parts[1]["text"]
-            assert "application/zip" in text_part
-            assert "0.0MB" in text_part  # 1KB shows as 0.0MB
-            assert "Test ZIP archive" in text_part
-            assert "Binary content not accessible" in text_part
+        # Should describe the non-PDF binary content
+        text_part = result.parts[1]["text"]
+        assert "application/zip" in text_part
+        assert "0.0MB" in text_part  # 1KB shows as 0.0MB
+        assert "Test ZIP archive" in text_part
+        assert "Binary content not accessible" in text_part
 
     def test_create_attachment_injection_file_path_only(self) -> None:
         """Test Gemini attachment injection with file path only"""
-        with patch("family_assistant.llm.providers.google_genai_client.genai"):
-            client = GoogleGenAIClient(api_key="test", model="gemini-pro")
+        client = GoogleGenAIClient(api_key="test", model="gemini-pro")
 
-            attachment = ToolAttachment(
-                mime_type="application/pdf",
-                file_path="/path/to/document.pdf",
-                description="File reference",
-            )
+        attachment = ToolAttachment(
+            mime_type="application/pdf",
+            file_path="/path/to/document.pdf",
+            description="File reference",
+        )
 
-            result = client.create_attachment_injection(attachment)
+        result = client.create_attachment_injection(attachment)
 
-            assert result.role == "user"
-            assert result.parts is not None
-            assert len(result.parts) == 2
+        assert result.role == "user"
+        assert result.parts is not None
+        assert len(result.parts) == 2
 
-            text_part = result.parts[1]["text"]
-            assert "/path/to/document.pdf" in text_part
-            assert "File not found or inaccessible" in text_part
+        text_part = result.parts[1]["text"]
+        assert "/path/to/document.pdf" in text_part
+        assert "File not found or inaccessible" in text_part
 
 
 class TestOpenAIClient:
@@ -499,11 +478,10 @@ class TestAnthropicClient:
 
         result = client._process_tool_messages(messages)
 
-        # Should have 2 messages: tool message + injected user message
-        assert len(result) == 2
-        assert isinstance(result[0], ToolMessage)
-        assert isinstance(result[1], UserMessage)
-        assert "File from previous tool response" in str(result[1].content)
+        assert len(result) == 1
+        content_list: list[Any] = result[0].content  # type: ignore[assignment]
+        assert content_list[0] == {"type": "text", "text": "Created a ZIP file"}
+        assert "File from previous tool response" in content_list[1]["text"]
 
     def test_process_tool_messages_with_file_path_only(self) -> None:
         """Test file-path-only attachments fall back to injection"""
@@ -526,10 +504,9 @@ class TestAnthropicClient:
 
         result = client._process_tool_messages(messages)
 
-        assert len(result) == 2
-        assert isinstance(result[0], ToolMessage)
-        assert isinstance(result[1], UserMessage)
-        assert "File from previous tool response" in str(result[1].content)
+        assert len(result) == 1
+        content_list: list[Any] = result[0].content  # type: ignore[assignment]
+        assert "/path/to/document.pdf" in content_list[-1]["text"]
 
     def test_process_tool_messages_without_attachments_passes_through(self) -> None:
         """Test messages without attachments pass through unchanged"""
@@ -622,19 +599,64 @@ class TestAnthropicClient:
 
         result = client._process_tool_messages(messages)
 
-        # Should have 2 messages: tool (with image inline) + injected user (for zip)
-        assert len(result) == 2
-        assert isinstance(result[0], ToolMessage)
-        assert isinstance(result[1], UserMessage)
-
-        # Tool message content should have text + image blocks
+        assert len(result) == 1
         content_list: list[Any] = result[0].content  # type: ignore[assignment]
-        assert isinstance(content_list, list)
-        assert content_list[0]["type"] == "text"  # type: ignore[index]
-        assert content_list[1]["type"] == "image"  # type: ignore[index]
+        assert [block["type"] for block in content_list[:2]] == ["text", "image"]
+        assert "File from previous tool response" in content_list[2]["text"]
+        assert "application/zip" in content_list[-1]["text"]
 
-        # Injected user message for unsupported zip
-        assert "File from previous tool response" in str(result[1].content)
+    def test_parallel_tool_results_with_text_attachments_stay_contiguous(
+        self,
+    ) -> None:
+        """Parallel tool results with JSON attachments form one run of tool_result blocks.
+
+        Anthropic rejects a user turn where a text block sits between two
+        tool_result blocks answering the same assistant turn.
+        """
+        client = AnthropicClient(api_key="test", model="claude-3-sonnet-20240229")
+
+        messages: list = [
+            UserMessage(content="Look both up"),
+            AssistantMessage(
+                content=None,
+                tool_calls=[
+                    ToolCallItem(
+                        id=call_id,
+                        type="function",
+                        function=ToolCallFunction(name="lookup", arguments="{}"),
+                    )
+                    for call_id in ("call_a", "call_b")
+                ],
+            ),
+            *[
+                ToolMessage(
+                    tool_call_id=call_id,
+                    content=f"Result {call_id}",
+                    name="lookup",
+                    _attachments=[
+                        ToolAttachment(
+                            mime_type="application/json",
+                            content=f'{{"id": "{call_id}"}}'.encode(),
+                            description="Lookup data",
+                        )
+                    ],
+                )
+                for call_id in ("call_a", "call_b")
+            ],
+        ]
+
+        processed = client._process_tool_messages(messages)
+        _system, api_messages = client._convert_messages_to_anthropic_format(
+            processed, cache_conversation=False
+        )
+
+        tool_turn = api_messages[-1]
+        assert tool_turn["role"] == "user"
+        assert [block["type"] for block in tool_turn["content"]] == [
+            "tool_result",
+            "tool_result",
+        ]
+        assert '"id": "call_b"' in tool_turn["content"][1]["content"][1]["text"]
 
     def test_convert_messages_malformed_tool_arguments_raises_error(self) -> None:
         """Test that malformed JSON in tool call arguments raises InvalidRequestError."""

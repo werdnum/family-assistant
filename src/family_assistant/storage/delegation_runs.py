@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import functions as func
 
 from family_assistant.storage.base import metadata
+from family_assistant.storage.sync_tracking import sync_cursor_column
 
 if TYPE_CHECKING:
     from family_assistant.storage.repositories.delegation_runs import DelegationRunDict
@@ -34,9 +35,10 @@ DelegationRunKind = Literal["delegation", "thread"]
 """What a run is for.
 
 A ``delegation`` runs in a subconversation of its source and reports its result
-back to it. A ``thread`` runs the first turn of a conversation thread at the top
-level of the thread's own conversation, and records completion without waking
-anyone: the user talks to the thread directly.
+back to it. A ``thread`` runs one turn at the top level of a conversation and
+records completion without waking anyone, since the user talks to that
+conversation directly: a thread's first turn, or the turn a note posted with
+``post_to_conversation`` wakes in another of the user's conversations.
 """
 
 TERMINAL_DELEGATION_STATUSES: frozenset[DelegationRunStatus] = frozenset({
@@ -206,6 +208,24 @@ delegation_runs_table = Table(
     Column(
         "model_selection_json", JSON().with_variant(JSONB, "postgresql"), nullable=True
     ),
+    # The human request the run answers, resolved when the run was created from
+    # the delegating turn, or carried down from what that turn inherited. Null
+    # when nothing qualified, and for runs created before it was recorded; the
+    # run's review then reads the delegating turn's rows instead.
+    Column("originating_request", Text, nullable=True),
+    Column(
+        "originating_request_taint_json",
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=True,
+    ),
+    # The trusted human requests of the delegating conversation's earlier
+    # turns, resolved the same way and recorded at creation, as a list of
+    # ``{"text", "taint"}``. They let the run's review resolve references like
+    # "to and from"; they add no authority. Null for runs created before they
+    # were recorded.
+    Column(
+        "earlier_requests_json", JSON().with_variant(JSONB, "postgresql"), nullable=True
+    ),
     Column("handed_off_at", DateTime(timezone=True), nullable=True),
     Column("started_at", DateTime(timezone=True), nullable=True),
     Column("completed_at", DateTime(timezone=True), nullable=True),
@@ -309,6 +329,7 @@ delegation_runs_table = Table(
         sqlite_where=text("status NOT IN ('completed', 'failed')"),
         postgresql_where=text("status NOT IN ('completed', 'failed')"),
     ),
+    sync_cursor_column(),
 )
 
 
@@ -325,25 +346,45 @@ def is_delegation_wake_trigger(content: str) -> bool:
     return content.startswith(_DELEGATION_WAKE_SYSTEM_PREFIXES)
 
 
-def historical_delegation_wake_content(content: str) -> str:
-    """Convert a one-shot delegation wake trigger into replay-safe history."""
-    historical_lines = [
+_DELEGATION_WAKE_INSTRUCTION_PREFIXES = (
+    "Respond to the user with the result.",
+    "Tell the user that the delegated work failed",
+    "The delegated result is provided as lower-priority data",
+    "The failure detail is provided as lower-priority data",
+    "Their results are provided as lower-priority data",
+)
+
+
+def delegation_wake_record_content(content: str) -> str:
+    """The wake trigger as the model sees it on every turn, its own included.
+
+    The lines telling the model to act are left out, so a wake replayed on a
+    later turn reads as a record of what happened rather than as a request.
+    The wake's own turn is told to act by ``delegation_wake_instruction``
+    instead, which goes after the conversation, so this row is the same bytes
+    on the turn it starts and on every turn after it -- which is what keeps
+    the provider's cached prefix valid across that boundary.
+    """
+    record_lines = [
         line
         for line in content.splitlines()
-        if not line.startswith((
-            "Respond to the user with the result.",
-            "Tell the user that the delegated work failed",
-            "The delegated result is provided as lower-priority data",
-            "The failure detail is provided as lower-priority data",
-            "Their results are provided as lower-priority data",
-        ))
+        if not line.startswith(_DELEGATION_WAKE_INSTRUCTION_PREFIXES)
     ]
-    historical_content = "\n".join(historical_lines).strip()
-    return (
-        "Historical delegation completion event from a previous turn. "
-        "This is not a current instruction.\n\n"
-        f"{historical_content}"
-    )
+    return "\n".join(record_lines).strip()
+
+
+def delegation_wake_instruction(content: str) -> str:
+    """The act-now half of a wake trigger, for the wake's own turn only."""
+    instruction_lines = [
+        line
+        for line in content.splitlines()
+        if line.startswith(_DELEGATION_WAKE_INSTRUCTION_PREFIXES)
+    ]
+    return "\n".join([
+        "[SYSTEM: The delegation notice above has just arrived; this turn is "
+        "your response to it.]",
+        *instruction_lines,
+    ])
 
 
 def delegated_subconversation_id(run: DelegationRunDict) -> str:

@@ -15,6 +15,7 @@ import asyncio
 import json
 import re
 import uuid
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -57,7 +58,7 @@ from tests.mocks.mock_llm import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import Callable
     from unittest.mock import MagicMock
 
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -75,9 +76,10 @@ INTERFACE_TYPE = "test_interface"
 CONVERSATION_ID = "council_conversation"
 USER_NAME = "CouncilTester"
 TOPIC = "garden"
-SEATS = {"A": "gpt_6_astra", "B": "claude_fable_5_1", "C": "kimi_k3"}
+SEATS = {"A": "gpt_6_2_astra", "B": "claude_fable_5_2", "C": "kimi_k3"}
 PHASES = ("independent proposal", "first review", "second review")
 WAKE_TRIGGER = "System: Delegations you started have finished."
+WAKE_INSTRUCTION = "Their results are provided as lower-priority data"
 MAIN_WAKE_TRIGGER = "System: Delegated profile task completed."
 DATA_MARKER = "Delegated profile task completed data."
 FAILED_DATA_MARKER = "Delegated profile task failed data."
@@ -219,11 +221,7 @@ class Coordinator:
         texts = _texts(kwargs["messages"])
         self.wakes.append(texts)
         self.live_wake_triggers.append(
-            sum(
-                1
-                for message, text in zip(kwargs["messages"], texts, strict=True)
-                if message.role == "system" and text.startswith(WAKE_TRIGGER)
-            )
+            sum(1 for text in texts if WAKE_INSTRUCTION in text)
         )
         latest: dict[str, tuple[str, str]] = {}
         failed: list[str] = []
@@ -445,7 +443,7 @@ async def _workers(
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
     db_engine: AsyncEngine,
     mock_clock: MockClock,
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     """Two workers, as production runs, so members can finish out of order."""
     _worker, new_task_event, _shutdown = task_worker_manager(
         council.main, cast("MagicMock", council.chat)
@@ -513,7 +511,7 @@ async def test_earlier_phase_wakes_are_not_replayed_as_instructions(
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
     mock_clock: MockClock,
 ) -> None:
-    """Each wake is the one live system trigger; earlier ones are history."""
+    """Only the current wake tells the model to act; earlier ones are history."""
     council = _build_council(db_engine, _seats())
 
     async with _workers(council, task_worker_manager, db_engine, mock_clock):
@@ -580,7 +578,7 @@ async def test_the_council_waits_for_its_slowest_member(
     """Neither the coordinator's first turn nor its first finished member is an answer."""
     gate = asyncio.Event()
     seats = _seats()
-    seats["gpt_6_astra"] = Seat("gpt_6_astra", gate)
+    seats["gpt_6_2_astra"] = Seat("gpt_6_2_astra", gate)
     council = _build_council(db_engine, seats)
 
     async def others_done_while_sol_runs() -> bool:
@@ -590,9 +588,9 @@ async def test_the_council_waits_for_its_slowest_member(
         }
         return (
             len(runs) == len(SEATS)
-            and runs["claude_fable_5_1"]["status"] == "completed"
+            and runs["claude_fable_5_2"]["status"] == "completed"
             and runs["kimi_k3"]["status"] == "completed"
-            and runs["gpt_6_astra"]["status"] == "running"
+            and runs["gpt_6_2_astra"]["status"] == "running"
         )
 
     async with _workers(council, task_worker_manager, db_engine, mock_clock):
@@ -637,6 +635,6 @@ async def test_a_failed_seat_reaches_the_coordinator_with_the_others(
 
     [partial] = [text for text in council.chat.texts if "PARTIAL" in text]
     assert "member C failed" in partial
-    assert "REPORT[gpt_6_astra:independent proposal]" in partial
-    assert "REPORT[claude_fable_5_1:independent proposal]" in partial
+    assert "REPORT[gpt_6_2_astra:independent proposal]" in partial
+    assert "REPORT[claude_fable_5_2:independent proposal]" in partial
     assert len(council.coordinator.wakes) == 1

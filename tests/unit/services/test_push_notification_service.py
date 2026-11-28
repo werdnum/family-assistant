@@ -4,6 +4,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from pywebpush import WebPushException
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -111,6 +112,7 @@ async def test_send_notification_serializes_metadata_for_service_worker(
         metadata=NotificationMetadata(
             category="FAMILY_ASSISTANT_MESSAGE",
             conversation_id="conv-1",
+            turn_id="turn-1",
             action_kind="open_url",
             action_url="https://maps.example.test/route",
         ),
@@ -119,6 +121,7 @@ async def test_send_notification_serializes_metadata_for_service_worker(
     sent_payload = json.loads(mock_webpush.call_args.kwargs["data"])
     # The PWA service worker reads data.conversationId.
     assert sent_payload["data"]["conversationId"] == "conv-1"
+    assert sent_payload["data"]["turnId"] == "turn-1"
     assert sent_payload["data"]["category"] == "FAMILY_ASSISTANT_MESSAGE"
     assert sent_payload["data"]["actionKind"] == "open_url"
     assert sent_payload["data"]["actionUrl"] == "https://maps.example.test/route"
@@ -131,7 +134,7 @@ async def test_handle_stale_subscription_410_gone(
     mock_webpush: MagicMock, db_engine: AsyncEngine
 ) -> None:
     """Test that a 410 Gone response deletes the subscription."""
-    mock_response = MagicMock()
+    mock_response = requests.Response()
     mock_response.status_code = 410
     mock_webpush.side_effect = WebPushException("Gone", response=mock_response)
 
@@ -160,7 +163,7 @@ async def test_handle_other_web_push_exception(
     mock_webpush: MagicMock, db_engine: AsyncEngine
 ) -> None:
     """Test that other WebPushExceptions are logged but do not delete the subscription."""
-    mock_response = MagicMock()
+    mock_response = requests.Response()
     mock_response.status_code = 404
     mock_webpush.side_effect = WebPushException("Not Found", response=mock_response)
 

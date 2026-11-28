@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react';
 import type { PendingDelegation } from './usePendingDelegations';
+import type { ModelTier } from './profilesContext';
 
 /** Outcome of submitting a steer, so the composer knows whether to clear. */
 export type SteerResult = 'accepted' | 'finished' | 'error';
@@ -29,6 +30,8 @@ export interface ChatControls {
   loadOlderMessages: () => void;
   /** Background delegations the open conversation is waiting on. */
   pendingDelegations: PendingDelegation[];
+  /** Open the read-only live peek view for a running delegation's subconversation. */
+  onPeekDelegation?: (delegation: PendingDelegation) => void;
   /**
    * Set while the open conversation's history has not loaded: the thread shows
    * this instead of a transcript, and sending is refused until it clears.
@@ -37,17 +40,32 @@ export interface ChatControls {
   /** Ask again for the open conversation's history after a failed load. */
   retryConversationLoad: () => void;
   /**
-   * In Home: sending the composed message as a new thread's opening message
-   * instead. Null elsewhere.
+   * In Home, where every message starts a thread: picking another assistant
+   * for it, and why a start failed. Null elsewhere.
    */
   sendAsThread: SendAsThreadControls | null;
 }
 
+export interface SendAsThreadProfile {
+  id: string;
+  label: string;
+  /** Intelligence levels the profile offers, in configured order. */
+  tiers: ModelTier[];
+  /** Specific models the profile may also run on. */
+  presets: ModelTier[];
+  /** The tier the profile runs at when none is named. */
+  defaultTierId: string | null;
+}
+
 export interface SendAsThreadControls {
-  /** The profiles a thread can be started on. */
-  profiles: { id: string; label: string }[];
-  /** Make the composer's next send start a thread on this profile. */
-  prepare: (profileId: string) => void;
+  /** The profiles a thread can be started on, other than Home's own. */
+  profiles: SendAsThreadProfile[];
+  /**
+   * Make the composer's next send start a thread on this profile. `tierId` is
+   * a model picked for that send; left out, Home's own choice carries over
+   * where the profile offers it.
+   */
+  prepare: (profileId: string, tierId?: string | null) => void;
   /** Why the last send-as-thread didn't start one; its message is back in the composer. */
   error: string | null;
 }

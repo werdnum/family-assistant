@@ -1,5 +1,3 @@
-from unittest.mock import MagicMock
-
 import pytest
 from telegram import Update
 
@@ -11,7 +9,7 @@ from family_assistant.telegram.types import AttachmentData
 @pytest.mark.asyncio
 async def test_drained_text_only_mid_turn_update_is_not_replayed() -> None:
     controller = TelegramMidTurnController()
-    update = MagicMock(spec=Update)
+    update = Update(update_id=1)
     user_input = MidTurnUserInput(content="use this instead")
 
     await controller.add_update(update, None, user_input)
@@ -21,28 +19,27 @@ async def test_drained_text_only_mid_turn_update_is_not_replayed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_drained_attachment_mid_turn_update_is_replayed_for_registration() -> (
-    None
-):
+async def test_attachment_mid_turn_update_runs_only_as_a_follow_up() -> None:
+    """An update held without steering text is never injected into the running
+    turn, and is replayed exactly once after it."""
     controller = TelegramMidTurnController()
-    update = MagicMock(spec=Update)
+    update = Update(update_id=2)
     attachment = AttachmentData(
         content=b"image-bytes",
         filename="photo.jpg",
         mime_type="image/jpeg",
     )
-    user_input = MidTurnUserInput(content="look at this photo")
 
-    await controller.add_update(update, [attachment], user_input)
+    await controller.add_update(update, [attachment], None)
 
-    assert await controller.drain_pending_mid_turn_inputs() == [user_input]
+    assert await controller.drain_pending_mid_turn_inputs() == []
     assert await controller.pop_unconsumed_batch() == [(update, [attachment])]
 
 
 @pytest.mark.asyncio
 async def test_undrained_mid_turn_update_is_replayed_after_turn_finishes() -> None:
     controller = TelegramMidTurnController()
-    update = MagicMock(spec=Update)
+    update = Update(update_id=3)
     user_input = MidTurnUserInput(content="one more thing")
 
     await controller.add_update(update, None, user_input)

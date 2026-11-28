@@ -17,20 +17,17 @@ for direct use, not the assistant's internal helpers.
 
 Which commands exist depends on how your deployment is configured; these are the standard ones.
 
-| Command                     | Use it for                                                                         |
-| --------------------------- | ---------------------------------------------------------------------------------- |
-| `/browse`                   | Web tasks needing navigation, forms, or JavaScript-heavy pages (anonymous)         |
-| `/browse_authenticated`     | Web tasks requiring stored credentials; fills passwords on demand via Keychute     |
-| `/browse_visual`            | Sites the DOM-based browser can't handle; drives the page visually                 |
-| `/research`                 | In-depth research on a topic — the right default for research questions            |
-| `/research_max`             | The most thorough multi-source research, when depth matters more than speed        |
-| `/complex`                  | Multi-step reasoning and planning that needs a long chain of work                  |
-| `/coder`                    | Writing and running code, data crunching, and other self-contained computing tasks |
-| `/visualize` or `/chart`    | Charts and graphs from data you provide or attach                                  |
-| `/artist`                   | Generating or editing images and video                                             |
-| `/camera` or `/investigate` | Searching and reviewing security camera footage                                    |
-| `/engineer`                 | Diagnostics: "why did the assistant do that?"                                      |
-| `/interrupt`                | (Telegram) stop the request currently being processed in that chat                 |
+| Command                 | Use it for                                                                         |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| `/browse`               | Web tasks needing navigation, forms, or JavaScript-heavy pages (anonymous)         |
+| `/browse_authenticated` | Web tasks requiring stored credentials; fills passwords on demand via Keychute     |
+| `/browse_visual`        | Sites the DOM-based browser can't handle; drives the page visually                 |
+| `/research`             | In-depth research on a topic — the right default for research questions            |
+| `/research_max`         | The most thorough multi-source research, when depth matters more than speed        |
+| `/complex`              | Multi-step reasoning and planning that needs a long chain of work                  |
+| `/coder`                | Writing and running code, data crunching, and other self-contained computing tasks |
+| `/engineer`             | Diagnostics: "why did the assistant do that?"                                      |
+| `/interrupt`            | (Telegram) stop the request currently being processed in that chat                 |
 
 Three more Telegram commands choose *how hard* the assistant thinks rather than which assistant
 answers: `/deep`, `/max` and `/standard`. They keep the conversation on whatever assistant it is
@@ -79,11 +76,13 @@ than telling you how you might do it yourself.
 
 Five things to know:
 
-- **It runs on a fast, inexpensive model unless you ask for a stronger one.** For a hard problem, or
-  one it has already got wrong, choose **Gemini 4 Argon** from the level control beside the
-  assistant picker in the web or iOS app, or ask the assistant to "have the coder use Gemini 4
-  Argon". Argon costs many times more, so save it for jobs the usual model isn't up to. Telegram's
-  `/deep` and `/max` don't apply to `/coder`.
+- **It runs on a fast, inexpensive model unless you ask for a stronger one.** **Gemini 4 Hydrogen**
+  is a small step up for a little more. For a hard problem, or one it has already got wrong, choose
+  **Gemini 4 Argon** from the level control beside the assistant picker in the web or iOS app, or
+  ask the assistant to "have the coder use Gemini 4 Argon". For the very hardest problems, **Gemini
+  4 Neon** is Google's fast frontier-level model and is dearer again. Both cost many times more, so
+  save them for jobs the usual model isn't up to. Telegram's `/deep` and `/max` don't apply to
+  `/coder`.
 - **It cannot see your data.** Your notes, calendar, documents, email, and devices are out of reach
   — it works only from what you put in the request. Use `/complex` when the task needs the
   household's own information.
@@ -94,6 +93,9 @@ Five things to know:
   script) arrives as attachments on its reply, up to 20 files and 50 MB per run; the reply names any
   that didn't fit. Talking to `/coder` directly returns only its reply text, so ask it to include
   anything you want to keep.
+- **You can ask what it's up to.** While a coder job the assistant handed off is still running, ask
+  "what is the coder doing?" and the assistant looks in on it: the commands it ran most recently,
+  what they printed, and the files it has made so far. It can only look, not steer or stop the job.
 - **Picking a job back up keeps its files.** Ask the assistant to continue an earlier coder job,
   even one that stopped with an error, and the agent carries on in the same sandbox, with its
   earlier work and any new files you send.

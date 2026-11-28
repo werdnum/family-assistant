@@ -7,11 +7,11 @@ import logging
 import mimetypes
 import secrets
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -41,6 +41,10 @@ from family_assistant.security.taint import (
     TaintSourceType,
     TurnTaintState,
 )
+from family_assistant.services.browser_live_view import (
+    BrowserBackendKind,
+    browser_view_frame_url,
+)
 from family_assistant.services.confirmation_service import (
     ConfirmationAlreadyResolvedError,
     ConfirmationAuthorizationError,
@@ -64,14 +68,35 @@ from family_assistant.services.turn_resumption import (
 from family_assistant.services.user_identity import (
     UserIdentityResolver,
 )
+from family_assistant.storage.artifact_review_status import ArtifactKind, review_path
 from family_assistant.storage.database import Database
+from family_assistant.storage.repositories.confirmation_requests import (
+    ConfirmationRequestRow,
+)
 from family_assistant.storage.repositories.conversation_shares import ConversationShare
 from family_assistant.storage.repositories.conversation_threads import (
     ConversationThread,
 )
-from family_assistant.storage.types import MessageHistoryRow
+from family_assistant.storage.repositories.delegation_runs import (
+    DelegationRunDict,
+    PendingDelegationSummary,
+)
+from family_assistant.storage.repositories.turn_feedback import (
+    TurnFeedback,
+    TurnRating,
+)
+from family_assistant.storage.types import (
+    MessageHistoryRow,
+    ReviewRejectionNoticeDict,
+    ReviewRejectionStage,
+)
 from family_assistant.threads.home import viewer_for
-from family_assistant.threads.listing import ThreadSummary, summarize_threads
+from family_assistant.threads.listing import (
+    ThreadSummary,
+    is_quiet,
+    summarize_threads,
+)
+from family_assistant.tools.computer_use_names import COMPUTER_USE_FUNCTION_NAMES
 from family_assistant.tools.confirmation import render_tool_confirmation
 from family_assistant.tools.infrastructure import (
     ToolDescriptorProvider,
@@ -84,6 +109,7 @@ from family_assistant.tools.outcomes import (
     classify_tool_outcome,
 )
 from family_assistant.tools.types import ConfirmationOutcome, ToolExecutionContext
+from family_assistant.web.chat_telemetry import log_turn_event, observed_stream
 from family_assistant.web.confirmation_manager import web_confirmation_manager
 from family_assistant.web.conversation_stream_hub import (
     ConversationStreamHub,
@@ -192,7 +218,7 @@ def _get_confirmation_result_waiters(
     return confirmation_result_waiters_for_state(request.app.state)
 
 
-async def _enrich_persisted_attachments(
+async def enrich_persisted_attachments(
     messages: list[MessageHistoryRow],
     *,
     db_context: Database,
@@ -509,7 +535,60 @@ class ConversationListResponse(BaseModel):
     conversations: list[ConversationSummary] = Field(
         ..., description="List of conversation summaries"
     )
-    count: int = Field(..., description="Total number of conversations")
+    count: int | None = Field(
+        ...,
+        description=(
+            "Total number of conversations, or null when the request passed"
+            " include_count=false"
+        ),
+    )
+
+
+class ReviewRejectedArtifact(BaseModel):
+    """An artifact a review-rejection card links to."""
+
+    kind: ArtifactKind
+    id: int
+    name: str
+    review_url: str = Field(
+        description="App-relative link to the artifact review page, opened at it"
+    )
+
+
+class ReviewRejectionNotice(BaseModel):
+    """Script review would not vouch for an automation; what the user can do about it."""
+
+    stage: ReviewRejectionStage = Field(
+        description=(
+            "admission: review did not approve it as it was saved; "
+            "firing: review stopped it from running"
+        )
+    )
+    automation_name: str
+    reason: str = Field(description="The reviewer's stated reason, for display")
+    artifacts: list[ReviewRejectedArtifact] = Field(
+        description="Artifacts still needing review; confirming them lets it run"
+    )
+
+    @classmethod
+    def from_stored(cls, stored: ReviewRejectionNoticeDict) -> "ReviewRejectionNotice":
+        """The card from what was stored, linking each artifact to its review."""
+        return cls(
+            stage=stored["stage"],
+            automation_name=stored["automation_name"],
+            reason=stored["reason"],
+            artifacts=[
+                ReviewRejectedArtifact(
+                    kind=cast("ArtifactKind", artifact["kind"]),
+                    id=artifact["id"],
+                    name=artifact["name"],
+                    review_url=review_path(
+                        cast("ArtifactKind", artifact["kind"]), artifact["id"]
+                    ),
+                )
+                for artifact in stored["artifacts"]
+            ],
+        )
 
 
 class ConversationMessage(BaseModel):
@@ -567,6 +646,29 @@ class ConversationMessage(BaseModel):
             "in the thread"
         ),
     )
+    started_thread: str | None = Field(
+        None,
+        description=(
+            "On a Home message marking a thread the user started: that "
+            "thread's conversation id. Render it as the thread's card rather "
+            "than showing its content"
+        ),
+    )
+    review_rejection: ReviewRejectionNotice | None = Field(
+        None,
+        description=(
+            "On a message telling the user script review would not vouch for "
+            "one of their automations: what to review. Render it as a card "
+            "linking each artifact's review_url rather than showing its content"
+        ),
+    )
+    feedback: TurnRating | None = Field(
+        None,
+        description=(
+            "The caller's thumbs up/down rating of the turn this message "
+            "belongs to, if they gave one. Every row of a rated turn carries it"
+        ),
+    )
     metadata: dict | None = Field(None, description="Additional message metadata")
 
 
@@ -613,6 +715,13 @@ class ThreadSummaryResponse(BaseModel):
             "the caller did not write"
         ),
     )
+    quiet: bool = Field(
+        default=False,
+        description=(
+            "A waiting thread the caller has read and that has been idle for "
+            "days: listed apart and not counted as waiting on them"
+        ),
+    )
     source_tool_call_id: str | None = Field(
         default=None, description="The Home tool call that started the thread, if any"
     )
@@ -648,6 +757,7 @@ def thread_summary_response(
         closed_at=summary.closed_at,
         echo_message_id=summary.echo_message_id,
         unread_count=summary.unread_count or 0,
+        quiet=is_quiet(summary.state, unread_count=summary.unread_count),
         source_tool_call_id=summary.source_tool_call_id,
         anchor_message_id=summary.anchor_message_id,
         seed_request=summary.seed_request,
@@ -660,6 +770,60 @@ def thread_summary_response(
 def turn_running_in(hub: ConversationStreamHub) -> Callable[[str], bool]:
     """Whether the hub has a turn in progress in a conversation."""
     return hub.has_running_turn
+
+
+class BrowserViewFrameInfo(BaseModel):
+    """Metadata for the latest ephemeral live browser screenshot."""
+
+    frame_id: str = Field(
+        ..., description="Monotonic frame identifier for cache busting"
+    )
+    url: str = Field(default="", description="Current browser URL when captured")
+    captured_at: datetime = Field(..., description="UTC timestamp when captured")
+    tool_name: str | None = Field(
+        default=None, description="Browser tool that produced this frame"
+    )
+    backend_kind: BrowserBackendKind = Field(
+        default="local", description="Whether the session runs locally or remotely"
+    )
+    width: int | None = Field(default=None, description="Browser viewport width")
+    height: int | None = Field(default=None, description="Browser viewport height")
+    image_url: str = Field(
+        ..., description="Authenticated URL to fetch the frame image"
+    )
+
+
+class BrowserViewResponse(BaseModel):
+    """Live browser preview status for a conversation or subconversation."""
+
+    available: bool = Field(
+        ..., description="Whether a live browser screenshot is currently available"
+    )
+    frame: BrowserViewFrameInfo | None = Field(
+        default=None, description="Latest captured browser frame metadata, if available"
+    )
+
+
+def _browser_view_frame_info(
+    hub: ConversationStreamHub,
+    conversation_id: str,
+    subconversation_id: str | None = None,
+) -> BrowserViewFrameInfo | None:
+    frame = hub.browser_live_view.get_frame(conversation_id, subconversation_id)
+    if frame is None:
+        return None
+    return BrowserViewFrameInfo(
+        frame_id=frame.frame_id,
+        url=frame.url,
+        captured_at=frame.captured_at,
+        tool_name=frame.tool_name,
+        backend_kind=frame.backend_kind,
+        width=frame.width,
+        height=frame.height,
+        image_url=browser_view_frame_url(
+            conversation_id, subconversation_id, frame.frame_id
+        ),
+    )
 
 
 class ConversationMessagesResponse(BaseModel):
@@ -723,6 +887,10 @@ class ConversationMessagesResponse(BaseModel):
             "client distinguish durable tool-only replies from partial rows."
         ),
     )
+    browser_view: BrowserViewFrameInfo | None = Field(
+        default=None,
+        description="Latest ephemeral live browser screenshot metadata, when present.",
+    )
 
 
 class PendingDelegation(BaseModel):
@@ -747,6 +915,10 @@ class PendingDelegation(BaseModel):
         description="Delegations this one started itself, e.g. council members."
     )
     children_finished: int
+    subconversation_id: str | None = Field(
+        default=None,
+        description="Subconversation identifier for read-only live peeking.",
+    )
 
 
 class PendingDelegationsResponse(BaseModel):
@@ -754,14 +926,40 @@ class PendingDelegationsResponse(BaseModel):
     delegations: list[PendingDelegation]
 
 
+class SubconversationMessagesResponse(BaseModel):
+    """Read-only transcript and live status for a delegated subconversation."""
+
+    conversation_id: str
+    subconversation_id: str
+    delegation: PendingDelegation | None = None
+    delegation_error: str | None = None
+    request_text: str | None = None
+    child_delegations: list[PendingDelegation] = Field(default_factory=list)
+    messages: list[ConversationMessage]
+    count: int
+    total_messages: int
+    has_more_before: bool = False
+    has_more_after: bool = False
+    active_turns: list["SubconversationActiveTurnInfo"] = Field(default_factory=list)
+    browser_view: BrowserViewFrameInfo | None = None
+
+
+class SharedConversationMessagesResponse(ConversationMessagesResponse):
+    """What a share link shows, and whether that is a conversation or a message."""
+
+    share_scope: Literal["conversation", "message"] = Field(
+        ..., description="Whether the link shares a whole conversation or one message"
+    )
+
+
 class ConversationShareResponse(BaseModel):
-    """New active share link for a conversation."""
+    """New active share link for a conversation or a message."""
 
     share_url: str
 
 
 class ConversationShareStatusResponse(BaseModel):
-    """Whether a conversation currently has an active share."""
+    """Whether a conversation or message currently has an active share."""
 
     active: bool
 
@@ -777,6 +975,14 @@ class ActiveTurnInfo(BaseModel):
     status: str = Field(
         ...,
         description="Turn status: 'running', 'complete', 'failed', or 'cancelled'",
+    )
+
+
+class SubconversationActiveTurnInfo(ActiveTurnInfo):
+    """Retained turn state for a delegated subconversation, including ``first_seq``."""
+
+    first_seq: int = Field(
+        ..., description="First seq published for this turn, for clean mid-turn replay"
     )
 
 
@@ -1068,7 +1274,7 @@ async def _reserve_non_streaming_turn(
     *,
     turn_id: str,
     user_id: str,
-) -> AsyncIterator[_NonStreamingTurnReservation]:
+) -> AsyncGenerator[_NonStreamingTurnReservation]:
     """Hold the one-turn-per-conversation reservation across a non-streaming send.
 
     ``POST /send_message`` drives a full LLM loop over the same history as the
@@ -1268,6 +1474,18 @@ def _serialize_active_turn(turn: TurnRecord) -> ActiveTurnInfo:
     )
 
 
+def _serialize_subconversation_active_turn(
+    turn: TurnRecord,
+) -> SubconversationActiveTurnInfo:
+    return SubconversationActiveTurnInfo(
+        turn_id=turn.turn_id,
+        started_at=turn.started_at,
+        first_seq=turn.first_seq,
+        latest_seq=turn.latest_seq,
+        status=turn.status,
+    )
+
+
 def _owned_turns(
     hub: ConversationStreamHub, conversation_id: str, user_id: str
 ) -> list[ActiveTurnInfo]:
@@ -1277,6 +1495,44 @@ def _owned_turns(
         for turn in hub.active_turns(conversation_id)
         if turn.user_id == user_id
     ]
+
+
+def _subconversation_turns(
+    request: Request,
+    sub_hub: ConversationStreamHub,
+    subconversation_id: str,
+    user_id: str,
+) -> list[SubconversationActiveTurnInfo]:
+    """Return retained turn state for a subconversation owned by ``user_id``."""
+    resolver = get_user_identity_resolver(request)
+    canonical_caller = _canonicalize_owner_id(resolver, user_id)
+    return [
+        _serialize_subconversation_active_turn(turn)
+        for turn in sub_hub.active_turns(subconversation_id)
+        if not turn.user_id
+        or _canonicalize_owner_id(resolver, turn.user_id) == canonical_caller
+    ]
+
+
+async def _ensure_subconversation_in_conversation(
+    db_context: Database,
+    conversation_id: str,
+    subconversation_id: str,
+) -> DelegationRunDict | None:
+    """Verify ``subconversation_id`` belongs to ``conversation_id``; 404 otherwise."""
+    run = await db_context.delegation_runs.get_latest_for_subconversation(
+        conversation_id=conversation_id,
+        subconversation_id=subconversation_id,
+    )
+    if run is not None:
+        return run
+    count = await db_context.message_history.get_subconversation_message_count(
+        conversation_id,
+        subconversation_id,
+    )
+    if count == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    return None
 
 
 def _canonicalize_owner_id(
@@ -1452,6 +1708,48 @@ async def _get_active_conversation_share(
     return share
 
 
+async def _shareable_message_row(
+    db_context: Database, conversation_id: str, message_id: int
+) -> MessageHistoryRow:
+    """A message that can be shared on its own, or 404.
+
+    Only what a reader takes for the message itself: a user or assistant row of
+    the conversation's main history with something to show. A tool row, a
+    delegate's working row, and the markers Home draws as thread cards are
+    not. Both ends of a link apply this, so a row that stops qualifying (a moved
+    turn's row is deleted) stops resolving.
+    """
+    row = await db_context.message_history.get_row_by_internal_id(message_id)
+    if (
+        row is None
+        or row["conversation_id"] != conversation_id
+        or row["subconversation_id"] is not None
+        or row["is_internal"]
+        or row["role"] not in {"user", "assistant"}
+        or row["moved_to_conversation_id"] is not None
+        or row["started_thread_conversation_id"] is not None
+        or row["review_rejection_key"] is not None
+        or not (row["content"] or row["attachments"])
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    return row
+
+
+def _message_only(row: MessageHistoryRow) -> MessageHistoryRow:
+    """A row without what its turn did to produce it.
+
+    Sharing a message shares what it says. Tool calls carry arguments read from
+    wherever the turn looked, reasoning is the model's working, and neither is
+    part of the message the owner picked.
+    """
+    return {
+        **row,
+        "tool_calls": None,
+        "reasoning_info": None,
+        "error_traceback": None,
+    }
+
+
 # ----------------------------------------------------------------------- #
 # Resumable streaming endpoints (M0)
 # ----------------------------------------------------------------------- #
@@ -1515,12 +1813,22 @@ async def start_chat_turn(
         request, current_user, conversation_id, allow_new=True
     )
 
+    log_turn_event(
+        "request_received", conversation_id=conversation_id, turn_id=payload.turn_id
+    )
+
     # Idempotency short-circuit: if we already have this turn registered,
     # return its identity instead of starting a second producer.
     existing = hub.get_turn(conversation_id, payload.turn_id)
     if existing is not None:
         if existing.user_id != user_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        log_turn_event(
+            "retry_matched",
+            conversation_id=conversation_id,
+            turn_id=payload.turn_id,
+            source="hub",
+        )
         return ChatTurnResponse(
             turn_id=existing.turn_id,
             conversation_id=conversation_id,
@@ -1557,6 +1865,13 @@ async def start_chat_turn(
             or existing_user_row.get("user_id") != user_id
         ):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        log_turn_event(
+            "retry_matched",
+            conversation_id=conversation_id,
+            turn_id=payload.turn_id,
+            source="database",
+            has_reply=turn_has_terminal_reply,
+        )
         return ChatTurnResponse(
             turn_id=payload.turn_id,
             conversation_id=conversation_id,
@@ -1805,6 +2120,10 @@ async def start_chat_turn(
         )
         raise
 
+    log_turn_event(
+        "user_message_saved", conversation_id=conversation_id, turn_id=payload.turn_id
+    )
+
     # Now that the user message is committed, ping the owner's activity stream so
     # the conversation surfaces (or bumps) in their list. Done here rather than in
     # hub.start_turn because the list endpoint only lists persisted messages — a
@@ -1865,56 +2184,27 @@ async def start_chat_turn(
     )
 
 
-@chat_api_router.get(
-    "/v1/chat/conversations/{conversation_id}/stream", response_model=None
-)
-async def api_chat_conversation_stream(
-    conversation_id: str,
+async def _build_hub_sse_response(
+    *,
     request: Request,
-    current_user: Annotated[dict, Depends(get_current_user)],
-    from_seq: int = 0,
-    ack_seq: int = -1,
-    follow: bool = False,
-    event_types: str | None = None,
+    hub: ConversationStreamHub,
+    stream_key: str,
+    observed_conversation_id: str,
+    stream_kind: str,
+    from_seq: int,
+    ack_seq: int,
+    follow: bool,
+    event_types: str | None,
+    active_turns_fn: Callable[[], Sequence[ActiveTurnInfo]],
+    has_running_turn_fn: Callable[[], bool],
 ) -> StreamingResponse | JSONResponse:
-    """Subscribe to a conversation's resumable event stream from ``from_seq``.
-
-    * Replays buffered events ``>= from_seq`` then tails live ones.
-    * On buffer underrun (``from_seq`` below the oldest cached seq) returns
-      410 Gone with ``active_turns`` populated, so the client can render a
-      "still thinking" placeholder while falling back to history reload.
-    * ``ack_seq`` lets a reconnecting client tell the server it already
-      received events up to that seq; the hub uses this to suppress redundant
-      disconnect-push notifications.
-    * ``event_types`` is an optional comma-separated allow-list (e.g.
-      ``event_types=message,turn_ended``). When set, only events whose type is
-      in the set are emitted — EXCEPT the lifecycle/control frames
-      ``turn_ended``, ``heartbeat`` and ``stream_dropped``, which are always
-      emitted so the client still knows when to stop / reload / reconnect. The
-      filter applies to both replayed and live events. Follow clients that only
-      reload history use this to skip the token firehose.
-    * ``follow`` controls lifetime:
-        - ``false`` (default): "watch my reply / resume" mode. Drain the
-          buffer and stream any in-flight turn through its ``turn_ended``,
-          then close once no turn is still running. This is the dominant flow
-          (send-then-watch, refresh-mid-turn resume) and terminates cleanly.
-        - ``true``: always-on live-updates mode. Stay open with periodic
-          heartbeats so the connection also surfaces turns that start later
-          (e.g. a reply triggered from another device). Clients that prefer
-          a reconnect loop can keep using ``follow=false`` and re-subscribe.
-    """
-    user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
-    )
-    hub = get_stream_hub(request)
+    """Shared resumable SSE responder for conversation and subconversation hubs."""
     allowed_event_types = _parse_event_types(event_types)
     shutdown_event = _get_shutdown_event(request)
     heartbeat_interval = _get_heartbeat_interval(request)
 
     try:
-        handle = await hub.subscribe(
-            conversation_id, from_seq=from_seq, ack_seq=ack_seq
-        )
+        handle = await hub.subscribe(stream_key, from_seq=from_seq, ack_seq=ack_seq)
     except OutOfBufferError as exc:
         return JSONResponse(
             status_code=status.HTTP_410_GONE,
@@ -1923,16 +2213,9 @@ async def api_chat_conversation_stream(
                 "requested_from_seq": exc.requested_from_seq,
                 "min_available_seq": exc.min_available_seq,
                 "active_turns": [
-                    info.model_dump(mode="json")
-                    for info in _owned_turns(hub, conversation_id, user_id)
+                    info.model_dump(mode="json") for info in active_turns_fn()
                 ],
             },
-        )
-
-    def _has_running_turn() -> bool:
-        return any(
-            turn.user_id == user_id and turn.status == "running"
-            for turn in hub.active_turns(conversation_id)
         )
 
     def _drain_queue() -> list[StreamEvent]:
@@ -1981,7 +2264,7 @@ async def api_chat_conversation_stream(
             # is nothing left to watch. Drain anything that landed in the queue
             # in the snapshot/check window (a turn that just ended leaves its
             # tail + turn_ended there) before closing, or those events are lost.
-            if not follow and not _has_running_turn():
+            if not follow and not has_running_turn_fn():
                 for drained in _drain_queue():
                     if _should_emit(drained.type, allowed_event_types):
                         yield format_sse_event(drained)
@@ -2014,7 +2297,7 @@ async def api_chat_conversation_stream(
                     # Heartbeat timeout. If the hub dropped this subscriber (its
                     # queue overflowed), tell the client to reconnect instead of
                     # silently heartbeating into a discarded subscription.
-                    if not hub.is_subscribed(conversation_id, handle.queue):
+                    if not hub.is_subscribed(stream_key, handle.queue):
                         yield (
                             "event: stream_dropped\n"
                             'data: {"reason": "queue_overflow"}\n\n'
@@ -2022,7 +2305,7 @@ async def api_chat_conversation_stream(
                         return
                     _notify_heartbeat_observer(request)
                     yield "event: heartbeat\ndata: {}\n\n"
-                    if not follow and not _has_running_turn():
+                    if not follow and not has_running_turn_fn():
                         for drained in _drain_queue():
                             if _should_emit(drained.type, allowed_event_types):
                                 yield format_sse_event(drained)
@@ -2035,7 +2318,7 @@ async def api_chat_conversation_stream(
                 if (
                     event.type == "turn_ended"
                     and not follow
-                    and not _has_running_turn()
+                    and not has_running_turn_fn()
                 ):
                     return
 
@@ -2051,16 +2334,123 @@ async def api_chat_conversation_stream(
             finally:
                 # Synchronous + lock-free so it still runs when the ASGI server
                 # cancels this generator on client disconnect.
-                hub.unsubscribe(conversation_id, handle.queue)
+                hub.unsubscribe(stream_key, handle.queue)
 
     return StreamingResponse(
-        event_generator(),
+        observed_stream(
+            event_generator(),
+            kind=stream_kind,
+            conversation_id=observed_conversation_id,
+            follow=follow,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@chat_api_router.get(
+    "/v1/chat/conversations/{conversation_id}/stream", response_model=None
+)
+async def api_chat_conversation_stream(
+    conversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    from_seq: int = 0,
+    ack_seq: int = -1,
+    follow: bool = False,
+    event_types: str | None = None,
+) -> StreamingResponse | JSONResponse:
+    """Subscribe to a conversation's resumable event stream from ``from_seq``.
+
+    * Replays buffered events ``>= from_seq`` then tails live ones.
+    * On buffer underrun (``from_seq`` below the oldest cached seq) returns
+      410 Gone with ``active_turns`` populated, so the client can render a
+      "still thinking" placeholder while falling back to history reload.
+    * ``ack_seq`` lets a reconnecting client tell the server it already
+      received events up to that seq; the hub uses this to suppress redundant
+      disconnect-push notifications.
+    * ``event_types`` is an optional comma-separated allow-list (e.g.
+      ``event_types=message,turn_ended``). When set, only events whose type is
+      in the set are emitted — EXCEPT the lifecycle/control frames
+      ``turn_ended``, ``heartbeat`` and ``stream_dropped``, which are always
+      emitted so the client still knows when to stop / reload / reconnect. The
+      filter applies to both replayed and live events. Follow clients that only
+      reload history use this to skip the token firehose.
+    * ``follow`` controls lifetime:
+        - ``false`` (default): "watch my reply / resume" mode. Drain the
+          buffer and stream any in-flight turn through its ``turn_ended``,
+          then close once no turn is still running. This is the dominant flow
+          (send-then-watch, refresh-mid-turn resume) and terminates cleanly.
+        - ``true``: always-on live-updates mode. Stay open with periodic
+          heartbeats so the connection also surfaces turns that start later
+          (e.g. a reply triggered from another device). Clients that prefer
+          a reconnect loop can keep using ``follow=false`` and re-subscribe.
+    """
+    user_id = await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    hub = get_stream_hub(request)
+    return await _build_hub_sse_response(
+        request=request,
+        hub=hub,
+        stream_key=conversation_id,
+        observed_conversation_id=conversation_id,
+        stream_kind="conversation",
+        from_seq=from_seq,
+        ack_seq=ack_seq,
+        follow=follow,
+        event_types=event_types,
+        active_turns_fn=lambda: _owned_turns(hub, conversation_id, user_id),
+        has_running_turn_fn=lambda: any(
+            turn.user_id == user_id and turn.status == "running"
+            for turn in hub.active_turns(conversation_id)
+        ),
+    )
+
+
+@chat_api_router.get(
+    "/v1/chat/conversations/{conversation_id}/subconversations/{subconversation_id}/stream",
+    response_model=None,
+)
+async def api_chat_subconversation_stream(
+    conversation_id: str,
+    subconversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+    from_seq: int = 0,
+    ack_seq: int = -1,
+    follow: bool = True,
+    event_types: str | None = None,
+) -> StreamingResponse | JSONResponse:
+    """Read-only resumable SSE stream for peeking into a delegated subconversation."""
+    user_id = await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    await _ensure_subconversation_in_conversation(
+        db_context, conversation_id, subconversation_id
+    )
+    sub_hub = get_stream_hub(request).subconversations
+
+    def _active() -> Sequence[ActiveTurnInfo]:
+        return _subconversation_turns(request, sub_hub, subconversation_id, user_id)
+
+    return await _build_hub_sse_response(
+        request=request,
+        hub=sub_hub,
+        stream_key=subconversation_id,
+        observed_conversation_id=f"{conversation_id}/{subconversation_id}",
+        stream_kind="subconversation",
+        from_seq=from_seq,
+        ack_seq=ack_seq,
+        follow=follow,
+        event_types=event_types,
+        active_turns_fn=_active,
+        has_running_turn_fn=lambda: any(turn.status == "running" for turn in _active()),
     )
 
 
@@ -2163,7 +2553,7 @@ async def api_chat_activity_stream(
                 hub.unsubscribe_activity(handle.queue)
 
     return StreamingResponse(
-        event_generator(),
+        observed_stream(event_generator(), kind="activity"),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -2497,6 +2887,16 @@ class ServiceProfile(BaseModel):
             "no intelligence control for it."
         ),
     )
+    model_presets: list[ModelTierSummary] = Field(
+        default_factory=list,
+        description=(
+            "Specific models this profile may also be run on, in configured "
+            "order: exact-model presets with no fallback, so a turn sent with "
+            "one as its model_tier is answered by that model or fails visibly. "
+            "Kept apart from model_tiers because they are not capability "
+            "levels; a client offers them out of the way of the tier choice."
+        ),
+    )
     default_model_tier: str | None = Field(
         default=None,
         description=(
@@ -2538,6 +2938,13 @@ class ServiceProfile(BaseModel):
             "offers 'Continue in a thread' with context, and 'Move to thread...' "
             "into a thread, only on a profile where this is true; elsewhere the "
             "server refuses them with 409"
+        ),
+    )
+    has_browser_view: bool = Field(
+        default=False,
+        description=(
+            "Whether this profile drives a local or remote browser that emits "
+            "live viewport screenshots."
         ),
     )
 
@@ -2825,7 +3232,7 @@ async def run_non_streaming_turn(
                 if context.taint_tracker is not None
                 else None
             )
-            durable_request = await create_durable_confirmation(
+            durable = await create_durable_confirmation(
                 confirmation_service=api_confirmation_service,
                 db_context=context.db_context,
                 target_user_id=acting_user_id,
@@ -2841,9 +3248,11 @@ async def run_non_streaming_turn(
                 processing_profile_id=context.processing_profile_id,
                 origin_interface_type=context.interface_type,
                 origin_conversation_id=context.conversation_id,
+                origin_subconversation_id=context.subconversation_id,
                 taint_state_json=taint_state_json,
                 tool_call_review_authorization=(context.tool_call_review_authorization),
             )
+            durable_request = durable.request
             return ConfirmationOutcome(
                 kind="completed",
                 result=(
@@ -2959,6 +3368,29 @@ async def api_chat_send_message(
     )
 
 
+async def caller_owner_user_ids(
+    resolver: UserIdentityResolver | None, db_context: Database, raw_user_id: str
+) -> set[str]:
+    """Every stored owner id that canonicalizes to the caller's identity.
+
+    The configured aliases (own id plus Telegram/OIDC ids), widened by
+    canonicalizing every distinct stored owner id so historical un-normalized
+    forms (mixed case, padded ``Name <email>``) attribute exactly as the old
+    canonicalize-then-compare post-filter did.
+    """
+    if resolver is None:
+        return {raw_user_id}
+    owner_user_ids = resolver.owner_ids_canonicalizing_to(raw_user_id)
+    stored_owner_ids = (
+        await db_context.message_history.list_distinct_user_message_owner_ids()
+    )
+    return owner_user_ids | {
+        stored_id
+        for stored_id in stored_owner_ids
+        if resolver.canonicalize_owner_id(stored_id) == raw_user_id
+    }
+
+
 @chat_api_router.get("/v1/chat/conversations")
 async def get_conversations(
     request: Request,
@@ -2972,6 +3404,7 @@ async def get_conversations(
     date_to: str | None = None,  # Expected as YYYY-MM-DD string
     q: str | None = None,
     kind: Literal["ordinary"] | None = None,
+    include_count: bool = True,
 ) -> ConversationListResponse:
     """
     Get a list of chat conversations for the web interface.
@@ -2991,6 +3424,10 @@ async def get_conversations(
         date_to: Filter conversations with messages before this date (YYYY-MM-DD)
         kind: ``ordinary`` leaves out Homes and threads, which a client lists
             separately
+        include_count: ``false`` skips computing ``count`` (returned as null).
+            A client that pages until it gets fewer than ``limit`` rows does
+            not need it, and for a common search term it costs more than the
+            page.
 
     Returns:
         List of conversation summaries the caller owns, with metadata
@@ -3036,20 +3473,7 @@ async def get_conversations(
     # canonicalizing every distinct stored owner id so historical un-normalized
     # forms (mixed case, padded ``Name <email>``) attribute exactly as the old
     # canonicalize-then-compare post-filter did.
-    owner_user_ids = (
-        resolver.owner_ids_canonicalizing_to(raw_user_id)
-        if resolver is not None
-        else {raw_user_id}
-    )
-    if resolver is not None:
-        stored_owner_ids = (
-            await db_context.message_history.list_distinct_user_message_owner_ids()
-        )
-        owner_user_ids |= {
-            stored_id
-            for stored_id in stored_owner_ids
-            if resolver.canonicalize_owner_id(stored_id) == raw_user_id
-        }
+    owner_user_ids = await caller_owner_user_ids(resolver, db_context, raw_user_id)
 
     summaries, total = await db_context.message_history.get_conversation_summaries(
         interface_type=interface_type,
@@ -3062,6 +3486,7 @@ async def get_conversations(
         owner_user_ids=owner_user_ids,
         search_query=q,
         ordinary_only=kind == "ordinary",
+        include_count=include_count,
     )
     kinds = await db_context.conversation_threads.kinds_for([
         summary["conversation_id"] for summary in summaries
@@ -3142,12 +3567,86 @@ async def revoke_conversation_share(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-def _serialize_conversation_messages(
+@chat_api_router.get(
+    "/v1/chat/conversations/{conversation_id}/messages/{message_id}/share",
+)
+async def get_message_share_status(
+    conversation_id: str,
+    message_id: int,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> ConversationShareStatusResponse:
+    """Return one message's share status to the conversation owner."""
+    await _ensure_user_owns_persisted_conversation(
+        request, current_user, conversation_id
+    )
+    await _shareable_message_row(db_context, conversation_id, message_id)
+    share = await db_context.conversation_shares.get_by_message(message_id)
+    return ConversationShareStatusResponse(active=share is not None)
+
+
+@chat_api_router.post(
+    "/v1/chat/conversations/{conversation_id}/messages/{message_id}/share",
+)
+async def create_message_share(
+    conversation_id: str,
+    message_id: int,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> ConversationShareResponse:
+    """Rotate and return a read-only link to one message for its owner."""
+    owner_user_id = await _ensure_user_owns_persisted_conversation(
+        request, current_user, conversation_id
+    )
+    await _shareable_message_row(db_context, conversation_id, message_id)
+    token = secrets.token_urlsafe(32)
+    await db_context.conversation_shares.rotate_message(
+        message_id, conversation_id, owner_user_id, _share_token_hash(token)
+    )
+    return ConversationShareResponse(share_url=f"/shared/conversations/{token}")
+
+
+@chat_api_router.delete(
+    "/v1/chat/conversations/{conversation_id}/messages/{message_id}/share",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def revoke_message_share(
+    conversation_id: str,
+    message_id: int,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> Response:
+    """Revoke one message's read-only link as the conversation owner.
+
+    Not subject to the shareable check: a link is always the owner's to stop,
+    and the row it names may be gone.
+    """
+    await _ensure_user_owns_persisted_conversation(
+        request, current_user, conversation_id
+    )
+    share = await db_context.conversation_shares.get_by_message(message_id)
+    if share is not None and share.conversation_id == conversation_id:
+        await db_context.conversation_shares.revoke_message(message_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def serialize_conversation_messages(
     messages: list[MessageHistoryRow],
+    feedback_by_turn: Mapping[str, TurnFeedback] | None = None,
 ) -> list[ConversationMessage]:
     """Convert visible history rows to the public conversation message shape."""
     response_messages: list[ConversationMessage] = []
     for msg in messages:
+        turn_id = msg.get("turn_id")
+        feedback = (
+            feedback_by_turn.get(turn_id)
+            if feedback_by_turn is not None and turn_id is not None
+            else None
+        )
         if not all(key in msg for key in ["internal_id", "role", "timestamp"]):
             continue
 
@@ -3164,7 +3663,7 @@ def _serialize_conversation_messages(
                 turn_id=msg.get("turn_id"),
                 role=msg["role"],
                 content=msg.get("content"),
-                timestamp=msg["timestamp"],
+                timestamp=_as_utc(msg["timestamp"]),
                 tool_calls=tool_calls_dicts,
                 tool_call_id=msg.get("tool_call_id"),
                 error_traceback=msg.get("error_traceback"),
@@ -3180,6 +3679,13 @@ def _serialize_conversation_messages(
                 reasoning_info=msg.get("reasoning_info"),
                 echoed_from_thread=msg.get("echoed_from_conversation_id"),
                 moved_to_thread=msg.get("moved_to_conversation_id"),
+                started_thread=msg.get("started_thread_conversation_id"),
+                review_rejection=(
+                    ReviewRejectionNotice.from_stored(rejection)
+                    if (rejection := msg.get("review_rejection")) is not None
+                    else None
+                ),
+                feedback=feedback.rating if feedback is not None else None,
                 metadata=None,
             )
         )
@@ -3195,6 +3701,7 @@ async def get_conversation_messages(
     attachment_registry: Annotated[
         "AttachmentRegistry", Depends(get_attachment_registry)
     ],
+    before_id: int | None = None,
     before: str | None = None,  # ISO timestamp string
     after: str | None = None,  # ISO timestamp string
     limit: int = 50,
@@ -3205,6 +3712,8 @@ async def get_conversation_messages(
 
     Args:
         conversation_id: The conversation identifier
+        before_id: Get messages older than this message id, the cursor a
+            client paging back through history it holds should use
         before: Get messages before this timestamp (ISO format)
         after: Get messages after this timestamp (ISO format)
         limit: Maximum number of messages to return (default: 50, use 0 for all)
@@ -3275,19 +3784,24 @@ async def get_conversation_messages(
             after=after_dt,
             limit=actual_limit,
             include_subconversations=False,
+            before_id=before_id,
         )
 
     # Persisted attachment metadata is incomplete by design (see the helper), so
     # resolve it before serializing: clients decide from the mime type whether to
     # render an attachment inline as an image.
-    await _enrich_persisted_attachments(
+    await enrich_persisted_attachments(
         messages,
         db_context=db_context,
         attachment_registry=attachment_registry,
         acting_user_id=user_id,
     )
 
-    response_messages = _serialize_conversation_messages(messages)
+    feedback_by_turn = await db_context.turn_feedback.for_turns(
+        turn_ids={turn_id for msg in messages if (turn_id := msg.get("turn_id"))},
+        user_id=user_id,
+    )
+    response_messages = serialize_conversation_messages(messages, feedback_by_turn)
 
     # Get total message count for the conversation
     total_message_count = (
@@ -3362,6 +3876,7 @@ async def get_conversation_messages(
         conversation_kind=conversation_kind,
         thread=thread_response,
         active_turns=active_turns,
+        browser_view=_browser_view_frame_info(hub, conversation_id),
     )
 
 
@@ -3372,6 +3887,28 @@ def _as_utc(value: datetime) -> datetime:
     # SQLite hands timezone columns back naive; clients read a naive ISO
     # string in their own local zone.
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def pending_delegation_response(entry: PendingDelegationSummary) -> PendingDelegation:
+    """The API shape of a delegation the conversation is waiting on."""
+    run = entry["run"]
+    return PendingDelegation(
+        delegation_id=run["delegation_id"],
+        target_profile_id=run["target_service_id"],
+        status=run["status"],
+        request_preview=run["request_text"][:_REQUEST_PREVIEW_CHARS],
+        created_at=_as_utc(run["created_at"]),
+        started_at=(
+            _as_utc(run["started_at"]) if run["started_at"] is not None else None
+        ),
+        completed_at=(
+            _as_utc(run["completed_at"]) if run["completed_at"] is not None else None
+        ),
+        cancel_requested=run["cancel_requested_at"] is not None,
+        children_total=entry["children_total"],
+        children_finished=entry["children_finished"],
+        subconversation_id=run["subconversation_id"],
+    )
 
 
 @chat_api_router.get("/v1/chat/conversations/{conversation_id}/pending-delegations")
@@ -3395,29 +3932,211 @@ async def get_pending_delegations(
     )
     return PendingDelegationsResponse(
         conversation_id=conversation_id,
-        delegations=[
-            PendingDelegation(
-                delegation_id=entry["run"]["delegation_id"],
-                target_profile_id=entry["run"]["target_service_id"],
-                status=entry["run"]["status"],
-                request_preview=entry["run"]["request_text"][:_REQUEST_PREVIEW_CHARS],
-                created_at=_as_utc(entry["run"]["created_at"]),
-                started_at=(
-                    _as_utc(entry["run"]["started_at"])
-                    if entry["run"]["started_at"] is not None
-                    else None
-                ),
-                completed_at=(
-                    _as_utc(entry["run"]["completed_at"])
-                    if entry["run"]["completed_at"] is not None
-                    else None
-                ),
-                cancel_requested=entry["run"]["cancel_requested_at"] is not None,
-                children_total=entry["children_total"],
-                children_finished=entry["children_finished"],
+        delegations=[pending_delegation_response(entry) for entry in pending],
+    )
+
+
+@chat_api_router.get(
+    "/v1/chat/conversations/{conversation_id}/subconversations/{subconversation_id}/messages"
+)
+async def get_subconversation_messages(
+    conversation_id: str,
+    subconversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+    attachment_registry: Annotated[
+        "AttachmentRegistry", Depends(get_attachment_registry)
+    ],
+    before_id: int | None = None,
+    before: str | None = None,
+    after: str | None = None,
+    limit: int = 50,
+) -> SubconversationMessagesResponse:
+    """Get read-only messages and live turn state for a delegated subconversation."""
+    user_id = await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    run = await _ensure_subconversation_in_conversation(
+        db_context, conversation_id, subconversation_id
+    )
+
+    before_dt = None
+    after_dt = None
+    try:
+        if before:
+            before_dt = datetime.fromisoformat(before.replace("Z", "+00:00"))
+        if after:
+            after_dt = datetime.fromisoformat(after.replace("Z", "+00:00"))
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid timestamp format. Use ISO format (e.g., 2024-01-15T10:30:00Z): {e}",
+        ) from e
+
+    effective_limit = 500 if limit <= 0 else limit
+    (
+        messages,
+        has_more_before,
+        has_more_after,
+    ) = await db_context.message_history.get_subconversation_messages_paginated(
+        conversation_id=conversation_id,
+        subconversation_id=subconversation_id,
+        before=before_dt,
+        after=after_dt,
+        limit=effective_limit,
+        before_id=before_id,
+    )
+
+    await enrich_persisted_attachments(
+        messages,
+        db_context=db_context,
+        attachment_registry=attachment_registry,
+        acting_user_id=user_id,
+    )
+    response_messages = serialize_conversation_messages(messages, {})
+    total_message_count = (
+        await db_context.message_history.get_subconversation_message_count(
+            conversation_id,
+            subconversation_id,
+        )
+    )
+
+    hub = get_stream_hub(request)
+    sub_hub = hub.subconversations
+    active_turns = _subconversation_turns(request, sub_hub, subconversation_id, user_id)
+
+    delegation_model: PendingDelegation | None = None
+    if run is not None:
+        (
+            children_total,
+            children_finished,
+        ) = await db_context.delegation_runs.count_children_for_subconversation(
+            conversation_id=conversation_id,
+            source_subconversation_id=subconversation_id,
+        )
+        delegation_model = pending_delegation_response(
+            PendingDelegationSummary(
+                run=run,
+                children_total=children_total,
+                children_finished=children_finished,
             )
-            for entry in pending
+        )
+
+    pending_children = await db_context.delegation_runs.list_pending_children(
+        conversation_id=conversation_id,
+        source_subconversation_id=subconversation_id,
+    )
+
+    return SubconversationMessagesResponse(
+        conversation_id=conversation_id,
+        subconversation_id=subconversation_id,
+        delegation=delegation_model,
+        delegation_error=run["error"] if run is not None else None,
+        request_text=run["request_text"] if run is not None else None,
+        child_delegations=[
+            pending_delegation_response(entry) for entry in pending_children
         ],
+        messages=response_messages,
+        count=len(response_messages),
+        total_messages=total_message_count,
+        has_more_before=has_more_before,
+        has_more_after=has_more_after,
+        active_turns=active_turns,
+        browser_view=_browser_view_frame_info(hub, conversation_id, subconversation_id),
+    )
+
+
+def _browser_view_image_response(
+    hub: ConversationStreamHub,
+    conversation_id: str,
+    subconversation_id: str | None = None,
+) -> Response:
+    frame = hub.browser_live_view.get_frame(conversation_id, subconversation_id)
+    if frame is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No live browser screenshot is available",
+        )
+    return Response(
+        content=frame.image_bytes,
+        media_type=frame.mime_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Browser-Frame-Id": frame.frame_id,
+        },
+    )
+
+
+@chat_api_router.get("/v1/chat/conversations/{conversation_id}/browser-view")
+async def get_conversation_browser_view(
+    conversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+) -> BrowserViewResponse:
+    """Return metadata for the latest live browser screenshot in a conversation."""
+    await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    frame_info = _browser_view_frame_info(get_stream_hub(request), conversation_id)
+    return BrowserViewResponse(available=frame_info is not None, frame=frame_info)
+
+
+@chat_api_router.get("/v1/chat/conversations/{conversation_id}/browser-view/frame")
+async def get_conversation_browser_view_frame(
+    conversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+) -> Response:
+    """Return the latest live browser screenshot image for a conversation."""
+    await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    return _browser_view_image_response(get_stream_hub(request), conversation_id)
+
+
+@chat_api_router.get(
+    "/v1/chat/conversations/{conversation_id}/subconversations/{subconversation_id}/browser-view"
+)
+async def get_subconversation_browser_view(
+    conversation_id: str,
+    subconversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> BrowserViewResponse:
+    """Return metadata for the latest live browser screenshot in a subconversation."""
+    await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    await _ensure_subconversation_in_conversation(
+        db_context, conversation_id, subconversation_id
+    )
+    frame_info = _browser_view_frame_info(
+        get_stream_hub(request), conversation_id, subconversation_id
+    )
+    return BrowserViewResponse(available=frame_info is not None, frame=frame_info)
+
+
+@chat_api_router.get(
+    "/v1/chat/conversations/{conversation_id}/subconversations/{subconversation_id}/browser-view/frame"
+)
+async def get_subconversation_browser_view_frame(
+    conversation_id: str,
+    subconversation_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> Response:
+    """Return the latest live browser screenshot image for a subconversation."""
+    await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, allow_new=False
+    )
+    await _ensure_subconversation_in_conversation(
+        db_context, conversation_id, subconversation_id
+    )
+    return _browser_view_image_response(
+        get_stream_hub(request), conversation_id, subconversation_id
     )
 
 
@@ -3432,31 +4151,45 @@ async def get_shared_conversation_messages(
     attachment_registry: Annotated[
         "AttachmentRegistry", Depends(get_attachment_registry)
     ],
-) -> ConversationMessagesResponse:
+) -> SharedConversationMessagesResponse:
     """Return a read-only transcript to an authenticated share-link holder.
 
     The diagnostics readonly token also authenticates here, so a coding agent
     given the link can read the conversation; see route_auth.DIAGNOSTICS_TOKEN_ROUTES.
     """
     share = await _get_active_conversation_share(request, db_context, token)
-    history_by_chat = await db_context.message_history.get_all_grouped(
-        interface_type=None,
-        conversation_id=share.conversation_id,
-        include_subconversations=False,
-    )
-    messages = [
-        message
-        for (
-            _interface_type,
-            conversation_id,
-        ), conversation_messages in history_by_chat.items()
-        if conversation_id == share.conversation_id
-        for message in conversation_messages
-    ]
-    messages.sort(
-        key=lambda message: message.get("timestamp", datetime.min.replace(tzinfo=UTC))
-    )
-    await _enrich_persisted_attachments(
+    if share.message_id is not None:
+        messages = [
+            _message_only(
+                await _shareable_message_row(
+                    db_context, share.conversation_id, share.message_id
+                )
+            )
+        ]
+    else:
+        history_by_chat = await db_context.message_history.get_all_grouped(
+            interface_type=None,
+            conversation_id=share.conversation_id,
+            include_subconversations=False,
+        )
+        messages = [
+            message
+            for (
+                _interface_type,
+                conversation_id,
+            ), conversation_messages in history_by_chat.items()
+            if conversation_id == share.conversation_id
+            for message in conversation_messages
+            # A review-rejection card is addressed to the owner: its reason can
+            # quote what the refused script read, and its links are theirs.
+            if message.get("review_rejection_key") is None
+        ]
+        messages.sort(
+            key=lambda message: message.get(
+                "timestamp", datetime.min.replace(tzinfo=UTC)
+            )
+        )
+    await enrich_persisted_attachments(
         messages,
         db_context=db_context,
         attachment_registry=attachment_registry,
@@ -3472,8 +4205,8 @@ async def get_shared_conversation_messages(
                 attachment["content_url"] = shared_url
                 attachment["url"] = shared_url
 
-    response_messages = _serialize_conversation_messages(messages)
-    return ConversationMessagesResponse(
+    response_messages = serialize_conversation_messages(messages)
+    return SharedConversationMessagesResponse(
         conversation_id=share.conversation_id,
         messages=response_messages,
         count=len(response_messages),
@@ -3482,6 +4215,7 @@ async def get_shared_conversation_messages(
         has_more_after=False,
         latest_user_profile_id=None,
         active_turns=[],
+        share_scope="conversation" if share.message_id is None else "message",
     )
 
 
@@ -3507,6 +4241,14 @@ async def serve_shared_conversation_attachment(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from exc
 
     share = await _get_active_conversation_share(request, db_context, token)
+    if share.message_id is not None:
+        row = await _shareable_message_row(
+            db_context, share.conversation_id, share.message_id
+        )
+        if attachment_id not in {
+            attachment.get("attachment_id") for attachment in row["attachments"] or []
+        }:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     attachment = await attachment_registry.get_attachment(
         db_context,
         attachment_id,
@@ -3842,6 +4584,25 @@ async def confirm_tool_execution(
     )
 
 
+def pending_confirmation_response(
+    row: ConfirmationRequestRow, now: datetime
+) -> PendingToolConfirmation:
+    """The API shape of a durable confirmation awaiting the user."""
+    return PendingToolConfirmation(
+        request_id=row["id"],
+        tool_name=row["tool_name"],
+        tool_call_id=row["tool_call_id"],
+        confirmation_prompt=row["confirmation_prompt"],
+        args=row["tool_args_json"],
+        created_at=row["created_at"],
+        expires_at=row["expires_at"],
+        timeout_seconds=(row["expires_at"] - row["created_at"]).total_seconds(),
+        time_remaining_seconds=max(0.0, (row["expires_at"] - now).total_seconds()),
+        origin_interface_type=row["origin_interface_type"],
+        conversation_id=row["origin_conversation_id"],
+    )
+
+
 @chat_api_router.get("/v1/chat/confirmations/pending")
 async def list_pending_tool_confirmations(
     request: Request,
@@ -3853,22 +4614,7 @@ async def list_pending_tool_confirmations(
     rows = await confirmation_service.list_pending_for_user(
         user_id=current_user["user_identifier"]
     )
-    confirmations = [
-        PendingToolConfirmation(
-            request_id=row["id"],
-            tool_name=row["tool_name"],
-            tool_call_id=row["tool_call_id"],
-            confirmation_prompt=row["confirmation_prompt"],
-            args=row["tool_args_json"],
-            created_at=row["created_at"],
-            expires_at=row["expires_at"],
-            timeout_seconds=(row["expires_at"] - row["created_at"]).total_seconds(),
-            time_remaining_seconds=max(0.0, (row["expires_at"] - now).total_seconds()),
-            origin_interface_type=row["origin_interface_type"],
-            conversation_id=row["origin_conversation_id"],
-        )
-        for row in rows
-    ]
+    confirmations = [pending_confirmation_response(row, now) for row in rows]
     return PendingToolConfirmationsResponse(confirmations=confirmations)
 
 
@@ -4038,6 +4784,11 @@ async def get_available_profiles(
                     or profile_id == default_processing_service.service_config.id
                 ),
                 receives_household_context=service_config.receives_household_context,
+                has_browser_view=any(
+                    tool_name.startswith("browser_")
+                    or tool_name in COMPUTER_USE_FUNCTION_NAMES
+                    for tool_name in available_tools
+                ),
                 llm_model=getattr(service_config, "llm_model", None),
                 available_tools=sorted(available_tools),
                 enabled_mcp_servers=sorted(enabled_mcp_servers),
@@ -4051,6 +4802,17 @@ async def get_available_profiles(
                         description=option.description,
                     )
                     for option in eligibility.selectable
+                ],
+                # A person may name any preset a delegating model may: the
+                # admission gate already accepts them from a user.
+                model_presets=[
+                    ModelTierSummary(
+                        id=option.id,
+                        label=option.label,
+                        description=option.description,
+                    )
+                    for option in eligibility.delegation
+                    if option.id not in eligibility.selectable_ids
                 ],
                 default_model_tier=eligibility.default_tier,
                 # What this deployment will actually do, not what the profile

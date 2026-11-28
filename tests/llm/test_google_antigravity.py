@@ -1,11 +1,13 @@
 """Test the Google Antigravity managed agent path through the Interactions API."""
 
+import asyncio
 import importlib
 from collections.abc import AsyncGenerator, Generator
 from dataclasses import dataclass
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import httpx
+import httpx2
 import pytest
 from google import genai
 from google.genai import errors as genai_errors
@@ -39,6 +41,7 @@ from family_assistant.llm.providers import google_genai_client
 from family_assistant.llm.providers.google_genai_client import (
     GoogleGenAIClient,
     SandboxFile,
+    SandboxFileMissingError,
     is_antigravity_model,
     is_deep_research_model,
     is_interactions_agent_model,
@@ -151,7 +154,9 @@ def _completing_stream(
 
 def _accept_submissions(sdk: _SdkCalls) -> AsyncMock:
     """Make the SDK's create() accept a submit-path request, and return it."""
-    sdk.create.return_value = Interaction(id="inter_ag_submitted", status="in_progress")
+    sdk.create.return_value = Interaction(
+        id="inter_ag_submitted", status="in_progress", environment_id="env_1"
+    )
     return sdk.create
 
 
@@ -483,10 +488,11 @@ async def test_submit_path_uploads_files_into_an_environment(
 async def test_uploaded_environment_carries_the_egress_policy(
     sdk: _SdkCalls,
 ) -> None:
-    """A run on an existing environment ignores ``env`` sent with the run, so
-    network and env are set when the environment is created."""
+    """When ``env`` is present, the run creates the sandbox implicitly with
+    network and env, uploads the files into the returned ``environment_id``,
+    and tells the agent in the prompt that they are being uploaded."""
     client = _egress_client(_STORED_GITHUB)
-    _accept_submissions(sdk)
+    create = _accept_submissions(sdk)
 
     await client.start_agent_interaction(
         [UserMessage(content="Fix the bug in this file.")],
@@ -497,10 +503,22 @@ async def test_uploaded_environment_carries_the_egress_policy(
         ],
     )
 
-    sdk.create_environment.assert_awaited_once_with(
-        client.client.aio.environments,
-        network=_STORED_GITHUB.network,
-        extra_body={"env": _STORED_GITHUB.env},
+    sdk.create_environment.assert_not_awaited()
+    assert create.call_args.kwargs["environment"] == {
+        "type": "remote",
+        "network": _STORED_GITHUB.network,
+        "env": _STORED_GITHUB.env,
+    }
+    assert (
+        "`/workspace/a.py` is being uploaded into the sandbox right now"
+        in create.call_args.kwargs["input"]
+    )
+    sdk.upload.assert_awaited_once_with(
+        client.client.aio.environments.files,
+        environment="env_1",
+        path="/workspace/a.py",
+        file=b"x = 1\n",
+        mime_type="text/x-python",
     )
 
 
@@ -612,21 +630,27 @@ _STORED_GITHUB = EgressResolution(
 async def test_a_stored_git_credential_is_bound_to_the_sandbox_variable(
     sdk: _SdkCalls,
 ) -> None:
-    """The binding is made when the sandbox is created.
+    """The binding rides the run's environment block without pre-creating an
+    environment.
 
-    A run in an existing environment ignores an ``env`` sent with the run, so
-    the variable has to be on the environment itself.
+    The environments API's create call rejects ``env`` as an unknown
+    parameter, and ``interactions.create`` rejects ``env`` alongside
+    ``environment_id``, so a first run with ``env`` lets the interaction
+    create the environment implicitly.
     """
     client = _egress_client(_STORED_GITHUB)
     create = _accept_submissions(sdk)
 
     await client.start_agent_interaction([UserMessage(content="Fix the bug.")])
 
-    assert sdk.create_environment.await_args.kwargs["extra_body"] == {
-        "env": {GITHUB_GIT_AUTH_ENV: {"credential": "fa-egress-github-app-1-git"}}
+    sdk.create_environment.assert_not_awaited()
+    assert create.call_args.kwargs["environment"] == {
+        "type": "remote",
+        "network": _STORED_GITHUB.network,
+        "env": {GITHUB_GIT_AUTH_ENV: {"credential": "fa-egress-github-app-1-git"}},
     }
     body = _CREATE_INTERACTION_ADAPTER.validate_python(create.call_args.kwargs)
-    assert body.environment.environment_id == "env_1"
+    assert body.environment.environment_id is None
 
 
 @pytest.mark.asyncio
@@ -693,6 +717,22 @@ async def test_a_connection_blip_while_polling_is_transient(
     """One failed poll of a long run must reschedule, not fail the delegation."""
     client = _egress_client("disabled")
     sdk.get.side_effect = _connection_blip()
+
+    with pytest.raises(DelegationTransientError):
+        await client.get_agent_interaction("inter_long_running")
+
+
+@pytest.mark.asyncio
+async def test_a_connection_blip_on_the_httpx2_transport_is_transient(
+    sdk: _SdkCalls,
+) -> None:
+    """google-genai 3 runs on httpx2, whose transport errors are not httpx's."""
+    client = _egress_client("disabled")
+    request = httpx2.Request("GET", "https://generativelanguage.googleapis.com/")
+    cause = httpx2.ConnectError("All connection attempts failed", request=request)
+    error = _SDK_COMPAT_ERRORS.APIConnectionError(message=str(cause), request=request)
+    error.__cause__ = cause
+    sdk.get.side_effect = error
 
     with pytest.raises(DelegationTransientError):
         await client.get_agent_interaction("inter_long_running")
@@ -844,6 +884,37 @@ async def test_a_resumed_run_continues_in_its_predecessors_sandbox(
 
 
 @pytest.mark.asyncio
+async def test_a_resumed_run_omits_env_because_the_existing_sandbox_already_holds_it(
+    sdk: _SdkCalls,
+) -> None:
+    """The API rejects ``env`` alongside ``environment_id`` with ``Updating
+    environment variables for an existing environment is not supported``, and
+    the predecessor's sandbox already holds the ``env`` bound at creation."""
+    client = _egress_client(_STORED_GITHUB)
+    create = _accept_submissions(sdk)
+    _previous_run_in(sdk, "env_prev")
+
+    await client.start_agent_interaction(
+        [UserMessage(content="Now push the fix.")],
+        previous_interaction_id="inter_prev",
+        sandbox_files=[
+            SandboxFile(
+                path="/workspace/patch.diff", content=b"diff", mime_type="text/plain"
+            )
+        ],
+    )
+
+    sdk.create_environment.assert_not_awaited()
+    assert sdk.upload.await_args.kwargs["environment"] == "env_prev"
+    assert create.call_args.kwargs["environment"] == {
+        "type": "remote",
+        "environment_id": "env_prev",
+        "network": _STORED_GITHUB.network,
+    }
+    assert "being uploaded" not in create.call_args.kwargs["input"]
+
+
+@pytest.mark.asyncio
 async def test_an_upload_into_a_sandbox_not_yet_visible_is_retried(
     sdk: _SdkCalls,
     monkeypatch: pytest.MonkeyPatch,
@@ -937,5 +1008,104 @@ async def test_a_file_that_stays_missing_is_lost_not_the_run(
     client = _egress_client("disabled")
     sdk.download.side_effect = _download_not_found()
 
-    with pytest.raises(DelegationPermanentError, match="could not be read back"):
+    with pytest.raises(SandboxFileMissingError, match="could not be read back"):
         await client.download_sandbox_file("env_1", "workspace/outputs/a.stl")
+
+
+class _HangingEventStream:
+    """A running agent's event stream: its steps so far, then nothing, forever."""
+
+    def __init__(self, events: list[dict[str, object]]) -> None:
+        self._events = events
+        self.closed = False
+
+    def __aiter__(self) -> AsyncGenerator[dict[str, object]]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncGenerator[dict[str, object]]:
+        for event in self._events:
+            yield event
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+# The shapes a live run's stream sent (2026-10-21 probe), trimmed.
+_RUNNING_AGENT_EVENTS: list[dict[str, object]] = [
+    {"event_type": "interaction.created", "interaction": {"status": "in_progress"}},
+    {"event_type": "step.start", "step": {"type": "thought"}},
+    {
+        "event_type": "step.delta",
+        "delta": {
+            "type": "thought_summary",
+            "content": {"text": "**Building** the plate"},
+        },
+    },
+    {"event_type": "step.stop"},
+    {
+        "event_type": "step.start",
+        "step": {
+            "type": "code_execution_call",
+            "id": "call_1",
+            "arguments": {"code": "python build.py", "language": "bash"},
+        },
+    },
+    {"event_type": "step.stop"},
+    {
+        "event_type": "step.start",
+        "step": {
+            "type": "code_execution_result",
+            "call_id": "call_1",
+            "result": "Traceback: boom",
+            "is_error": True,
+        },
+    },
+    {"event_type": "step.stop"},
+]
+
+
+@pytest.mark.asyncio
+async def test_a_peek_reads_a_running_agents_steps_then_lets_go(
+    sdk: _SdkCalls,
+) -> None:
+    """The stream of a run in progress never ends, so the read is time-boxed."""
+    client = _egress_client("disabled")
+    stream = _HangingEventStream(_RUNNING_AGENT_EVENTS)
+    sdk.get.return_value = stream
+
+    steps = await client.peek_agent_interaction("inter_running", read_seconds=0.2)
+
+    assert [(step.kind, step.text, step.is_error) for step in steps] == [
+        ("thought", "**Building** the plate", False),
+        ("code_execution_call", "python build.py", False),
+        ("code_execution_result", "Traceback: boom", True),
+    ]
+    sdk.get.assert_awaited_once_with(ANY, "inter_running", stream=True)
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("unavailable", DelegationTransientError),
+        ("permission_denied", DelegationPermanentError),
+    ],
+)
+async def test_an_error_frame_fails_the_peek_rather_than_reading_as_progress(
+    sdk: _SdkCalls,
+    code: str,
+    expected: type[Exception],
+) -> None:
+    """The steps before a provider failure are not a successful look."""
+    client = _egress_client("disabled")
+    stream = _HangingEventStream([
+        *_RUNNING_AGENT_EVENTS[:6],
+        {"event_type": "error", "error": {"code": code, "message": "backend gone"}},
+    ])
+    sdk.get.return_value = stream
+
+    with pytest.raises(expected, match="backend gone"):
+        await client.peek_agent_interaction("inter_running", read_seconds=5.0)
+    assert stream.closed

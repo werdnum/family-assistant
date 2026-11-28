@@ -42,12 +42,13 @@ confirmation waiters/managers, etc.). Their `run()` tasks are tracked in
 
 The workers are no longer interchangeable. A **general** worker picks up any queued task, as
 described above; a **reserved** worker (`AppConfig.reserved_task_worker_count`, **default 1**) takes
-only interactive work, and only the part of it that cannot park on another queued task, so a burst
-of background work cannot delay a reminder or the confirmation that releases a parked delegated run.
-Both kinds come from the same builder and differ only by a minimum priority, which keeps the
+only interactive work, so a burst of background work cannot delay a reminder or a confirmation. Both
+kinds come from the same builder and differ only by a minimum priority, which keeps the
 health-monitor restart below unchanged. See
-[task-queue-priority-lanes.md](task-queue-priority-lanes.md) for the lanes and for why the
-reservation excludes parking handlers.
+[task-queue-priority-lanes.md](task-queue-priority-lanes.md) for the lanes. The reservation once
+also excluded handlers that park on another queued task; nothing parks a worker since background
+turns moved off the task worker (see
+[background-turns-off-the-task-worker.md](background-turns-off-the-task-worker.md)).
 
 ### Dedicated engine per worker
 
@@ -90,8 +91,13 @@ registered for fan-out too.
 `_monitor_task_worker_health` periodically calls `_check_and_restart_workers`, which checks each
 worker **individually**. A worker whose `run()` task is done (crashed, exited, or cancelled) is
 restarted in place — the same `TaskWorker` instance (same engine, same handlers) is given a fresh
-`run()` task at the same pool index — without disturbing healthy siblings. A worker with no activity
-beyond `WORKER_INACTIVITY_TIMEOUT` is cancelled and restarted the same way.
+`run()` task at the same pool index — without disturbing healthy siblings. A stuck worker is
+cancelled and restarted the same way. A busy worker is stuck once its current task has run past its
+own handler timeout by `WORKER_STUCK_GRACE_SECONDS`, so a long-budget handler is judged against its
+budget; an idle one is stuck once it has completed no poll for `WORKER_IDLE_STUCK_SECONDS`. While a
+handler runs, its worker renews the task's claim every `TASK_CLAIM_RENEW_SECONDS`, so the
+stale-claim cutoff bounds how long a crashed worker's task waits rather than how long a handler may
+run.
 
 ### Per-task-type handler timeout overrides
 

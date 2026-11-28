@@ -65,12 +65,17 @@ MCP_SERVER_IDS = (
 CONFINED_NON_SENSITIVE_READ_ALLOWLIST = {
     # Static documentation shipped with the application, not acting-user data.
     "get_user_documentation_content": "packaged application documentation",
+    # A public forecast for a location the model names.
+    "get_weather_forecast": "public weather forecast",
     # Reads of the browser page already open. Ordinary browsing is untrusted but
     # not private; a credential-protected session records its own sensitive read
     # when the backend is resolved (get_browser_backend).
     "browser_snapshot": "current browser page",
     "browser_wait": "current browser page",
     "browser_extract": "current browser page",
+    "browser_scroll": "current browser page",
+    "scroll": "current browser page",
+    "wait": "current browser page",
     "browser_screenshot": "current browser page",
     "take_screenshot": "current browser page",
 }
@@ -325,10 +330,12 @@ def test_delegation_to_engineer_is_review_gated_not_blocked() -> None:
     profile_by_id = {profile.id: profile for profile in profiles}
     delegate = _delegate_descriptor()
 
-    # Every profile that can delegate at all must route the engineer through a
-    # review gate (never an unconditional allow or confirm). browser_profile
-    # and telephone each replace tools_policy wholesale, so each needs its own
-    # gate; default_assistant and complex_tasks inherit default_profile_settings.
+    # Every profile that can delegate to the engineer must route it through a
+    # review gate (never an unconditional allow or confirm). browser_profile is
+    # a clean room whose outbound delegations are pinned to non-household
+    # targets, so it denies engineer outright like the other confined browser
+    # profiles; telephone replaces tools_policy wholesale and keeps its gate;
+    # default_assistant and complex_tasks inherit default_profile_settings.
     source_engines = {
         "default_profile_settings": PolicyEngine.from_policy_config(
             default_settings.tools_policy
@@ -339,9 +346,6 @@ def test_delegation_to_engineer_is_review_gated_not_blocked() -> None:
         "telephone": PolicyEngine.from_policy_config(
             profile_by_id["telephone"].tools_policy
         ),
-        "browser_profile": PolicyEngine.from_policy_config(
-            profile_by_id["browser_profile"].tools_policy
-        ),
     }
 
     for source_id, engine in source_engines.items():
@@ -351,6 +355,36 @@ def test_delegation_to_engineer_is_review_gated_not_blocked() -> None:
             can_confirm=True,
         )
         assert to_engineer.decision is ToolPolicyDecision.REVIEW, source_id
+
+    browser_engine = PolicyEngine.from_policy_config(
+        profile_by_id["browser_profile"].tools_policy
+    )
+    for allowed_target in (
+        "browser_visual_profile",
+        "credential_browser_profile",
+        "browser_profile",
+        "coder",
+        "research",
+        "research_max",
+    ):
+        decision = browser_engine.evaluate_for_execution(
+            delegate,
+            arguments={"target_service_id": allowed_target},
+            can_confirm=True,
+        )
+        assert decision.decision is ToolPolicyDecision.ALLOW, allowed_target
+    for denied_target in (
+        "default_assistant",
+        "complex_tasks",
+        "engineer",
+        "reminder",
+    ):
+        decision = browser_engine.evaluate_for_execution(
+            delegate,
+            arguments={"target_service_id": denied_target},
+            can_confirm=True,
+        )
+        assert decision.decision is ToolPolicyDecision.DENY, denied_target
 
     # Profiles that block specific internal targets outright keep blocking them.
     for source_id in ("default_profile_settings", "complex_tasks", "telephone"):
@@ -510,6 +544,9 @@ ENGINEER_TRUSTED_OUTPUT_ALLOWLIST = {
     "cancel_worker_task": "task id and lifecycle status, never task content",
     "schedule_future_callback": "a fixed acknowledgement echoing the requested time",
     "report_technical_problem": "a fixed acknowledgement of the recorded report",
+    "execute_script": (
+        "each tool, attachment and API the script reaches adds its own taint"
+    ),
     # The one exception, held open deliberately: get_message_history is granted
     # far beyond the engineer (the default baseline, email_intake, telephone,
     # complex_tasks), so a blanket retag would taint the default assistant's
@@ -670,4 +707,46 @@ def test_engineer_admits_only_tainted_context_providers() -> None:
         "context providers admitted by the engineer must implement "
         "TaintedContextProvider (or be listed in excluded_context_providers): "
         f"{undeclared}"
+    )
+
+
+def test_dom_browser_profiles_expose_coordinate_and_overlay_tools() -> None:
+    """DOM browser profiles expose coordinate and overlay-dismissal tools with expected taint."""
+    _, profiles = _load_resolved_profiles()
+    profile_by_id = {profile.id: profile for profile in profiles}
+    descriptors_by_name = {d.name: d for d in LOCAL_TOOL_DESCRIPTORS}
+
+    coordinate_and_overlay = (
+        "browser_click_at",
+        "browser_hover_at",
+        "browser_scroll",
+        "browser_hover",
+        "browser_press_key",
+    )
+    for profile_id in (
+        "browser_profile",
+        "credential_browser_profile",
+        "authenticated_browser_profile",
+    ):
+        engine = PolicyEngine.from_policy_config(profile_by_id[profile_id].tools_policy)
+        for tool_name in coordinate_and_overlay:
+            descriptor = descriptors_by_name[tool_name]
+            assert (
+                engine.evaluate_for_execution(descriptor, can_confirm=True).decision
+                is ToolPolicyDecision.ALLOW
+            ), (profile_id, tool_name)
+
+    for tool_name in (
+        "browser_click_at",
+        "browser_hover_at",
+        "browser_hover",
+        "browser_press_key",
+    ):
+        assert (
+            resolve_tool_sink_class(descriptors_by_name[tool_name])
+            is SinkClass.ATTACKER_ADDRESSABLE_EGRESS
+        ), tool_name
+    assert (
+        resolve_tool_sink_class(descriptors_by_name["browser_scroll"])
+        is SinkClass.USER_LOCAL
     )

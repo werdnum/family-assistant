@@ -162,7 +162,7 @@ struct ConversationShareToolbar: View {
                 shareButton(label: "Replace Shared Conversation Link")
                 Button(role: .destructive) {
                     guard let conversationID else { return }
-                    Task { await shareViewModel.revokeShare(conversationID: conversationID) }
+                    Task { await shareViewModel.revokeShare(target: .conversation(conversationID)) }
                 } label: {
                     Label("Stop Sharing Conversation", systemImage: "link.badge.minus")
                 }
@@ -170,7 +170,7 @@ struct ConversationShareToolbar: View {
                 .accessibilityIdentifier("stop-sharing-conversation")
             case .failed:
                 Button {
-                    Task { await shareViewModel.loadStatus(conversationID: conversationID) }
+                    Task { await shareViewModel.loadStatus(target: conversationID.map { .conversation($0) }) }
                 } label: {
                     Label("Retry Loading Sharing Status", systemImage: "arrow.clockwise")
                 }
@@ -178,7 +178,7 @@ struct ConversationShareToolbar: View {
             }
         }
         .task(id: conversationID) {
-            await shareViewModel.loadStatus(conversationID: conversationID)
+            await shareViewModel.loadStatus(target: conversationID.map { .conversation($0) })
         }
         .sheet(
             item: Binding(
@@ -205,7 +205,7 @@ struct ConversationShareToolbar: View {
         Button {
             guard let conversationID else { return }
             Task {
-                shareURL = await shareViewModel.createShare(conversationID: conversationID)
+                shareURL = await shareViewModel.createShare(target: .conversation(conversationID))
             }
         } label: {
             Label(label, systemImage: "square.and.arrow.up")
@@ -220,7 +220,7 @@ private struct ConversationListView: View {
     @State private var searchText = ""
     /// Server results for the query they were fetched for; results for an older
     /// query are never shown against newer text.
-    @State private var searchResults: (query: String, conversations: [ChatConversationSummary])?
+    @State private var searchResults: ChatConversationSearchResults?
     @State private var searchFailed = false
 
     private static let searchDebounce: Duration = .milliseconds(300)
@@ -277,6 +277,11 @@ private struct ConversationListView: View {
                         .tag(conversation.conversationID)
                         .accessibilityIdentifier("conversation-row-\(conversation.conversationID)")
                 }
+                if let searchResults, searchResults.query == searchQuery {
+                    ConversationSearchMoreRow(results: searchResults) {
+                        await loadMoreSearchResults()
+                    }
+                }
             }
         }
         .searchable(text: $searchText, prompt: "Search chats")
@@ -305,12 +310,55 @@ private struct ConversationListView: View {
         }
         do {
             try await Task.sleep(for: Self.searchDebounce)
-            let conversations = try await viewModel.searchConversations(matching: query)
-            searchResults = (query, conversations)
+            let firstPage = try await viewModel.searchConversations(matching: query)
+            searchResults = ChatConversationSearchResults(query: query, firstPage: firstPage)
         } catch {
             if !Task.isCancelled {
                 searchFailed = true
             }
+        }
+    }
+
+    /// Runs while the end of the current matches is on screen; a newer query
+    /// replaces `searchResults`, so a page for an older one is dropped.
+    private func loadMoreSearchResults() async {
+        guard let results = searchResults, results.hasMore, !results.loadMoreFailed else {
+            return
+        }
+        do {
+            let page = try await viewModel.searchConversations(matching: results.query, offset: results.nextOffset)
+            guard searchResults?.query == results.query, searchResults?.nextOffset == results.nextOffset else {
+                return
+            }
+            searchResults?.append(page)
+        } catch {
+            if !Task.isCancelled, searchResults?.query == results.query {
+                searchResults?.loadMoreFailed = true
+            }
+        }
+    }
+}
+
+/// The end of a search's matches: loads the next page once scrolled into view.
+struct ConversationSearchMoreRow: View {
+    let results: ChatConversationSearchResults
+    let loadMore: () async -> Void
+
+    var body: some View {
+        if results.loadMoreFailed {
+            Label("Couldn’t load more chats. Edit the search to try again.", systemImage: "exclamationmark.triangle")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("conversation-search-more-failed")
+        } else if results.hasMore {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                // Keyed by offset, so a page that lands while the row is still
+                // visible starts the next one.
+                .task(id: results.nextOffset) {
+                    await loadMore()
+                }
+                .accessibilityIdentifier("conversation-search-loading-more")
         }
     }
 }
@@ -396,14 +444,25 @@ struct ChatThreadView: View {
     /// pushed thread is popped. Otherwise every appearance lands at the bottom.
     var keepsScrollPositionOnReappear = false
 
+    @State private var peekedDelegation: ChatPendingDelegation?
+
     var body: some View {
         VStack(spacing: 0) {
             PendingConfirmationsBanner(viewModel: viewModel)
+            BrowserLiveViewCard(
+                controller: viewModel.browserLiveView,
+                isRunning: viewModel.isBrowserActivityRunning,
+                isBrowserProfile: viewModel.isBrowserProfile
+            )
             ChatScenePhaseMountGate(viewModel: viewModel) {
                 messageScrollArea
             }
 
-            PendingDelegationsChip(viewModel: viewModel)
+            PendingDelegationsChip(viewModel: viewModel) { delegation in
+                if delegation.subconversationID != nil {
+                    peekedDelegation = delegation
+                }
+            }
             ThreadInlineBanner(viewModel: viewModel)
             Divider()
             ChatComposerView(viewModel: viewModel)
@@ -412,6 +471,22 @@ struct ChatThreadView: View {
         // so nothing read underneath is marked read.
         .onAppear { viewModel.setOnScreen(true) }
         .onDisappear { viewModel.setOnScreen(false) }
+        .onChange(of: viewModel.conversationID) { _, _ in
+            peekedDelegation = nil
+        }
+        .sheet(item: $peekedDelegation) { delegation in
+            if let context = viewModel.subconversationPeekContext(),
+               delegation.subconversationID != nil {
+                SubconversationPeekSheetView(
+                    conversationID: context.conversationID,
+                    rootDelegation: delegation,
+                    authManager: context.authManager,
+                    apiClient: context.apiClient,
+                    modelTierLabels: viewModel.modelTierLabels,
+                    onClose: { peekedDelegation = nil }
+                )
+            }
+        }
     }
 
     private var messageScrollArea: some View {
@@ -471,6 +546,10 @@ struct ChatThreadView: View {
             }
             .padding()
         }
+        // Dragging the messages is how the keyboard goes away: nothing else
+        // in the thread dismisses it, so a keyboard that ends up over the
+        // composer would otherwise stay there.
+        .scrollDismissesKeyboard(.interactively)
         .overlay {
             if viewModel.isLoadingMessages && viewModel.messages.isEmpty {
                 ProgressView("Loading messages...")
@@ -579,6 +658,38 @@ protocol ChatAttachmentLoading: AnyObject {
 
 extension ChatViewModel: ChatAttachmentLoading {}
 
+/// What served a reply, spelled out under its thumbs.
+private struct ServedByDetailsView: View {
+    let rows: [ServedByRow]
+
+    var body: some View {
+        Group {
+            if rows.isEmpty {
+                Text("No model details were recorded.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 2) {
+                    ForEach(rows, id: \.label) { row in
+                        GridRow {
+                            Text(row.label)
+                                .foregroundStyle(.secondary)
+                            Text(row.value)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityIdentifier("served-by-details")
+    }
+}
+
 struct MessageBubble: View {
     @Environment(\.homeThreads) private var homeThreads
     let message: ChatMessage
@@ -588,6 +699,10 @@ struct MessageBubble: View {
     /// Tier id to user-facing name. Empty where no profile list is available (a
     /// shared transcript), which falls back to naming the tier by its id.
     let modelTierLabels: [String: String]
+    @State private var isAskingWhatWasWrong = false
+    @State private var feedbackComment = ""
+    @State private var feedbackSaveFailed = false
+    @State private var showsServedBy = false
 
     init(
         message: ChatMessage,
@@ -624,6 +739,10 @@ struct MessageBubble: View {
         guard !isUser, message.toolCalls.isEmpty, let tier = message.modelTier else {
             return nil
         }
+        // A live experiment's arm stays hidden so ratings of it are blind.
+        if message.modelTierSource == "experiment" {
+            return "Experiment"
+        }
         return modelTierLabels[tier] ?? tier
     }
 
@@ -647,6 +766,12 @@ struct MessageBubble: View {
         if let threadID = message.movedToThread {
             // The turn itself is in the thread now; Home shows where it went.
             MovedTurnMarker(threadID: threadID, store: homeThreads)
+        } else if let threadID = message.startedThread, let homeThreads {
+            ThreadCardView(threadID: threadID, store: homeThreads)
+                .padding(.vertical, 4)
+        } else if let rejection = message.reviewRejection {
+            ReviewRejectionCardView(rejection: rejection)
+                .padding(.vertical, 4)
         } else {
             bubble
         }
@@ -677,6 +802,13 @@ struct MessageBubble: View {
                 } label: {
                     Label("Move to Thread…", systemImage: "arrow.right.square")
                 }
+            }
+        }
+        if let homeThreads, let target = retryViewModel?.shareTarget(for: message) {
+            Button {
+                homeThreads.presentedSheet = .share(target)
+            } label: {
+                Label("Share Message…", systemImage: "square.and.arrow.up")
             }
         }
     }
@@ -774,6 +906,25 @@ struct MessageBubble: View {
                 .disabled(retryViewModel.isStreaming)
                 .accessibilityIdentifier("chat-retry-\(message.id)")
             }
+            if let retryViewModel, retryViewModel.canRate(message) {
+                // Re-derived on every render, so withdrawing an experiment
+                // turn's rating hides details that were open.
+                let canReveal = message.canRevealServedBy
+                HStack(spacing: 4) {
+                    feedbackButtons
+                    if canReveal {
+                        servedByButton
+                    }
+                }
+                if canReveal && showsServedBy {
+                    ServedByDetailsView(rows: message.servedByRows(
+                        profileLabel: message.processingProfileID.map { id in
+                            retryViewModel.profiles.first { $0.id == id }?.description ?? id
+                        },
+                        tierLabels: modelTierLabels
+                    ))
+                }
+            }
         }
         // One textSelection for the whole bubble. It applies to every Text in the
         // subtree, so per-element copies are redundant and only add layout work.
@@ -791,6 +942,26 @@ struct MessageBubble: View {
             }
             threadActionMenuItems
         }
+        .alert("What was wrong?", isPresented: $isAskingWhatWasWrong) {
+            TextField("Optional", text: $feedbackComment)
+                .onChange(of: feedbackComment) { _, comment in
+                    if comment.count > maxTurnFeedbackCommentLength {
+                        feedbackComment = String(comment.prefix(maxTurnFeedbackCommentLength))
+                    }
+                }
+            Button("Send") {
+                let comment = feedbackComment.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !comment.isEmpty {
+                    Task { await rate(.down, comment: comment) }
+                }
+            }
+            Button("Skip", role: .cancel) {}
+        }
+        .alert("Couldn't save your feedback", isPresented: $feedbackSaveFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Try again.")
+        }
         .padding(12)
         .background(isUser ? Color.accentColor.opacity(0.16) : Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -807,6 +978,72 @@ struct MessageBubble: View {
         // (selectable, possibly markdown) text repeatedly — a layout-watchdog hazard.
         .frame(maxWidth: 680, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+    }
+
+    /// Thumbs up and down under a finished reply. Pressing the active one
+    /// withdraws the rating; a thumbs down then asks, optionally, what was wrong.
+    private var feedbackButtons: some View {
+        HStack(spacing: 4) {
+            feedbackButton(.up, label: "Good response", systemImage: "hand.thumbsup")
+            feedbackButton(.down, label: "Bad response", systemImage: "hand.thumbsdown")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    /// "Which model answered": opens the summary of what served the reply.
+    private var servedByButton: some View {
+        Button {
+            showsServedBy.toggle()
+        } label: {
+            Image(systemName: showsServedBy ? "eye.slash" : "eye")
+                .foregroundStyle(showsServedBy ? Color.accentColor : Color.secondary)
+                .frame(minWidth: 32, minHeight: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .font(.caption)
+        .accessibilityLabel("Which model answered")
+        .accessibilityValue(showsServedBy ? "Shown" : "Hidden")
+        .accessibilityIdentifier("reveal-served-by")
+    }
+
+    private func feedbackButton(_ rating: ChatTurnRating, label: String, systemImage: String) -> some View {
+        let isActive = message.feedback == rating
+        return Button {
+            Task { await toggle(rating) }
+        } label: {
+            Image(systemName: isActive ? "\(systemImage).fill" : systemImage)
+                .foregroundStyle(isActive ? (rating == .up ? Color.accentColor : Color.red) : Color.secondary)
+                .frame(minWidth: 32, minHeight: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
+    private func toggle(_ rating: ChatTurnRating) async {
+        if message.feedback == rating {
+            await rate(nil)
+            return
+        }
+        if await rate(rating) == .saved, rating == .down {
+            feedbackComment = ""
+            isAskingWhatWasWrong = true
+        }
+    }
+
+    @discardableResult
+    private func rate(_ rating: ChatTurnRating?, comment: String? = nil) async -> TurnFeedbackOutcome {
+        guard let retryViewModel, let turnID = message.turnID else {
+            return .failed
+        }
+        let outcome = await retryViewModel.rateTurn(turnID, rating: rating, comment: comment)
+        if outcome == .failed {
+            feedbackSaveFailed = true
+        }
+        return outcome
     }
 
     private var roleTitle: String {
@@ -1166,14 +1403,13 @@ private struct ChatComposerView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.isSubmittingDraft || (!viewModel.isStreaming && !viewModel.canSendDraft))
-                // In Home, a long press sends the message as a new thread's
-                // opening turn instead, on a profile picked next.
+                // In Home, a long press picks another assistant for the message.
                 .contextMenu {
                     if let homeThreads, viewModel.canSendDraftAsThread {
                         Button {
                             homeThreads.presentedSheet = .sendAsThread
                         } label: {
-                            Label("Send as Thread…", systemImage: "text.bubble")
+                            Label("Send To…", systemImage: "person.2")
                         }
                     }
                 }
@@ -1195,6 +1431,13 @@ private struct ChatComposerView: View {
             }
             handledFocusRequestID = requestID
             isComposerFocused = true
+        }
+        // iOS 27 restores a backgrounded app's keyboard without restoring the
+        // keyboard's safe area, leaving the composer underneath it. Coming
+        // back without the keyboard avoids that; the draft is kept, and a tap
+        // on the composer brings the keyboard back laid out correctly.
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            isComposerFocused = false
         }
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }
@@ -1561,7 +1804,7 @@ struct IntelligencePickerView: View {
         guard let choice else {
             return nil
         }
-        return viewModel.availableModelTiers.first { $0.id == choice }?.label ?? choice
+        return viewModel.selectableModelTiers.first { $0.id == choice }?.label ?? choice
     }
 
     var body: some View {
@@ -1573,6 +1816,20 @@ struct IntelligencePickerView: View {
                     }
                 }
                 .pickerStyle(.inline)
+                if !viewModel.availableModelPresets.isEmpty {
+                    // A submenu, so the everyday choice stays a short list.
+                    Menu {
+                        Picker("Specific model", selection: tierSelection) {
+                            ForEach(viewModel.availableModelPresets) { preset in
+                                tierRow(preset).tag(preset.id)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Label("Specific model", systemImage: "cpu")
+                    }
+                    .accessibilityIdentifier("intelligence-specific-model")
+                }
             } label: {
                 label
             }
@@ -1641,25 +1898,31 @@ private struct PendingConfirmationsBanner: View {
 /// long-running handoff shows progress until its result arrives as a message.
 private struct PendingDelegationsChip: View {
     var viewModel: ChatViewModel
+    var onSelect: ((ChatPendingDelegation) -> Void)? = nil
 
     var body: some View {
         if !viewModel.pendingDelegations.isEmpty {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(viewModel.pendingDelegations) { delegation in
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text(
-                                "\(Text(delegation.profileDisplayName).fontWeight(.medium)) · \(delegation.statusLabel) · \(delegation.startedAgo(now: context.date))"
-                            )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        let canPeek = onSelect != nil && delegation.subconversationID != nil
+                        if canPeek {
+                            Button {
+                                onSelect?(delegation)
+                            } label: {
+                                delegationRow(delegation, now: context.date, showChevron: true)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityHint("Double-tap to peek into this subconversation. \(delegation.requestPreview)")
+                            .accessibilityIdentifier("pending-delegation")
+                        } else {
+                            delegationRow(delegation, now: context.date, showChevron: false)
+                                .accessibilityElement(children: .combine)
+                                .accessibilityHint(delegation.requestPreview)
+                                .accessibilityIdentifier("pending-delegation")
                         }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityHint(delegation.requestPreview)
-                        .accessibilityIdentifier("pending-delegation")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1668,6 +1931,29 @@ private struct PendingDelegationsChip: View {
             .padding(.vertical, 6)
             .background(Color.secondary.opacity(0.08))
             .accessibilityIdentifier("pending-delegations")
+        }
+    }
+
+    private func delegationRow(
+        _ delegation: ChatPendingDelegation,
+        now: Date,
+        showChevron: Bool
+    ) -> some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.mini)
+            Text(
+                "\(Text(delegation.profileDisplayName).fontWeight(.medium)) · \(delegation.statusLabel) · \(delegation.startedAgo(now: now))"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            if showChevron {
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
     }
 }
@@ -2713,12 +2999,12 @@ private struct LoadingDotsView: View {
     }
 }
 
-private struct ShareURL: Identifiable {
+struct ShareURL: Identifiable {
     let url: URL
     var id: URL { url }
 }
 
-private struct ShareSheet: UIViewControllerRepresentable {
+struct ShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -2730,4 +3016,62 @@ private struct ShareSheet: UIViewControllerRepresentable {
 
 private extension UTType {
     static let markdown = UTType(filenameExtension: "md") ?? .plainText
+}
+
+/// Script review refused to run one of the user's automations. Each button opens
+/// the artifact review page at an artifact whose confirmation lets it run; the
+/// relative link goes through the app's `openURL` handler, so it opens in-app.
+struct ReviewRejectionCardView: View {
+    let rejection: ChatReviewRejection
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.shield")
+                    .foregroundStyle(.red)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: rejection.headline)
+                        .font(.subheadline.weight(.semibold))
+                    if !rejection.reason.isEmpty {
+                        Text(verbatim: rejection.reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if rejection.artifacts.isEmpty {
+                Text(verbatim: "Nothing here can be reviewed, so it will not run as it is.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(rejection.artifacts, id: \.identity) { artifact in
+                    Button {
+                        if let url = URL(string: artifact.reviewURL) {
+                            openURL(url)
+                        }
+                    } label: {
+                        Label {
+                            Text(verbatim: "Review \u{201C}\(artifact.name)\u{201D}")
+                        } icon: {
+                            Image(systemName: "checkmark.shield")
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("review-rejection-link-\(artifact.identity)")
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.red.opacity(0.3))
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("review-rejection-card")
+    }
 }

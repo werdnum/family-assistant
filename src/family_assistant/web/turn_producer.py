@@ -61,6 +61,7 @@ from family_assistant.tools.types import (
     ToolExecutionContext,
 )
 from family_assistant.utils.text_normalization import StreamingLatexNormalizer
+from family_assistant.web.chat_telemetry import log_turn_event
 from family_assistant.web.conversation_stream_hub import (
     ConversationStreamHub,
     StreamEvent,
@@ -440,6 +441,12 @@ async def run_turn_producer(
         delivered = await hub.wait_for_delivery(
             conversation_id, turn_id, timeout=ack_grace_seconds
         )
+        log_turn_event(
+            "delivery_wait_finished",
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            acked=delivered,
+        )
         if not delivered:
             # The streaming transaction is already closed; the disconnect-push
             # notification is independent follow-up work, so give it its own
@@ -451,6 +458,7 @@ async def run_turn_producer(
                 web_chat_interface,
                 interface_type=interface_type,
                 conversation_id=conversation_id,
+                turn_id=turn_id,
                 reply_text="".join(final_reply_parts).strip(),
             )
 
@@ -730,6 +738,58 @@ async def persist_stopped_reply(
         )
 
 
+class HubTurnEventPublisher:
+    """Publishes a turn's events to the hub as the streaming producer does.
+
+    For a turn that runs outside :func:`run_turn_producer` -- a delegation wake
+    turn -- so that viewers see it live and its steering messages are echoed
+    back to the client that sent them.
+    """
+
+    def __init__(
+        self,
+        *,
+        hub: ConversationStreamHub,
+        conversation_id: str,
+        turn_id: str,
+        db_context: Database,
+        attachment_registry: "AttachmentRegistry | None",
+        acting_user_id: str | None,
+    ) -> None:
+        self._hub = hub
+        self._conversation_id = conversation_id
+        self._turn_id = turn_id
+        self._db_context = db_context
+        self._attachment_registry = attachment_registry
+        self._acting_user_id = acting_user_id
+        self._latex_normalizer = StreamingLatexNormalizer()
+        self._final_reply_parts: list[str] = []
+
+    async def publish(self, event: LLMStreamEvent) -> None:
+        await _publish_llm_event(
+            hub=self._hub,
+            conversation_id=self._conversation_id,
+            turn_id=self._turn_id,
+            event=event,
+            latex_normalizer=self._latex_normalizer,
+            final_reply_parts=self._final_reply_parts,
+            db_context=self._db_context,
+            attachment_registry=self._attachment_registry,
+            acting_user_id=self._acting_user_id,
+        )
+
+    async def flush(self) -> None:
+        """Publish any text the LaTeX normalizer is still holding back."""
+        trailing = self._latex_normalizer.flush()
+        if trailing:
+            await self._hub.publish(
+                self._conversation_id,
+                "text",
+                turn_id=self._turn_id,
+                payload={"content": trailing},
+            )
+
+
 async def _publish_llm_event(
     *,
     hub: ConversationStreamHub,
@@ -875,6 +935,7 @@ async def _notify_disconnected_reply(
     *,
     interface_type: str,
     conversation_id: str,
+    turn_id: str,
     reply_text: str,
 ) -> None:
     """Deliver a completed assistant reply via push when no subscriber acked.
@@ -886,9 +947,15 @@ async def _notify_disconnected_reply(
     """
     notifier = getattr(web_chat_interface, "notifier", None)
     if not reply_text or notifier is None:
+        log_turn_event(
+            "push_skipped",
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            reason="no_reply_text" if not reply_text else "no_notifier",
+        )
         return
     try:
-        await notify_conversation(
+        dispatched = await notify_conversation(
             notifier,
             db_context,
             interface_type=interface_type,
@@ -898,11 +965,20 @@ async def _notify_disconnected_reply(
             metadata=NotificationMetadata(
                 category=MESSAGE_CATEGORY,
                 conversation_id=conversation_id,
+                turn_id=turn_id,
             ),
         )
     except Exception:
+        log_turn_event("push_failed", conversation_id=conversation_id, turn_id=turn_id)
         logger.warning(
             "Failed to send disconnect push notification for conv=%s",
             conversation_id,
             exc_info=True,
+        )
+    else:
+        log_turn_event(
+            "push_sent" if dispatched else "push_skipped",
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            reason=None if dispatched else "not_dispatched",
         )

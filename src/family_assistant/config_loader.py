@@ -18,10 +18,9 @@ import copy
 import json
 import logging
 import os
-import pathlib
 import string
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from dotenv import find_dotenv, load_dotenv
@@ -30,6 +29,9 @@ from pydantic import SecretStr, ValidationError
 from .config_inspection import redact_sensitive_config
 from .config_models import AppConfig, ProcessingConfig
 from .config_sources import deep_merge_dicts, load_yaml_file
+
+if TYPE_CHECKING:
+    import pathlib
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,16 @@ ENV_VAR_MAPPINGS: list[EnvVarMapping] = [
     ),
     EnvVarMapping(
         "CREDENTIAL_ENCRYPTION_KEY", "google_integration.credential_encryption_key"
+    ),
+    EnvVarMapping(
+        "CREDENTIAL_ENCRYPTION_KEY", "chatgpt_plan.credential_encryption_key"
+    ),
+    # Link Agent Wallet integration (per-user Stripe Link)
+    EnvVarMapping("LINK_INTEGRATION_ENABLED", "link_integration.enabled", bool),
+    EnvVarMapping("LINK_OAUTH_CLIENT_ID", "link_integration.oauth_client_id"),
+    EnvVarMapping("LINK_OAUTH_CLIENT_SECRET", "link_integration.oauth_client_secret"),
+    EnvVarMapping(
+        "CREDENTIAL_ENCRYPTION_KEY", "link_integration.credential_encryption_key"
     ),
     # Profile settings
     EnvVarMapping("DEFAULT_SERVICE_PROFILE_ID", "default_service_profile_id"),
@@ -428,6 +440,31 @@ def _apply_default_profile_tools_policy_layers(
     )
 
 
+def _append_operator_global_tools_policy_rules(
+    config_data: dict[str, Any],
+    default_global_policy_data: dict[str, Any] | None,
+    operator_config_data: dict[str, Any],
+) -> None:
+    """Add the operator's global tool-policy rules to the shipped ones.
+
+    Generic YAML deep-merge replaces lists wholesale, so a deployment that
+    adds one global rule would otherwise delete every shipped one, such as
+    the grants that let any profile read back an auto-converted attachment.
+    A deployment that wants to withdraw a shipped global grant writes a deny
+    rule, or uses a profile's ``excluded_global_tools``.
+    """
+    operator_global_policy = operator_config_data.get("global_tools_policy")
+    if not isinstance(operator_global_policy, dict):
+        return
+    operator_rules = operator_global_policy.get("rules")
+    if not isinstance(operator_rules, list) or default_global_policy_data is None:
+        return
+    config_data["global_tools_policy"]["rules"] = [
+        *copy.deepcopy(default_global_policy_data.get("rules") or []),
+        *copy.deepcopy(operator_rules),
+    ]
+
+
 def apply_env_var_overrides(
     config_data: dict[str, Any],
     mappings: list[EnvVarMapping] | None = None,
@@ -634,81 +671,6 @@ def load_prompts_yaml(
     return loaded_prompts, service_profiles
 
 
-def load_user_documentation(filenames: list[str]) -> str:
-    """Load user documentation files from docs/user/ directory.
-
-    Args:
-        filenames: List of filenames to load (e.g., ['USER_GUIDE.md', 'scripting.md'])
-
-    Returns:
-        Combined content from all files, separated by markdown headers.
-        Returns empty string if no files can be loaded.
-    """
-    # Determine the docs/user directory
-    docs_user_dir_env = os.getenv("DOCS_USER_DIR")
-    if docs_user_dir_env:
-        docs_user_dir = pathlib.Path(docs_user_dir_env).resolve()
-    else:
-        docs_user_dir = pathlib.Path("docs") / "user"
-        # Try Docker default if the calculated path doesn't exist
-        if not docs_user_dir.exists() and pathlib.Path("/app/docs/user").exists():
-            docs_user_dir = pathlib.Path("/app/docs/user")
-
-    if not docs_user_dir.is_dir():
-        logger.warning(
-            f"User documentation directory not found: '{docs_user_dir}'. "
-            "Cannot load system docs for profile."
-        )
-        return ""
-
-    allowed_extensions = {".md", ".txt"}
-    combined_content = []
-
-    for filename in filenames:
-        # Security check: prevent directory traversal
-        if ".." in filename or not any(
-            filename.endswith(ext) for ext in allowed_extensions
-        ):
-            logger.warning(
-                f"Skipping invalid documentation filename: '{filename}' "
-                "(contains '..' or invalid extension)"
-            )
-            continue
-
-        file_path = (docs_user_dir / filename).resolve()
-
-        # Ensure resolved path is still within docs directory
-        if docs_user_dir.resolve() not in file_path.parents:
-            logger.warning(
-                f"Skipping documentation file outside allowed directory: '{filename}'"
-            )
-            continue
-
-        # Try to read the file
-        try:
-            with open(file_path, encoding="utf-8") as f:
-                content = f.read().strip()
-        except FileNotFoundError:
-            logger.warning(
-                f"Documentation file not found: '{filename}' in '{docs_user_dir}'"
-            )
-            continue
-        except Exception as e:
-            logger.exception(f"Error reading documentation file '{filename}': {e}")
-            continue
-
-        if content:
-            header = f"\n\n# Included Documentation: {filename}\n\n"
-            combined_content.append(header + content)
-            logger.info(
-                f"Loaded user documentation: '{filename}' ({len(content)} chars)"
-            )
-        else:
-            logger.warning(f"Documentation file is empty: '{filename}'")
-
-    return "\n".join(combined_content)
-
-
 # ProcessingConfig keys a profile may override by simple replacement. A field
 # absent from this set and not handled explicitly below is silently dropped from
 # a profile's processing_config -- it parses, validates, and then does nothing,
@@ -718,6 +680,7 @@ def load_user_documentation(filenames: list[str]) -> str:
 PROFILE_OVERRIDABLE_PROCESSING_KEYS: tuple[str, ...] = (
     "provider",
     "llm_model",
+    "llm_parameters",
     "review_guidance",
     "timezone",
     "history_budget_chars",
@@ -759,7 +722,6 @@ PROFILE_OVERRIDABLE_PROCESSING_KEYS: tuple[str, ...] = (
 # completeness test pass while the field stays silently discarded.
 PROFILE_SPECIALLY_HANDLED_PROCESSING_KEYS: frozenset[str] = frozenset({
     "prompts",  # deep-merged with the inherited prompts, not replaced
-    "include_system_docs",  # loaded into prompts.system_prompt_docs
 })
 
 
@@ -803,7 +765,12 @@ PROFILE_TIER_QUALIFIER_KEYS: tuple[str, ...] = (
 PROFILE_TIER_QUALIFIER_PROCESSING_KEYS: tuple[str, ...] = ("model_selection",)
 
 # The two mutually exclusive ways a profile says which model it runs on.
-MODEL_SELECTION_KEYS: tuple[str, ...] = ("provider", "llm_model", "retry_config")
+MODEL_SELECTION_KEYS: tuple[str, ...] = (
+    "provider",
+    "llm_model",
+    "llm_parameters",
+    "retry_config",
+)
 
 
 def _unstated_tier_qualifiers(
@@ -896,6 +863,23 @@ def _apply_model_selection_precedence(
         resolved["model_tier"] = None
 
 
+def _merge_profile_prompts(
+    inherited: dict[str, Any], override: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge a profile's prompt overrides over the prompts it inherits.
+
+    ``system_prompt_docs`` is help text written for the ``system_prompt`` it is
+    appended to -- the base prompt's notes on the web and iOS apps, say. A
+    profile that replaces the system prompt is a different agent with a
+    different audience, so it does not inherit the old prompt's docs unless it
+    supplies its own.
+    """
+    merged = deep_merge_dicts(inherited, override)
+    if "system_prompt" in override and SYSTEM_PROMPT_DOCS_KEY not in override:
+        merged.pop(SYSTEM_PROMPT_DOCS_KEY, None)
+    return merged
+
+
 def resolve_service_profile(
     profile_def: dict[str, Any],
     default_settings: dict[str, Any],
@@ -927,7 +911,7 @@ def resolve_service_profile(
     if profile_id in prompts_yaml_service_profiles:
         prompts_override = prompts_yaml_service_profiles[profile_id]
         if isinstance(prompts_override, dict):
-            resolved["processing_config"]["prompts"] = deep_merge_dicts(
+            resolved["processing_config"]["prompts"] = _merge_profile_prompts(
                 resolved["processing_config"].get("prompts", {}),
                 prompts_override,
             )
@@ -939,7 +923,7 @@ def resolve_service_profile(
     ):
         # Deep merge for 'prompts'
         if "prompts" in profile_def["processing_config"]:
-            resolved["processing_config"]["prompts"] = deep_merge_dicts(
+            resolved["processing_config"]["prompts"] = _merge_profile_prompts(
                 resolved["processing_config"].get("prompts", {}),
                 profile_def["processing_config"]["prompts"],
             )
@@ -979,25 +963,6 @@ def resolve_service_profile(
             resolved["processing_config"],
             profile_declares_model=profile_declares_model,
         )
-
-        # Handle include_system_docs
-        if "include_system_docs" in profile_def["processing_config"]:
-            include_docs = profile_def["processing_config"]["include_system_docs"]
-            if isinstance(include_docs, list) and include_docs:
-                logger.info(
-                    f"Profile '{profile_id}' configured to load system docs: {include_docs}"
-                )
-                loaded_content = load_user_documentation(include_docs)
-                if loaded_content:
-                    resolved["processing_config"]["prompts"][SYSTEM_PROMPT_DOCS_KEY] = (
-                        loaded_content
-                    )
-                    logger.info(
-                        "Loaded %s chars of docs for '%s' into prompts.%s",
-                        len(loaded_content),
-                        profile_id,
-                        SYSTEM_PROMPT_DOCS_KEY,
-                    )
 
     # Merge tools_config so profiles can tune one operational setting without
     # accidentally making inherited on-demand tools eager.
@@ -1245,6 +1210,7 @@ def _superseded_shipped_selection(
         superseded.update(MODEL_SELECTION_KEYS)
     if operator_declares_model or operator_declares_chain:
         superseded.add("model_tier")
+        superseded.add("llm_parameters")
     if not operator_declares_chain and (
         operator_declares_model or operator_clears_chain
     ):
@@ -1379,6 +1345,35 @@ def _drop_explicitly_nulled_retry_config(merged: dict[str, Any]) -> dict[str, An
     return merged
 
 
+def _append_operator_profile_tools_policy_rules(
+    # ast-grep-ignore: no-dict-any - raw YAML profile dicts before validation
+    merged: dict[str, Any],
+    # ast-grep-ignore: no-dict-any - raw YAML profile dicts before validation
+    shipped: dict[str, Any],
+    # ast-grep-ignore: no-dict-any - raw YAML profile dicts before validation
+    operator: dict[str, Any],
+) -> None:
+    """Add an operator override's tool-policy rules to the shipped profile's.
+
+    Deep-merge replaces lists wholesale, so an override that grants one tool
+    would otherwise delete every shipped rule of the profile it overrides, and
+    has to restate them all to keep them -- a copy that silently drifts as the
+    shipped policy changes. The rules stay in the profile's own layer, as with
+    ``global_tools_policy``, so withdrawing a shipped grant takes a deny at a
+    higher priority. A rule that repeats a shipped one exactly is not added
+    twice, so an override written as a full restatement still resolves to the
+    same rule list.
+    """
+    operator_rules = (operator.get("tools_policy") or {}).get("rules")
+    shipped_rules = (shipped.get("tools_policy") or {}).get("rules")
+    if not isinstance(operator_rules, list) or not isinstance(shipped_rules, list):
+        return
+    merged["tools_policy"]["rules"] = [
+        *copy.deepcopy(shipped_rules),
+        *(copy.deepcopy(rule) for rule in operator_rules if rule not in shipped_rules),
+    ]
+
+
 def _merge_service_profiles_by_id(
     defaults_profiles: list[Any],
     merged_profiles: list[Any],
@@ -1445,16 +1440,16 @@ def _merge_service_profiles_by_id(
                 if pid in defaults_by_id:
                     # Override: deep-merge operator's partial definition on
                     # top of the default so unmentioned fields are preserved.
-                    result.append(
-                        _drop_explicitly_nulled_retry_config(
-                            deep_merge_dicts(
-                                _shipped_base_for_operator_override(
-                                    defaults_by_id[pid], operator_by_id[pid]
-                                ),
-                                operator_by_id[pid],
-                            )
-                        )
+                    merged = deep_merge_dicts(
+                        _shipped_base_for_operator_override(
+                            defaults_by_id[pid], operator_by_id[pid]
+                        ),
+                        operator_by_id[pid],
                     )
+                    _append_operator_profile_tools_policy_rules(
+                        merged, defaults_by_id[pid], operator_by_id[pid]
+                    )
+                    result.append(_drop_explicitly_nulled_retry_config(merged))
                 else:
                     result.append(
                         _drop_explicitly_nulled_retry_config(operator_by_id[pid])
@@ -1544,6 +1539,12 @@ def load_config(
     _apply_default_profile_tools_policy_layers(
         config_data,
         default_policy_data,
+        operator_config_data,
+    )
+
+    _append_operator_global_tools_policy_rules(
+        config_data,
+        defaults_only_config.model_dump()["global_tools_policy"],
         operator_config_data,
     )
 

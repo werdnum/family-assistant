@@ -110,8 +110,12 @@ jobs:
               - 'alembic.ini'
             backend_tests_unit:
               - 'tests/**/*.py'
+            # Browser tests live under ui/, and their fixtures in the conftest
+            # files above them, so a single-level test_*.py glob misses both.
             backend_tests_playwright:
-              - 'tests/functional/web/test_*.py'
+              - 'tests/functional/web/**'
+              - 'tests/functional/conftest.py'
+              - 'tests/conftest.py'
             ci_workflow:
               - '.github/workflows/ci-*.yml'
               - '.github/actions/**'
@@ -143,10 +147,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Free up disk space
+      - name: Free up disk space if the runner is short of it
+        # Every test job waits on this one, and the cleanup takes two to three
+        # minutes. Hosted runners currently start with far more free space
+        # than this image needs, so only pay for it when that stops being true.
         run: |
-          echo "Before cleanup:"
-          df -h
+          free_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "Free space on /: ${free_gb}G"
+          if [ "$free_gb" -ge 40 ]; then
+            echo "Enough free space; skipping cleanup."
+            exit 0
+          fi
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
@@ -188,9 +199,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 1
+  # Verification-only builds for PRs / merge groups when Dockerfile or dependency
+  # lockfiles change. Skipped on push to main because build-containers.yml already
+  # builds and pushes these images on main; never writes to buildcache-* because
+  # those tags must stay aligned with the layer digests actually deployed by
+  # build-containers.yml so cluster nodes can reuse cached layers across rollouts.
   build-main-container:
     needs: [prepare, detect-changes]
-    if: needs.detect-changes.outputs.dockerfile_changes == 'true'
+    if: github.event_name != 'push' && needs.detect-changes.outputs.dockerfile_changes == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -226,7 +242,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build main application image (verification + cache)
+      - name: Build main application image (verification)
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -237,10 +253,9 @@ jobs:
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache-${{ matrix.arch }}
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:buildcache
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:main
-          cache-to: ${{ github.event.pull_request.head.repo.fork != true && format('type=registry,ref={0}/{1}:buildcache-{2},mode=max', env.REGISTRY, env.IMAGE_PREFIX, matrix.arch) || '' }}
   build-devcontainer:
     needs: [prepare, detect-changes]
-    if: needs.detect-changes.outputs.dockerfile_changes == 'true'
+    if: github.event_name != 'push' && needs.detect-changes.outputs.dockerfile_changes == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -276,7 +291,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build devcontainer image (verification + cache)
+      - name: Build devcontainer image (verification)
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -287,7 +302,6 @@ jobs:
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:cache-devcontainer-dev-${{ matrix.arch }}
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:cache-devcontainer-dev
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}:devcontainer-main
-          cache-to: ${{ github.event.pull_request.head.repo.fork != true && format('type=registry,ref={0}/{1}:cache-devcontainer-dev-{2},mode=max', env.REGISTRY, env.IMAGE_PREFIX, matrix.arch) || '' }}
   lint:
     needs: [prepare, build-ci-container, detect-changes]
     if: |
@@ -318,7 +332,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               if [ -d "/opt/frontend/node_modules" ] && [ ! -d "frontend/node_modules" ]; then \
                 echo "Symlinking pre-installed node_modules for frontend linting..."; \
                 ln -s /opt/frontend/node_modules frontend/node_modules; \
@@ -369,7 +383,10 @@ jobs:
           path: test-results/frontend-report.json
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: ignore
-  test-backend-sqlite:
+  # Tests that use a database run once per backend. The rest behave the same
+  # on both, so they run once, in a leg of their own.
+  test-backend:
+    name: test-backend-${{ matrix.suite }}
     needs: [prepare, build-ci-container, detect-changes]
     if: |
       needs.detect-changes.outputs.has_code_changes == 'true' &&
@@ -379,6 +396,20 @@ jobs:
        needs.detect-changes.outputs.ci_workflow == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: sqlite
+            title: SQLite
+            markers: not db_independent and not postgres and not playwright and not llm_integration and not gemini_live
+            runner: .venv/bin/python scripts/run_pytest_adaptive.py
+          # Thousands of fast tests: starting a pytest process per shard costs
+          # more than running them, so use four long-lived xdist workers.
+          - suite: independent
+            title: database-independent
+            markers: db_independent and not playwright and not llm_integration and not gemini_live
+            runner: .venv/bin/pytest tests -n 4
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -389,7 +420,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Run backend SQLite tests in devcontainer
+      - name: Run backend ${{ matrix.title }} tests in devcontainer
         run: |
           docker run \
             --rm \
@@ -403,7 +434,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               if [ -d "/opt/frontend/node_modules" ] && [ ! -d "frontend/node_modules" ]; then \
                 echo "Symlinking pre-installed node_modules for backend tests..."; \
                 ln -s /opt/frontend/node_modules frontend/node_modules; \
@@ -418,9 +449,9 @@ jobs:
                 echo "No pre-built frontend assets found at /opt/frontend-dist"; \
               fi && \
               mkdir -p test-results && \
-              .venv/bin/python scripts/run_pytest_adaptive.py -q --timeout=300 --db sqlite -m "not postgres and not playwright and not llm_integration and not gemini_live" \
-                --json-report --json-report-file=test-results/backend-sqlite-report.json'
-      - name: Summarize backend test results (SQLite)
+              ${{ matrix.runner }} -q --timeout=300 --db sqlite -m "${{ matrix.markers }}" \
+                --json-report --json-report-file=test-results/backend-${{ matrix.suite }}-report.json'
+      - name: Summarize backend test results (${{ matrix.title }})
         if: always()
         run: |
           python - <<'PY'
@@ -428,11 +459,11 @@ jobs:
           import os
           from pathlib import Path
 
-          report_path = Path("test-results/backend-sqlite-report.json")
+          report_path = Path("test-results/backend-${{ matrix.suite }}-report.json")
           summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
           if not report_path.exists():
               summary_path.write_text(
-                  "## Backend SQLite tests\n\nNo pytest JSON report was produced.\n",
+                  "## Backend ${{ matrix.title }} tests\n\nNo pytest JSON report was produced.\n",
                   encoding="utf-8",
               )
               raise SystemExit(0)
@@ -445,7 +476,7 @@ jobs:
           ][:10]
 
           lines = [
-              "## Backend SQLite tests",
+              "## Backend ${{ matrix.title }} tests",
               "",
               f"- Exit code: `{report.get('exitcode')}`",
               f"- Collected: `{summary.get('collected', summary.get('total', 0))}`",
@@ -467,14 +498,14 @@ jobs:
           # is otherwise unidentifiable without downloading the artifact.
           print("\n".join(lines))
           PY
-      - name: Upload backend test results (SQLite)
+      - name: Upload backend test results (${{ matrix.title }})
         uses: actions/upload-artifact@v7
         # Successful runs keep the summary above; retain full diagnostics for
         # failures and cancellations (including timeouts) for seven days.
         if: failure() || cancelled()
         with:
-          name: backend-test-artifacts-sqlite-${{ github.run_id }}
-          path: test-results/backend-sqlite-report.json
+          name: backend-test-artifacts-${{ matrix.suite }}-${{ github.run_id }}
+          path: test-results/backend-${{ matrix.suite }}-report.json
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: ignore
   test-backend-postgres:
@@ -508,6 +539,16 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Trade PostgreSQL durability for speed
+        # The databases last one test each, so nothing here needs to survive a
+        # crash. Without this every commit, CREATE DATABASE and DROP DATABASE
+        # waits on an fsync of the runner's disk.
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U test -d test \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "SELECT pg_reload_conf()"
       - name: Run backend PostgreSQL tests in devcontainer
         run: |
           docker run \
@@ -524,7 +565,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               if [ -d "/opt/frontend/node_modules" ] && [ ! -d "frontend/node_modules" ]; then \
                 echo "Symlinking pre-installed node_modules for backend tests..."; \
                 ln -s /opt/frontend/node_modules frontend/node_modules; \
@@ -539,7 +580,7 @@ jobs:
                 echo "No pre-built frontend assets found at /opt/frontend-dist"; \
               fi && \
               mkdir -p test-results && \
-              .venv/bin/python scripts/run_pytest_adaptive.py --postgres -q --timeout=300 -m "not playwright and not llm_integration and not gemini_live" \
+              .venv/bin/python scripts/run_pytest_adaptive.py --postgres -q --timeout=300 -m "not db_independent and not playwright and not llm_integration and not gemini_live" \
                 --json-report --json-report-file=test-results/backend-postgres-report.json'
       - name: Summarize backend test results (PostgreSQL)
         if: always()
@@ -635,7 +676,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               if [ -d "/opt/frontend-dist" ]; then \
                 echo "Copying pre-built frontend assets..."; \
                 mkdir -p /workspace/main/src/family_assistant/static/dist; \
@@ -704,6 +745,16 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Trade PostgreSQL durability for speed
+        # The databases last one test each, so nothing here needs to survive a
+        # crash. Without this every commit, CREATE DATABASE and DROP DATABASE
+        # waits on an fsync of the runner's disk.
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U test -d test \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "SELECT pg_reload_conf()"
       - name: Run Playwright tests with PostgreSQL in devcontainer
         run: |
           docker run \
@@ -720,7 +771,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               if [ -d "/opt/frontend-dist" ]; then \
                 echo "Copying pre-built frontend assets..."; \
                 mkdir -p /workspace/main/src/family_assistant/static/dist; \
@@ -789,7 +840,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               mkdir -p test-results && \
               .venv/bin/pytest -q --timeout=300 -m "gemini_live" \
                 --json-report --json-report-file=test-results/gemini-live-report.json'
@@ -837,7 +888,7 @@ jobs:
               echo "Setting up Python environment..." && \
               uv venv .venv && \
               . .venv/bin/activate && \
-              uv sync --extra dev && \
+              uv sync --locked --extra dev && \
               mkdir -p test-results && \
               .venv/bin/pytest -q --timeout=300 -m "llm_integration" -o "addopts=" \
                 --json-report --json-report-file=test-results/llm-integration-report.json'
@@ -849,6 +900,18 @@ jobs:
           path: test-results/llm-integration-report.json
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: ignore
+
+  # Two PRs that each add a migration on the same parent pass CI separately and leave main with two
+  # alembic heads, which stops the app at startup. This catches a PR whose merge with main has two
+  # when CI runs; alembic-heads.yml re-checks open PRs each time main moves.
+  alembic-single-head:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Check alembic has exactly one head
+        run: python3 scripts/check_alembic_heads.py tree HEAD
 
   smoke-test-main-image:
     needs: [prepare, detect-changes]
@@ -872,7 +935,7 @@ jobs:
 
   # Require all test jobs to pass
   all-tests:
-    needs: [prepare, detect-changes, build-ci-container, build-main-container, build-devcontainer, lint, test-frontend-unit, test-backend-sqlite, test-backend-postgres, test-playwright-sqlite, test-playwright-postgres, test-gemini-live, test-llm-integration, smoke-test-main-image, test-ios]
+    needs: [prepare, detect-changes, build-ci-container, build-main-container, build-devcontainer, lint, test-frontend-unit, test-backend, test-backend-postgres, test-playwright-sqlite, test-playwright-postgres, test-gemini-live, test-llm-integration, alembic-single-head, smoke-test-main-image, test-ios]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -911,12 +974,13 @@ jobs:
           check_job "build-devcontainer" "${{ needs.build-devcontainer.result }}" || FAILED=1
           check_job "lint" "${{ needs.lint.result }}" || FAILED=1
           check_job "test-frontend-unit" "${{ needs.test-frontend-unit.result }}" || FAILED=1
-          check_job "test-backend-sqlite" "${{ needs.test-backend-sqlite.result }}" || FAILED=1
+          check_job "test-backend" "${{ needs.test-backend.result }}" || FAILED=1
           check_job "test-backend-postgres" "${{ needs.test-backend-postgres.result }}" || FAILED=1
           check_job "test-playwright-sqlite" "${{ needs.test-playwright-sqlite.result }}" || FAILED=1
           check_job "test-playwright-postgres" "${{ needs.test-playwright-postgres.result }}" || FAILED=1
           check_job "test-gemini-live" "${{ needs.test-gemini-live.result }}" || FAILED=1
           check_job "test-llm-integration" "${{ needs.test-llm-integration.result }}" || FAILED=1
+          check_job "alembic-single-head" "${{ needs.alembic-single-head.result }}" || FAILED=1
           check_job "smoke-test-main-image" "${{ needs.smoke-test-main-image.result }}" || FAILED=1
           check_job "test-ios" "${{ needs.test-ios.result }}" || FAILED=1
 

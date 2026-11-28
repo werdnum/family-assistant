@@ -17,10 +17,13 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo
 
+from caldav.davclient import DAVClient
+
+from family_assistant.caldav_sync import sync_result
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-import caldav
 import pytest
 import pytest_asyncio  # Import the correct decorator
 import vcr
@@ -49,11 +52,12 @@ from family_assistant.interfaces import ChatInterface
 from family_assistant.processing import ProcessingService  # Import ProcessingService
 from family_assistant.processing.message_time import strip_sent_at_label
 from family_assistant.services.attachment_registry import AttachmentRegistry
+from family_assistant.services.delegation_delivery import DELEGATION_DELIVERY_TASK_TYPE
 
 # Import the metadata and the original engine object from your storage base
 from family_assistant.storage import init_db  # Import init_db
 from family_assistant.storage.base import create_engine_with_sqlite_optimizations
-from family_assistant.storage.database import Database
+from family_assistant.storage.database import Database, dispose_engine
 from family_assistant.storage.instrumentation import get_instrumentation
 
 # Explicitly import the module defining the tasks table to ensure metadata registration
@@ -75,6 +79,15 @@ logging.basicConfig(level=logging.INFO)
 # Disable SQLAlchemy error handler for tests to avoid connection issues
 # when the database is disposed
 os.environ["FAMILY_ASSISTANT_DISABLE_DB_ERROR_LOGGING"] = "1"
+
+# Shipped configuration launches console scripts such as `mcp-server-time` by
+# name. An activated venv puts them on PATH; `.venv/bin/pytest` run directly
+# does not, so do what activation would.
+_interpreter_bin = str(pathlib.Path(sys.executable).parent)
+if _interpreter_bin not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = os.pathsep.join(
+        filter(None, [_interpreter_bin, os.environ.get("PATH")])
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +145,31 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+# Fixtures that hand a test a database. `db_engine` and `alembic_engine` are
+# parametrized by --db; the rest are bound to one backend. A test using none of
+# them runs identically whatever --db says, so CI runs it once in a job of its
+# own rather than once per backend. A new fixture that provides a database
+# belongs here: until it is listed, its tests are left out of the backend jobs.
+DATABASE_FIXTURES = frozenset({
+    "db_engine",
+    "alembic_engine",
+    "pg_vector_db_engine",
+    "postgres_container",
+    "postgres_schema_template",
+    "session_db_engine",
+})
+
+
+def _selected_db_backends(config: pytest.Config) -> list[str]:
+    """The backends chosen by --db, honouring the deprecated --postgres flag."""
+    db_option = config.getoption("--db")
+    if config.getoption("--postgres") and db_option == "all":
+        db_option = "postgres"
+    return [
+        backend for backend in ("sqlite", "postgres") if db_option in {backend, "all"}
+    ]
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """
     Dynamically parameterizes fixtures based on the --db option.
@@ -148,19 +186,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     # Since db_engine (autouse) depends on db_engine, we need to parameterize
     # db_engine for ALL tests now
     if "db_engine" in metafunc.fixturenames:
-        # Get the --db option value, with backwards compatibility for --postgres
-        db_option = metafunc.config.getoption("--db")
-        use_postgres_flag = metafunc.config.getoption("--postgres")
-
-        # Handle backwards compatibility
-        if use_postgres_flag and db_option == "all":
-            db_option = "postgres"
-
-        db_backends = []
-        if db_option in {"sqlite", "all"}:
-            db_backends.append("sqlite")
-        if db_option in {"postgres", "all"}:
-            db_backends.append("postgres")
+        db_backends = _selected_db_backends(metafunc.config)
 
         # Check if the test is requesting pg_vector_db_engine
         # These tests should only run with postgres
@@ -200,15 +226,43 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         )
 
 
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+# tryfirst: the marker has to be on the items before pytest applies `-m`.
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
     """
     Modify test items after collection.
 
-    1. Mark Playwright tests as flaky on every backend.
-    2. Mark a small set of backend tests with load-induced timing flakes for rerun.
+    0. Mark tests that use no database as `db_independent`.
+    1. Leave SQLite-only tests out of a PostgreSQL-only run.
+    2. Mark Playwright tests as flaky on every backend.
+    3. Mark a small set of backend tests with load-induced timing flakes for rerun.
     """
     for item in items:
-        # 1. Playwright UI tests are prone to load-induced `Locator.wait_for`
+        if DATABASE_FIXTURES.isdisjoint(getattr(item, "fixturenames", ())):
+            if item.get_closest_marker("postgres"):
+                raise pytest.UsageError(
+                    f"{item.nodeid} is marked postgres but uses none of "
+                    "DATABASE_FIXTURES in tests/conftest.py; list the fixture "
+                    "that gives it a database there."
+                )
+            item.add_marker(pytest.mark.db_independent)
+
+    # 1. `session_db_engine` is SQLite whatever --db says, so a PostgreSQL-only
+    #    run would repeat those tests against the backend the SQLite run covers.
+    if _selected_db_backends(config) == ["postgres"]:
+        sqlite_only = [
+            item
+            for item in items
+            if "session_db_engine" in getattr(item, "fixturenames", ())
+        ]
+        if sqlite_only:
+            config.hook.pytest_deselected(items=sqlite_only)
+            items[:] = [item for item in items if item not in sqlite_only]
+
+    for item in items:
+        # 2. Playwright UI tests are prone to load-induced `Locator.wait_for`
         #    timeouts under the parallel CI shards. This was previously limited to
         #    SQLite, but the same timeouts hit the postgres-chromium shard (which
         #    gets no reruns), failing unrelated PRs outright. Rerun on every
@@ -216,7 +270,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         if item.get_closest_marker("playwright"):
             item.add_marker(pytest.mark.flaky(reruns=3))
 
-        # 2. Backend tests with known load-induced timing flakes (xdist timeouts,
+        # 3. Backend tests with known load-induced timing flakes (xdist timeouts,
         #    async-delegation wakeups). Rerun rather than fail the whole build.
         if item.nodeid in {
             "tests/functional/telegram/test_telegram_slash_commands.py::test_slash_command_routes_to_specific_profile[sqlite]",
@@ -225,6 +279,30 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             "tests/functional/automations/test_subconversation_isolation.py::test_nested_async_delegation_completion_wakes_source_subconversation[postgres]",
         }:
             item.add_marker(pytest.mark.flaky(reruns=3))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_json_modifyreport(json_report: dict[str, object]) -> None:
+    """Keep captured output in the JSON report only for tests that did not pass.
+
+    Captured logs and stdout of passing tests are ~99% of a full run's report
+    (~370MB for ~7,800 tests), and every reader of the report looks only at the
+    summary and at failures.
+    """
+    tests = json_report.get("tests")
+    if not isinstance(tests, list):
+        return
+    for test in tests:
+        if not isinstance(test, dict) or test.get("outcome") not in {
+            "passed",
+            "skipped",
+        }:
+            continue
+        for phase in ("setup", "call", "teardown"):
+            stage = test.get(phase)
+            if isinstance(stage, dict):
+                for captured in ("log", "stdout", "stderr"):
+                    stage.pop(captured, None)
 
 
 @pytest.fixture(autouse=True)
@@ -397,50 +475,17 @@ async def db_engine(
 
         unique_db_name = f"test_{test_name_safe}_{uuid.uuid4().hex[:8]}".lower()
 
-        # Get the main connection URL and create an admin engine
-        admin_url = postgres_container.get_connection_url().replace(
-            "postgresql://", "postgresql+asyncpg://", 1
-        )
-        # ast-grep-ignore: no-raw-create-async-engine - AUTOCOMMIT admin engine for CREATE/DROP DATABASE, never runs application queries
-        admin_engine = create_async_engine(
-            admin_url, echo=False, isolation_level="AUTOCOMMIT"
-        )
+        admin_url = _postgres_admin_url(postgres_container)
+        template_name = await request.getfixturevalue("postgres_schema_template")()
 
         logger.info(f"\n--- PostgreSQL Test DB Setup ({request.node.name}) ---")
-        logger.info(f"Creating unique database: {unique_db_name}")
-
-        # Create the unique database
-        # ast-grep-ignore: no-raw-transaction-management - test fixture setup, outside the application transaction model
-        async with admin_engine.begin() as conn:
-            # Check if database exists and drop it if so (cleanup from previous failed run)
-            result = await conn.execute(
-                text("SELECT 1 FROM pg_database WHERE datname = :dbname"),
-                {"dbname": unique_db_name},
-            )
-            if result.scalar():
-                await conn.execute(text(f'DROP DATABASE "{unique_db_name}"'))
-
-            # Create the new database
-            await conn.execute(text(f'CREATE DATABASE "{unique_db_name}"'))
-
-        # Close admin engine
-        await admin_engine.dispose()
-
-        # Create engine for the new test database
-        # Preserve query parameters (like ?host=/tmp/socket_path for Unix sockets)
-        if "?" in admin_url:
-            base_url, query_params = admin_url.rsplit("?", 1)
-            db_part = base_url.rsplit("/", 1)[0]
-            test_db_url = f"{db_part}/{unique_db_name}?{query_params}"
-        else:
-            test_db_url = admin_url.rsplit("/", 1)[0] + f"/{unique_db_name}"
-        engine = create_engine_with_sqlite_optimizations(test_db_url, instrument=True)
+        await _create_postgres_database(
+            admin_url, unique_db_name, template=template_name
+        )
+        engine = create_engine_with_sqlite_optimizations(
+            _postgres_database_url(admin_url, unique_db_name), instrument=True
+        )
         logger.info(f"Created PostgreSQL test engine for database: {unique_db_name}")
-
-        # Initialize vector extension first for PostgreSQL
-        db_context = Database(engine=engine)
-        await init_vector_db(db_context)
-        logger.info("PostgreSQL vector database components initialized.")
 
     if not engine:
         raise ValueError(f"Unsupported database backend: {db_backend}")
@@ -449,13 +494,6 @@ async def db_engine(
     logger.info(f"Using {db_backend} test engine.")
 
     try:
-        # Initialize the database schema using the test engine
-        # Pass the engine to init_db for dependency injection
-        if db_backend == "postgres":
-            await init_db(engine)
-        logger.info("Database schema initialized.")
-
-        # Yield control to the test function
         yield engine
 
     finally:
@@ -466,35 +504,16 @@ async def db_engine(
         # and would mask a leak.
         await check_db_engine_invariants(engine, request.node.name)
 
-        # Force close all connections before disposing
-        await engine.dispose()
+        await dispose_engine(engine)
 
         logger.info("Test engine disposed.")
         if db_backend == "sqlite" and tmp_name:
             os.unlink(tmp_name)
             logger.info("Removed temporary SQLite database file.")
 
-        # Drop the PostgreSQL database if we created one
         if db_backend == "postgres" and unique_db_name and admin_url:
-            # Recreate admin engine for cleanup
-            # ast-grep-ignore: no-raw-create-async-engine - AUTOCOMMIT admin engine for CREATE/DROP DATABASE, never runs application queries
-            admin_engine = create_async_engine(
-                admin_url, echo=False, isolation_level="AUTOCOMMIT"
-            )
-            try:
-                # ast-grep-ignore: no-raw-transaction-management - test fixture setup, outside the application transaction model
-                async with admin_engine.begin() as conn:
-                    # Drop with FORCE rather than terminating backends first and
-                    # dropping after: a connection appearing between the two
-                    # steps fails the drop with ObjectInUseError, which is a
-                    # teardown error against whichever test happened to run.
-                    # FORCE does both as one statement (PostgreSQL 13+).
-                    await conn.execute(
-                        text(f'DROP DATABASE IF EXISTS "{unique_db_name}" WITH (FORCE)')
-                    )
-                logger.info(f"Dropped test database: {unique_db_name}")
-            finally:
-                await admin_engine.dispose()
+            await _drop_postgres_database(admin_url, unique_db_name)
+            logger.info(f"Dropped test database: {unique_db_name}")
 
 
 # --- PostgreSQL Test Fixtures (using pgserver) ---
@@ -618,11 +637,93 @@ def postgres_container() -> Generator[ContainerProtocol]:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _postgres_admin_url(postgres_container: ContainerProtocol) -> str:
+    return postgres_container.get_connection_url().replace(
+        "postgresql://", "postgresql+asyncpg://", 1
+    )
+
+
+def _postgres_database_url(admin_url: str, database_name: str) -> str:
+    """The admin URL pointed at another database on the same server."""
+    # Query parameters carry the Unix socket directory for pgserver.
+    base_url, separator, query = admin_url.partition("?")
+    return f"{base_url.rsplit('/', 1)[0]}/{database_name}{separator}{query}"
+
+
+async def _run_postgres_admin_statement(admin_url: str, statement: str) -> None:
+    # ast-grep-ignore: no-raw-create-async-engine - AUTOCOMMIT admin engine for CREATE/DROP DATABASE, never runs application queries
+    admin_engine = create_async_engine(
+        admin_url, echo=False, isolation_level="AUTOCOMMIT"
+    )
+    try:
+        # ast-grep-ignore: no-raw-transaction-management - test fixture setup, outside the application transaction model
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(statement))
+    finally:
+        await admin_engine.dispose()
+
+
+async def _create_postgres_database(
+    admin_url: str, database_name: str, *, template: str | None = None
+) -> None:
+    template_clause = f' TEMPLATE "{template}"' if template else ""
+    await _run_postgres_admin_statement(
+        admin_url, f'CREATE DATABASE "{database_name}"{template_clause}'
+    )
+
+
+async def _drop_postgres_database(admin_url: str, database_name: str) -> None:
+    # FORCE terminates remaining backends and drops as one statement
+    # (PostgreSQL 13+). Terminating first and dropping after leaves a window in
+    # which a new connection fails the drop with ObjectInUseError.
+    await _run_postgres_admin_statement(
+        admin_url, f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'
+    )
+
+
+@pytest.fixture(scope="session")
+def postgres_schema_template(
+    postgres_container: ContainerProtocol,
+) -> Generator[Callable[[], Awaitable[str]]]:
+    """Build one initialized PostgreSQL database per worker for tests to clone.
+
+    Each test still gets a database of its own, with real commits and
+    independent connections; `CREATE DATABASE ... TEMPLATE` only replaces
+    creating the schema from scratch every time. The name is unique to this
+    pytest process because parallel shards can share one server.
+    """
+    admin_url = _postgres_admin_url(postgres_container)
+    template_name = f"fa_template_{uuid.uuid4().hex[:12]}"
+    built = False
+
+    async def get_template() -> str:
+        nonlocal built
+        if not built:
+            await _create_postgres_database(admin_url, template_name)
+            engine = create_engine_with_sqlite_optimizations(
+                _postgres_database_url(admin_url, template_name), instrument=True
+            )
+            try:
+                await init_vector_db(Database(engine=engine))
+                await init_db(engine)
+            finally:
+                # PostgreSQL refuses to clone a database that has connections.
+                await dispose_engine(engine)
+            built = True
+        return template_name
+
+    yield get_template
+
+    if built:
+        asyncio.run(_drop_postgres_database(admin_url, template_name))
+
+
 @pytest_asyncio.fixture(
     scope="function"
 )  # Use function scope for engine to ensure isolation
 async def pg_vector_db_engine(
     postgres_container: ContainerProtocol,
+    postgres_schema_template: Callable[[], Awaitable[str]],
     request: pytest.FixtureRequest,
 ) -> AsyncGenerator[AsyncEngine]:
     """
@@ -659,87 +760,22 @@ async def pg_vector_db_engine(
 
     unique_db_name = f"test_pgvec_{test_name_safe}_{uuid.uuid4().hex[:8]}".lower()
 
-    # Get the main connection URL and create an admin engine
-    admin_url = postgres_container.get_connection_url().replace(
-        "postgresql://", "postgresql+asyncpg://", 1
+    admin_url = _postgres_admin_url(postgres_container)
+    await _create_postgres_database(
+        admin_url, unique_db_name, template=await postgres_schema_template()
     )
-    # ast-grep-ignore: no-raw-create-async-engine - AUTOCOMMIT admin engine for CREATE/DROP DATABASE, never runs application queries
-    admin_engine = create_async_engine(
-        admin_url, echo=False, isolation_level="AUTOCOMMIT"
+    engine = create_engine_with_sqlite_optimizations(
+        _postgres_database_url(admin_url, unique_db_name), instrument=True
     )
-
-    logger.info("Creating PostgreSQL engine with pgvector support")
-    logger.info(f"Creating unique database: {unique_db_name}")
-
-    # Create the unique database
-    # ast-grep-ignore: no-raw-transaction-management - test fixture setup, outside the application transaction model
-    async with admin_engine.begin() as conn:
-        # Check if database exists and drop it if so (cleanup from previous failed run)
-        result = await conn.execute(
-            text("SELECT 1 FROM pg_database WHERE datname = :dbname"),
-            {"dbname": unique_db_name},
-        )
-        if result.scalar():
-            await conn.execute(text(f'DROP DATABASE "{unique_db_name}"'))
-
-        # Create the new database
-        await conn.execute(text(f'CREATE DATABASE "{unique_db_name}"'))
-
-    # Close admin engine
-    await admin_engine.dispose()
-
-    # Create engine for the new test database
-    # Preserve query parameters (like ?host=/tmp/socket_path for Unix sockets)
-    if "?" in admin_url:
-        base_url, query_params = admin_url.rsplit("?", 1)
-        db_part = base_url.rsplit("/", 1)[0]
-        test_db_url = f"{db_part}/{unique_db_name}?{query_params}"
-    else:
-        test_db_url = admin_url.rsplit("/", 1)[0] + f"/{unique_db_name}"
-
-    engine = create_engine_with_sqlite_optimizations(test_db_url, instrument=True)
-
-    # No global engine to patch anymore - engine is passed via dependency injection
-    logger.info("Using PostgreSQL test engine with vector support.")
 
     try:
-        # Initialize vector extension first for PostgreSQL
-        db_context = Database(engine=engine)
-        await init_vector_db(db_context)
-        logger.info("PostgreSQL vector database components initialized.")
-
-        # Initialize the database schema
-        logger.info("Initializing PostgreSQL database schema...")
-        await init_db(engine)  # Pass engine for dependency injection
-        logger.info("PostgreSQL database schema initialized.")
-
         yield engine
     finally:
         logger.info(f"--- PostgreSQL Test DB Teardown ({unique_db_name}) ---")
         await check_db_engine_invariants(engine, request.node.name)
-        await engine.dispose()
-
-        # Drop the PostgreSQL database
-        # ast-grep-ignore: no-raw-create-async-engine - AUTOCOMMIT admin engine for CREATE/DROP DATABASE, never runs application queries
-        admin_engine = create_async_engine(
-            admin_url, echo=False, isolation_level="AUTOCOMMIT"
-        )
-        try:
-            # ast-grep-ignore: no-raw-transaction-management - test fixture setup, outside the application transaction model
-            async with admin_engine.begin() as conn:
-                # Terminate any remaining connections to the test database
-                await conn.execute(
-                    text(
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                        "WHERE datname = :dbname AND pid <> pg_backend_pid()"
-                    ),
-                    {"dbname": unique_db_name},
-                )
-                # Drop the test database
-                await conn.execute(text(f'DROP DATABASE IF EXISTS "{unique_db_name}"'))
-            logger.info(f"Dropped test database: {unique_db_name}")
-        finally:
-            await admin_engine.dispose()
+        await dispose_engine(engine)
+        await _drop_postgres_database(admin_url, unique_db_name)
+        logger.info(f"Dropped test database: {unique_db_name}")
 
 
 # Note: We don't provide a Database fixture directly.
@@ -847,6 +883,10 @@ async def task_worker_manager(
                 "delegation_run_cleanup",
                 worker.handle_delegation_run_cleanup,
             )
+            worker.register_task_handler(
+                DELEGATION_DELIVERY_TASK_TYPE,
+                worker.handle_delegation_delivery,
+            )
         worker.register_task_handler(
             SCHEDULE_AUTOMATION_ADVANCE_TASK_TYPE,
             worker.handle_schedule_automation_advance,
@@ -940,7 +980,7 @@ backtrace_on_debug = True
                     logger.info(f"Radicale server is up on port {port}.")
                     server_ready = True
                     break
-            except (TimeoutError, ConnectionRefusedError):
+            except TimeoutError, ConnectionRefusedError:
                 # ast-grep-ignore: no-time-sleep-in-tests - Retry delay for Radicale startup
                 time.sleep(0.5)
                 if process.poll() is not None:  # Check if process terminated
@@ -963,14 +1003,14 @@ backtrace_on_debug = True
         # It only ensures the server is running and the user exists.
         try:
             # Verify user principal exists by making a client connection
-            client = caldav.DAVClient(
+            client = DAVClient(
                 url=base_url,
                 username=RADICALE_TEST_USER,
                 password=RADICALE_TEST_PASS,
                 timeout=30,
             )
             # This call will create the user's collection if it doesn't exist
-            client.principal()  # Direct synchronous call
+            client.get_principal()
             logger.info(
                 f"Radicale server session ready. User '{RADICALE_TEST_USER}' principal checked/created."
             )
@@ -1008,7 +1048,7 @@ async def _validate_new_calendar(calendar: Calendar, calendar_name: str) -> str:
         f"Successfully created unique calendar '{calendar_name}' with URL: {calendar_url}"
     )
 
-    events = await asyncio.to_thread(calendar.events)
+    events = sync_result(await asyncio.to_thread(calendar.get_events))
     assert len(events) == 0, (
         f"Newly created calendar '{calendar_name}' should have 0 events, found {len(events)}."
     )
@@ -1039,10 +1079,8 @@ async def radicale_server(
     # We'll use unique_calendar_name as the display name and also suggest it for the ID.
     unique_calendar_resource_id = unique_calendar_name.lower()
 
-    client = caldav.DAVClient(
-        url=base_url, username=username, password=password, timeout=30
-    )
-    principal = await asyncio.to_thread(client.principal)
+    client = DAVClient(url=base_url, username=username, password=password, timeout=30)
+    principal = await asyncio.to_thread(client.get_principal)
     new_calendar_obj = None  # To store the created calendar object for cleanup
 
     try:
@@ -1051,10 +1089,12 @@ async def radicale_server(
         )
         # Use principal.make_calendar()
         # This is a synchronous call, so wrap it with to_thread
-        new_calendar_obj = await asyncio.to_thread(
-            principal.make_calendar,
-            name=unique_calendar_name,
-            cal_id=unique_calendar_resource_id,
+        new_calendar_obj = sync_result(
+            await asyncio.to_thread(
+                principal.make_calendar,
+                name=unique_calendar_name,
+                cal_id=unique_calendar_resource_id,
+            )
         )
 
         assert new_calendar_obj is not None, (
@@ -1270,129 +1310,6 @@ def vcr_bypass_for_streaming(request: pytest.FixtureRequest) -> None:
             vcr.VCR.use_cassette = original_use_cassette
 
         request.addfinalizer(restore)
-
-
-@pytest.fixture
-def llm_replay_config(
-    request: pytest.FixtureRequest, llm_record_mode: str
-) -> dict[str, str]:
-    """
-    Unified record/replay configuration for all LLM providers.
-
-    Automatically configures the appropriate mechanism based on the provider
-    being tested. Providers are detected from test parametrization.
-
-    For Google Gemini:
-        Returns DebugConfig parameters for SDK's built-in replay (native streaming support)
-
-    For other providers (OpenAI, etc.):
-        Returns empty dict - VCR.py handles recording via @pytest.mark.vcr decorator
-
-    Environment Variables:
-        LLM_RECORD_MODE: Control recording behavior (default: replay)
-            - replay: Only use existing recordings (safe for CI)
-            - auto: Record if missing, else replay (convenient for dev)
-            - record: Force re-record all interactions (requires API keys)
-
-    Recording Examples:
-    -------------------
-    # Record all LLM tests
-    LLM_RECORD_MODE=record pytest tests/integration/llm/
-
-    # Record only Gemini tests
-    LLM_RECORD_MODE=record GEMINI_API_KEY=xxx pytest tests/integration/llm/ -k gemini
-
-    # Auto-record missing interactions during development
-    LLM_RECORD_MODE=auto pytest tests/integration/llm/
-
-    Benefits:
-    ---------
-    - Single interface for all LLM providers
-    - Provider-agnostic test code
-    - Automatic provider detection via parametrization
-    - Consistent recording behavior across providers
-    """
-    # Detect provider from test parametrization
-    # Handle non-parameterized tests gracefully
-    if not hasattr(request.node, "callspec"):
-        return {}
-    provider = request.node.callspec.params.get("provider", "")
-
-    if provider == "google":
-        # Google uses SDK's DebugConfig for native streaming support
-        test_name = request.node.name
-        module_name = request.node.module.__name__.replace("tests.", "")
-
-        return {
-            "client_mode": llm_record_mode,  # Use unified mode
-            "replay_id": f"{module_name}/{test_name}/mldev",
-            "replays_directory": "tests/cassettes/gemini",
-        }
-    else:
-        # Other providers use VCR.py (configured via vcr_config fixture)
-        # Return empty dict - VCR.py intercepts HTTP automatically
-        return {}
-
-
-@pytest.fixture(scope="session")
-def built_frontend() -> Generator[None]:
-    """
-    Ensures the frontend is built before tests that require it.
-    This fixture runs npm install and npm run build if needed.
-    """
-    frontend_dir = pathlib.Path(__file__).parent.parent / "frontend"
-    dist_dir = (
-        pathlib.Path(__file__).parent.parent
-        / "src"
-        / "family_assistant"
-        / "static"
-        / "dist"
-    )
-
-    # Check if we need to build
-    needs_install = not (frontend_dir / "node_modules").exists()
-    needs_build = not (dist_dir / "chat.html").exists()
-
-    if needs_install or needs_build:
-        logger.info("Building frontend for tests...")
-
-        # Run npm install if needed
-        if needs_install:
-            logger.info("Running npm install...")
-            try:
-                subprocess.run(
-                    ["npm", "install"],
-                    cwd=frontend_dir,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-            except subprocess.CalledProcessError as err:
-                pytest.fail(f"npm install failed: {err.stderr}")
-
-        # Run npm run build
-        if needs_build:
-            logger.info("Running npm run build...")
-            try:
-                subprocess.run(
-                    ["npm", "run", "build"],
-                    cwd=frontend_dir,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-            except subprocess.CalledProcessError as err:
-                pytest.fail(f"npm run build failed: {err.stderr}")
-
-            logger.info(
-                f"Frontend built successfully. Files in dist: {list(dist_dir.glob('*.html'))}"
-            )
-    else:
-        logger.info("Frontend already built, skipping build step")
-
-    yield
-
-    # No cleanup needed - we want to keep the built files
 
 
 @pytest.fixture(scope="session", autouse=True)

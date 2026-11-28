@@ -141,10 +141,15 @@ agent, and it makes binary attachments work instead of being refused.
 
 They are uploaded through the environments API rather than sent as inline `environment.sources`: the
 API rejects an inline source over 1 MiB of base64, or inline sources totalling over 2 MiB, with a
-bare `400 Request contains an invalid argument`, which is any ordinary photo or screenshot. A run
-with files therefore creates its environment first, uploads into it, and starts the interaction on
-that `environment_id`. A run on an existing environment ignores an `env` block sent with the run, so
-the egress policy (`network` and `env`) is set on the environment when it is created.
+bare `400 Request contains an invalid argument`, which is any ordinary photo or screenshot. Because
+the environments API's create call rejects `env` (`Unknown parameter 'env'`) and the interactions
+API rejects `env` alongside `environment_id`
+(`Updating environment variables for an existing environment is not supported`, #1635), a first run
+without `env` creates its environment first, uploads into it, and starts the interaction on that
+`environment_id`, while a first run carrying `env` starts the interaction without `environment_id`
+so `env` is bound at creation and then uploads its files into the returned `environment_id` (noting
+in the prompt that they are being uploaded). A resumed run continues in its predecessor's
+`environment_id`, omitting `env` because the sandbox already holds it.
 
 Each attachment contributes a `TaintSource` derived from its stored provenance (the same
 `taint_metadata` / `source_trust_tier` fields `merge_artifact_taint_into_context` reads), merged
@@ -224,6 +229,18 @@ carries the taint of the run's own reply, since the agent produced both from the
 transient failure fetching them leaves the run to be read again; a permanent one delivers the text
 and says the files could not be fetched.
 
+Collection runs inside a delegation poll, whose handler is cut off at 300 s, and the provider's
+downloads occasionally stall waiting for response headers. So each download is bounded by what its
+size could need on a healthy connection and retried, several run at once, and collection as a whole
+has a budget well inside the handler's. Running out of either is a transient failure: the poll is
+rescheduled rather than its task retries spent, and files an earlier attempt fetched are kept in
+memory for the next.
+
+The environments listing keeps an entry for a file the agent moved or deleted after writing it, a
+moved directory included, and downloading one answers 404 or 503 for a while and then an empty 200.
+So an empty download, or one that stays missing, is skipped and logged rather than delivered or
+named: there is nothing in it, and a file the agent moved away is not one the user is missing.
+
 ### 5. A resumed run continues in the same sandbox
 
 Resuming a delegation chains onto the earlier run's interaction, and the resumed run executes in
@@ -234,6 +251,15 @@ sandboxed agent, a resume chains onto the latest run that reached the provider, 
 failed on our side after a connection blip did real work, and its sandbox still holds it. Its
 outputs are the files under `/workspace/outputs` modified since it started: the predecessor's are in
 the same directory and were returned with that run.
+
+### 6. A run in progress can be looked into
+
+`get_delegation_status` with `peek` reports what a running sandboxed agent has done so far: its
+latest steps and the files in its sandbox. A plain read of a run in progress carries no steps; its
+event stream does, replaying the run from the start and then waiting, so a peek reads the stream for
+a few seconds and lets go, which leaves the run untouched. The environment's file listing is live.
+What a peek returns is the delegate's output, so it raises the turn's taint by what the run's result
+would carry. Nothing is persisted, and it cannot steer the run.
 
 ## Deliberate simplifications
 

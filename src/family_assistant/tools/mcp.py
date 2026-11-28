@@ -15,10 +15,8 @@ from typing import (
     TypedDict,
     cast,
 )  # Added Tuple
-from urllib.parse import urljoin, urlsplit
 
 import anyio
-import httpx
 import jsonschema
 
 if TYPE_CHECKING:
@@ -48,6 +46,7 @@ from family_assistant.tools.mcp_auth import (
     MCPIdentityCheckConfig,
     MCPUserAuthConfig,
     MCPUserCredentialConfig,
+    verify_mcp_user_identity,
 )
 from family_assistant.tools.metadata import (
     ToolDescriptor,
@@ -141,6 +140,13 @@ _CONNECTION_ERROR_PHRASES = (
 )
 
 
+# A streamable HTTP transport's writer task ends when a POST fails, and a POST
+# of a notification fails it inline, so one rejected ``notifications/initialized``
+# leaves the session's write stream with no reader. Every later request then
+# raises BrokenResourceError, which carries no message for the phrases to match.
+_DEAD_TRANSPORT_ERRORS = (anyio.ClosedResourceError, anyio.BrokenResourceError)
+
+
 def _is_connection_error(error: Exception, *, include_timeouts: bool = False) -> bool:
     """Whether ``error`` looks like the transport went away rather than the server misbehaving.
 
@@ -148,7 +154,7 @@ def _is_connection_error(error: Exception, *, include_timeouts: bool = False) ->
     slow server, while a tool call that times out has already burned the
     caller's patience and is worth a reconnect.
     """
-    if isinstance(error, anyio.ClosedResourceError):
+    if isinstance(error, _DEAD_TRANSPORT_ERRORS):
         return True
     error_str = str(error).lower()
     phrases = (
@@ -828,9 +834,22 @@ class MCPToolsProvider:
 
         try:
             return await connect_and_discover()
+        except _DEAD_TRANSPORT_ERRORS as e:
+            # This says only that the transport is gone; the streamable HTTP
+            # transport logs what ended it ("Error in post_writer"). The health
+            # check loop retries the server.
+            logger.warning(
+                "MCP server '%s' lost its transport during connection/discovery "
+                "(%s); it will be retried with backoff",
+                server_id,
+                type(e).__name__,
+            )
+            self._server_statuses[server_id] = MCP_SERVER_STATUS_FAILED
+            return None, [], [], {}
         except Exception as e:
             logger.exception(
-                f"Failed connection/discovery for MCP server '{server_id}': {e}"
+                f"Failed connection/discovery for MCP server '{server_id}': "
+                f"{type(e).__name__}: {e}"
             )
             self._server_statuses[server_id] = MCP_SERVER_STATUS_FAILED
             return None, [], [], {}
@@ -1009,33 +1028,12 @@ class MCPToolsProvider:
 
     async def _verify_user_identity(self, url: str | None, token: str | None) -> None:
         """Fail before MCP initialization if a user credential is absent or misbound."""
-        if not token or not url or self._user_identity is None:
+        if self._user_identity is None:
             raise ValueError(
                 "MCP user credential is missing; configure its token environment variable"
             )
         user, check = self._user_identity
-        if check is None:
-            return
-        endpoint = urljoin(url, check.path)
-        if urlsplit(endpoint).netloc != urlsplit(url).netloc:
-            raise ValueError("MCP identity check must use the server origin")
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            response = await client.get(
-                endpoint, headers={"Authorization": f"Bearer {token}"}
-            )
-        if response.status_code != 200:
-            raise ValueError(f"MCP identity check failed (HTTP {response.status_code})")
-        payload = response.json()
-        identity = payload.get("user") if isinstance(payload, dict) else None
-        if (
-            not isinstance(identity, dict)
-            or identity.get("id") != user.expected_user_id
-            or payload.get("agent") != check.expected_agent
-            or (check.require_write and payload.get("can_write") is not True)
-        ):
-            raise ValueError(
-                "MCP credential does not match the configured user, agent, or write capability"
-            )
+        await verify_mcp_user_identity(url, token, user, check)
 
     def _sync_user_tools(self) -> None:
         """Publish the common catalog without user-specific initialization instructions."""

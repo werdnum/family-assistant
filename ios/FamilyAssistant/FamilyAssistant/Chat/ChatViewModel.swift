@@ -61,6 +61,10 @@ final class ChatViewModel {
         // messages runs once the position has settled, not per streamed token.
         didSet {
             readPositionMayHaveChanged()
+            pushGapTracker.noteVisibleReplies(in: messages)
+            if !failedSends.isEmpty {
+                retireFailuresWithSavedReplies()
+            }
             if role == .home {
                 userStartedTurnIDs = HomeTurnThreadActions.userStartedTurnIDs(in: messages)
             }
@@ -69,6 +73,22 @@ final class ChatViewModel {
     /// Home's turns that hold a message the user wrote, kept with `messages`
     /// so a bubble's context menu need not scan the transcript.
     @ObservationIgnored private var userStartedTurnIDs: Set<String> = []
+    @ObservationIgnored private let pushGapTracker: PushGapTracker
+    /// Tells this model's reports apart from those of the other live models, so
+    /// one that outlives its screen is visible in telemetry.
+    @ObservationIgnored private let modelID: String
+    /// Turns with a saved reply, and the turns the server last reported running.
+    /// Together they say which frames arriving now are late copies of a reply.
+    @ObservationIgnored private var savedReplyTurnIDs: Set<String> = []
+    @ObservationIgnored private var serverRunningTurnIDs: Set<String> = []
+    /// False while this model's screen is off-stack (see ``setScreenVisible(_:)``).
+    @ObservationIgnored private var isScreenVisible = true
+    /// How long the check before a send may take. It only guards against a rival
+    /// turn, which the turn-start endpoint refuses anyway, so it must never hold a
+    /// send for long.
+    static let sendPreflightTimeoutSeconds: TimeInterval = 5
+    /// How many more times a turn start is tried when its response is lost.
+    private let lostStartRetries: Int
     // Fixed upper bound on how many grouped bubbles are realized into the chat
     // view at once. The full thread is still loaded into `messages`; only a
     // recent window is shown, and `showEarlierMessages()` /
@@ -150,6 +170,7 @@ final class ChatViewModel {
     var pendingConfirmations: [ChatPendingConfirmation] = []
     /// Background delegations the open conversation is waiting on.
     private(set) var pendingDelegations: [ChatPendingDelegation] = []
+    let browserLiveView: BrowserLiveViewController
     var isLoadingConversations = false
     var isLoadingMessages = false {
         // `sendDraft` refuses to send while messages load, so a follow-up steer
@@ -302,6 +323,12 @@ final class ChatViewModel {
     }
 
     @ObservationIgnored private let apiClient: ChatAPIClient
+    @ObservationIgnored private var feedbackRequestByTurnID: [String: Int] = [:]
+    // The last write sent for each turn, which the next one waits behind.
+    @ObservationIgnored private var feedbackWriteByTurnID: [String: Task<TurnFeedbackOutcome, Never>] = [:]
+    // The rating the server last took for each turn rated here: what a
+    // refused write restores. The outer optional is whether it is known.
+    @ObservationIgnored private var confirmedFeedbackByTurnID: [String: ChatTurnRating?] = [:]
     // Injectable so tests can observe the diagnostic breadcrumbs emitted on a
     // stream drop without going through the shared singleton.
     @ObservationIgnored private let errorReporter: ErrorReporter
@@ -637,8 +664,12 @@ final class ChatViewModel {
         resyncEstablishTimeoutSeconds: Double = 8,
         streamTextFlushInterval: Duration = .milliseconds(50),
         errorReporter: ErrorReporter = .shared,
-        pathMonitor: PathMonitoring? = nil
+        pathMonitor: PathMonitoring? = nil,
+        pushGapTracker: PushGapTracker = .shared,
+        lostStartRetries: Int = 2
     ) {
+        self.pushGapTracker = pushGapTracker
+        self.lostStartRetries = lostStartRetries
         self.role = role
         self.liveReconnectInitialDelaySeconds = liveReconnectInitialDelaySeconds
         self.liveReconnectMaxDelaySeconds = liveReconnectMaxDelaySeconds
@@ -648,17 +679,40 @@ final class ChatViewModel {
         self.streamTextFlushInterval = streamTextFlushInterval
         self.errorReporter = errorReporter
         self.authManager = authManager
-        apiClient = ChatAPIClient(authManager: authManager)
+        let modelID = String(UUID().uuidString.prefix(8))
+        self.modelID = modelID
+        let modelTag = ["model_id": modelID, "model_role": String(describing: role)]
         let syncBreadcrumb: ChatSyncBreadcrumb = { component, extraData in
             errorReporter.report(
                 message: "iOS chat sync breadcrumb",
                 component: component,
                 errorType: .component,
-                extraData: extraData,
+                extraData: extraData.merging(modelTag) { current, _ in current },
                 bypassDedupe: true
             )
         }
         self.syncBreadcrumb = syncBreadcrumb
+        var client = ChatAPIClient(authManager: authManager)
+        client.requestTimingObserver = { timing in
+            errorReporter.report(
+                message: "iOS chat sync breadcrumb",
+                component: "Chat.requestTiming",
+                errorType: .component,
+                extraData: modelTag.merging([
+                    "operation": timing.operation,
+                    "queued_ms": String(Int((timing.queuedSeconds * 1000).rounded())),
+                    "total_ms": String(Int((timing.totalSeconds * 1000).rounded())),
+                    "protocol": timing.networkProtocol,
+                    "reused_connection": String(timing.reusedConnection),
+                ]) { current, _ in current },
+                bypassDedupe: true
+            )
+        }
+        apiClient = client
+        browserLiveView = BrowserLiveViewController { path in
+            try await client.downloadAttachment(path: path).0
+        }
+        syncBreadcrumb("Chat.modelLifecycle", ["event": "created", "conversation_id": conversationID ?? "none"])
         syncCoordinator = SyncCoordinator(
             authManager: authManager,
             pathMonitor: pathMonitor ?? NetworkPathMonitor(),
@@ -682,11 +736,6 @@ final class ChatViewModel {
             // 404-loops the reconnect backoff and pins the connection indicator
             // to `.degraded`.
             opensGeneratedLaunchDraft = true
-            if role != .standalone {
-                // Minted here, so it is an ordinary conversation by construction.
-                conversationKind = .conversation
-                hasConversationMetadata = true
-            }
         } else if let initialPrompt, !initialPrompt.isEmpty {
             // Launched to start a brand-new chat (share extension / App Intent).
             self.conversationID = Self.generateConversationID()
@@ -719,6 +768,13 @@ final class ChatViewModel {
     }
 
     deinit {
+        errorReporter.report(
+            message: "iOS chat sync breadcrumb",
+            component: "Chat.modelLifecycle",
+            errorType: .component,
+            extraData: ["event": "released", "model_id": modelID],
+            bypassDedupe: true
+        )
         streamTask?.cancel()
         pendingConfirmationsTask?.cancel()
         pendingDelegationsPollTask?.cancel()
@@ -805,6 +861,11 @@ final class ChatViewModel {
         }
         heldRoutedPrompts.append(prompt)
         await drainRoutedPrompts()
+    }
+
+    /// Bring the keyboard up in the composer.
+    func requestComposerFocus() {
+        composerFocusRequestID = UUID()
     }
 
     /// What the composer holds.
@@ -937,9 +998,9 @@ final class ChatViewModel {
     /// Server-side conversation search. Leaves `conversations` untouched — the
     /// caller shows the results only while its query is current — and reports a
     /// failure unless it was a superseded (cancelled) search.
-    func searchConversations(matching query: String) async throws -> [ChatConversationSummary] {
+    func searchConversations(matching query: String, offset: Int = 0) async throws -> ChatConversationSearchPage {
         do {
-            return try await apiClient.searchConversations(query: query)
+            return try await apiClient.searchConversations(query: query, offset: offset)
         } catch {
             if !Task.isCancelled {
                 errorReporter.report(error, component: "Chat.conversationSearch")
@@ -1235,13 +1296,11 @@ final class ChatViewModel {
         }
     }
 
-    /// Whether the user may move this conversation to another profile. Home
-    /// stays on its profile and a thread runs on its own; switching either
-    /// would start an unrelated conversation in their place. Over Home that
-    /// holds only once the conversation is known to be ordinary: until its
-    /// history has said so, a thread opened by a link must not offer it.
-    var allowsProfileChange: Bool {
-        role == .standalone || (role == .pushed && conversationKind == .conversation && threadSummary == nil)
+    /// Whether the server has said this is an ordinary conversation. A thread
+    /// opened by a link is not known to be a thread until its history loads,
+    /// so controls meant only for ordinary conversations wait for this.
+    var isConfirmedOrdinaryConversation: Bool {
+        conversationKind == .conversation && threadSummary == nil
     }
 
     /// Restore the tier the conversation just loaded is on, for its profile.
@@ -1266,14 +1325,29 @@ final class ChatViewModel {
         // A tier the profile no longer offers is not restored: the server
         // already continues such a conversation on the default, and naming the
         // tier on the next send would be refused.
-        guard let latest, latest.modelTierSource == "user",
-              let tier = latest.modelTier, tier != defaultModelTierID,
-              availableModelTiers.contains(where: { $0.id == tier })
+        guard let latest, let tier = Self.chosenModelTier(of: latest),
+              tier != defaultModelTierID,
+              selectableModelTiers.contains(where: { $0.id == tier })
         else {
             return
         }
         modelTierChoice = tier
         namesModelTier = true
+    }
+
+    /// The tier the person chose for the turn `message` ended, if they chose
+    /// one. A live experiment covering their chosen tier serves the turn on its
+    /// own arm, but keeps the choice as the requested tier, which the server
+    /// goes on continuing.
+    nonisolated static func chosenModelTier(of message: ChatMessage) -> String? {
+        switch message.modelTierSource {
+        case "user":
+            message.modelTier
+        case "experiment":
+            message.modelTierRequested
+        default:
+            nil
+        }
     }
 
     func startNewConversation(preservingDraft: Bool = false) {
@@ -1330,6 +1404,20 @@ final class ChatViewModel {
         serverConversationProfileID = nil
         hasConversationMetadata = false
         conversationMetadataLoadFailed = false
+        browserLiveView.reset()
+    }
+
+    var isBrowserProfile: Bool {
+        if let profile = profiles.first(where: { $0.id == selectedProfileID }) {
+            return profile.hasBrowserView
+        }
+        return selectedProfileID.contains("browser")
+    }
+
+    var isBrowserActivityRunning: Bool {
+        isStreaming
+            || !knownRunningTurnIDs.isEmpty
+            || (isBrowserProfile && pendingDelegations.contains { $0.status != "completed" && $0.status != "failed" })
     }
 
     /// Load the open conversation again after the load that would have
@@ -1397,6 +1485,17 @@ final class ChatViewModel {
         selectedProfile?.modelTiers ?? []
     }
 
+    /// The specific models the active profile may also run on, offered apart
+    /// from the intelligence levels.
+    var availableModelPresets: [ChatModelTier] {
+        selectedProfile?.modelPresets ?? []
+    }
+
+    /// Every tier the user may choose for the active profile.
+    var selectableModelTiers: [ChatModelTier] {
+        selectedProfile?.selectableModelTiers ?? []
+    }
+
     /// The tier the active profile runs at when a request names none.
     var defaultModelTierID: String? {
         selectedProfile?.defaultModelTier
@@ -1413,7 +1512,7 @@ final class ChatViewModel {
     ) -> [String: String] {
         var labels: [String: String] = [:]
         for profile in profiles {
-            for tier in profile.modelTiers where labels[tier.id] == nil {
+            for tier in profile.selectableModelTiers where labels[tier.id] == nil {
                 labels[tier.id] = tier.label
             }
         }
@@ -1443,7 +1542,7 @@ final class ChatViewModel {
     func selectModelTier(_ tierID: String?) {
         guard let tierID,
               tierID != defaultModelTierID,
-              availableModelTiers.contains(where: { $0.id == tierID })
+              selectableModelTiers.contains(where: { $0.id == tierID })
         else {
             modelTierChoice = nil
             return
@@ -1541,6 +1640,7 @@ final class ChatViewModel {
                 runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
             )))
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
+            browserLiveView.apply(frame: response.browserView)
             await attachDiscoveredActiveTurns(response.activeTurns)
             errorMessage = nil
             // A prior failed load of THIS thread may have left a stale inline banner
@@ -1597,6 +1697,7 @@ final class ChatViewModel {
     /// snapshot before the foreign-turn loop: see `reconcileSuspendedSession`.
     private func attachDiscoveredActiveTurns(_ activeTurns: [ChatActiveTurnInfo]) async {
         knownRunningTurnIDs = Self.runningTurnIDs(in: activeTurns)
+        serverRunningTurnIDs = knownRunningTurnIDs
         await reconcileSuspendedSession(against: activeTurns)
         if activeTurnSession == nil, let reattachedRunningTurnID,
            !activeTurns.contains(where: {
@@ -1783,14 +1884,81 @@ final class ChatViewModel {
     private func reconcileLiveFollowBubbles(against persisted: [ChatMessage]) {
         let persistedTurnIDs = Set(persisted.compactMap(\.turnID))
         let backendTagsTurns = !persistedTurnIDs.isEmpty
+        // A saved reply means frames still in flight would render it a second
+        // time, so they are ignored unless the server says the turn is still
+        // running, as it is when a steer continues it. A turn with only saved tool
+        // rows has no reply yet, so its bubble stays.
+        savedReplyTurnIDs.formUnion(Self.repliedTurnIDs(in: persisted))
         let reconciled = liveFollowBubbleByTurnID.keys.filter { turnID in
-            persistedTurnIDs.contains(turnID)
+            hasFinishedWithSavedReply(turnID)
+                || (persistedTurnIDs.contains(turnID) && endedTurnIDs.contains(turnID))
                 || (!backendTagsTurns && endedTurnIDs.contains(turnID))
         }
         for turnID in reconciled {
             if let bubbleID = liveFollowBubbleByTurnID.removeValue(forKey: turnID) {
                 pendingTextByMessageID[bubbleID] = nil
             }
+        }
+    }
+
+    /// The turns whose reply has been saved: a persisted assistant row with text
+    /// and no tool calls is how a turn finishes.
+    static func repliedTurnIDs(in messages: [ChatMessage]) -> Set<String> {
+        Set(messages.lazy
+            .filter { message in
+                message.id.hasPrefix("msg_") && message.role == .assistant && message.status != .failed
+                    && message.toolCalls.isEmpty && !message.text.isEmpty
+            }
+            .compactMap(\.turnID))
+    }
+
+    private func hasFinishedWithSavedReply(_ turnID: String) -> Bool {
+        savedReplyTurnIDs.contains(turnID) && !serverRunningTurnIDs.contains(turnID)
+    }
+
+    /// Remove live bubbles whose reply is already saved. A merge that brings new
+    /// rows does this as it replaces the list, but one with nothing new returns
+    /// early, and a bubble made from a late frame has no later merge to clear it.
+    private func retireBubblesWithSavedReplies() {
+        savedReplyTurnIDs.formUnion(Self.repliedTurnIDs(in: messages))
+        let ownTurn = isSendActivelyStreaming ? activeTurnSession?.turnID : nil
+        let stale = messages.filter { message in
+            guard message.id.hasPrefix("local_"), message.role == .assistant,
+                  let turnID = message.turnID
+            else {
+                return false
+            }
+            return hasFinishedWithSavedReply(turnID) && turnID != ownTurn
+        }
+        guard !stale.isEmpty else {
+            return
+        }
+        let staleIDs = Set(stale.map(\.id))
+        for message in stale {
+            if let turnID = message.turnID {
+                markTurnEnded(turnID, status: nil)
+                knownRunningTurnIDs.remove(turnID)
+                liveFollowBubbleByTurnID[turnID] = nil
+            }
+            pendingTextByMessageID[message.id] = nil
+            syncBreadcrumb("Chat.stateAnomaly", [
+                "kind": "bubble_after_saved_reply",
+                "turn_id": message.turnID ?? "none",
+                "bubble_running": String(message.status == .running),
+            ])
+        }
+        replaceMessagesPreservingPagedBackWindow(messages.filter { !staleIDs.contains($0.id) })
+    }
+
+    /// A send that lost its connection but whose reply was saved did not fail:
+    /// its response was lost, not its turn. Retire the failure rather than leave
+    /// Retry on a reply that arrived. A failure the server itself reported stays,
+    /// because its saved row is the failure.
+    private func retireFailuresWithSavedReplies() {
+        let replied = Self.repliedTurnIDs(in: messages)
+        for (turnID, failed) in failedSends where replied.contains(turnID) && !failed.reportedByServer {
+            failedSends[turnID] = nil
+            syncBreadcrumb("Chat.stateAnomaly", ["kind": "failure_with_saved_reply", "turn_id": turnID])
         }
     }
 
@@ -1917,6 +2085,7 @@ final class ChatViewModel {
                 return
             }
             guard !delta.isEmpty else {
+                retireBubblesWithSavedReplies()
                 errorMessage = nil
                 recordAdvisorySuccess(operation: .messagesMerge)
                 return
@@ -2045,9 +2214,41 @@ final class ChatViewModel {
         isLoadingProfiles = false
     }
 
+    /// Load the profile list if it is still missing. It is otherwise fetched
+    /// once, at bootstrap, so a timeout or a server still starting up would
+    /// leave it empty for as long as the app runs.
+    func ensureProfilesLoaded() async {
+        guard profiles.isEmpty, !isLoadingProfiles else {
+            return
+        }
+        await loadProfiles()
+    }
+
+    /// What a control offering a choice of profile should show.
+    var profileListState: ProfileListState {
+        if !profiles.isEmpty {
+            return .ready
+        }
+        return isLoadingProfiles ? .loading : .unavailable
+    }
+
     func sendDraft() async {
         // A second tap while the first is still submitting must not send twice.
         guard !isSubmittingDraft else {
+            return
+        }
+        if let startHomeThread, !isStreaming {
+            guard canSendDraftAsThread else {
+                // Only text is missing from a draft that could otherwise go.
+                if canSendDraft {
+                    presentErrorAlert(
+                        "Add a message to send with your attachment.",
+                        reason: .sendAttachmentNeedsMessage
+                    )
+                }
+                return
+            }
+            await sendDraftAsThread(profileID: defaultProfileID, using: startHomeThread)
             return
         }
         _ = await sendDraft(fallbackFromSteer: false)
@@ -2076,6 +2277,90 @@ final class ChatViewModel {
         )
     }
 
+    /// The link Home's context menu offers for `message`, if it can have one.
+    func shareTarget(for message: ChatMessage) -> ConversationShareTarget? {
+        guard role == .home, let conversationID else {
+            return nil
+        }
+        return ConversationShareTarget.homeMessage(message, in: conversationID)
+    }
+
+    /// Whether `message` offers thumbs up and down: the last bubble of a
+    /// finished turn, whether that is the reply's text or, for a turn that
+    /// ended on a tool call, its tool group. An echoed thread outcome is rated
+    /// in its thread, and a bubble the server holds no row for (a send it
+    /// never accepted, a reply still being reconciled) has nothing to rate.
+    func canRate(_ message: ChatMessage) -> Bool {
+        guard message.role == .assistant, ReadMarkerGate.persistedID(of: message.id) != nil,
+              message.echoedFromThread == nil, message.movedToThread == nil,
+              message.status != .running, !message.isLoading,
+              let turnID = message.turnID, conversationID != nil,
+              !knownRunningTurnIDs.contains(turnID), activeTurnIdentity?.turnID != turnID,
+              let last = messages.last(where: { $0.turnID == turnID && $0.role == .assistant })
+        else {
+            return false
+        }
+        // A tool group's bubble is named after its first step, so the turn's
+        // last step is found among its calls.
+        return last.id == message.id
+            || last.toolCalls.last.map { lastCall in message.toolCalls.contains { $0.id == lastCall.id } } ?? false
+    }
+
+    /// Record the user's rating of `turnID`, or withdraw it with nil. It is
+    /// shown at once on every message of the turn. Writes for a turn go out in
+    /// the order they were made, and one a newer choice replaced before it was
+    /// sent is skipped. If the latest is refused, the rating the server last
+    /// took is shown again.
+    func rateTurn(_ turnID: String, rating: ChatTurnRating?, comment: String? = nil) async -> TurnFeedbackOutcome {
+        guard let conversationID else {
+            return .failed
+        }
+        let request = (feedbackRequestByTurnID[turnID] ?? 0) + 1
+        feedbackRequestByTurnID[turnID] = request
+        if confirmedFeedbackByTurnID[turnID] == nil {
+            confirmedFeedbackByTurnID[turnID] = .some(messages.first { $0.turnID == turnID }?.feedback)
+        }
+        setFeedback(rating, onTurn: turnID)
+
+        let earlier = feedbackWriteByTurnID[turnID]
+        let write = Task { [apiClient] () -> TurnFeedbackOutcome in
+            await earlier?.value
+            guard self.feedbackRequestByTurnID[turnID] == request else {
+                return .superseded
+            }
+            do {
+                try await apiClient.setTurnFeedback(
+                    conversationID: conversationID,
+                    turnID: turnID,
+                    rating: rating,
+                    comment: comment
+                )
+            } catch {
+                return .failed
+            }
+            self.confirmedFeedbackByTurnID[turnID] = .some(rating)
+            return .saved
+        }
+        feedbackWriteByTurnID[turnID] = write
+        let outcome = await write.value
+        guard feedbackRequestByTurnID[turnID] == request else {
+            // A newer choice owns what is shown, and its outcome is reported.
+            return .superseded
+        }
+        feedbackWriteByTurnID[turnID] = nil
+        if outcome == .failed, self.conversationID == conversationID,
+           let confirmed = confirmedFeedbackByTurnID[turnID] {
+            setFeedback(confirmed, onTurn: turnID)
+        }
+        return outcome
+    }
+
+    private func setFeedback(_ rating: ChatTurnRating?, onTurn turnID: String) {
+        for index in messages.indices where messages[index].turnID == turnID {
+            messages[index].feedback = rating
+        }
+    }
+
     /// The text a bubble showed for a saved message, for a thread's "Started
     /// from" quote. Nil once the message is no longer held here.
     func shownText(ofPersistedMessage messageID: Int) -> String? {
@@ -2095,9 +2380,18 @@ final class ChatViewModel {
             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// How a send from Home starts a thread: every send there does. Set by
+    /// Home, which holds the thread store; nil in any other conversation.
+    @ObservationIgnored var startHomeThread: (@MainActor (HomeThreadStart) async -> Bool)?
+
+    /// The turn id each routed prompt's thread start is retried under.
+    @ObservationIgnored private var routedThreadTurnIDs: [String: String] = [:]
+
     /// The start a send-as-thread of the composer's contents is retried under,
     /// so a retry of the same draft to the same profile reuses its turn id.
-    @ObservationIgnored private var pendingThreadSend: (draft: ChatDraft, start: HomeThreadStart)?
+    @ObservationIgnored private var pendingThreadSend: (
+        draft: ChatDraft, homeTierChoice: String?, start: HomeThreadStart
+    )?
 
     /// Send the composer's message, with its attachments and the intelligence
     /// chosen for it, as the opening turn of a new thread on `profileID`.
@@ -2108,13 +2402,27 @@ final class ChatViewModel {
         profileID: String,
         using startThread: @MainActor (HomeThreadStart) async -> Bool
     ) async {
+        await sendDraftAsThread(
+            profileID: profileID,
+            modelTier: threadTierDefault(for: profileID),
+            using: startThread
+        )
+    }
+
+    /// As above, at `modelTier` (nil for the profile's default), which the
+    /// user chose beside the profile.
+    func sendDraftAsThread(
+        profileID: String,
+        modelTier: String?,
+        using startThread: @MainActor (HomeThreadStart) async -> Bool
+    ) async {
         guard canSendDraftAsThread, let id = conversationID else {
             return
         }
         let draft = currentDraft
         let submittedTierChoice = modelTierChoice
-        let start = threadStart(for: draft, profileID: profileID)
-        pendingThreadSend = (draft, start)
+        let start = threadStart(for: draft, profileID: profileID, modelTier: modelTier)
+        pendingThreadSend = (draft, submittedTierChoice, start)
         submittingDraftConversationID = id
         defer {
             if submittingDraftConversationID == id {
@@ -2138,13 +2446,23 @@ final class ChatViewModel {
         draftAttachments = []
     }
 
-    private func threadStart(for draft: ChatDraft, profileID: String) -> HomeThreadStart {
-        // Home's choice is for the profile Home runs on; it carries over only
-        // where the thread's profile offers the same tier.
-        let targetTiers = profiles.first { $0.id == profileID }?.modelTiers ?? []
-        let tier = modelTierChoice.flatMap { choice in
+    /// The tier a send-as-thread of the composer's contents to `profileID`
+    /// starts at unless the user picks another. A failed send of this same
+    /// draft is retried at the tier it was sent with, so the retry is the same
+    /// start, unless Home's choice has changed since. Otherwise Home's choice, which is for the profile Home runs on,
+    /// carries over only where the thread's profile offers the same tier.
+    func threadTierDefault(for profileID: String) -> String? {
+        if let pending = pendingThreadSend, pending.draft == currentDraft,
+           pending.homeTierChoice == modelTierChoice, pending.start.profileID == profileID {
+            return pending.start.modelTier
+        }
+        let targetTiers = profiles.first { $0.id == profileID }?.selectableModelTiers ?? []
+        return modelTierChoice.flatMap { choice in
             targetTiers.contains { $0.id == choice } ? choice : nil
         }
+    }
+
+    private func threadStart(for draft: ChatDraft, profileID: String, modelTier tier: String?) -> HomeThreadStart {
         // A retry is the same start only while the draft, profile and tier
         // are what was sent; anything changed is a new start.
         if let pending = pendingThreadSend, pending.draft == draft,
@@ -2192,6 +2510,21 @@ final class ChatViewModel {
             else {
                 return false
             }
+            if let startHomeThread {
+                // A held prompt is retried under the same id, so a start whose
+                // answer was lost isn't made twice.
+                let turnID = routedThreadTurnIDs[prompt] ?? UUID().uuidString
+                routedThreadTurnIDs[prompt] = turnID
+                let started = await startHomeThread(HomeThreadStart(
+                    turnID: turnID,
+                    profileID: defaultProfileID,
+                    prompt: prompt
+                ))
+                if started {
+                    routedThreadTurnIDs[prompt] = nil
+                }
+                return started
+            }
         }
         guard isRouted || draftAttachments.allSatisfy({ $0.uploadState != .uploading }) else {
             presentErrorAlert(
@@ -2235,12 +2568,16 @@ final class ChatViewModel {
         // messages endpoint before starting a rival turn. A failed lookup is not
         // fatal — the turn-start endpoint's 409 response is the race-safe backstop.
         if !hadActiveTurnAtSubmission, !opensGeneratedLaunchDraft {
+            syncBreadcrumb("Chat.sendStep", ["step": "preflight_started", "conversation_id": id])
             do {
                 let response = try await apiClient.getMessagesPage(
                     conversationID: id,
                     after: nil,
-                    limit: 1
+                    limit: 1,
+                    timeout: Self.sendPreflightTimeoutSeconds,
+                    timedOperation: "send_preflight"
                 )
+                syncBreadcrumb("Chat.sendStep", ["step": "preflight_finished", "conversation_id": id])
                 guard conversationID == id else {
                     return false
                 }
@@ -2272,6 +2609,7 @@ final class ChatViewModel {
                     reportSteerDegradedToSend(reason: "no_running_server_turn")
                 }
             } catch {
+                syncBreadcrumb("Chat.sendStep", ["step": "preflight_failed", "conversation_id": id])
                 errorReporter.report(error, component: "Chat.activeTurnLookup")
                 guard conversationID == id,
                       isRouted || (draftText == submittedDraftText
@@ -2438,6 +2776,60 @@ final class ChatViewModel {
     ///
     /// CRITICAL: The retry must be transparent — the caller's post-start flow
     /// runs exactly once on the returned result, never duplicated for the retry.
+    /// Start a turn, asking again if the response is lost.
+    ///
+    /// A transport failure says nothing about whether the server got the request:
+    /// a response can be lost after the turn was saved and started. The turn id
+    /// makes the request idempotent, so asking again returns the turn the first
+    /// attempt started, or starts it if that attempt never arrived.
+    private func startTurnRecoveringLostResponse(
+        turnID: String,
+        prompt: String,
+        conversationID: String,
+        profileID: String?,
+        attachments: [ChatAttachment],
+        modelTier: String?,
+        ownerEpoch: Int
+    ) async throws -> ChatTurnStart {
+        var retriesLeft = lostStartRetries
+        var delay = liveReconnectInitialDelaySeconds
+        syncBreadcrumb("Chat.sendStep", ["step": "turn_start_requested", "turn_id": turnID])
+        while true {
+            do {
+                return try await startTurnWithAuthRetry(
+                    turnID: turnID,
+                    prompt: prompt,
+                    conversationID: conversationID,
+                    profileID: profileID,
+                    attachments: attachments,
+                    modelTier: modelTier,
+                    ownerEpoch: ownerEpoch
+                )
+            } catch let error as URLError where retriesLeft > 0 && Self.mayHaveLostResponse(error) {
+                retriesLeft -= 1
+                syncBreadcrumb("Chat.sendStep", [
+                    "step": "turn_start_retrying",
+                    "turn_id": turnID,
+                    "url_error_code": String(error.errorCode),
+                ])
+                try await Task.sleep(for: .seconds(delay))
+                delay = min(delay * 2, liveReconnectMaxDelaySeconds)
+            }
+        }
+    }
+
+    /// Transport failures after which the outcome of a request is unknown or it
+    /// never left. A cancellation is deliberate and is not retried.
+    static func mayHaveLostResponse(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost,
+             .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func startTurnWithAuthRetry(
         turnID: String,
         prompt: String,
@@ -2458,8 +2850,10 @@ final class ChatViewModel {
             )
         } catch let ChatAPIError.server(statusCode, _, _) where statusCode == 401 || statusCode == 403 {
             // First attempt got a 401/403. Try one forced refresh; if it succeeds,
-            // retry once. If the refresh fails or the retry also 401/403s, the error
-            // bubbles up so the existing catch in runSendTurn latches signInRequired.
+            // retry once. A rejected refresh is terminal (it latched `authRequired`);
+            // a retry that is rejected again is not, because the refresh endpoint
+            // just honoured the credentials (see
+            // `AuthManager.sessionEndedAfterRejection`).
             do {
                 try await authManager.refreshIfNeeded(force: true, ownerEpoch: ownerEpoch)
             } catch {
@@ -2470,10 +2864,9 @@ final class ChatViewModel {
                 try Task.checkCancellation()
                 switch error {
                 case AuthError.authRejected, AuthError.noCredentials:
-                    // Terminal rejection (or superseded session): propagate as the
-                    // original 401/403 so runSendTurn's catch latches signInRequired
-                    // (epoch-fenced; a no-op for a stale send).
-                    throw ChatAPIError.server(statusCode: statusCode, detail: nil, retryAfter: nil)
+                    // Terminal rejection (or superseded session): runSendTurn's catch
+                    // finalizes the bubble without a Retry affordance.
+                    throw AuthError.noCredentials
                 default:
                     // Transient refresh failure: surface it via the normal path.
                     throw error
@@ -2533,7 +2926,7 @@ final class ChatViewModel {
         // removed on a later failure.
         var startSucceeded = false
         do {
-            let start = try await startTurnWithAuthRetry(
+            let start = try await startTurnRecoveringLostResponse(
                 turnID: turnID,
                 prompt: prompt,
                 conversationID: id,
@@ -2543,6 +2936,11 @@ final class ChatViewModel {
                 ownerEpoch: startEpoch
             )
             startSucceeded = true
+            syncBreadcrumb("Chat.sendStep", [
+                "step": "turn_started",
+                "turn_id": turnID,
+                "already_complete": String(start.alreadyComplete),
+            ])
             // The first send of a generated launch draft makes the conversation
             // server-backed. Clear the launch-draft sentinel — gated on
             // `id == self.conversationID` (this send is still for the displayed
@@ -2927,8 +3325,10 @@ final class ChatViewModel {
             if !(await cancelStopQueuedBeforeRegistration(for: turnID)) {
                 recoverPendingSteersAsDraft(for: turnID)
             }
-            // Reaching here means starting the turn itself failed — the prompt was
-            // never accepted, so there is no durable turn to recover; surface it.
+            // Reaching here means starting the turn failed even after asking again.
+            // The server may still have the turn if every response was lost; its
+            // saved reply retires this failure when it arrives (see
+            // `retireFailuresWithSavedReplies`).
             // Undo the optimistic list change: drop a brand-new conversation's
             // phantom row, or restore an existing conversation's pre-send summary
             // so the failed prompt doesn't stay pinned at the top (the freshness
@@ -2938,28 +3338,19 @@ final class ChatViewModel {
                     conversationID: id, turnID: turnID, to: previousSummary
                 )
             }
-            // A 401/403 on turn-start (revoked token) routes through the central
-            // signInRequired path: latch it via `markAuthRequiredIfCurrent` so the
-            // toolbar's authRequired affordance drives re-auth. Tagging the error as
-            // `AuthError.noCredentials` also makes `presentInlineSendFailure` suppress
-            // its inline retry, which would just re-POST into the same rejection
-            // (finding 7).
-            let underlyingError: Error
-            if case ChatAPIError.server(let statusCode, _, _) = error, statusCode == 401 || statusCode == 403 {
-                authManager.markAuthRequiredIfCurrent(capturedEpoch: startEpoch)
-                underlyingError = AuthError.noCredentials
-            } else {
-                underlyingError = error
-            }
-            // The prompt was never accepted, so retry can re-POST the SAME turn id
-            // without any risk of double-send (the server dedupes on it). Surface
-            // inline at the point of action with that retry affordance, not a modal.
+            // A terminal auth failure on turn-start has already latched
+            // `authRequired`; `presentInlineSendFailure` suppresses its inline retry,
+            // which would just re-POST into the same rejection (finding 7). A 401/403
+            // that survived a successful refresh keeps its Retry: the session is fine.
+            // Retry re-POSTs the SAME turn id, which cannot double-send whether or not
+            // the server got it (it dedupes on the id). Surface inline at the point
+            // of action with that retry affordance, not a modal.
             presentInlineSendFailure(
                 error.localizedDescription,
                 session: session,
                 postAccepted: startSucceeded,
                 lastAppliedSeq: lastSeq,
-                underlyingError: underlyingError
+                underlyingError: error
             )
         }
         finishStreaming(streamToken)
@@ -4195,6 +4586,13 @@ final class ChatViewModel {
         }
     }
 
+    func subconversationPeekContext() -> (conversationID: String, authManager: AuthManager, apiClient: ChatAPIClient)? {
+        guard let conversationID = currentConversationID() else {
+            return nil
+        }
+        return (conversationID, authManager, apiClient)
+    }
+
     private func setPendingDelegations(_ delegations: [ChatPendingDelegation]) {
         pendingDelegations = delegations
         if delegations.isEmpty {
@@ -4407,11 +4805,39 @@ final class ChatViewModel {
         )
         isSceneActive = new == .active
         readPositionMayHaveChanged()
+        guard isScreenVisible else {
+            return
+        }
         let effects = syncCoordinator.scenePhaseChanged(
             didBackground: new == .background,
             isActive: new == .active
         )
         for effect in effects {
+            execute(effect)
+        }
+        if new == .active {
+            Task { await ensureProfilesLoaded() }
+        }
+    }
+
+    /// Whether this model's screen is on the navigation stack.
+    ///
+    /// A pushed screen that closes must give up its connections, exactly as the
+    /// app does going to the background: a send's transport holds this model
+    /// strongly for as long as it runs, and a model with no screen gets no
+    /// scene-phase changes to tell it otherwise, so it would keep two streams open
+    /// with nothing showing them. The turn is durable, so nothing is lost, and a
+    /// screen that comes back resyncs the way the app does on foreground.
+    func setScreenVisible(_ visible: Bool) {
+        guard visible != isScreenVisible else {
+            return
+        }
+        isScreenVisible = visible
+        syncBreadcrumb("Chat.modelLifecycle", [
+            "event": visible ? "screen_shown" : "screen_hidden",
+            "conversation_id": conversationID ?? "none",
+        ])
+        for effect in syncCoordinator.scenePhaseChanged(didBackground: !visible, isActive: visible) {
             execute(effect)
         }
     }
@@ -4578,6 +5004,10 @@ final class ChatViewModel {
             // Outside the guard above: this device's own turn may have handed work
             // off, and a delivered result clears it.
             await loadPendingDelegations()
+        case .browserFrame:
+            if let frame = event.browserFrame {
+                browserLiveView.apply(frame: frame)
+            }
         case .userInput:
             // Skip a late follow-stream echo for a turn that has already ended
             // (its persisted steering row is reconciled via history), mirroring
@@ -4587,9 +5017,14 @@ final class ChatViewModel {
                 if let seq = event.seq {
                     recordAppliedSeq(seq)
                 }
+                // A steer means the turn continues past any reply saved so far.
+                savedReplyTurnIDs.remove(turnID)
                 appendUserInput(event)
             }
         case .text, .toolCall, .toolResult, .attachment:
+            if let turnID = event.turnID, hasFinishedWithSavedReply(turnID) {
+                break
+            }
             if let turnID = event.turnID, !endedTurnIDs.contains(turnID), !knownRunningTurnIDs.contains(turnID) {
                 knownRunningTurnIDs.insert(turnID)
             }
@@ -4723,6 +5158,8 @@ final class ChatViewModel {
         /// The highest applied seq at failure time, so an after-accept retry
         /// resubscribes from just past it rather than replaying the whole turn.
         let lastAppliedSeq: Int?
+        /// The server said the turn failed, rather than the connection dropping.
+        var reportedByServer = false
     }
 
     /// The operation whose failure raised the shared "Chat Error" modal. Each
@@ -4736,6 +5173,7 @@ final class ChatViewModel {
         case profilesLoad = "profiles_load"
         case sendAttachmentsUploading = "send_attachments_uploading"
         case sendAttachmentFailed = "send_attachment_failed"
+        case sendAttachmentNeedsMessage = "send_attachment_needs_message"
         case attachmentImportFailed = "attachment_import_failed"
         case attachmentDownloadFailed = "attachment_download_failed"
         case pendingApprovalsPoll = "pending_approvals_poll"
@@ -5167,6 +5605,12 @@ final class ChatViewModel {
     }
 
     private func apply(streamEvent event: ChatStreamEvent, assistantMessageID: String) {
+        if event.type == .browserFrame {
+            if let frame = event.browserFrame {
+                browserLiveView.apply(frame: frame)
+            }
+            return
+        }
         if event.type == .userInput {
             appendUserInput(event)
             return
@@ -5249,7 +5693,7 @@ final class ChatViewModel {
             if event.status == "cancelled" && messages[index].text.isEmpty {
                 messages[index].text = "Response stopped."
             }
-        case .turnStarted, .connected, .message, .heartbeat, .streamDropped, .userInput:
+        case .turnStarted, .connected, .message, .heartbeat, .streamDropped, .userInput, .browserFrame:
             break
         }
     }
@@ -5499,7 +5943,8 @@ final class ChatViewModel {
                 modelTier: session.modelTier,
                 previousSummary: session.previousSummary,
                 postAccepted: true,
-                lastAppliedSeq: session.lastAppliedSeq
+                lastAppliedSeq: session.lastAppliedSeq,
+                reportedByServer: true
             )
         }
         errorReporter.report(
@@ -5772,7 +6217,7 @@ final class ChatViewModel {
     }
 
     static func generateConversationID() -> String {
-        "\(ChatConstants.conversationPrefix)\(UUID().uuidString)"
+        ChatConstants.newConversationID()
     }
 
     private func shouldProcessInitialPrompt(_ prompt: String?) -> Bool {
@@ -5848,8 +6293,16 @@ final class ChatViewModel {
                 turnID: backend.turnID,
                 modelTier: backend.reasoningInfo?.modelTier,
                 modelTierSource: backend.reasoningInfo?.modelTierSource,
+                modelTierRequested: backend.reasoningInfo?.modelTierRequested,
+                servedModel: backend.reasoningInfo.flatMap { $0.resolvedModel ?? $0.model },
+                servedProvider: backend.reasoningInfo?.provider,
+                experimentID: backend.reasoningInfo?.experimentID,
+                experimentArm: backend.reasoningInfo?.experimentArm,
                 echoedFromThread: backend.echoedFromThread,
-                movedToThread: backend.movedToThread
+                movedToThread: backend.movedToThread,
+                startedThread: backend.startedThread,
+                reviewRejection: backend.reviewRejection,
+                feedback: backend.feedback
             )
         }
         return rendered

@@ -6,8 +6,8 @@ import {
   useExternalStoreRuntime,
 } from '@assistant-ui/react';
 import { MessagesSquare } from 'lucide-react';
+import type { ReactNode } from 'react';
 import React, {
-  Component,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -15,54 +15,60 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import type { ErrorInfo, ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { AppTopBar } from '../shared/AppShell';
 import { getDiagnosticsUrl } from '../utils/diagnosticsUrl';
 import { parseToolArguments } from '../utils/toolUtils';
-import { generateUUID } from '../utils/uuid';
+import { generateConversationId, generateUUID } from '../utils/uuid';
 import { defaultAttachmentAdapter } from './attachmentAdapter';
-import { type ConversationDraft, useChatShell } from './chatShell';
-import { LOADING_MARKER } from './constants';
-import IntelligenceSelector from './IntelligenceSelector';
-import { getProfileDisplayName } from './profileNames';
-import ProfileSelector from './ProfileSelector';
-import { type ModelTier, useProfiles } from './profilesContext';
-import { ShareConversationButton } from './ShareConversationButton';
-import { useConversationShareLink } from './useConversationShareLink';
 import {
   ChatControlsContext,
   type ConversationLoadStatus,
   type OlderMessagesStatus,
   type SteerResult,
 } from './chatControls';
-import { interleaveTextAndToolCalls, isToolCallDisplay, toolCallParts } from './orderedParts';
-import { Thread } from './Thread';
+import { type ConversationDraft, type TurnToFollow, useChatShell } from './chatShell';
+import { LOADING_MARKER } from './constants';
 import {
   type HomeTurnActions,
   HomeTurnActionsContext,
   type HomeTurnTarget,
 } from './homeTurnActions';
+import IntelligenceSelector from './IntelligenceSelector';
+import { LiveBrowserView, parseBrowserViewFrame } from './LiveBrowserView';
 import { MoveToThreadDialog } from './MoveToThreadDialog';
+import { interleaveTextAndToolCalls, isToolCallDisplay, toolCallParts } from './orderedParts';
+import ProfileSelector from './ProfileSelector';
+import { getProfileDisplayName } from './profileNames';
+import { type ModelTier, useProfiles } from './profilesContext';
+import { ShareConversationButton } from './ShareConversationButton';
+import { ShareMessageDialog, sharedReplyId } from './ShareMessageDialog';
 import { type ContinueAnchor, StartThreadDialog, threadProfiles } from './StartThreadDialog';
+import { SubconversationPeekSheet } from './SubconversationPeekSheet';
+import { Thread } from './Thread';
 import { ThreadBanner } from './ThreadBanner';
-import { ThreadsContext } from './threadsContext';
+import { ThreadErrorBoundary } from './ThreadErrorBoundary';
 import { ThreadStateDot } from './ThreadStateDot';
-import { markThreadDone, type ThreadAttachment } from './threadsApi';
 import { ToolConfirmationProvider } from './ToolConfirmationContext';
+import { markThreadDone, type ThreadAttachment } from './threadsApi';
+import { ThreadsContext } from './threadsContext';
 import { isTerminalToolOutcome, type TerminalToolOutcome } from './toolOutcome';
+import { submitTurnFeedback, type TurnFeedbackActions, TurnFeedbackContext } from './turnFeedback';
 import {
   BackendAttachment,
   BackendConversationMessage,
+  BrowserViewFrame,
   ConversationMessagesResponse,
   Message,
   MessageContent,
   MessageReasoningInfo,
   ThreadSummary,
+  TurnRating,
 } from './types';
+import { useConversationShareLink } from './useConversationShareLink';
 import { useLiveMessageUpdates } from './useLiveMessageUpdates';
 import { useMarkRead } from './useMarkRead';
-import { usePendingDelegations } from './usePendingDelegations';
+import { type PendingDelegation, usePendingDelegations } from './usePendingDelegations';
 import { useStreamingResponse } from './useStreamingResponse';
 
 // Stable empty list for profiles that offer no choice of tier, so the
@@ -85,6 +91,13 @@ interface ConversationModelTier {
 }
 
 /** *state* if it belongs to this conversation and profile, else null (the default). */
+class SentToAnotherThreadError extends Error {
+  constructor() {
+    super('The message was sent as a new thread.');
+    this.name = 'SentToAnotherThreadError';
+  }
+}
+
 function modelTierFor(
   state: ConversationModelTier | null,
   conversationId: string | null,
@@ -93,46 +106,6 @@ function modelTierFor(
   return state && state.conversationId === conversationId && state.profileId === profileId
     ? state
     : null;
-}
-
-// Error boundary to catch transient @assistant-ui/store tapClientLookup race
-// condition errors during rendering (assistant-ui/assistant-ui#3395).
-// Without this boundary, the error propagates up and destroys the entire
-// React tree. The boundary catches the error, briefly renders null, then
-// re-mounts children with a fresh key so the tap system can reinitialize.
-interface ThreadErrorBoundaryState {
-  hasError: boolean;
-  retryKey: number;
-}
-
-class ThreadErrorBoundary extends Component<{ children: ReactNode }, ThreadErrorBoundaryState> {
-  state: ThreadErrorBoundaryState = { hasError: false, retryKey: 0 };
-
-  static getDerivedStateFromError(): Partial<ThreadErrorBoundaryState> {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: Error, _info: ErrorInfo): void {
-    if (
-      !error.message?.includes('tapClientLookup') &&
-      !error.message?.includes('useClientLookup')
-    ) {
-      throw error;
-    }
-    // Schedule re-mount with a new key so children get a fresh fiber tree
-    if (this.state.retryKey < 3) {
-      queueMicrotask(() => {
-        this.setState((s) => ({ hasError: false, retryKey: s.retryKey + 1 }));
-      });
-    }
-  }
-
-  render(): ReactNode {
-    if (this.state.hasError) {
-      return null;
-    }
-    return <React.Fragment key={this.state.retryKey}>{this.props.children}</React.Fragment>;
-  }
 }
 
 // Fallback reconcile for a turn that gave up while still running server-side. The
@@ -191,7 +164,36 @@ function buildUnconfirmedReplyError(conversationId: string, turnId: string): Mes
     ],
     createdAt: new Date(),
     status: { type: 'complete' },
+    unrateable: true,
   };
+}
+
+/** Where a turn's marker goes: just after the turn's last message, so it reads
+ * as the end of that turn rather than as news after the turns that followed.
+ * The end of the list when the turn has no messages there. */
+function markerIndexForTurn(messages: Message[], turnId: string): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].turnId === turnId) {
+      return index + 1;
+    }
+  }
+  return messages.length;
+}
+
+/** Insert a turn's "couldn't confirm" marker after the turn's own messages,
+ * stamped with the turn's last activity. Returns a new list. */
+function insertUnconfirmedMarker(
+  messages: Message[],
+  conversationId: string,
+  turnId: string
+): Message[] {
+  const index = markerIndexForTurn(messages, turnId);
+  const marker = buildUnconfirmedReplyError(conversationId, turnId);
+  const turnTail = index > 0 ? messages[index - 1] : undefined;
+  if (turnTail?.turnId === turnId) {
+    marker.createdAt = turnTail.createdAt;
+  }
+  return [...messages.slice(0, index), marker, ...messages.slice(index)];
 }
 
 /** Place a turn's "couldn't confirm" marker into a message list: replace the
@@ -221,7 +223,7 @@ function surfaceUnconfirmedMarker(
     next[spinnerIndex] = errorMessage;
     return next;
   }
-  return [...messages, errorMessage];
+  return insertUnconfirmedMarker(messages, conversationId, turnId);
 }
 
 /** Keep a visible loading assistant row for turns that history still reports as
@@ -433,6 +435,7 @@ export function mergeConsecutiveToolOnlyAssistantMessages(messages: Message[]): 
         ...previousMessage,
         content: [...previousMessage.content, ...message.content],
         internalId: message.internalId ?? previousMessage.internalId,
+        hasOwnAttachments: message.hasOwnAttachments,
         status:
           previousMessage.status?.type === 'running' || message.status?.type === 'running'
             ? { type: 'running' }
@@ -596,6 +599,36 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   const shareLink = useConversationShareLink(conversationId);
   const { delegations: pendingDelegations, refresh: refreshPendingDelegations } =
     usePendingDelegations(conversationId);
+  const [peekStack, setPeekStack] = useState<PendingDelegation[]>([]);
+  const [browserFrame, setBrowserFrame] = useState<BrowserViewFrame | null>(null);
+  useEffect(() => {
+    setPeekStack([]);
+    setBrowserFrame(null);
+  }, [conversationId]);
+  const handleBrowserFrame = useCallback((rawFrame: unknown) => {
+    const parsed = parseBrowserViewFrame(rawFrame);
+    if (parsed) {
+      setBrowserFrame(parsed);
+    }
+  }, []);
+  const handlePeekDelegation = useCallback((delegation: PendingDelegation) => {
+    if (!delegation.subconversation_id) {
+      return;
+    }
+    setPeekStack([delegation]);
+  }, []);
+  const handlePushPeekDelegation = useCallback((delegation: PendingDelegation) => {
+    if (!delegation.subconversation_id) {
+      return;
+    }
+    setPeekStack((prev) => [...prev, delegation]);
+  }, []);
+  const handlePopPeekDelegation = useCallback(() => {
+    setPeekStack((prev) => prev.slice(0, -1));
+  }, []);
+  const handleClosePeek = useCallback(() => {
+    setPeekStack([]);
+  }, []);
   const [persistedConversationId, setPersistedConversationId] = useState<string | null>(null);
   // Always-current mirror of conversationId, so a deferred follow-up timer can
   // synchronously check whether the conversation changed before it fires.
@@ -668,6 +701,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   }, [lockedProfileId, currentProfileId]);
   const currentProfile = profilesById[currentProfileId];
   const modelTiers: ModelTier[] = currentProfile?.model_tiers ?? EMPTY_MODEL_TIERS;
+  const modelPresets: ModelTier[] = currentProfile?.model_presets ?? EMPTY_MODEL_TIERS;
   const defaultModelTier = currentProfile?.default_model_tier ?? null;
   const defaultModelTierRef = useRef(defaultModelTier);
   defaultModelTierRef.current = defaultModelTier;
@@ -678,11 +712,34 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   // Follows the first turn of a thread the user just started, once the thread's
   // history has loaded here; defined below, beside the send path.
   const followTurnRef = useRef<(conversationId: string) => void>(() => {});
+  // Streams a turn already running in the open conversation into this pane,
+  // with Stop and steering, as the tab that started it would.
+  const followRunningTurnRef = useRef<(conversationId: string, turn: TurnToFollow) => void>(
+    () => {}
+  );
+  // Turns followed from the follow stream's turn_started. The history loaded
+  // before following one can predate its opening message, and the stream does
+  // not carry that message, so history is read again once the turn ends.
+  const remoteFollowedTurnIdsRef = useRef<Set<string>>(new Set());
+  // A turn started elsewhere while this tab's own stream was still settling,
+  // and the handler that follows it once the stream has.
+  const pendingRemoteTurnRef = useRef<{ convId: string; turnId: string; seq: number } | null>(null);
+  const liveTurnStartedRef = useRef<(turn: { turnId: string; seq: number }) => void>(() => {});
   // The profile the next send goes to as a new thread's opening message, set
   // by the composer's send-as-thread menu just before it sends.
   const sendAsThreadProfileRef = useRef<string | null>(null);
+  // The model the menu picked for that send, if it picked one: null names the
+  // profile's default; undefined leaves Home's own choice to carry over.
+  const sendAsThreadTierRef = useRef<string | null | undefined>(undefined);
+  const homeProfileIdRef = useRef<string | null>(null);
+  homeProfileIdRef.current = isHome ? lockedProfileId : null;
   const sendAsThreadRef = useRef<
-    (profileId: string, text: string, attachments: ThreadAttachment[]) => Promise<void>
+    (
+      profileId: string,
+      text: string,
+      attachments: ThreadAttachment[],
+      pickedTier: string | null | undefined
+    ) => Promise<void>
   >(async () => {});
   const abandonSendAsThreadRef = useRef<() => void>(() => {});
   const toolCallMessageIdRef = useRef<string | null>(null);
@@ -1013,6 +1070,17 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       if (toolCallMessageIdRef.current === toolCallMessageId) {
         toolCallMessageIdRef.current = null;
       }
+      const pendingRemoteTurn = pendingRemoteTurnRef.current;
+      pendingRemoteTurnRef.current = null;
+      if (pendingRemoteTurn && pendingRemoteTurn.convId === conversationIdRef.current) {
+        // After the streaming hook has finished settling this stream.
+        setTimeout(() => {
+          liveTurnStartedRef.current({
+            turnId: pendingRemoteTurn.turnId,
+            seq: pendingRemoteTurn.seq,
+          });
+        }, 0);
+      }
       lastStreamingErrorRef.current = null;
       lastStreamingErrorIsUserFacingRef.current = false;
       // Retire this turn's optimistic list row and refetch the list and Home's
@@ -1103,7 +1171,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       // thread. Reconcile it from persisted history whenever such a stream ends
       // — not only when the prompt went unconsumed, which is the narrower case
       // handled below.
-      if (adopted && conversationId) {
+      const followedRemoteTurn =
+        turnId !== undefined && remoteFollowedTurnIdsRef.current.delete(turnId);
+      if ((adopted || followedRemoteTurn) && conversationId) {
         // retryIfBailed: recovering a prompt fires its replacement turn right
         // after this, and an active stream makes the reconcile bail.
         void handleReloadHistoryRef.current?.(conversationId, { retryIfBailed: true });
@@ -1417,6 +1487,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       onToolConfirmationResult: onConfirmationResult,
       onUserInput: handleStreamingUserInput,
       onCancelled: handleStreamingCancelled,
+      onBrowserFrame: handleBrowserFrame,
       onCheckTurnActive: handleCheckTurnActive,
     }) as {
       sendStreamingMessage: (params: {
@@ -1545,6 +1616,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         }
         setOlderHistory({ convId, hasMore: historyHasMore });
         setOlderMessagesStatus((prev) => (prev === 'failed' ? 'idle' : prev));
+        if (data.browser_view !== undefined) {
+          setBrowserFrame(data.browser_view ?? null);
+        }
         clearConversationLoad(convId);
 
         // A foreground load means the user just opened this conversation (every
@@ -1646,6 +1720,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               createdAt: new Date(msg.timestamp),
               status: { type: 'complete' },
               internalId: Number(msg.internal_id),
+              feedback: msg.feedback ?? undefined,
             });
             return;
           }
@@ -1773,8 +1848,12 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               status: { type: 'complete' },
               reasoning_info: msg.reasoning_info ?? undefined,
               internalId: Number(msg.internal_id),
+              hasOwnAttachments: (msg.attachments?.length ?? 0) > 0,
               echoed_from_thread: msg.echoed_from_thread ?? undefined,
               moved_to_thread: msg.moved_to_thread ?? undefined,
+              started_thread: msg.started_thread ?? undefined,
+              review_rejection: msg.review_rejection ?? undefined,
+              feedback: msg.feedback ?? undefined,
             });
             return;
           }
@@ -1840,14 +1919,18 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
             createdAt: new Date(msg.timestamp),
             attachments: attachments.length > 0 ? attachments : undefined,
             status: msg.role === 'assistant' ? { type: 'complete' } : undefined,
+            reasoning_info: msg.reasoning_info ?? undefined,
             internalId: Number(msg.internal_id),
             echoed_from_thread: msg.echoed_from_thread ?? undefined,
             moved_to_thread: msg.moved_to_thread ?? undefined,
+            started_thread: msg.started_thread ?? undefined,
+            review_rejection: msg.review_rejection ?? undefined,
+            feedback: msg.feedback ?? undefined,
           });
         });
 
         // Ensure all messages have content as arrays before setting
-        const messagesWithArrayContent = mergeConsecutiveToolOnlyAssistantMessages(
+        let messagesWithArrayContent = mergeConsecutiveToolOnlyAssistantMessages(
           processedMessages.map((msg) => ({
             ...msg,
             content: Array.isArray(msg.content) ? msg.content : msg.content ? [msg.content] : [],
@@ -1922,7 +2005,11 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
             unconfirmedTurnsRef.current.delete(turnId);
           } else if (info.markIfNoReply) {
             // A true give-up finished with no reply — surface the marker.
-            messagesWithArrayContent.push(buildUnconfirmedReplyError(convId, turnId));
+            messagesWithArrayContent = insertUnconfirmedMarker(
+              messagesWithArrayContent,
+              convId,
+              turnId
+            );
           } else {
             // A 410 reconcile finished with no reply: the reply was durably
             // persisted before eviction (and may just be lagging) — assume
@@ -2127,12 +2214,54 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     [conversationId, loadConversationMessages, isStreaming, refreshPendingDelegations]
   );
 
+  // A turn this tab didn't start — sent from another device, or a delegation
+  // wake-up the server runs in the background — is followed live once history
+  // has caught up, so its progress, Stop and steering show here too.
+  const handleLiveTurnStarted = useCallback(
+    (turn: { turnId: string; seq: number }) => {
+      const convId = conversationIdRef.current;
+      if (!convId || selfTurnIdsRef.current.has(turn.turnId)) {
+        return;
+      }
+      // A turn that was waiting for this tab's own to finish starts the moment
+      // it does, which can be before this tab's stream has settled. It is
+      // followed once that stream completes.
+      const holdUntilStreamSettles = () => {
+        pendingRemoteTurnRef.current = { convId, ...turn };
+      };
+      if (activeStreamConversationIdRef.current !== null) {
+        holdUntilStreamSettles();
+        return;
+      }
+      void loadConversationMessages(convId, true).then(() => {
+        if (selfTurnIdsRef.current.has(turn.turnId)) {
+          return;
+        }
+        if (activeStreamConversationIdRef.current !== null) {
+          holdUntilStreamSettles();
+          return;
+        }
+        remoteFollowedTurnIdsRef.current.add(turn.turnId);
+        followRunningTurnRef.current(convId, {
+          turnId: turn.turnId,
+          firstSeq: turn.seq,
+          alreadyComplete: false,
+          incomplete: false,
+        });
+      });
+    },
+    [loadConversationMessages]
+  );
+  liveTurnStartedRef.current = handleLiveTurnStarted;
+
   // Set up live message updates via SSE
   useLiveMessageUpdates({
     conversationId,
     interfaceType: 'web',
     enabled: true,
     onMessageReceived: handleLiveMessageUpdate,
+    onTurnStarted: handleLiveTurnStarted,
+    onBrowserFrame: handleBrowserFrame,
   });
 
   // Home and threads keep a read marker per viewer. The open one is marked
@@ -2219,7 +2348,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     const preferredProfileId = localStorage.getItem('selectedProfileId') || profileId;
     setCurrentProfileId(preferredProfileId);
 
-    const newConvId = `web_conv_${generateUUID()}`;
+    const newConvId = generateConversationId();
     conversationIsUnsentDraftRef.current = true;
     setConversationId(newConvId);
     setMessages([]);
@@ -2315,8 +2444,12 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       }>;
     }) => {
       // Taken first, so a send refused below can't leave it set for the next.
-      const threadProfileId = sendAsThreadProfileRef.current;
+      // Every send from Home starts a thread: on the assistant picked for this
+      // message, or else on Home's own.
+      const threadProfileId = sendAsThreadProfileRef.current ?? homeProfileIdRef.current;
+      const pickedTier = sendAsThreadTierRef.current;
       sendAsThreadProfileRef.current = null;
+      sendAsThreadTierRef.current = undefined;
       // An attachment whose upload failed at send has no content to send. The
       // runtime puts a draft refused with MessageNotSentError back into the
       // composer, where the attachment renders its upload error.
@@ -2367,13 +2500,15 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         await sendAsThreadRef.current(
           threadProfileId,
           message.content.map((part) => part.text).join('\n'),
-          processedAttachments ?? []
+          processedAttachments ?? [],
+          pickedTier
         );
-        return;
+        // The runtime shows a send whose attachments it uploaded as "in
+        // transit" in this thread until a new user message lands here or the
+        // send rejects. This one landed in another thread, so reject with an
+        // error that, unlike MessageNotSentError, leaves the draft cleared.
+        throw new SentToAnotherThreadError();
       }
-      // Sending to Home instead gives up on a failed send-as-thread: its error
-      // no longer applies, and a later start of the same text is a new one.
-      abandonSendAsThreadRef.current();
 
       // Tag the optimistic bubbles with this turn's id so an interrupted-stream
       // give-up can identify THIS turn's stranded loading bubble (e.g. to replace
@@ -2408,7 +2543,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       // draft: a later profile change has real context to separate from.
       conversationIsUnsentDraftRef.current = false;
 
-      const targetConversationId = conversationId || `web_conv_${generateUUID()}`;
+      const targetConversationId = conversationId || generateConversationId();
       if (!conversationId) {
         setConversationId(targetConversationId);
         onConversationChangeRef.current(targetConversationId, 'send');
@@ -2487,6 +2622,13 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     if (!turn) {
       return;
     }
+    followRunningTurnRef.current(convId, turn);
+  };
+
+  followRunningTurnRef.current = (convId: string, turn: TurnToFollow) => {
+    if (conversationIdRef.current !== convId || activeStreamConversationIdRef.current !== null) {
+      return;
+    }
     const assistantMessageId = `msg_${Date.now()}_assistant`;
     setMessages((prev) => [
       ...prev.filter((msg) => !(msg.turnId === turn.turnId && msg.role === 'assistant')),
@@ -2520,22 +2662,26 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     });
   };
 
-  // Send-as-thread: the composed message opens a new thread on the chosen
-  // profile instead of becoming a Home turn. A tier chosen here goes with it
-  // where that profile offers the tier. A retry of the same message reuses the
-  // start's id, so a start whose answer was lost isn't made twice.
+  // A message sent from Home opens a new thread instead of becoming a Home
+  // turn. A tier chosen here goes with it where the thread's profile offers the
+  // tier. A retry of the same message reuses the start's id, so a start whose
+  // answer was lost isn't made twice.
   const [sendAsThreadError, setSendAsThreadError] = useState<string | null>(null);
   const pendingThreadStartRef = useRef<{ key: string; turnId: string } | null>(null);
   sendAsThreadRef.current = async (
     threadProfileId: string,
     text: string,
-    attachments: ThreadAttachment[]
+    attachments: ThreadAttachment[],
+    pickedTier: string | null | undefined
   ) => {
     const tierState = modelTierFor(modelTierStateRef.current, conversationId, currentProfileId);
-    const chosenTier = tierState?.selected ?? null;
+    const chosenTier = pickedTier !== undefined ? pickedTier : (tierState?.selected ?? null);
     const offersTier =
       chosenTier !== null &&
-      (profilesById[threadProfileId]?.model_tiers ?? []).some((tier) => tier.id === chosenTier);
+      [
+        ...(profilesById[threadProfileId]?.model_tiers ?? []),
+        ...(profilesById[threadProfileId]?.model_presets ?? []),
+      ].some((tier) => tier.id === chosenTier);
     const modelTier = offersTier && chosenTier ? chosenTier : null;
     const key = JSON.stringify([
       threadProfileId,
@@ -2575,11 +2721,16 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
 
   const sendAsThreadProfiles = useMemo(
     () =>
-      threadProfiles(Object.values(profilesById)).map((profile) => ({
-        id: profile.id,
-        label: getProfileDisplayName(profile.id),
-      })),
-    [profilesById]
+      threadProfiles(Object.values(profilesById))
+        .filter((profile) => profile.id !== lockedProfileId)
+        .map((profile) => ({
+          id: profile.id,
+          label: getProfileDisplayName(profile.id),
+          tiers: profile.model_tiers ?? [],
+          presets: profile.model_presets ?? [],
+          defaultTierId: profile.default_model_tier ?? null,
+        })),
+    [profilesById, lockedProfileId]
   );
 
   // Home's messages as text, by stored id, for the "Started from" quote a
@@ -2599,7 +2750,13 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     const quotes = new Map<number, string>();
     for (const msg of messagesRef.current) {
       const text = messageText(msg);
-      if (msg.internalId !== undefined && !msg.moved_to_thread && text) {
+      if (
+        msg.internalId !== undefined &&
+        !msg.moved_to_thread &&
+        !msg.started_thread &&
+        !msg.review_rejection &&
+        text
+      ) {
         quotes.set(msg.internalId, text);
       }
     }
@@ -2609,6 +2766,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   // Home's actions on its messages, and the dialog each opens.
   const [continueTarget, setContinueTarget] = useState<HomeTurnTarget | null>(null);
   const [moveTarget, setMoveTarget] = useState<HomeTurnTarget | null>(null);
+  const [shareTarget, setShareTarget] = useState<HomeTurnTarget | null>(null);
   const userTurnIdsKey = messages
     .filter((msg) => msg.role === 'user' && msg.turnId)
     .map((msg) => msg.turnId)
@@ -2621,9 +2779,53 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     return {
       continueInThread: setContinueTarget,
       moveToThread: setMoveTarget,
+      shareMessage: setShareTarget,
       turnHasUserMessage: (turnId) => turnId !== undefined && userTurnIds.has(turnId),
     };
   }, [isHome, userTurnIdsKey]);
+  // The latest rating request per turn: only it may roll the shown rating
+  // back, so a slow failure cannot undo a newer choice the server kept.
+  const feedbackRequestRef = useRef(new Map<string, number>());
+  // Writes for one turn go out one at a time, so the server keeps the last
+  // choice rather than whichever request it happened to commit last.
+  const feedbackWritesRef = useRef(new Map<string, Promise<void>>());
+  const turnFeedback = useMemo<TurnFeedbackActions>(
+    () => ({
+      rate: async (turnId, rating, comment) => {
+        const convId = conversationIdRef.current;
+        if (!convId) {
+          throw new Error('No conversation is open');
+        }
+        const request = (feedbackRequestRef.current.get(turnId) ?? 0) + 1;
+        feedbackRequestRef.current.set(turnId, request);
+        let previous: TurnRating | undefined;
+        setMessages((prev) =>
+          prev.map((msg) => {
+            if (msg.turnId !== turnId) {
+              return msg;
+            }
+            previous = msg.feedback;
+            return { ...msg, feedback: rating ?? undefined };
+          })
+        );
+        const write = (feedbackWritesRef.current.get(turnId) ?? Promise.resolve())
+          .catch(() => undefined)
+          .then(() => submitTurnFeedback(convId, turnId, rating, comment));
+        feedbackWritesRef.current.set(turnId, write);
+        try {
+          await write;
+        } catch (error) {
+          if (feedbackRequestRef.current.get(turnId) === request) {
+            setMessages((prev) =>
+              prev.map((msg) => (msg.turnId === turnId ? { ...msg, feedback: previous } : msg))
+            );
+          }
+          throw error;
+        }
+      },
+    }),
+    []
+  );
   // A reply streamed here has no stored id yet; the server names it by turn.
   const resolveHomeMessageId = useCallback(async (target: HomeTurnTarget): Promise<number> => {
     if (target.internalId !== undefined) {
@@ -2646,6 +2848,28 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           turnRows[0];
         if (row) {
           return Number(row.internal_id);
+        }
+      }
+    }
+    throw new Error("This message isn't saved yet. Try again in a moment.");
+  }, []);
+  // A link shows exactly the row it names, so a streamed reply resolves to its
+  // own stored reply or to nothing: never to another row of the turn, such as
+  // the user's question.
+  const resolveSharedMessageId = useCallback(async (target: HomeTurnTarget): Promise<number> => {
+    if (target.internalId !== undefined) {
+      return target.internalId;
+    }
+    const convId = conversationIdRef.current;
+    if (target.turnId && convId) {
+      const response = await fetch(
+        `/api/v1/chat/conversations/${encodeURIComponent(convId)}/messages?limit=${HISTORY_PAGE_SIZE}`
+      );
+      if (response.ok) {
+        const data = (await response.json()) as ConversationMessagesResponse;
+        const reply = sharedReplyId(data.messages, target.turnId);
+        if (reply !== null) {
+          return reply;
         }
       }
     }
@@ -2712,8 +2936,13 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           reasoning_info: message.reasoning_info,
           echoed_from_thread: message.echoed_from_thread,
           moved_to_thread: message.moved_to_thread,
+          started_thread: message.started_thread,
+          review_rejection: message.review_rejection,
           internal_id: message.internalId,
+          has_own_attachments: message.hasOwnAttachments,
           turn_id: message.turnId,
+          feedback: message.feedback,
+          unrateable: message.unrateable,
         },
       },
     };
@@ -2782,16 +3011,12 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     },
   });
 
-  const sendDisabledRef = useRef(false);
-  sendDisabledRef.current = conversationLoadStatus !== null;
   useEffect(() => {
     const composer = runtime.thread.composer;
-    // While sending, the composer has emptied its text but still holds the
-    // attachments it is uploading, so it is non-empty yet unable to send for a
-    // reason other than the open conversation's history still loading.
+    // A send waiting on attachment uploads is the composer's submission; the
+    // draft itself has already been cleared from the composer.
     return composer.subscribe(() => {
-      const state = composer.getState();
-      composerSendingRef.current = !state.canSend && !state.isEmpty && !sendDisabledRef.current;
+      composerSendingRef.current = composer.getState().submission !== undefined;
     });
   }, [runtime]);
 
@@ -2983,13 +3208,15 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       olderMessagesStatus,
       loadOlderMessages: () => void loadOlderMessages(),
       pendingDelegations,
+      onPeekDelegation: handlePeekDelegation,
       conversationLoadStatus,
       retryConversationLoad,
       sendAsThread: isHome
         ? {
             profiles: sendAsThreadProfiles,
-            prepare: (threadProfileId: string) => {
+            prepare: (threadProfileId: string, tierId?: string | null) => {
               sendAsThreadProfileRef.current = threadProfileId;
+              sendAsThreadTierRef.current = tierId;
             },
             error: sendAsThreadError,
           }
@@ -3008,6 +3235,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       olderMessagesStatus,
       loadOlderMessages,
       pendingDelegations,
+      handlePeekDelegation,
     ]
   );
 
@@ -3054,7 +3282,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           <ToolConfirmationProvider value={{ pendingConfirmations, handleConfirmation }}>
             <ThreadsContext.Provider value={threadsContextValue}>
               <HomeTurnActionsContext.Provider value={homeTurnActions}>
-                <Thread />
+                <TurnFeedbackContext.Provider value={turnFeedback}>
+                  <Thread />
+                </TurnFeedbackContext.Provider>
               </HomeTurnActionsContext.Provider>
             </ThreadsContext.Provider>
           </ToolConfirmationProvider>
@@ -3102,6 +3332,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     <ShareConversationButton
       shareLink={shareLink}
       conversationId={conversationId}
+      kind={isHome ? 'home' : currentThread ? 'thread' : 'conversation'}
       hasPersistedMessages={messages.length > 0 && persistedConversationId === conversationId}
     />
   );
@@ -3115,16 +3346,27 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   const intelligenceSelector = (
     <IntelligenceSelector
       tiers={modelTiers}
+      presets={modelPresets}
       defaultTierId={defaultModelTier}
       selectedTierId={selectedModelTierId}
       onChange={handleModelTierChange}
       disabled={isLoading}
     />
   );
+  const isBrowserProfile = Boolean(currentProfile?.has_browser_view);
+  const isBrowserActivityRunning =
+    isStreaming ||
+    (isBrowserProfile &&
+      pendingDelegations.some((d) => d.status !== 'completed' && d.status !== 'failed'));
   const body = (
     <div className="flex min-w-0 min-h-0 flex-1 flex-col">
       {topSlot}
       {threadBanner}
+      <LiveBrowserView
+        frame={browserFrame}
+        isRunning={isBrowserActivityRunning}
+        isBrowserProfile={isBrowserProfile}
+      />
       <div className="flex flex-1 flex-col min-h-0">{threadView}</div>
       {homeTurnActions && (
         <>
@@ -3142,8 +3384,23 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
             }
             onMoved={handleTurnMoved}
           />
+          {shareTarget && conversationId && (
+            <ShareMessageDialog
+              conversationId={conversationId}
+              target={shareTarget}
+              resolveMessageId={resolveSharedMessageId}
+              onClose={() => setShareTarget(null)}
+            />
+          )}
         </>
       )}
+      <SubconversationPeekSheet
+        conversationId={conversationId}
+        delegationStack={peekStack}
+        onPushDelegation={handlePushPeekDelegation}
+        onPopDelegation={handlePopPeekDelegation}
+        onClose={handleClosePeek}
+      />
     </div>
   );
 

@@ -57,11 +57,13 @@ compaction events the history window makes no edits to the prompt, only appends.
 
 - Each compaction event decides, for every turn up to that event, whether it renders verbatim,
   compacted, or not at all; the kept-verbatim turns need not be contiguous. Every event acts only on
-  completed turns: the active turn, including a resumed one, is always sent whole. Turns after the
-  latest event render verbatim. **Anything that removes or re-renders an earlier turn happens only
-  at a compaction event**, and that includes the age cap: turns that age out between events leave at
-  the next one. The decision is recorded with the event, and the compacted rendering is derived
-  deterministically from stored rows, so replays are byte-identical without persisting a summary.
+  completed turns: the active turn, including a resumed one, is always sent whole, and so is an
+  unfinished turn that may still be running. One that has been quiet for half an hour was abandoned
+  without a terminal row, and is decided like any finished turn. Turns after the latest event render
+  verbatim. **Anything that removes or re-renders an earlier turn happens only at a compaction
+  event**, and that includes the age cap: turns that age out between events leave at the next one.
+  The decision is recorded with the event, and the compacted rendering is derived deterministically
+  from stored rows, so replays are byte-identical without persisting a summary.
 - **Events, with hysteresis.** A compaction event runs at the start of a model turn, whether a user
   message or a system wake such as a delegation completion triggered it (never inside a tool round),
   whenever the window has to change: the whole rendered window, compacted turns included, passes the
@@ -70,14 +72,19 @@ compaction events the history window makes no edits to the prompt, only appends.
   budget, so the next one is many turns away. Provider caches live for minutes, so after an idle gap
   the cache is already cold and compacting there costs almost nothing extra.
 - **Compacted rendering.** A compacted turn keeps what the user said and the assistant's final
-  answer, and reduces each tool call to a one-line stub that names the tool and says the detail is
-  retrievable with `get_message_history`. Old attachments become references (id, type, filename)
-  instead of bytes. Errors render as one line. A turn that still does not fit is dropped whole,
-  oldest first. Stubs matter: a model that sees "09:12 asked about two plumber quotes" will look it
-  up when asked "and the other one?"; a model that sees nothing will guess. Compaction only produces
-  references the profile can follow: a tool stub needs `get_message_history`, an attachment
-  reference needs a tool that reads attachments. For a profile without them (such as `council`),
-  those turns are kept verbatim or dropped whole.
+  answer, and reduces its tool calls to stubs that open with the exact `get_message_history` lookup
+  (by turn id, or by call ids for a row outside any turn) that recovers them, so recovery is a
+  lookup rather than a search. Reads are grouped, one line per tool. A call to a tool tagged as
+  changing state, communicating or delegating (and not read-only) keeps its own line with call id,
+  clipped arguments and clipped outcome, so a later turn sees that the action already happened and
+  does not repeat it. `get_message_history` reads a long row in ranges, and a result too large to
+  keep inline is already an attachment that `read_text_attachment` pages through or greps. Old
+  attachments become references (id, type, filename) instead of bytes. Errors render as one line. A
+  turn that still does not fit is dropped whole, oldest first. Stubs matter: a model that sees
+  "09:12 asked about two plumber quotes" will look it up when asked "and the other one?"; a model
+  that sees nothing will guess. Compaction only produces references the profile can follow: a tool
+  stub needs `get_message_history`, an attachment reference needs a tool that reads attachments. For
+  a profile without them (such as `media_analyst`), those turns are kept verbatim or dropped whole.
 - **Provider constraints at an event.** On Claude, every thinking block after the first changed
   message loses its binding, in kept turns and in the active turn alike; the compaction strips them
   (text and tool calls stay) rather than leaving the API to drop them, so `prefix_binding_mismatch`
@@ -86,10 +93,10 @@ compaction events the history window makes no edits to the prompt, only appends.
   response output an adapter would otherwise prefer over the messages), so every adapter renders it
   from its compacted messages.
 - **Tool activations follow their turn.** Under append-only prompts the active tool set comes from
-  the activating messages in history, and an activation lasts until the window drops the message
-  that made it. A compacted turn keeps its activations (the stub carries them); a turn that is
-  dropped, whether for budget or age, takes its activations with it, as `append-only-prompt.md`
-  specifies, and the model can activate them again.
+  the activating messages in history, and an activation lasts as long as the message that made it,
+  as `append-only-prompt.md` specifies. Compacting a turn ends its activations just as dropping it
+  does, because the skill's instructions that explained those tools are gone. An event already
+  rebuilds the window, so it costs no extra cache miss, and the model can activate them again.
 - **The emergency fallback** becomes a compaction event at a smaller budget through the same
   renderer, and `prune_messages_for_context` is deleted. It is the one event that can run inside a
   tool round, where today's retry runs.
@@ -175,10 +182,10 @@ today. Window taint is computed over the rendered window by the same loader on e
    turns keeps the previous request, and that two consecutive turns with no event between them
    render as strict prefix plus append.
 2. **Compaction events and rendering**, including attachment references, thinking stripped from kept
-   Claude turns, activations kept by compacted turns, and the emergency fallback moved onto the
-   renderer. Verified by tests that compacting a turn does not change the active tool set or reduce
-   taint relative to the verbatim turns, a compacted history renders as stubs, and is accepted, on
-   each provider adapter, and the cached-token share in diagnostics does not regress.
+   Claude turns, and the emergency fallback moved onto the renderer. Verified by tests that
+   compacting a turn does not reduce taint relative to the verbatim turns, a compacted history
+   renders as stubs, and is accepted, on each provider adapter, and the cached-token share in
+   diagnostics does not regress.
 3. **Jev relevance and Auto in shadow mode.** Probabilities and tier choices are logged beside the
    current behaviour. Verified against whether the model then called `get_message_history`, whether
    the user had to repeat themselves, and the outcomes Auto shadow mode already records; it switches

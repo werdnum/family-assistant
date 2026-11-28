@@ -20,7 +20,13 @@ struct StartThreadSheet: View {
     let onStarted: (ChatThreadSummary) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var profileID: String
+    /// Nil until the user picks: the default then follows the profile list,
+    /// which may arrive after the sheet opens.
+    @State private var chosenProfileID: String?
+    /// The intelligence the user picked, for the profile it was picked on.
+    /// Nil until they pick; another profile offers its own tiers, so a pick
+    /// lapses when the profile changes.
+    @State private var tierPick: TierPick?
     @State private var prompt = ""
     @State private var includeContext = true
     /// The last start sent, so retrying it unchanged after a failure is the
@@ -39,7 +45,10 @@ struct StartThreadSheet: View {
         self.homeModel = homeModel
         self.store = store
         self.onStarted = onStarted
-        _profileID = State(initialValue: homeModel.defaultProfileID)
+    }
+
+    private var profileID: String {
+        chosenProfileID ?? homeModel.defaultProfileID
     }
 
     private var profiles: [ChatProfile] {
@@ -48,6 +57,15 @@ struct StartThreadSheet: View {
 
     private var selectedProfile: ChatProfile? {
         profiles.first { $0.id == profileID }
+    }
+
+    /// The tier the thread starts at; nil for its profile's default. Until
+    /// the user picks, send-as-thread follows `threadTierDefault`.
+    private var modelTier: String? {
+        if let tierPick, tierPick.profileID == profileID {
+            return tierPick.tier
+        }
+        return mode == .sendAsThread ? homeModel.threadTierDefault(for: profileID) : nil
     }
 
     private var anchorMessageID: Int? {
@@ -105,12 +123,10 @@ struct StartThreadSheet: View {
                     }
                 }
                 Section {
-                    Picker("Profile", selection: $profileID) {
-                        ForEach(profiles) { profile in
-                            Text(verbatim: profile.id).tag(profile.id)
-                        }
+                    profileRow
+                    if let selectedProfile, selectedProfile.offersModelTierChoice {
+                        tierRow(selectedProfile)
                     }
-                    .accessibilityIdentifier("start-thread-profile")
                 } footer: {
                     if let selectedProfile, !selectedProfile.description.isEmpty {
                         Text(verbatim: selectedProfile.description)
@@ -128,11 +144,19 @@ struct StartThreadSheet: View {
                         )
                         .lineLimit(3...8)
                         .accessibilityIdentifier("start-thread-prompt")
+                    } footer: {
+                        if carriesContext, selectedProfile?.offersModelTierChoice == true,
+                           prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("Intelligence applies with an opening message. Without one, choose it in the thread.")
+                        }
                     }
                 }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                await homeModel.ensureProfilesLoaded()
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -166,6 +190,75 @@ struct StartThreadSheet: View {
     }
 
     @ViewBuilder
+    private var profileRow: some View {
+        switch homeModel.profileListState {
+        case .ready:
+            Picker(
+                "Profile",
+                selection: Binding(
+                    get: { profileID },
+                    set: {
+                        chosenProfileID = $0
+                        tierPick = nil
+                    }
+                )
+            ) {
+                ForEach(profiles) { profile in
+                    Text(verbatim: profile.id).tag(profile.id)
+                }
+            }
+            .accessibilityIdentifier("start-thread-profile")
+        case .loading:
+            HStack {
+                Text("Loading profiles…")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                ProgressView()
+            }
+            .accessibilityIdentifier("start-thread-profiles-loading")
+        case .unavailable:
+            HStack {
+                Text("Couldn’t load profiles.")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Retry") {
+                    Task { await homeModel.ensureProfilesLoaded() }
+                }
+                .accessibilityIdentifier("start-thread-profiles-retry")
+            }
+        }
+    }
+
+    private func tierRow(_ profile: ChatProfile) -> some View {
+        Picker(
+            "Intelligence",
+            selection: Binding(
+                get: { modelTier ?? profile.defaultModelTier ?? "" },
+                set: { tier in
+                    // Choosing the default is choosing nothing.
+                    tierPick = TierPick(
+                        profileID: profile.id,
+                        tier: tier == profile.defaultModelTier ? nil : tier
+                    )
+                }
+            )
+        ) {
+            ForEach(profile.modelTiers) { tier in
+                Text(verbatim: tier.id == profile.defaultModelTier ? "\(tier.label) (Default)" : tier.label)
+                    .tag(tier.id)
+            }
+            if !profile.modelPresets.isEmpty {
+                Section("Specific model") {
+                    ForEach(profile.modelPresets) { preset in
+                        Text(verbatim: preset.label).tag(preset.id)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("start-thread-tier")
+    }
+
+    @ViewBuilder
     private var contextSection: some View {
         Section {
             if options.offersContext {
@@ -191,7 +284,7 @@ struct StartThreadSheet: View {
     private var title: String {
         switch mode {
         case .newThread: "New Thread"
-        case .sendAsThread: "Send as Thread"
+        case .sendAsThread: "Send To"
         case .continueFrom: "Continue in Thread"
         }
     }
@@ -201,15 +294,21 @@ struct StartThreadSheet: View {
             let profileID = profileID
             let homeModel = homeModel
             let store = store
+            let modelTier = modelTier
             dismiss()
-            await homeModel.sendDraftAsThread(profileID: profileID) { start in
+            await homeModel.sendDraftAsThread(profileID: profileID, modelTier: modelTier) { start in
                 await store.startThreadAndOpen(start)
             }
             return
         }
         isStarting = true
         defer { isStarting = false }
-        let start = options.start(turnID: UUID().uuidString, prompt: prompt, includeContext: includeContext)
+        let start = options.start(
+            turnID: UUID().uuidString,
+            prompt: prompt,
+            includeContext: includeContext,
+            modelTier: modelTier
+        )
             .retrying(lastAttempt)
         lastAttempt = start
         switch await store.startThread(start) {
@@ -221,6 +320,11 @@ struct StartThreadSheet: View {
             break
         }
     }
+}
+
+private struct TierPick {
+    let profileID: String
+    let tier: String?
 }
 
 /// "Move to thread…": picks the thread a Home turn moves into. Threads that
@@ -283,7 +387,9 @@ struct MoveToThreadSheet: View {
                 }
             }
             .task {
+                async let profiles: Void = homeModel.ensureProfilesLoaded()
                 await store.refreshThreads()
+                await profiles
             }
             .alert(
                 failure?.title ?? "",

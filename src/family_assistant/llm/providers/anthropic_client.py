@@ -3,6 +3,7 @@ Direct Anthropic API implementation for LLM interactions.
 """
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from typing import (
     Any,
     Literal,
     NoReturn,
+    NotRequired,
     TypedDict,
     TypeVar,
     cast,
@@ -56,6 +58,7 @@ from family_assistant.llm import (
     ToolCallItem,
     UserMessageDict,
 )
+from family_assistant.llm.connections import ConnectionKey, ProviderConnections
 from family_assistant.llm.deferred_tools import (
     is_deferred,
     resolve_deferred_tools,
@@ -71,6 +74,7 @@ from family_assistant.llm.messages import (
     TextContentPart,
     ToolMessage,
     UserMessage,
+    is_turn_scaffolding,
 )
 from family_assistant.llm.utils.call_telemetry import LLMCallTelemetry
 from family_assistant.tools.types import ToolDefinition
@@ -128,6 +132,12 @@ class _StreamingToolAccumulator(TypedDict):
 # parts. `redacted_thinking` blocks carry an opaque `data` payload instead.
 _THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 
+# Labels a system message that arrives after the conversation has started
+# (a delegation completion, a callback trigger), which is rendered where it
+# occurs rather than in the top-level `system` value. See
+# _convert_messages_to_anthropic_format.
+_SYSTEM_NOTICE_PREFIX = "[System notice]\n"
+
 # The API requires max_tokens on every request and has no default of its own.
 # Current models think on every turn, and thinking spends this budget before
 # the reply does, so a tight cap returns a turn that is all thinking and no
@@ -144,6 +154,20 @@ _NON_STREAMING_MAX_TOKENS = 16_000
 # conversation prefix no longer matches the one that produced it.
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
+# Models that run the thinking-binding check and think adaptively when a
+# request carries no `thinking` object, by id prefix. A request to one of them
+# with no thinking configured still replays bound thinking blocks, so it is
+# sent `{"type": "adaptive"}` -- equivalent to omitting it on these models --
+# to give `block_binding` somewhere to live. Opus 4.8 and older run without
+# thinking when it is omitted, so an explicit adaptive would change them.
+_DEFAULT_THINKING_BINDING_MODELS = (
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+)
+
 # Declares on-demand tools with `defer_loading` and surfaces each with a
 # `tool_addition` block in an appended system message, so activating one never
 # changes the `tools` array.
@@ -158,6 +182,7 @@ _MID_CONVERSATION_TOOL_CHANGE_MODELS = (
     "claude-fable-5",
     "claude-mythos-5",
     "claude-sonnet-5-5",
+    "claude-haiku-5-5",
 )
 
 
@@ -176,6 +201,7 @@ class _MergedAnthropicUsage:
         self.cache_creation_input_tokens = getattr(
             started, "cache_creation_input_tokens", None
         )
+        self.cache_creation = getattr(started, "cache_creation", None)
         self.output_tokens = getattr(delta, "output_tokens", None) or (
             getattr(started, "output_tokens", 0) or 0
         )
@@ -203,12 +229,12 @@ def _add_beta_header(
 def log_input_transformations(message: object) -> None:
     """Log what the API did to replayed thinking blocks before running a request.
 
-    ``model_binding_mismatch`` is expected when a conversation moves between
-    models (a tier switch, a fallback). ``prefix_binding_mismatch`` means the
-    history sent differs from the one the block was produced against -- the
-    history window slid, the system prompt changed, or a code path edited an
-    earlier message -- and is worth a warning, because the last of those is a
-    bug.
+    ``drop_unbound_thinking`` has already removed every block whose recorded
+    prefix differs from the one being sent, so a mismatch reported here is one
+    that fingerprint did not foresee. ``prefix_binding_mismatch`` is logged as
+    an error for that reason: ``drop_block`` keeps the turn answering, so the
+    log is the only place the lost reasoning shows up. ``model_binding_mismatch``
+    stays at info.
     """
     transformations = getattr(message, "input_transformations", None)
     if transformations is None:
@@ -233,12 +259,107 @@ def log_input_transformations(message: object) -> None:
             if isinstance(entry, dict)
             else getattr(entry, "path", None)
         )
-        log = logger.warning if reason == "prefix_binding_mismatch" else logger.info
+        log = logger.error if reason == "prefix_binding_mismatch" else logger.info
         log(
             "Anthropic input transformation: type=%s reason=%s path=%s",
             entry_type,
             reason,
             path,
+        )
+
+
+# ast-grep-ignore: no-dict-any - API payload fragments are heterogeneous JSON
+def _binding_bytes(value: Any) -> bytes:  # noqa: ANN401 - any request fragment
+    """Serialize a request fragment the way the thinking binding sees it.
+
+    ``cache_control`` is left out: the breakpoints move on every request, and
+    they decide what is cached, not what the model read.
+    """
+
+    # ast-grep-ignore: no-dict-any - API payload fragments are heterogeneous JSON
+    def strip(item: Any) -> Any:  # noqa: ANN401 - any request fragment
+        if isinstance(item, Mapping):
+            return {
+                str(key): strip(val)
+                for key, val in cast("Mapping[object, object]", item).items()
+                if key != "cache_control"
+            }
+        if isinstance(item, list | tuple):
+            return [strip(val) for val in cast("Sequence[object]", item)]
+        return item
+
+    return json.dumps(
+        strip(value), sort_keys=True, separators=(",", ":"), default=str
+    ).encode()
+
+
+# ast-grep-ignore: no-dict-any - kwargs dict for client.messages.create(**params) requires heterogeneous values
+def _binding_head(params: Mapping[str, Any]) -> bytes:
+    """What precedes the first message of *params*, as the binding sees it."""
+    return _binding_bytes({
+        "model": params.get("model"),
+        "system": params.get("system"),
+        "tools": params.get("tools"),
+    })
+
+
+# ast-grep-ignore: no-dict-any - kwargs dict for client.messages.create(**params) requires heterogeneous values
+def request_binding_prefix(params: Mapping[str, Any]) -> str:
+    """Fingerprint the prefix that a response to *params* is produced against.
+
+    Stored with the response's thinking blocks, so that a later request can tell
+    whether it still sends that prefix (see ``drop_unbound_thinking``).
+    """
+    hasher = hashlib.sha256(_binding_head(params))
+    for message in params.get("messages", ()):
+        hasher.update(_binding_bytes(message))
+    return hasher.hexdigest()
+
+
+def drop_unbound_thinking(
+    # ast-grep-ignore: no-dict-any - kwargs dict for client.messages.create(**params) requires heterogeneous values
+    params: dict[str, Any],
+    bindings: Mapping[int, str],
+) -> None:
+    """Remove replayed thinking whose prefix this request no longer sends.
+
+    A thinking block is bound to the exact model, system prompt, tools and
+    messages that preceded it. Several things legitimately change that prefix
+    -- the history window slides, a note write changes the system prompt, a
+    fallback changes the model -- and the API would drop those blocks itself.
+    Dropping them here instead, by comparing the prefix fingerprint recorded
+    with each block (*bindings*, keyed by the block's ``id``) to the prefix
+    actually being sent, means any ``prefix_binding_mismatch`` the API still
+    reports is one this fingerprint did not foresee, which is worth an error.
+
+    A block with no recorded fingerprint predates the fingerprint and is
+    dropped too. An assistant turn made only of thinking keeps it, since an
+    empty turn is not valid; the API's own ``drop_block`` handles that one.
+    """
+    hasher = hashlib.sha256(_binding_head(params))
+    dropped = 0
+    for message in params.get("messages", ()):
+        content = message.get("content")
+        if message.get("role") == "assistant" and isinstance(content, list):
+            prefix = hasher.hexdigest()
+            kept = [
+                block
+                for block in cast("list[object]", content)
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") in _THINKING_BLOCK_TYPES
+                    and bindings.get(id(block)) != prefix
+                )
+            ]
+            if kept and len(kept) != len(content):
+                dropped += len(content) - len(kept)
+                message["content"] = kept
+        hasher.update(_binding_bytes(message))
+    if dropped:
+        logger.info(
+            "Dropped %d replayed thinking block(s) whose prefix changed on %s",
+            dropped,
+            params.get("model"),
         )
 
 
@@ -250,10 +371,16 @@ class AnthropicProviderMetadata(TypedDict):
     API rejects a request whose thinking block has an altered `signature` with
     ``400 Invalid 'signature' in 'thinking' block``. Their *position* within the
     turn is not checked, so only content fidelity has to be preserved.
+
+    ``response_id`` is the id of the streamed response that produced the turn.
+    The next request names it as ``diagnostics.previous_message_id``, so the API
+    can say where that request's prompt diverged from this one's.
     """
 
     provider: Literal["anthropic"]
     thinking_blocks: list[JsonObject]
+    response_id: NotRequired[str]
+    thinking_prefix: NotRequired[str]
 
 
 class AnthropicClient(BaseLLMClient):
@@ -265,9 +392,18 @@ class AnthropicClient(BaseLLMClient):
         model: str,
         model_parameters: dict[str, dict[str, object]] | None = None,
         base_url: str | None = None,
+        connections: ProviderConnections | None = None,
         **kwargs: Any,  # noqa: ANN401 # Accepts arbitrary Anthropic API parameters
     ) -> None:
-        self.client = anthropic.AsyncAnthropic(api_key=api_key, base_url=base_url)
+        self._owns_client = connections is None
+        if connections is None:
+            self.client = anthropic.AsyncAnthropic(api_key=api_key, base_url=base_url)
+        else:
+            self.client = connections.get(
+                ConnectionKey("anthropic", base_url, api_key),
+                lambda: anthropic.AsyncAnthropic(api_key=api_key, base_url=base_url),
+                anthropic.AsyncAnthropic.close,
+            )
         self.model = model
         self.model_parameters = model_parameters or {}
         self.default_kwargs = kwargs
@@ -277,8 +413,9 @@ class AnthropicClient(BaseLLMClient):
         )
 
     async def close(self) -> None:
-        """Close the owned asynchronous Anthropic SDK client."""
-        await self.client.close()
+        """Close the asynchronous Anthropic SDK client, unless it was borrowed."""
+        if self._owns_client:
+            await self.client.close()
 
     def _supports_multimodal_tools(self) -> bool:
         """Anthropic supports images and PDFs in tool results natively."""
@@ -304,15 +441,87 @@ class AnthropicClient(BaseLLMClient):
         return blocks
 
     @staticmethod
-    def _thinking_metadata(
+    def _provider_metadata(
         thinking_blocks: list[JsonObject],
+        *,
+        thinking_prefix: str,
+        response_id: str | None = None,
     ) -> AnthropicProviderMetadata | None:
-        """Wrap thinking blocks as provider metadata, or None when there are none."""
-        if not thinking_blocks:
+        """Wrap a turn's replay state as provider metadata, or None when it has none.
+
+        ``thinking_prefix`` is ``request_binding_prefix`` of the request that
+        produced the turn; it is kept only alongside thinking blocks.
+        """
+        if not thinking_blocks and response_id is None:
             return None
-        return AnthropicProviderMetadata(
+        metadata = AnthropicProviderMetadata(
             provider="anthropic", thinking_blocks=thinking_blocks
         )
+        if thinking_blocks:
+            metadata["thinking_prefix"] = thinking_prefix
+        if response_id is not None:
+            metadata["response_id"] = response_id
+        return metadata
+
+    @staticmethod
+    def _previous_response_id(messages: Sequence[LLMMessage]) -> str | None:
+        """The id of the response this request continues, if Anthropic served it.
+
+        Only the newest assistant turn is the previous request's response; an
+        older one would compare against a request this one never extended.
+        """
+        for message in reversed(messages):
+            if not isinstance(message, AssistantMessage):
+                continue
+            metadata = message.provider_metadata
+            if isinstance(metadata, dict) and metadata.get("provider") == "anthropic":
+                response_id = metadata.get("response_id")
+                if isinstance(response_id, str):
+                    return response_id
+            return None
+        return None
+
+    def _record_cache_diagnosis(
+        self,
+        reasoning_info: MessageReasoningInfo,
+        message: object,
+    ) -> None:
+        """Copy the API's cache diagnosis for *message* into *reasoning_info*.
+
+        A null ``diagnostics`` -- no divergence, or nothing to compare against --
+        records nothing. A comparison still running when the response started
+        is recorded as ``pending``. A divergence is logged as well as recorded:
+        the cache still works past it, so nothing else would ever say it
+        happened.
+
+        The SDK in use predates the field, so it is read off the response as an
+        unparsed extra.
+        """
+        diagnostics = getattr(message, "diagnostics", None)
+        if not isinstance(diagnostics, dict):
+            return
+        reason = diagnostics.get("cache_miss_reason")
+        if reason is None:
+            reasoning_info["cache_miss_reason"] = "pending"
+            return
+        if not isinstance(reason, dict) or not isinstance(reason.get("type"), str):
+            # Diagnostics are advisory; a shape this code does not know is not a
+            # reason to fail the reply it rode in on.
+            logger.warning("Unrecognised Anthropic cache diagnosis: %r", diagnostics)
+            return
+        reason_type = reason["type"]
+        reasoning_info["cache_miss_reason"] = reason_type
+        missed = reason.get("cache_missed_input_tokens")
+        if isinstance(missed, int):
+            reasoning_info["cache_missed_input_tokens"] = missed
+        if reason_type.endswith("_changed"):
+            logger.warning(
+                "Anthropic prompt cache prefix diverged from the previous request "
+                "(%s, ~%s input tokens after the divergence) on %s",
+                reason_type,
+                missed,
+                self.model,
+            )
 
     @staticmethod
     def _thinking_blocks_from_metadata(provider_metadata: object) -> list[JsonObject]:
@@ -351,8 +560,11 @@ class AnthropicClient(BaseLLMClient):
         """Process tool messages, converting attachments to native Anthropic format.
 
         Anthropic supports images and PDFs natively in tool results via `image`
-        and `document` content blocks. Unsupported attachment types fall back to
-        base class text injection.
+        and `document` content blocks. Any other attachment is rendered with
+        `create_attachment_injection` and its blocks go inside the same
+        tool_result rather than into a following user message: a batch of
+        parallel tool results must reach the API as contiguous tool_result
+        blocks, and a text block between two of them is rejected with a 400.
         """
         if not self._supports_multimodal_tools():
             return super()._process_tool_messages(messages)
@@ -368,7 +580,6 @@ class AnthropicClient(BaseLLMClient):
                 content: list[TextBlockParam | ImageBlockParam | DocumentBlockParam] = [
                     text_block,
                 ]
-                injection_msgs: list[LLMMessage] = []
                 for attachment in attachments:
                     if (
                         attachment.content
@@ -411,9 +622,11 @@ class AnthropicClient(BaseLLMClient):
                             logger.warning(
                                 f"File-path-only attachment {attachment.file_path} for Anthropic, falling back to text description"
                             )
-                        text_block["text"] += "\n[File content in following message]"
-                        injection_msg = self.create_attachment_injection(attachment)
-                        injection_msgs.append(injection_msg)
+                        content.extend(
+                            self._convert_user_content(
+                                self.create_attachment_injection(attachment)
+                            )
+                        )
                 updated_msg = original_msg.model_copy(
                     update={
                         "content": content,
@@ -421,8 +634,6 @@ class AnthropicClient(BaseLLMClient):
                     }
                 )
                 processed.append(updated_msg)
-                if injection_msgs:
-                    processed.extend(injection_msgs)
             else:
                 processed.append(original_msg)
         return processed
@@ -831,11 +1042,16 @@ class AnthropicClient(BaseLLMClient):
         activations: Mapping[str, Sequence[str]] | None = None,
         *,
         cache_conversation: bool,
+        thinking_bindings: dict[int, str] | None = None,
         # ast-grep-ignore: no-dict-any - MessageParam TypedDict incompatible with dynamic content merging in _merge_consecutive_roles
     ) -> tuple[str | list[TextBlockParam] | None, list[dict[str, Any]]]:
         """Convert typed messages to Anthropic API format.
 
         Returns (system_blocks, api_messages).
+
+        ``thinking_bindings``, when given, is filled with the recorded prefix
+        fingerprint of each replayed thinking block, keyed by the block's
+        ``id``, for ``drop_unbound_thinking``.
 
         ``cache_conversation`` puts a cache breakpoint at the end of the
         conversation. Only a request that a later request will extend should
@@ -844,7 +1060,8 @@ class AnthropicClient(BaseLLMClient):
         nothing ever reads.
 
         Key differences from OpenAI:
-        - System messages are extracted to the top-level `system` parameter
+        - Leading system messages are extracted to the top-level `system`
+          parameter; later ones become labelled user blocks in place
         - Tool results use role: "user" with tool_result content blocks
         - Assistant tool calls use tool_use content blocks
         - Consecutive same-role messages are merged (Anthropic requires alternating roles)
@@ -853,17 +1070,45 @@ class AnthropicClient(BaseLLMClient):
         system_parts: list[str] = []
         # Stable-prefix length of the first system message, used to place the
         # prompt-cache breakpoint. Only the first is considered: it is the
-        # profile's system prompt, and anything hoisted after it (mid-conversation
-        # system triggers) is per-turn material that belongs past the breakpoint.
+        # profile's system prompt.
         stable_prefix_len: int | None = None
         # ast-grep-ignore: no-dict-any - MessageParam TypedDict incompatible with dynamic content merging in _merge_consecutive_roles
         api_messages: list[dict[str, Any]] = []
+        # The newest message that is conversation rather than scaffolding: the
+        # trailing breakpoint goes at its end (see below).
+        # ast-grep-ignore: no-dict-any - MessageParam TypedDict incompatible with dynamic content merging in _merge_consecutive_roles
+        breakpoint_message: dict[str, Any] | None = None
+        # Where the previous request's trailing breakpoint sat: the newest
+        # conversation message ahead of the newest assistant turn, which is that
+        # request's response.
+        # ast-grep-ignore: no-dict-any - MessageParam TypedDict incompatible with dynamic content merging in _merge_consecutive_roles
+        previous_breakpoint_message: dict[str, Any] | None = None
 
         for msg in messages:
-            if isinstance(msg, SystemMessage):
+            converted_before = len(api_messages)
+            if isinstance(msg, SystemMessage) and not api_messages:
                 if not system_parts:
                     stable_prefix_len = msg.stable_prefix_len
                 system_parts.append(msg.content)
+
+            elif isinstance(msg, SystemMessage):
+                # A system message that arrives once the conversation is under
+                # way stays where it occurred. `system` precedes the history in
+                # the cache key, so hoisting one there would rewrite the whole
+                # history's cache entry each time a notice appeared or dropped
+                # out of the window. A labelled user block is accepted by every
+                # model and in every position, which the native mid-conversation
+                # `system` role is not: its placement rules depend on what
+                # follows it, so the same message could change shape between
+                # one request and the next.
+                api_messages.append({
+                    "role": "user",
+                    "content": [
+                        TextBlockParam(
+                            type="text", text=f"{_SYSTEM_NOTICE_PREFIX}{msg.content}"
+                        )
+                    ],
+                })
 
             elif isinstance(msg, UserMessage):
                 content = self._convert_user_content(msg)
@@ -877,9 +1122,19 @@ class AnthropicClient(BaseLLMClient):
                 # merge -- so no ordering machinery is warranted. What is
                 # enforced is the signature, so blocks are replayed as opaque
                 # dicts, byte-identical to what came back.
+                thinking_blocks = self._thinking_blocks_from_metadata(
+                    msg.provider_metadata
+                )
+                if thinking_bindings is not None and isinstance(
+                    msg.provider_metadata, dict
+                ):
+                    recorded = msg.provider_metadata.get("thinking_prefix")
+                    if isinstance(recorded, str):
+                        for block in thinking_blocks:
+                            thinking_bindings[id(block)] = recorded
                 content_blocks: list[
                     TextBlockParam | ToolUseBlockParam | JsonObject
-                ] = list(self._thinking_blocks_from_metadata(msg.provider_metadata))
+                ] = list(thinking_blocks)
                 if msg.content:
                     content_blocks.append(TextBlockParam(type="text", text=msg.content))
                 if msg.tool_calls:
@@ -904,6 +1159,7 @@ class AnthropicClient(BaseLLMClient):
                             )
                         )
                 if content_blocks:
+                    previous_breakpoint_message = breakpoint_message
                     api_messages.append({
                         "role": "assistant",
                         "content": content_blocks,
@@ -919,21 +1175,38 @@ class AnthropicClient(BaseLLMClient):
                 )
                 api_messages.append({"role": "user", "content": [tool_result_block]})
 
+            if len(api_messages) > converted_before and not is_turn_scaffolding(msg):
+                breakpoint_message = api_messages[-1]
+
         # Merge consecutive same-role messages (Anthropic requires alternating roles)
         api_messages = self._merge_consecutive_roles(api_messages)
         if activations:
             api_messages = self._insert_tool_additions(api_messages, activations)
 
-        # One breakpoint at the very end. Each request is the previous one plus
-        # appended messages, so the previous request's breakpoint is a prefix of
-        # this one and is read back; this one is what the next request reads.
-        # A trailing tool-addition message cannot carry one, so it goes on the
-        # user turn before it.
-        if cache_conversation:
-            for api_message in reversed(api_messages):
-                if api_message["role"] != "system":
-                    self._mark_cache_breakpoint(api_message)
-                    break
+        # A breakpoint at the end of the conversation. Each request is the
+        # previous one plus appended messages, so the previous request's
+        # breakpoint is a prefix of this one and is read back; this one is what
+        # the next request reads. Trailing scaffolding -- an instruction meant
+        # for this request only -- comes after it: the next request drops or
+        # moves that, and an entry that ended with it would never be read. A
+        # tool-addition message is inserted after this point and never carries
+        # one. Merging keeps the content blocks themselves, so a block marked on
+        # a message merged into its neighbour stays marked.
+        #
+        # A second one stays where the previous request's was. The API finds an
+        # earlier entry only at a breakpoint or within 20 content blocks behind
+        # one, and what one step appends can exceed that: a tool addition is a
+        # block per activated tool, and a wide batch of parallel calls is two
+        # per call. Past the window the read falls back to the system prompt
+        # and the whole history is written again. Naming the previous position
+        # makes the read independent of how much was appended.
+        if cache_conversation and breakpoint_message is not None:
+            if (
+                previous_breakpoint_message is not None
+                and previous_breakpoint_message is not breakpoint_message
+            ):
+                self._mark_cache_breakpoint(previous_breakpoint_message)
+            self._mark_cache_breakpoint(breakpoint_message)
 
         system_blocks = self._build_system_blocks(system_parts, stable_prefix_len)
         return system_blocks, api_messages
@@ -1048,6 +1321,11 @@ class AnthropicClient(BaseLLMClient):
             reasoning_info["cached_prompt_tokens"] = cache_read
         if cache_write is not None:
             reasoning_info["cache_write_tokens"] = cache_write
+        cache_write_1h = getattr(
+            getattr(usage, "cache_creation", None), "ephemeral_1h_input_tokens", None
+        )
+        if cache_write_1h is not None:
+            reasoning_info["cache_write_1h_tokens"] = cache_write_1h
         return reasoning_info
 
     @staticmethod
@@ -1245,16 +1523,32 @@ class AnthropicClient(BaseLLMClient):
             if isinstance(message, ToolMessage) and message.activated_tools
         }
         processed_messages = self._process_tool_messages(list(messages))
+        thinking_bindings: dict[int, str] = {}
         # Only the agent loop streams, and only the agent loop sends a next
         # request that extends this one; a non-streaming call is one-shot.
         system_blocks, api_messages = self._convert_messages_to_anthropic_format(
-            processed_messages, activations=activations, cache_conversation=streaming
+            processed_messages,
+            activations=activations,
+            cache_conversation=streaming,
+            thinking_bindings=thinking_bindings,
         )
         params = self._build_request_params(
             api_messages, system_blocks, tools, tool_choice, streaming=streaming
         )
+        drop_unbound_thinking(params, thinking_bindings)
         if deferred_names:
             _add_beta_header(params, _TOOL_CHANGES_BETA)
+        if streaming:
+            # Opting in on every agent-loop request is what stores the
+            # fingerprint the next request compares against; the first in a
+            # conversation names no predecessor. Sent as a raw body field
+            # because the SDK in use predates it.
+            params["extra_body"] = {
+                **(params.get("extra_body") or {}),
+                "diagnostics": {
+                    "previous_message_id": self._previous_response_id(messages)
+                },
+            }
         return params
 
     def _build_request_params(
@@ -1315,7 +1609,7 @@ class AnthropicClient(BaseLLMClient):
     ) -> list[dict[str, Any]]:
         """Ask for a tool call in the final user turn instead of forcing one.
 
-        Current Anthropic models (Opus 5.5, Fable 5.1) reject a forced ``any``
+        Current Anthropic models (Opus 5.5, Fable 5.2) reject a forced ``any``
         or ``tool`` choice with a 400, and every generation rejects one combined
         with thinking. Requesting the call in words works on all of them and
         keeps thinking on, so a forced choice is never sent: the request goes
@@ -1353,19 +1647,28 @@ class AnthropicClient(BaseLLMClient):
     ) -> None:
         """Drop, rather than reject, replayed thinking the history no longer matches.
 
-        Opus 5.5, Sonnet 5.5 and Fable 5.1 bind each thinking block to the exact
-        system prompt, tools and messages that preceded it. Where that prefix has
-        changed -- the history window slid, a note in the system prompt was edited
-        -- an enforced account gets a 400 for the whole request, which the retry
-        layer would turn into a silent fallback to another model. Dropping the
-        stale blocks loses only the reasoning they carried. The setting is sent
-        explicitly so the behaviour does not depend on the account's age; models
-        that do not run the check accept it and ignore it.
+        Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5 bind each thinking block
+        to the exact system prompt, tools and messages that preceded it. Where
+        that prefix has changed -- the history window slid, a note in the system
+        prompt was edited -- an enforced account (every account, on Fable 5.2)
+        gets a 400 for the whole request, which the retry layer would turn into
+        a silent fallback to another model, or a failed turn where the chain
+        has none. Dropping the stale blocks loses only the reasoning they
+        carried. The setting is sent explicitly so the behaviour does not depend
+        on the account's age; models that do not run the check accept it and
+        ignore it.
 
-        It applies only where thinking is configured: the field lives inside the
-        ``thinking`` object and is rejected alongside ``between_tools``.
+        The field lives inside the ``thinking`` object and is rejected
+        alongside ``between_tools`` or ``disabled``, so it is added only to
+        adaptive or budgeted thinking. A model in
+        ``_DEFAULT_THINKING_BINDING_MODELS`` thinks even when no ``thinking``
+        is configured, so it is given the equivalent explicit adaptive config.
         """
         thinking = params.get("thinking")
+        if thinking is None and str(params.get("model", "")).startswith(
+            _DEFAULT_THINKING_BINDING_MODELS
+        ):
+            thinking = {"type": "adaptive"}
         if not isinstance(thinking, dict) or thinking.get("type") not in {
             "adaptive",
             "enabled",
@@ -1492,7 +1795,9 @@ class AnthropicClient(BaseLLMClient):
             content=content_text or None,
             tool_calls=tool_calls if tool_calls else None,
             reasoning_info=reasoning_info,
-            provider_metadata=self._thinking_metadata(thinking_blocks),
+            provider_metadata=self._provider_metadata(
+                thinking_blocks, thinking_prefix=request_binding_prefix(params)
+            ),
             resolved_model=response.model,
         )
         telemetry.record_output(llm_output)
@@ -1631,7 +1936,7 @@ class AnthropicClient(BaseLLMClient):
             try:
                 async with aiofiles.open(file_path, encoding="utf-8") as f:
                     file_content = await f.read()
-            except (UnicodeDecodeError, ValueError):
+            except UnicodeDecodeError, ValueError:
                 description = (
                     f"[Binary file: {file_path} ({mime_type or 'unknown type'})"
                     f" - content cannot be displayed as text]"
@@ -1716,6 +2021,7 @@ class AnthropicClient(BaseLLMClient):
                     async with self.client.messages.stream(**params) as stream:
                         current_tool: _StreamingToolAccumulator | None = None
                         started_usage: Any | None = None
+                        started_message: object | None = None
 
                         async for event in stream:
                             # Usage arrives in two frames -- the prompt side on
@@ -1725,6 +2031,7 @@ class AnthropicClient(BaseLLMClient):
                             # keeps the tokens the provider already reported.
                             if event.type == "message_start":
                                 log_input_transformations(event.message)
+                                started_message = event.message
                                 started_usage = getattr(event.message, "usage", None)
                                 if started_usage is not None:
                                     telemetry.record_usage(
@@ -1811,11 +2118,13 @@ class AnthropicClient(BaseLLMClient):
                     # Taken from the assembled final message rather than the
                     # deltas: only this copy carries the `signature` the API
                     # verifies when the block is replayed.
-                    thinking_metadata = self._thinking_metadata(
-                        self._extract_thinking_blocks(final_message.content)
+                    provider_metadata = self._provider_metadata(
+                        self._extract_thinking_blocks(final_message.content),
+                        thinking_prefix=request_binding_prefix(params),
+                        response_id=final_message.id,
                     )
-                    if thinking_metadata:
-                        metadata["provider_metadata"] = thinking_metadata
+                    if provider_metadata:
+                        metadata["provider_metadata"] = provider_metadata
                 if final_message:
                     telemetry.record_response_metadata(
                         resolved_model=final_message.model,
@@ -1824,13 +2133,17 @@ class AnthropicClient(BaseLLMClient):
                     )
                     metadata["resolved_model"] = final_message.model
 
-                # Finalized after the response metadata is recorded, so the
-                # measurements stamped onto it include the model that served.
-                metadata["reasoning_info"] = telemetry.finalize_usage(
+                reasoning_info = (
                     self._reasoning_info_from_usage(final_message.usage)
                     if final_message and final_message.usage
                     else None
                 )
+                # The diagnosis rides on message_start, not on the final message.
+                if reasoning_info is not None and started_message is not None:
+                    self._record_cache_diagnosis(reasoning_info, started_message)
+                # Finalized after the response metadata is recorded, so the
+                # measurements stamped onto it include the model that served.
+                metadata["reasoning_info"] = telemetry.finalize_usage(reasoning_info)
 
                 telemetry.finish_success({"streaming": True, "metadata": metadata})
 
@@ -1913,7 +2226,7 @@ class AnthropicClient(BaseLLMClient):
         # the SDK accepts without one; an explicit timeout skips that check.
         try:
             response = await self.client.messages.create(**params, timeout=600)
-        except (anthropic.APIConnectionError, anthropic.APITimeoutError):
+        except anthropic.APIConnectionError, anthropic.APITimeoutError:
             return None
 
         events: list[LLMStreamEvent] = []
@@ -1945,16 +2258,20 @@ class AnthropicClient(BaseLLMClient):
 
         metadata: StreamEventMetadata = {}
         if response.usage:
-            metadata["reasoning_info"] = self._reasoning_info_from_usage(response.usage)
-        # Thinking blocks must reach the done event here exactly as they do on
-        # the live streaming path. Without this, every test exercising Anthropic
+            reasoning_info = self._reasoning_info_from_usage(response.usage)
+            self._record_cache_diagnosis(reasoning_info, response)
+            metadata["reasoning_info"] = reasoning_info
+        # Replay state must reach the done event here exactly as it does on the
+        # live streaming path. Without this, every test exercising Anthropic
         # streaming would silently run without reasoning state and prove nothing
         # about the round trip.
-        thinking_metadata = self._thinking_metadata(
-            self._extract_thinking_blocks(response.content)
+        provider_metadata = self._provider_metadata(
+            self._extract_thinking_blocks(response.content),
+            thinking_prefix=request_binding_prefix(params),
+            response_id=response.id,
         )
-        if thinking_metadata:
-            metadata["provider_metadata"] = thinking_metadata
+        if provider_metadata:
+            metadata["provider_metadata"] = provider_metadata
 
         events.append(LLMStreamEvent(type="done", metadata=metadata))
         return events

@@ -62,6 +62,7 @@ private final class UnusedVoiceAudioIO: VoiceAudioIO {
     var onCapturedAudio: (@Sendable (Data) -> Void)?
     var onInputLevel: (@Sendable (Double) -> Void)?
     var onEngineFailure: ((Error) -> Void)?
+    var onPlaybackFinished: (() -> Void)?
     var onDiagnostic: ((String, [String: String], Error?) -> Void)?
     var routeSnapshot: VoiceAudioRouteSnapshot { .unavailable }
 
@@ -129,6 +130,15 @@ final class VoiceCallRequestCenterTests: XCTestCase {
     override func tearDown() {
         resetSharedCenter()
         super.tearDown()
+    }
+
+    /// The chat picker remembers the last profile used; a call, which shows no
+    /// profile, must not inherit it.
+    func testVoiceAsksForTheServerDefaultWhateverChatLastUsed() {
+        PreferredProfile.store("complex_tasks")
+        defer { UserDefaults.standard.removeObject(forKey: "selectedProfileId") }
+
+        XCTAssertNil(VoiceProfile.id)
     }
 
     func testAStartCallActivityProducesAPendingRequest() {

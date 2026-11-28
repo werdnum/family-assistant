@@ -25,7 +25,6 @@ from typing import (
     cast,
     get_args,
     get_origin,
-    get_type_hints,
     runtime_checkable,
 )
 
@@ -75,6 +74,11 @@ from family_assistant.security.taint import (
     tier_merged_by_executing_tool,
 )
 from family_assistant.security.taint_audit import taint_audit_sources
+from family_assistant.services.review_rejection_notice import (
+    announce_review_rejection,
+    post_review_rejection_notice,
+    review_refs_for_writes,
+)
 from family_assistant.services.tool_call_review import (
     ACTION_REVIEW_VERDICTS,
     GATED_EXTERNAL_FUNCTIONS,
@@ -128,7 +132,9 @@ from family_assistant.tools.types import (
     ToolDefinition,
     ToolExecutionContext,
     ToolResult,
+    is_deferred_confirmation_callback,
 )
+from family_assistant.utils.clock import SystemClock
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -297,6 +303,63 @@ def _annotation_contains_type_name(annotation: object, type_name: str) -> bool:
         return False
     return any(
         _annotation_contains_type_name(arg, type_name) for arg in get_args(annotation)
+    )
+
+
+@dataclass(frozen=True)
+class _InjectionPlan:
+    """Which context values a local tool function receives, decided once per tool."""
+
+    signature: inspect.Signature
+    exec_context: bool
+    db_context: bool
+    embedding_generator: bool
+    requires_embedding_generator: bool
+    calendar_config: bool
+
+
+def _is_calendar_config_annotation(annotation: object) -> bool:
+    if isinstance(annotation, str):
+        return _annotation_contains_type_name(annotation, "CalendarConfig") or (
+            re.fullmatch(r"\s*dict\s*\[.*\]\s*", annotation) is not None
+        )
+    return annotation is CalendarConfig or get_origin(annotation) is dict
+
+
+def build_injection_plan(callable_func: Callable[..., object]) -> _InjectionPlan:
+    """Decide which context values to inject into a local tool function.
+
+    Injection is keyed on the parameter name and the annotation's type name, read
+    without evaluating it. Tool modules use ``from __future__ import annotations``
+    and import ``ToolExecutionContext``, ``Database`` and the like only under
+    ``TYPE_CHECKING``, so evaluating their annotations at runtime fails.
+    """
+    signature = inspect.signature(callable_func)
+    parameters = signature.parameters
+
+    def annotation_names(param_name: str, type_name: str) -> bool:
+        param = parameters.get(param_name)
+        if param is None:
+            return False
+        return _annotation_contains_type_name(param.annotation, type_name)
+
+    embedding_param = parameters.get("embedding_generator")
+    embedding_generator = annotation_names("embedding_generator", "EmbeddingGenerator")
+    calendar_param = parameters.get("calendar_config")
+    return _InjectionPlan(
+        signature=signature,
+        exec_context=annotation_names("exec_context", "ToolExecutionContext"),
+        db_context=annotation_names("db_context", "Database"),
+        embedding_generator=embedding_generator,
+        requires_embedding_generator=(
+            embedding_generator
+            and embedding_param is not None
+            and embedding_param.default is inspect.Parameter.empty
+        ),
+        calendar_config=(
+            calendar_param is not None
+            and _is_calendar_config_annotation(calendar_param.annotation)
+        ),
     )
 
 
@@ -922,6 +985,10 @@ class LocalToolsProvider:
         for definition in self._definitions:
             check_parameter_schema(definition["function"].get("parameters", {}))
         self._embedding_generator = embedding_generator
+        self._injection_plans: dict[str, _InjectionPlan] = {
+            tool_name: build_injection_plan(implementation)
+            for tool_name, implementation in self._implementations.items()
+        }
         logger.info(
             f"LocalToolsProvider initialized with {len(self._definitions)} tools: {list(self._implementations.keys())}"
         )
@@ -960,6 +1027,15 @@ class LocalToolsProvider:
                 return descriptor
         return None
 
+    def _injection_plan(
+        self, name: str, callable_func: Callable[..., object]
+    ) -> _InjectionPlan:
+        plan = self._injection_plans.get(name)
+        if plan is None:
+            plan = build_injection_plan(callable_func)
+            self._injection_plans[name] = plan
+        return plan
+
     async def execute_tool(
         self,
         name: str,
@@ -995,123 +1071,23 @@ class LocalToolsProvider:
             except ValueError as e:
                 logger.error(f"Attachment processing failed for tool '{name}': {e}")
                 return f"Error: {e!s}"
-            sig = inspect.signature(callable_func)
-
-            resolved_hints = {}
-            try:
-                func_module = inspect.getmodule(callable_func)
-                global_ns = func_module.__dict__ if func_module else None
-                resolved_hints = get_type_hints(callable_func, globalns=global_ns)
-            except Exception as e:
-                logger.warning(
-                    f"Could not fully resolve type hints for '{callable_func.__name__}': {e}. "
-                    "Injection will rely on raw annotations where resolution failed."
-                )
-
-            needs_exec_context = False
-            needs_db_context = False
-            needs_embedding_generator = False
-            requires_embedding_generator = False
-            needs_calendar_config = False
-
-            for param_name, param in sig.parameters.items():
-                # Use resolved hint if available, otherwise use the raw annotation from signature.
-                annotation_to_check = resolved_hints.get(param_name, param.annotation)
-
-                if param_name == "exec_context":
-                    if annotation_to_check is ToolExecutionContext:
-                        needs_exec_context = True
-                    # Fallback for unresolved forward reference string
-                    elif (
-                        isinstance(param.annotation, str)
-                        and param.annotation == "ToolExecutionContext"
-                    ):
-                        needs_exec_context = True
-                        logger.debug(
-                            f"Identified 'exec_context' for {callable_func.__name__} via string forward reference fallback."
-                        )
-
-                elif param_name == "db_context":
-                    # Check for Database by name since we can't import it
-                    if (
-                        hasattr(annotation_to_check, "__name__")
-                        and annotation_to_check.__name__ == "Database"
-                    ):
-                        needs_db_context = True
-                    # Fallback for unresolved forward reference string
-                    elif isinstance(param.annotation, str) and (
-                        param.annotation == "Database"
-                        or param.annotation.endswith(".Database")
-                    ):
-                        needs_db_context = True
-                        logger.debug(
-                            f"Identified 'db_context' for {callable_func.__name__} via string forward reference fallback."
-                        )
-
-                elif param_name == "embedding_generator":
-                    # Check for EmbeddingGenerator by name since we can't import it
-                    if _annotation_contains_type_name(
-                        annotation_to_check,
-                        "EmbeddingGenerator",
-                    ):
-                        needs_embedding_generator = True
-                        requires_embedding_generator = (
-                            param.default is inspect.Parameter.empty
-                        )
-                    # Also check for string annotation
-                    elif (
-                        isinstance(param.annotation, str)
-                        and param.annotation == "EmbeddingGenerator"
-                    ):
-                        needs_embedding_generator = True
-                        requires_embedding_generator = (
-                            param.default is inspect.Parameter.empty
-                        )
-                        logger.debug(
-                            f"Identified 'embedding_generator' for {callable_func.__name__} via string annotation."
-                        )
-
-                elif param_name == "calendar_config":
-                    if (
-                        annotation_to_check == "CalendarConfig"
-                        or annotation_to_check == dict[str, Any]
-                    ):
-                        needs_calendar_config = True
-                    # Handle string annotation fallback
-                    elif (
-                        isinstance(param.annotation, str)
-                        and param.annotation == "dict[str, Any]"
-                    ):
-                        needs_calendar_config = True
-                        logger.debug(
-                            f"Identified 'calendar_config' for {callable_func.__name__} via string annotation fallback."
-                        )
-                    # Also handle cases where the type might not match exactly
-                    elif (
-                        hasattr(annotation_to_check, "__origin__")
-                        and annotation_to_check.__origin__ is dict
-                    ):
-                        needs_calendar_config = True
-                        logger.debug(
-                            f"Matched calendar_config via __origin__ check for {callable_func.__name__}"
-                        )
-                    elif annotation_to_check == CalendarConfig:
-                        needs_calendar_config = True
+            plan = self._injection_plan(name, callable_func)
+            sig = plan.signature
 
             # Inject dependencies based on resolved needs
-            if needs_exec_context:
+            if plan.exec_context:
                 call_args["exec_context"] = context
-            if needs_db_context:  # db_context is part of ToolExecutionContext
+            if plan.db_context:  # db_context is part of ToolExecutionContext
                 call_args["db_context"] = context.db_context
-            if needs_embedding_generator:
+            if plan.embedding_generator:
                 if self._embedding_generator:
                     call_args["embedding_generator"] = self._embedding_generator
-                elif requires_embedding_generator:
+                elif plan.requires_embedding_generator:
                     logger.error(
                         f"Tool '{name}' requires an embedding generator, but none was provided to LocalToolsProvider."
                     )
                     return f"Error: Tool '{name}' cannot be executed because the embedding generator is missing."
-            if needs_calendar_config:
+            if plan.calendar_config:
                 if context.calendar_config:
                     call_args["calendar_config"] = context.calendar_config
                 else:
@@ -1419,7 +1395,7 @@ class PolicyEnforcingToolsProvider(ToolsProvider):
         """Execute through the provider's central static-policy chokepoint."""
 
         async def coordinate_default_policy(
-            _descriptor: ToolDescriptor,
+            descriptor: ToolDescriptor,
             evaluation: PolicyEvaluation,
             execute_authorized: AuthorizedToolExecutor,
             effective_arguments: dict[str, object],
@@ -1427,6 +1403,7 @@ class PolicyEnforcingToolsProvider(ToolsProvider):
         ) -> str | ToolResult:
             return await self._execute_default_policy_decision(
                 name=name,
+                descriptor=descriptor,
                 arguments=effective_arguments,
                 context=execution_context,
                 call_id=call_id,
@@ -1499,6 +1476,7 @@ class PolicyEnforcingToolsProvider(ToolsProvider):
         self,
         *,
         name: str,
+        descriptor: ToolDescriptor,
         # ast-grep-ignore: no-dict-any - Tool arguments are dynamic JSON from LLM
         arguments: dict[str, Any],
         context: ToolExecutionContext,
@@ -1534,6 +1512,9 @@ class PolicyEnforcingToolsProvider(ToolsProvider):
                     name,
                     f"{evaluation.reason}; confirmation required but unavailable",
                 )
+            refusal = _session_bound_deferral_refusal(name, descriptor, context)
+            if refusal is not None:
+                return ToolResult(text=refusal, attachments=None)
 
             typed_callback = context.request_confirmation_callback
             resolved_call_id = call_id or f"tool_{uuid.uuid4()}"
@@ -1710,7 +1691,15 @@ async def _ambient_review_context(context: ToolExecutionContext) -> str | None:
         AmbientReviewContextProvider,
     )
 
-    providers = getattr(context.processing_service, "context_providers", None) or ()
+    service = context.processing_service
+    if service is None:
+        return None
+    service_config = getattr(service, "service_config", None)
+    if service_config is not None and not getattr(
+        service_config, "include_aggregated_context", False
+    ):
+        return None
+    providers = getattr(service, "context_providers", None) or ()
     fragments: list[str] = []
     for provider in providers:
         if isinstance(provider, AmbientReviewContextProvider):
@@ -1809,10 +1798,27 @@ def _without_confirm(
 
 def _confirmation_is_deferred(context: ToolExecutionContext) -> bool:
     """Whether a confirmation here would be answered later, not in this run."""
-    callback = context.request_confirmation_callback
+    return is_deferred_confirmation_callback(context.request_confirmation_callback)
+
+
+def _session_bound_deferral_refusal(
+    name: str, descriptor: ToolDescriptor | None, context: ToolExecutionContext
+) -> str | None:
+    """Refuse to defer a call that acts on a live session.
+
+    A browser action names elements or coordinates on the page as it is now.
+    Executed after approval, the page has moved on or the session has closed,
+    so it would act on something nobody approved. A tool with no descriptor is
+    treated as session-bound.
+    """
+    if not _confirmation_is_deferred(context):
+        return None
+    if descriptor is not None and ToolTag.BROWSER not in descriptor.tags:
+        return None
     return (
-        isinstance(callback, DeferredConfirmationCallback)
-        and callback.is_deferred_confirmation()
+        f"{ACTION_CANCELLED_PREFIX} Tool '{name}' needs confirmation, but nobody is "
+        "here to give it now, and it acts on a live browser session, so it cannot "
+        "be queued for later approval."
     )
 
 
@@ -1820,12 +1826,12 @@ def _is_escalatable_review_denial(
     result: ToolCallReviewResult,
     constraints: ToolCallReviewConstraints,
 ) -> bool:
-    """Return whether a model freely chose deny where confirm was available."""
+    """Return whether a model freely chose deny when a non-deny verdict was available."""
     return (
         result.verdict is ToolCallReviewVerdict.DENY
         and result.status is ToolCallReviewStatus.MODEL_VERDICT
         and not result.used_fallback
-        and ToolCallReviewVerdict.CONFIRM in constraints.available_verdicts
+        and bool(constraints.available_verdicts - {ToolCallReviewVerdict.DENY})
     )
 
 
@@ -1916,6 +1922,16 @@ class TaintTrackingToolsProvider(ToolsProvider):
         # protocols; one that delegates by __getattr__ satisfies hasattr but
         # not isinstance, so it silently strips capabilities.
         self._profile = profile
+
+    @property
+    def tool_call_reviewer(self) -> ToolCallReviewer | None:
+        """The configured tool-call reviewer, if any."""
+        return self._tool_call_reviewer
+
+    @property
+    def review_config(self) -> ToolCallReviewConfig | None:
+        """The configured tool-call review settings, if any."""
+        return self._review_config
 
     def _record_sink_approval(
         self,
@@ -2774,24 +2790,24 @@ class TaintTrackingToolsProvider(ToolsProvider):
             and evaluation.mode is TaintPolicyMode.OBSERVE
             and not static_review
         )
-        confined_exemption = (
+        confined_exemption = False
+        confined_exemption_reason: str | None = None
+        if (
             taint_review
             and not watched
             and evaluation is not None
             and not static_review
-            and self._is_confined_review_exempt(
+        ):
+            (
+                confined_exemption,
+                confined_exemption_reason,
+            ) = await self._evaluate_disclosure_exemption(
                 descriptor=descriptor,
+                context=context,
                 state=state,
                 sink_class=sink_class,
                 evaluation=evaluation,
-                review_messages=context.tool_call_review_messages,
-                active_request_role=(
-                    context.tool_call_review_trigger.active_request_role
-                    if context.tool_call_review_trigger is not None
-                    else "user"
-                ),
             )
-        )
 
         constraints = self._review_constraints(
             taint_evaluation=evaluation,
@@ -2833,6 +2849,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
                 call_id=call_id,
                 state=state,
                 evaluation=evaluation,
+                reason=confined_exemption_reason,
             )
         elif (
             forecast_review
@@ -3057,6 +3074,9 @@ class TaintTrackingToolsProvider(ToolsProvider):
                         static_evaluation=static_evaluation,
                         taint_evaluation=evaluation,
                     ),
+                    state=state,
+                    sink_class=sink_class,
+                    mode=evaluation.mode if evaluation is not None else None,
                 )
                 if confirmation_result is not None:
                     # The confirmation outcome is synthetic: the tool never ran,
@@ -3175,6 +3195,8 @@ class TaintTrackingToolsProvider(ToolsProvider):
         previous_definition_gate = context.definition_gate_outcome
         previous_policy_audit_event_id = context.policy_audit_event_id
         previous_in_flight_result_taint = context.in_flight_result_taint
+        previous_sensitive_read_exempted = context.sensitive_read_exempted
+        sensitive_read_exempted = False
         if inline_confirmation_authorization is not None:
             context.tool_confirmation_authorization = inline_confirmation_authorization
         context.definition_gate_outcome = definition_gate
@@ -3186,6 +3208,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
                 self._taint_policy_config.default_unspecified_tool_output_tier
             ),
         )
+        context.sensitive_read_exempted = False
         _approve_confirmed_script(context, name, arguments, call_id)
         try:
             result = await execute_authorized()
@@ -3199,9 +3222,11 @@ class TaintTrackingToolsProvider(ToolsProvider):
                 )
             raise
         finally:
+            sensitive_read_exempted = context.sensitive_read_exempted
             context.definition_gate_outcome = previous_definition_gate
             context.policy_audit_event_id = previous_policy_audit_event_id
             context.in_flight_result_taint = previous_in_flight_result_taint
+            context.sensitive_read_exempted = previous_sensitive_read_exempted
             if inline_confirmation_authorization is not None:
                 context.tool_confirmation_authorization = (
                     previous_confirmation_authorization
@@ -3212,6 +3237,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
                 descriptor=descriptor,
                 context=context,
                 state_before_execution=state_before_execution,
+                exempted=sensitive_read_exempted,
             )
             await self._record_result_taint_and_audit(
                 descriptor=descriptor,
@@ -3221,6 +3247,115 @@ class TaintTrackingToolsProvider(ToolsProvider):
                 result=result,
             )
         return result
+
+    _NON_UNCHECKED_BROWSER_TOOLS = frozenset({
+        "browser_autofill",
+        "browser_fill_payment",
+        "browser_report_login_outcome",
+        "browser_claim_handback",
+    })
+
+    async def _evaluate_disclosure_exemption(
+        self,
+        *,
+        descriptor: ToolDescriptor,
+        context: ToolExecutionContext,
+        state: TurnTaintState,
+        sink_class: SinkClass,
+        evaluation: TaintPolicyEvaluation,
+    ) -> tuple[bool, str | None]:
+        """Decide whether a disclosure-sink review resolves to audit."""
+        from family_assistant.tools.browser_session import (  # noqa: PLC0415
+            BROWSER_BRIEF_REVIEW_PROFILES,
+            browser_scope_key,
+            has_recorded_browser_session_review_mode,
+        )
+
+        scope = await browser_scope_key(context)
+        if (
+            context.processing_profile_id in BROWSER_BRIEF_REVIEW_PROFILES
+            or has_recorded_browser_session_review_mode(scope)
+        ):
+            exempt = await self._is_browser_unchecked_exempt(
+                descriptor=descriptor,
+                context=context,
+                scope=scope,
+                state=state,
+                sink_class=sink_class,
+                evaluation=evaluation,
+            )
+            if exempt:
+                return (
+                    True,
+                    "Browser brief-review exemption: session brief was reviewed "
+                    "unchecked with no sensitive reads, handback, or protected session.",
+                )
+            return False, None
+
+        exempt = self._is_confined_review_exempt(
+            descriptor=descriptor,
+            state=state,
+            sink_class=sink_class,
+            evaluation=evaluation,
+            review_messages=context.tool_call_review_messages,
+            active_request_role=(
+                context.tool_call_review_trigger.active_request_role
+                if context.tool_call_review_trigger is not None
+                else "user"
+            ),
+        )
+        return exempt, None
+
+    async def _is_browser_unchecked_exempt(
+        self,
+        *,
+        descriptor: ToolDescriptor,
+        context: ToolExecutionContext,
+        scope: str,
+        state: TurnTaintState,
+        sink_class: SinkClass,
+        evaluation: TaintPolicyEvaluation,
+    ) -> bool:
+        """Whether a browser action in an ``unchecked`` delegated session resolves to audit."""
+        from family_assistant.services.tool_call_review import (  # noqa: PLC0415
+            browser_session_handed_back,
+        )
+        from family_assistant.tools.browser_backend import (  # noqa: PLC0415
+            is_protected_browser_session,
+        )
+        from family_assistant.tools.browser_session import (  # noqa: PLC0415
+            BROWSER_TOOL_NAMES,
+            is_browser_scope_handed_back,
+            is_browser_scope_unchecked,
+            mark_browser_scope_checked,
+        )
+
+        if (
+            self._review_config is not None
+            and not self._review_config.browser_brief_review_enabled
+        ):
+            return False
+        if (
+            self._include_aggregated_context is not False
+            or sink_class not in _REVIEW_DISCLOSURE_SINKS
+            or evaluation.verdict_floor is not None
+            or context.subconversation_id is None
+        ):
+            return False
+        is_browser_tool = (
+            descriptor.name in BROWSER_TOOL_NAMES or ToolTag.BROWSER in descriptor.tags
+        ) and descriptor.name not in self._NON_UNCHECKED_BROWSER_TOOLS
+        if not is_browser_tool:
+            return False
+        if (
+            state.sensitive_reads
+            or await is_protected_browser_session(context)
+            or is_browser_scope_handed_back(scope)
+            or browser_session_handed_back(context.tool_call_review_messages or ())
+        ):
+            mark_browser_scope_checked(scope)
+            return False
+        return is_browser_scope_unchecked(scope)
 
     def _is_confined_review_exempt(
         self,
@@ -3257,6 +3392,18 @@ class TaintTrackingToolsProvider(ToolsProvider):
             taint_evaluation is not None
             and taint_evaluation.requested_outcome is TaintPolicyOutcome.ADJUDICATE
         ):
+            observed_admission = (
+                taint_evaluation.effective_outcome != taint_evaluation.requested_outcome
+                and taint_evaluation.sink_class is SinkClass.AMBIENT_PROMPT_WRITE
+            )
+            description = (
+                taint_evaluation.reason
+                if observed_admission
+                else (
+                    f"Turn taint ({state.max_tier.config_value}) requires "
+                    "review for this call."
+                )
+            )
             contexts.append(
                 DelegatingPolicyContext(
                     kind="taint_cell",
@@ -3264,7 +3411,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
                         f"{state.max_tier.config_value}."
                         f"{taint_evaluation.sink_class.value}"
                     ),
-                    description=taint_evaluation.reason,
+                    description=description,
                 )
             )
         if (
@@ -3653,6 +3800,16 @@ class TaintTrackingToolsProvider(ToolsProvider):
                     ),
                 )
             )
+        browser_handed_back = False
+        if ToolTag.BROWSER in descriptor.tags:
+            from family_assistant.tools.browser_session import (  # noqa: PLC0415
+                browser_scope_key,
+                is_browser_scope_handed_back,
+            )
+
+            browser_handed_back = is_browser_scope_handed_back(
+                await browser_scope_key(context)
+            )
         review_input = ToolCallReviewInput(
             messages=messages,
             descriptor=descriptor,
@@ -3673,6 +3830,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
             else (),
             watched_call=watched,
             human_decisions=human_decisions,
+            browser_handed_back=browser_handed_back,
         )
         constraints = program_review_constraints(review_input, constraints)
         if enforce_constraints is not None:
@@ -3724,11 +3882,17 @@ class TaintTrackingToolsProvider(ToolsProvider):
             if not forecast:
                 review_state.consecutive_denials += 1
                 review_state.total_denials += 1
-        elif result.verdict is not ToolCallReviewVerdict.DENY:
-            # A non-escalatable deny (for example a timeout fallback or a
-            # deny-only policy floor) is not evidence of another model
-            # denial, but neither is it evidence that the denial streak
-            # ended. Only an allow/confirm verdict resets that streak.
+        elif (
+            result.verdict is not ToolCallReviewVerdict.DENY
+            and not result.used_fallback
+            and not (
+                result.verdict is ToolCallReviewVerdict.CONFIRM
+                and self._review_confirmation_unavailable(descriptor, context)
+            )
+        ):
+            # A non-escalatable deny, a fallback verdict (for example a timeout
+            # falling back to confirm), or an undeliverable confirm neither
+            # increments nor resets the denial streak.
             review_state.forecast_consecutive_denials = 0
             if not forecast:
                 review_state.consecutive_denials = 0
@@ -3993,23 +4157,71 @@ class TaintTrackingToolsProvider(ToolsProvider):
         await pending.settled.wait()
         if not pending.writes:
             return result
-        await attach_pending_verdict(
+        disposition = {
+            ToolCallReviewVerdict.ALLOW: CreationDisposition.JUDGE_ALLOWED,
+            ToolCallReviewVerdict.CONFIRM: CreationDisposition.JUDGE_CONFIRM_REQUIRED,
+            ToolCallReviewVerdict.DENY: CreationDisposition.JUDGE_DENIED,
+        }[result.verdict]
+        attached = await attach_pending_verdict(
             context.db_context,
             pending,
-            disposition={
-                ToolCallReviewVerdict.ALLOW: CreationDisposition.JUDGE_ALLOWED,
-                ToolCallReviewVerdict.CONFIRM: (
-                    CreationDisposition.JUDGE_CONFIRM_REQUIRED
-                ),
-                ToolCallReviewVerdict.DENY: CreationDisposition.JUDGE_DENIED,
-            }[result.verdict],
+            disposition=disposition,
             gate=self._gate_provenance(
                 layer=GateLayer.TAINT_CELL,
                 taint_evaluation=taint_evaluation,
                 verdict_id=result.audit_event_id,
             ),
         )
+        if attached and not disposition.cures:
+            await self._post_admission_rejection(
+                context, pending=pending, reason=result.reason
+            )
         return result
+
+    async def _post_admission_rejection(
+        self,
+        context: ToolExecutionContext,
+        *,
+        pending: PendingDefinitionReview,
+        reason: str,
+    ) -> None:
+        """Show the user, where the definition was written, that review did not admit it.
+
+        The assistant has already reported the write a success: under
+        ``observe`` this verdict lands after the call returned. Posting is a
+        courtesy on a verdict already recorded, so a failure is logged rather
+        than raised into the detached review.
+        """
+        db = context.db_context
+        try:
+            posted = await post_review_rejection_notice(
+                db,
+                context.processing_service.app_config
+                if context.processing_service is not None
+                else None,
+                stage="admission",
+                interface_type=context.interface_type,
+                conversation_id=context.conversation_id,
+                home_owner_user_id=None,
+                artifact_refs=await review_refs_for_writes(db, pending.writes),
+                fallback_name="An automation",
+                source="",
+                reason=reason,
+                taint_metadata=(
+                    context.taint_tracker.snapshot()
+                    if context.taint_tracker is not None
+                    else TurnTaintState.empty()
+                ).to_metadata(),
+                now=(context.clock or SystemClock()).now(),
+            )
+            if posted is not None:
+                await announce_review_rejection(
+                    posted,
+                    chat_interfaces=context.chat_interfaces,
+                    chat_interface=context.chat_interface,
+                )
+        except Exception:
+            logger.exception("Failed to post the admission rejection notice")
 
     def _finish_shadow_review(self, task: asyncio.Task[object]) -> None:
         self._review_tasks.discard(task)
@@ -4230,6 +4442,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
         call_id: str | None,
         state: TurnTaintState,
         evaluation: TaintPolicyEvaluation,
+        reason: str | None = None,
     ) -> None:
         review_context: TaintAuditReviewContext = {
             "delegating_contexts": [
@@ -4255,7 +4468,8 @@ class TaintTrackingToolsProvider(ToolsProvider):
             requested_outcome=TaintPolicyOutcome.ADJUDICATE.value,
             effective_outcome=TaintPolicyOutcome.AUDIT.value,
             mode=evaluation.mode.value,
-            reason=(
+            reason=reason
+            or (
                 "Confined-profile disclosure exemption: aggregated context is "
                 "excluded, the reviewer window is current-turn-only, and the turn "
                 "has no sensitive reads or high-taint history."
@@ -4287,34 +4501,48 @@ class TaintTrackingToolsProvider(ToolsProvider):
         call_id: str | None,
         reason: str,
         authorization: ToolCallReviewAuthorization,
+        state: TurnTaintState | None = None,
+        sink_class: SinkClass | None = None,
+        mode: TaintPolicyMode | None = None,
     ) -> _ConfirmationGateResult | None:
         name = descriptor.name
-        if context.request_confirmation_callback is None:
-            return _ConfirmationGateResult(
-                result=ToolResult(
-                    text=(
-                        f"{ACTION_BLOCKED_PREFIX} for tool '{name}': "
-                        f"human confirmation is required but unavailable. {reason}"
-                    ),
-                    attachments=None,
+        if self._review_confirmation_unavailable(descriptor, context):
+            audit_state = (
+                state
+                if state is not None
+                else (
+                    context.taint_tracker.snapshot()
+                    if context.taint_tracker is not None
+                    else TurnTaintState.empty()
+                )
+            )
+            await self._record_taint_audit_event(
+                context=context,
+                event_type="tool_call_review_confirmation",
+                tool_name=name,
+                tool_call_id=call_id,
+                sink_class=sink_class.value if sink_class is not None else None,
+                state=audit_state,
+                requested_outcome=ToolCallReviewVerdict.CONFIRM.value,
+                effective_outcome="confirm_undeliverable",
+                mode=mode.value if mode is not None else None,
+                reason=reason,
+                arguments_summary=_summarize_tool_arguments(
+                    arguments,
+                    safe_keys=_descriptor_argument_keys(descriptor),
                 ),
-                action_attempted=False,
+                review_verdict=ToolCallReviewVerdict.CONFIRM.value,
+                review_status="confirm_undeliverable",
+                review_latency_ms=None,
             )
-        if (
-            isinstance(
-                context.request_confirmation_callback,
-                DeferredConfirmationCallback,
-            )
-            and context.request_confirmation_callback.is_deferred_confirmation()
-            and not descriptor.deferred_confirmation_eligible
-        ):
             return _ConfirmationGateResult(
                 result=ToolResult(
                     text=(
-                        f"{ACTION_BLOCKED_PREFIX} for tool '{name}': "
-                        "human confirmation is required, but deferred execution is "
-                        "unsafe because this call's result is not independent and "
-                        f"terminal. {reason}"
+                        f"Human confirmation is required before running '{name}', "
+                        "but no interactive confirmation prompt is available in "
+                        f"this run (the tool was not executed). {reason} "
+                        "Report what decision or approval is needed back to the "
+                        "user or calling conversation."
                     ),
                     attachments=None,
                 ),
@@ -4503,6 +4731,14 @@ class TaintTrackingToolsProvider(ToolsProvider):
             )
         return context.taint_tracker.snapshot() != before
 
+    async def _session_bound_deferral_refusal(
+        self, name: str, context: ToolExecutionContext
+    ) -> str | None:
+        if not _confirmation_is_deferred(context):
+            return None
+        descriptor = await self._descriptor_provider.get_tool_descriptor(name)
+        return _session_bound_deferral_refusal(name, descriptor, context)
+
     async def _request_taint_confirmation(
         self,
         *,
@@ -4526,6 +4762,12 @@ class TaintTrackingToolsProvider(ToolsProvider):
             )
             return _ConfirmationGateResult(
                 result=ToolResult(text=block_reason, attachments=None),
+                action_attempted=False,
+            )
+        refusal = await self._session_bound_deferral_refusal(name, context)
+        if refusal is not None:
+            return _ConfirmationGateResult(
+                result=ToolResult(text=refusal, attachments=None),
                 action_attempted=False,
             )
 
@@ -4630,10 +4872,11 @@ class TaintTrackingToolsProvider(ToolsProvider):
         descriptor: ToolDescriptor,
         context: ToolExecutionContext,
         state_before_execution: TurnTaintState | None,
+        exempted: bool = False,
     ) -> None:
         """Record the conservative fallback for an uninstrumented private read."""
         tracker = context.taint_tracker
-        if tracker is None or not _is_sensitive_read_descriptor(descriptor):
+        if exempted or tracker is None or not _is_sensitive_read_descriptor(descriptor):
             return
         live_state = tracker.snapshot()
         if (
@@ -4742,6 +4985,20 @@ class TaintTrackingToolsProvider(ToolsProvider):
             state_before_execution=state_before_execution,
             result=result,
         )
+        if (
+            context.subconversation_id is not None
+            and context.taint_tracker is not None
+            and context.taint_tracker.snapshot().sensitive_reads
+        ):
+            from family_assistant.tools.browser_session import (  # noqa: PLC0415
+                browser_scope_key,
+                is_browser_scope_unchecked,
+                mark_browser_scope_checked,
+            )
+
+            scope = await browser_scope_key(context)
+            if is_browser_scope_unchecked(scope):
+                mark_browser_scope_checked(scope)
         if recorded is not None:
             recorded_state, result_tier = recorded
             await self._record_result_taint_audit(

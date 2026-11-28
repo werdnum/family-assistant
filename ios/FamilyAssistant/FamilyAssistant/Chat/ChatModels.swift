@@ -1,9 +1,7 @@
 import Foundation
 
-/// The processing profile the user last chose, which every entry point that is
-/// not pinned to a conversation starts from — the chat composer and the voice
-/// tab alike. Owning the stored key in one place is what keeps the two from
-/// drifting onto different profiles.
+/// The processing profile the user last chose in the chat composer, which a new
+/// chat starts from. Voice does not follow it; see ``VoiceProfile``.
 enum PreferredProfile {
     /// The profile id a fresh session runs under. `default_assistant` until the
     /// user picks something else, matching the backend's own default.
@@ -19,9 +17,27 @@ enum PreferredProfile {
     private static let storageKey = "selectedProfileId"
 }
 
+/// The profile every voice session asks for: the Voice tab and Siri, CallKit
+/// and CarPlay calls alike.
+///
+/// None, so the server runs the session on its configured default profile and
+/// reports which one in the token response; the session files its tool calls
+/// and transcript under that. Not the chat composer's choice: the picker
+/// remembers whatever was last used, and nothing in a voice session shows which
+/// profile it is on or lets the user change it, so a profile picked for one
+/// chat would silently follow them into the car.
+enum VoiceProfile {
+    static let id: String? = nil
+}
+
 enum ChatConstants {
     static let interfaceType = "web"
     static let conversationPrefix = "web_conv_"
+
+    /// Written without dashes so a double-click selects the whole id.
+    static func newConversationID() -> String {
+        conversationPrefix + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
     static let maxAttachmentSizeBytes = 100 * 1024 * 1024
     static let photoPickerTranscodedMIMETypes: Set<String> = [
         "image/heic",
@@ -83,7 +99,43 @@ struct ChatConversationSummary: Codable, Equatable, Identifiable {
 
 struct ChatConversationListResponse: Decodable {
     let conversations: [ChatConversationSummary]
-    let count: Int
+    /// Null when the request asked the server not to count (`include_count=false`).
+    let count: Int?
+}
+
+/// One page of a conversation search, and whether another page may follow.
+struct ChatConversationSearchPage {
+    let conversations: [ChatConversationSummary]
+    let hasMore: Bool
+}
+
+/// A query's server matches so far. The first page is shown as soon as it
+/// arrives; later pages load as the list scrolls to its end.
+struct ChatConversationSearchResults {
+    let query: String
+    private(set) var conversations: [ChatConversationSummary]
+    private(set) var hasMore: Bool
+    /// Where the next page starts in the server's ordering. Counted from the
+    /// rows the server returned, not the ones kept after de-duplication.
+    private(set) var nextOffset: Int
+    var loadMoreFailed = false
+
+    init(query: String, firstPage: ChatConversationSearchPage) {
+        self.query = query
+        conversations = firstPage.conversations
+        hasMore = firstPage.hasMore
+        nextOffset = firstPage.conversations.count
+    }
+
+    /// Appends the next page. A conversation that changed while paging can
+    /// move across a page boundary; it keeps its first place so list rows stay
+    /// unique.
+    mutating func append(_ page: ChatConversationSearchPage) {
+        let known = Set(conversations.map(\.conversationID))
+        conversations.append(contentsOf: page.conversations.filter { !known.contains($0.conversationID) })
+        hasMore = page.hasMore
+        nextOffset += page.conversations.count
+    }
 }
 
 /// One frame from the account-global conversation-activity stream
@@ -146,6 +198,10 @@ struct ChatProfile: Codable, Equatable, Identifiable {
     /// order. Empty for a profile pinned to one model, which is how the client
     /// knows to offer no intelligence control for it.
     let modelTiers: [ChatModelTier]
+    /// Specific models the profile may also run on, sent as a model tier like
+    /// any other. Not capability levels, so the picker keeps them in a submenu
+    /// apart from `modelTiers`.
+    let modelPresets: [ChatModelTier]
     /// The tier the profile runs at when a request names none. Nil for a pinned
     /// profile.
     let defaultModelTier: String?
@@ -153,6 +209,8 @@ struct ChatProfile: Codable, Equatable, Identifiable {
     /// continued from Home with context, or have a Home turn moved into it.
     /// Elsewhere the server refuses both, so the client does not offer them.
     var receivesHouseholdContext = false
+    /// Whether this profile drives a local or remote browser that emits live screenshots.
+    var hasBrowserView = false
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -163,8 +221,10 @@ struct ChatProfile: Codable, Equatable, Identifiable {
         case delegationOnly = "delegation_only"
         case userSelectable = "user_selectable"
         case modelTiers = "model_tiers"
+        case modelPresets = "model_presets"
         case defaultModelTier = "default_model_tier"
         case receivesHouseholdContext = "receives_household_context"
+        case hasBrowserView = "has_browser_view"
     }
 
     init(
@@ -176,8 +236,10 @@ struct ChatProfile: Codable, Equatable, Identifiable {
         delegationOnly: Bool,
         userSelectable: Bool? = nil,
         modelTiers: [ChatModelTier] = [],
+        modelPresets: [ChatModelTier] = [],
         defaultModelTier: String? = nil,
-        receivesHouseholdContext: Bool = false
+        receivesHouseholdContext: Bool = false,
+        hasBrowserView: Bool = false
     ) {
         self.id = id
         self.description = description
@@ -187,8 +249,10 @@ struct ChatProfile: Codable, Equatable, Identifiable {
         self.delegationOnly = delegationOnly
         self.userSelectable = userSelectable ?? !delegationOnly
         self.modelTiers = modelTiers
+        self.modelPresets = modelPresets
         self.defaultModelTier = defaultModelTier
         self.receivesHouseholdContext = receivesHouseholdContext
+        self.hasBrowserView = hasBrowserView
     }
 
     init(from decoder: Decoder) throws {
@@ -206,6 +270,8 @@ struct ChatProfile: Codable, Equatable, Identifiable {
         // Absent against a server that predates tier selection: no tiers means no
         // control, which is the same thing a pinned profile reports.
         modelTiers = try container.decodeIfPresent([ChatModelTier].self, forKey: .modelTiers) ?? []
+        // Absent against a server that predates offering specific models.
+        modelPresets = try container.decodeIfPresent([ChatModelTier].self, forKey: .modelPresets) ?? []
         defaultModelTier = try container.decodeIfPresent(String.self, forKey: .defaultModelTier)
         // Absent against a server that predates the context gate: offering
         // nothing is what the server would then refuse anyway.
@@ -213,13 +279,31 @@ struct ChatProfile: Codable, Equatable, Identifiable {
             Bool.self,
             forKey: .receivesHouseholdContext
         ) ?? false
+        hasBrowserView = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .hasBrowserView
+        ) ?? false
+    }
+
+    /// Every tier the user may send for this profile: the intelligence levels,
+    /// then the specific models.
+    var selectableModelTiers: [ChatModelTier] {
+        modelTiers + modelPresets
     }
 
     /// Whether this profile gives the user something to decide. One tier is not a
     /// choice, so the intelligence control is hidden rather than shown dead.
     var offersModelTierChoice: Bool {
-        modelTiers.count > 1
+        selectableModelTiers.count > 1
     }
+}
+
+/// How far the client has got with the profile list.
+enum ProfileListState: Equatable {
+    case loading
+    case ready
+    /// The last load failed or found nothing, and none is running.
+    case unavailable
 }
 
 struct ChatProfilesResponse: Decodable {
@@ -407,27 +491,181 @@ struct ChatMessage: Identifiable, Equatable {
     // single model, and on an optimistic bubble that its persisted row has not
     // replaced yet — the badge appears when the turn settles.
     var modelTier: String? = nil
-    // Who chose that tier: `user`, `model` (Auto routing), or `default` for the
+    // Who chose that tier: `user`, `model` (another profile), `auto` (the
+    // router), `experiment` (a live experiment's draw), or `default` for the
     // profile's own. What ran and who asked for it are separate questions.
     var modelTierSource: String? = nil
+    // The tier the person chose when an experiment served the turn on another:
+    // it is still the conversation's choice, and the server continues it.
+    var modelTierRequested: String? = nil
+    // What served the reply: the model the provider reported (or the
+    // configured one when it reported none) and the provider behind it.
+    var servedModel: String? = nil
+    var servedProvider: String? = nil
+    // The live experiment that drew this turn, and the arm (tier) it drew.
+    // Hidden until the turn is rated; see `canRevealServedBy`.
+    var experimentID: String? = nil
+    var experimentArm: String? = nil
     /// On a Home message echoing a finished thread's outcome: the thread's
     /// conversation id, so the message is shown as coming from it.
     var echoedFromThread: String? = nil
     /// On a Home message marking a turn the user moved into a thread: that
     /// thread's conversation id. Shown as "Moved to …" in place of its text.
     var movedToThread: String? = nil
+    /// On a Home message marking a thread the user started: that thread's
+    /// conversation id. Shown as the thread's card in place of its text.
+    var startedThread: String? = nil
+    /// On a message telling the user script review refused to run one of their
+    /// automations: what to review. Shown as a card in place of its text.
+    var reviewRejection: ChatReviewRejection? = nil
+    /// The user's thumbs up or down on the turn this message belongs to.
+    var feedback: ChatTurnRating? = nil
 }
 
-/// The intelligence level a persisted reply ran at, as reported on the message's
-/// `reasoning_info`. Only the tier fields are decoded: the token counts and
-/// request id in the same blob have no surface on iOS.
-struct ChatMessageReasoningInfo: Decodable, Equatable {
-    let modelTier: String?
-    let modelTierSource: String?
+/// Script review refused to run an automation: why, and the artifacts whose
+/// review lets it run. `reviewURL` is app-relative, opened through the router.
+struct ChatReviewRejection: Decodable, Equatable {
+    struct Artifact: Decodable, Equatable {
+        let kind: String
+        let id: Int
+        let name: String
+        let reviewURL: String
+
+        var identity: String { "\(kind):\(id)" }
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case id
+            case name
+            case reviewURL = "review_url"
+        }
+    }
+
+    /// `admission`: review did not approve it as it was saved; `firing`:
+    /// review stopped it from running.
+    let stage: String
+    let automationName: String
+    let reason: String
+    let artifacts: [Artifact]
+
+    var headline: String {
+        stage == "admission"
+            ? "Script review didn\u{2019}t approve \u{201C}\(automationName)\u{201D} when it was saved"
+            : "Script review stopped \u{201C}\(automationName)\u{201D} from running"
+    }
 
     enum CodingKeys: String, CodingKey {
+        case stage
+        case automationName = "automation_name"
+        case reason
+        case artifacts
+    }
+}
+
+/// A thumbs up or down on an assistant turn.
+enum ChatTurnRating: String, Codable, Equatable {
+    case up
+    case down
+}
+
+/// How a rating write ended. `superseded` means a newer choice for the same
+/// turn replaced it, so its result says nothing about what is shown.
+enum TurnFeedbackOutcome: Equatable {
+    case saved
+    case superseded
+    case failed
+}
+
+/// The longest comment the server keeps with a rating.
+let maxTurnFeedbackCommentLength = 2000
+
+/// What served a persisted reply, as reported on the message's
+/// `reasoning_info`: the tier and who chose it, the model and provider, and any
+/// experiment arm. The token counts and request id in the same blob have no
+/// surface on iOS.
+struct ChatMessageReasoningInfo: Decodable, Equatable {
+    let model: String?
+    let resolvedModel: String?
+    let provider: String?
+    let modelTier: String?
+    let modelTierSource: String?
+    let modelTierRequested: String?
+    let experimentID: String?
+    let experimentArm: String?
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case resolvedModel = "resolved_model"
+        case provider
         case modelTier = "model_tier"
         case modelTierSource = "model_tier_source"
+        case modelTierRequested = "model_tier_requested"
+        case experimentID = "experiment_id"
+        case experimentArm = "experiment_arm"
+    }
+}
+
+/// One labelled line of "Which model answered".
+struct ServedByRow: Equatable {
+    let label: String
+    let value: String
+}
+
+extension ChatMessage {
+    private static let tierSourceLabels: [String: String] = [
+        "user": "chosen by you",
+        "model": "chosen by the assistant",
+        "auto": "chosen by Auto",
+        "experiment": "assigned by an experiment",
+        "default": "profile default",
+    ]
+
+    /// Whether anything about what served this reply was recorded.
+    var hasServedByDetails: Bool {
+        role == .assistant
+            && (servedModel != nil || modelTier != nil || modelTierSource != nil || experimentID != nil)
+    }
+
+    /// Whether "Which model answered" may be offered beside this reply's
+    /// thumbs. A live experiment's reply stays blind until it is rated, so the
+    /// reveal cannot bias the rating, and withdrawing the rating hides it again.
+    var canRevealServedBy: Bool {
+        hasServedByDetails && (modelTierSource != "experiment" || feedback != nil)
+    }
+
+    /// The reveal's lines: profile, tier and who chose it, the tier asked for
+    /// when another ran, the model and provider, and the experiment and arm.
+    func servedByRows(profileLabel: String?, tierLabels: [String: String]) -> [ServedByRow] {
+        func tierName(_ tier: String) -> String {
+            tierLabels[tier] ?? tier
+        }
+        var rows: [ServedByRow] = []
+        if let profileLabel {
+            rows.append(ServedByRow(label: "Profile", value: profileLabel))
+        }
+        if let modelTier {
+            let source = modelTierSource.flatMap { Self.tierSourceLabels[$0] }
+            rows.append(ServedByRow(
+                label: "Intelligence",
+                value: source.map { "\(tierName(modelTier)) (\($0))" } ?? tierName(modelTier)
+            ))
+        }
+        if let modelTierRequested, modelTierRequested != modelTier {
+            rows.append(ServedByRow(label: "Requested", value: tierName(modelTierRequested)))
+        }
+        if let servedModel {
+            rows.append(ServedByRow(
+                label: "Model",
+                value: servedProvider.map { "\(servedModel) via \($0)" } ?? servedModel
+            ))
+        }
+        if let experimentID {
+            rows.append(ServedByRow(label: "Experiment", value: experimentID))
+            if let experimentArm {
+                rows.append(ServedByRow(label: "Arm", value: tierName(experimentArm)))
+            }
+        }
+        return rows
     }
 }
 
@@ -780,7 +1018,7 @@ struct ChatPendingConfirmationsResponse: Decodable {
 
 /// A background delegation the conversation is still waiting to hear back from.
 /// Mirrors `PendingDelegation` in `web/routers/chat_api.py`.
-struct ChatPendingDelegation: Decodable, Equatable, Identifiable {
+struct ChatPendingDelegation: Decodable, Equatable, Hashable, Identifiable {
     let delegationID: String
     let targetProfileID: String
     let status: String
@@ -791,8 +1029,35 @@ struct ChatPendingDelegation: Decodable, Equatable, Identifiable {
     let cancelRequested: Bool
     let childrenTotal: Int
     let childrenFinished: Int
+    let subconversationID: String?
 
     var id: String { delegationID }
+
+    init(
+        delegationID: String,
+        targetProfileID: String,
+        status: String,
+        requestPreview: String,
+        createdAt: Date,
+        startedAt: Date? = nil,
+        completedAt: Date? = nil,
+        cancelRequested: Bool = false,
+        childrenTotal: Int = 0,
+        childrenFinished: Int = 0,
+        subconversationID: String? = nil
+    ) {
+        self.delegationID = delegationID
+        self.targetProfileID = targetProfileID
+        self.status = status
+        self.requestPreview = requestPreview
+        self.createdAt = createdAt
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.cancelRequested = cancelRequested
+        self.childrenTotal = childrenTotal
+        self.childrenFinished = childrenFinished
+        self.subconversationID = subconversationID
+    }
 
     enum CodingKeys: String, CodingKey {
         case delegationID = "delegation_id"
@@ -805,14 +1070,40 @@ struct ChatPendingDelegation: Decodable, Equatable, Identifiable {
         case cancelRequested = "cancel_requested"
         case childrenTotal = "children_total"
         case childrenFinished = "children_finished"
+        case subconversationID = "subconversation_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        delegationID = try container.decode(String.self, forKey: .delegationID)
+        targetProfileID = try container.decode(String.self, forKey: .targetProfileID)
+        status = try container.decode(String.self, forKey: .status)
+        requestPreview = try container.decode(String.self, forKey: .requestPreview)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+        completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
+        cancelRequested = try container.decodeIfPresent(Bool.self, forKey: .cancelRequested) ?? false
+        childrenTotal = try container.decodeIfPresent(Int.self, forKey: .childrenTotal) ?? 0
+        childrenFinished = try container.decodeIfPresent(Int.self, forKey: .childrenFinished) ?? 0
+        subconversationID = try container.decodeIfPresent(String.self, forKey: .subconversationID)
     }
 
     var profileDisplayName: String {
         switch targetProfileID {
         case "default_assistant":
             return "Assistant"
-        case "browser":
+        case "browser", "browser_profile":
             return "Browser"
+        case "browser_visual_profile":
+            return "Visual Browser"
+        case "credential_browser_profile":
+            return "Credential Browser"
+        case "credential_browser_visual_profile":
+            return "Credential Visual Browser"
+        case "authenticated_browser_profile":
+            return "Authenticated Browser"
+        case "authenticated_browser_visual_profile":
+            return "Authenticated Visual Browser"
         case "research":
             return "Research"
         case "event_handler":
@@ -929,14 +1220,190 @@ struct ChatConfirmationDetail: Decodable, Equatable {
 struct ChatActiveTurnInfo: Decodable, Equatable {
     let turnID: String
     let startedAt: Date
+    let firstSeq: Int?
     let latestSeq: Int
     let status: String
 
     enum CodingKeys: String, CodingKey {
         case turnID = "turn_id"
         case startedAt = "started_at"
+        case firstSeq = "first_seq"
         case latestSeq = "latest_seq"
         case status
+    }
+
+    init(
+        turnID: String,
+        startedAt: Date,
+        firstSeq: Int? = nil,
+        latestSeq: Int,
+        status: String
+    ) {
+        self.turnID = turnID
+        self.startedAt = startedAt
+        self.firstSeq = firstSeq
+        self.latestSeq = latestSeq
+        self.status = status
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        turnID = try container.decode(String.self, forKey: .turnID)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+        firstSeq = try container.decodeIfPresent(Int.self, forKey: .firstSeq)
+        latestSeq = try container.decode(Int.self, forKey: .latestSeq)
+        status = try container.decode(String.self, forKey: .status)
+    }
+}
+
+/// Mirrors `BrowserViewFrameInfo` in `web/routers/chat_api.py`.
+struct ChatBrowserViewFrame: Codable, Equatable, Sendable {
+    let frameID: String
+    let url: String
+    let capturedAt: Date?
+    let toolName: String?
+    let backendKind: String?
+    let width: Int?
+    let height: Int?
+    let imageURL: String
+
+    enum CodingKeys: String, CodingKey {
+        case frameID = "frame_id"
+        case url
+        case capturedAt = "captured_at"
+        case toolName = "tool_name"
+        case backendKind = "backend_kind"
+        case width
+        case height
+        case imageURL = "image_url"
+    }
+
+    init(
+        frameID: String,
+        url: String,
+        capturedAt: Date? = nil,
+        toolName: String? = nil,
+        backendKind: String? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        imageURL: String
+    ) {
+        self.frameID = frameID
+        self.url = url
+        self.capturedAt = capturedAt
+        self.toolName = toolName
+        self.backendKind = backendKind
+        self.width = width
+        self.height = height
+        self.imageURL = imageURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        frameID = try container.decode(String.self, forKey: .frameID)
+        url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
+        capturedAt = try container.decodeIfPresent(Date.self, forKey: .capturedAt)
+        toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
+        backendKind = try container.decodeIfPresent(String.self, forKey: .backendKind)
+        width = try container.decodeIfPresent(Int.self, forKey: .width)
+        height = try container.decodeIfPresent(Int.self, forKey: .height)
+        imageURL = try container.decode(String.self, forKey: .imageURL)
+    }
+
+    var displayURL: String {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "about:blank" }
+        if trimmed.lowercased().hasPrefix("https://") {
+            return String(trimmed.dropFirst("https://".count))
+        }
+        if trimmed.lowercased().hasPrefix("http://") {
+            return String(trimmed.dropFirst("http://".count))
+        }
+        return trimmed
+    }
+
+    var formattedToolName: String? {
+        guard let toolName, !toolName.isEmpty else { return nil }
+        let stripped = toolName.hasPrefix("browser_")
+            ? String(toolName.dropFirst("browser_".count))
+            : toolName
+        return stripped.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+}
+
+/// Mirrors `SubconversationMessagesResponse` in `web/routers/chat_api.py`.
+struct ChatSubconversationMessagesResponse: Decodable {
+    let conversationID: String
+    let subconversationID: String
+    let delegation: ChatPendingDelegation?
+    let delegationError: String?
+    let requestText: String?
+    let childDelegations: [ChatPendingDelegation]
+    let messages: [ChatBackendMessage]
+    let count: Int
+    let totalMessages: Int
+    let hasMoreBefore: Bool
+    let hasMoreAfter: Bool
+    let activeTurns: [ChatActiveTurnInfo]
+    let browserView: ChatBrowserViewFrame?
+
+    enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case subconversationID = "subconversation_id"
+        case delegation
+        case delegationError = "delegation_error"
+        case requestText = "request_text"
+        case childDelegations = "child_delegations"
+        case messages
+        case count
+        case totalMessages = "total_messages"
+        case hasMoreBefore = "has_more_before"
+        case hasMoreAfter = "has_more_after"
+        case activeTurns = "active_turns"
+        case browserView = "browser_view"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        conversationID = try container.decode(String.self, forKey: .conversationID)
+        subconversationID = try container.decode(String.self, forKey: .subconversationID)
+        delegation = try container.decodeIfPresent(ChatPendingDelegation.self, forKey: .delegation)
+        delegationError = try container.decodeIfPresent(String.self, forKey: .delegationError)
+        requestText = try container.decodeIfPresent(String.self, forKey: .requestText)
+        childDelegations = try container.decodeIfPresent([ChatPendingDelegation].self, forKey: .childDelegations) ?? []
+        messages = try container.decodeIfPresent([ChatBackendMessage].self, forKey: .messages) ?? []
+        count = try container.decodeIfPresent(Int.self, forKey: .count) ?? messages.count
+        totalMessages = try container.decodeIfPresent(Int.self, forKey: .totalMessages) ?? messages.count
+        hasMoreBefore = try container.decodeIfPresent(Bool.self, forKey: .hasMoreBefore) ?? false
+        hasMoreAfter = try container.decodeIfPresent(Bool.self, forKey: .hasMoreAfter) ?? false
+        activeTurns = try container.decodeIfPresent([ChatActiveTurnInfo].self, forKey: .activeTurns) ?? []
+        browserView = try container.decodeIfPresent(ChatBrowserViewFrame.self, forKey: .browserView)
+    }
+}
+
+/// What a read-only link names. A thread is a conversation to the server; the
+/// difference is only in what the owner is told.
+enum ConversationShareTarget: Hashable {
+    case conversation(String)
+    case thread(String)
+    case message(conversationID: String, messageID: Int)
+
+    var noun: String {
+        switch self {
+        case .conversation: "conversation"
+        case .thread: "thread"
+        case .message: "message"
+        }
+    }
+
+    /// The share resource, relative to the server.
+    func path(encoding encode: (String) -> String) -> String {
+        switch self {
+        case let .conversation(id), let .thread(id):
+            "/api/v1/chat/conversations/\(encode(id))/share"
+        case let .message(conversationID, messageID):
+            "/api/v1/chat/conversations/\(encode(conversationID))/messages/\(messageID)/share"
+        }
     }
 }
 
@@ -954,18 +1421,25 @@ struct ChatConversationMessagesResponse: Decodable {
     let latestUserProfileID: String?
     let conversationKind: ChatConversationKind?
     let thread: ChatThreadSummary?
+    /// What a share link shows: `conversation` or `message`. Sent only by the
+    /// shared transcript endpoint.
+    let shareScope: String?
+    /// Latest ephemeral live browser preview frame, when present.
+    let browserView: ChatBrowserViewFrame?
 
     enum CodingKeys: String, CodingKey {
         case conversationID = "conversation_id"
         case messages
         case count
         case totalMessages = "total_messages"
+        case shareScope = "share_scope"
         case hasMoreBefore = "has_more_before"
         case hasMoreAfter = "has_more_after"
         case activeTurns = "active_turns"
         case latestUserProfileID = "latest_user_profile_id"
         case conversationKind = "conversation_kind"
         case thread
+        case browserView = "browser_view"
     }
 
     init(from decoder: Decoder) throws {
@@ -982,6 +1456,8 @@ struct ChatConversationMessagesResponse: Decodable {
             rawValue: try container.decodeIfPresent(String.self, forKey: .conversationKind)
         )
         thread = try container.decodeIfPresent(ChatThreadSummary.self, forKey: .thread)
+        shareScope = try container.decodeIfPresent(String.self, forKey: .shareScope)
+        browserView = try container.decodeIfPresent(ChatBrowserViewFrame.self, forKey: .browserView)
     }
 }
 
@@ -1004,6 +1480,12 @@ struct ChatBackendMessage: Decodable, Equatable {
     let echoedFromThread: String?
     /// On a Home row marking a turn moved into a thread: that thread.
     let movedToThread: String?
+    /// On a Home row marking a thread the user started: that thread.
+    let startedThread: String?
+    /// On a row telling the user script review refused to run an automation.
+    let reviewRejection: ChatReviewRejection?
+    /// The caller's rating of the row's turn, on every row of a rated turn.
+    let feedback: ChatTurnRating?
 
     enum CodingKeys: String, CodingKey {
         case internalID = "internal_id"
@@ -1021,6 +1503,9 @@ struct ChatBackendMessage: Decodable, Equatable {
         case metadata
         case echoedFromThread = "echoed_from_thread"
         case movedToThread = "moved_to_thread"
+        case startedThread = "started_thread"
+        case reviewRejection = "review_rejection"
+        case feedback
     }
 
     init(from decoder: Decoder) throws {
@@ -1045,6 +1530,9 @@ struct ChatBackendMessage: Decodable, Equatable {
         metadata = try container.decodeIfPresent([String: JSONValue].self, forKey: .metadata)
         echoedFromThread = try container.decodeIfPresent(String.self, forKey: .echoedFromThread)
         movedToThread = try container.decodeIfPresent(String.self, forKey: .movedToThread)
+        startedThread = try container.decodeIfPresent(String.self, forKey: .startedThread)
+        reviewRejection = try container.decodeIfPresent(ChatReviewRejection.self, forKey: .reviewRejection)
+        feedback = try container.decodeIfPresent(ChatTurnRating.self, forKey: .feedback)
 
         if let content = try? container.decode(String.self, forKey: .content) {
             text = content

@@ -247,9 +247,10 @@ async def _format_system_prompt(
             await processing_service.context_preparer.aggregate_context(acting_user_id)
         )
 
+    # A profile with no prompt of its own for voice falls back to its chat one.
     system_prompt_template = service_config.prompts.get(
-        "system_prompt", "You are a helpful assistant."
-    )
+        "voice_system_prompt"
+    ) or service_config.prompts.get("system_prompt", "You are a helpful assistant.")
     user = get_user_from_request(request)
     user_name = user.get("name") if user else "User"
     format_args = {
@@ -312,11 +313,14 @@ def _create_token_response(
     gemini_live_config: GeminiLiveConfig,
     profile_id: str,
 ) -> EphemeralTokenResponse:
-    from google import (  # noqa: PLC0415 - Import here to handle missing dependency gracefully
-        genai,
+    from family_assistant.llm.genai_sdk import (  # noqa: PLC0415 - Import here to handle missing dependency gracefully
+        gemini_http_options,
+        new_genai_client,
     )
 
-    client = genai.Client(api_key=api_key, http_options={"api_version": "v1alpha"})
+    client = new_genai_client(
+        api_key=api_key, http_options=gemini_http_options(api_version="v1alpha")
+    )
 
     now = datetime.datetime.now(tz=datetime.UTC)
     token_response = client.auth_tokens.create(
