@@ -1,3 +1,4 @@
+import CarPlay
 import Intents
 import UIKit
 import UserNotifications
@@ -23,6 +24,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
+        if connectingSceneSession.role == .carTemplateApplication {
+            let configuration = UISceneConfiguration(
+                name: "CarPlay",
+                sessionRole: connectingSceneSession.role
+            )
+            configuration.sceneClass = CPTemplateApplicationScene.self
+            configuration.delegateClass = CarPlaySceneDelegate.self
+            return configuration
+        }
         let configuration = UISceneConfiguration(
             name: connectingSceneSession.configuration.name,
             sessionRole: connectingSceneSession.role

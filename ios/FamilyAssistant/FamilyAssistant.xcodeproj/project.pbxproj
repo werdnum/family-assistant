@@ -143,6 +143,13 @@
 		CA11B00000000000000000C9 /* AssistantCallDonation.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11A00000000000000000A8 /* AssistantCallDonation.swift */; };
 		CA11B00000000000000000CA /* VoiceHandsFreeAccessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11A00000000000000000A9 /* VoiceHandsFreeAccessTests.swift */; };
 		CA11B00000000000000000CB /* VoiceCallRequestCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA11A00000000000000000AA /* VoiceCallRequestCenterTests.swift */; };
+		CP01B0000000000000000001 /* CarPlayVoiceTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000001 /* CarPlayVoiceTelemetry.swift */; };
+		CP01B0000000000000000002 /* CarPlayVoiceState.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000002 /* CarPlayVoiceState.swift */; };
+		CP01B0000000000000000003 /* CarPlayVoiceArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000003 /* CarPlayVoiceArtwork.swift */; };
+		CP01B0000000000000000004 /* CarPlayVoiceSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000004 /* CarPlayVoiceSurface.swift */; };
+		CP01B0000000000000000005 /* CarPlayVoiceCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000005 /* CarPlayVoiceCoordinator.swift */; };
+		CP01B0000000000000000006 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000006 /* CarPlaySceneDelegate.swift */; };
+		CP01B0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP01A0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift */; };
 		EF8E1CBADFFFEADB737479EA /* GeminiLiveSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37DEFCC58E07BF48CF532F9D /* GeminiLiveSocket.swift */; };
 		F721E5A109BD4258ABBB0211 /* ErrorReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10050 /* ErrorReporter.swift */; };
 		FAB1EA2EA81F53D7DD53CD57 /* VoiceToolRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89532A21EDFEC837F0AB3A5C /* VoiceToolRunner.swift */; };
@@ -252,6 +259,13 @@
 		CA11A00000000000000000A8 /* AssistantCallDonation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AssistantCallDonation.swift; sourceTree = "<group>"; };
 		CA11A00000000000000000A9 /* VoiceHandsFreeAccessTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoiceHandsFreeAccessTests.swift; sourceTree = "<group>"; };
 		CA11A00000000000000000AA /* VoiceCallRequestCenterTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoiceCallRequestCenterTests.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000001 /* CarPlayVoiceTelemetry.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlayVoiceTelemetry.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000002 /* CarPlayVoiceState.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlayVoiceState.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000003 /* CarPlayVoiceArtwork.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlayVoiceArtwork.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000004 /* CarPlayVoiceSurface.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlayVoiceSurface.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000005 /* CarPlayVoiceCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlayVoiceCoordinator.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000006 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
+		CP01A0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CarPlayVoiceCoordinatorTests.swift; sourceTree = "<group>"; };
 		1CC90A11C08AE322E041E550 /* WatchVoiceView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WatchVoiceView.swift; sourceTree = "<group>"; };
 		1FA5B98FB28594D7D037AC65 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		2B4509B5C94F65C5466E3ADE /* VoiceToolRunnerTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoiceToolRunnerTests.swift; sourceTree = "<group>"; };
@@ -461,6 +475,20 @@
 			path = Calling;
 			sourceTree = "<group>";
 		};
+		CP01A00000000000000000B0 /* CarPlay */ = {
+			isa = PBXGroup;
+			children = (
+				CP01A0000000000000000006 /* CarPlaySceneDelegate.swift */,
+				CP01A0000000000000000003 /* CarPlayVoiceArtwork.swift */,
+				CP01A0000000000000000005 /* CarPlayVoiceCoordinator.swift */,
+				CP01A0000000000000000002 /* CarPlayVoiceState.swift */,
+				CP01A0000000000000000004 /* CarPlayVoiceSurface.swift */,
+				CP01A0000000000000000001 /* CarPlayVoiceTelemetry.swift */,
+			);
+			name = CarPlay;
+			path = CarPlay;
+			sourceTree = "<group>";
+		};
 		2FC8B65BEA93F1F3A1A0192B /* Voice */ = {
 			isa = PBXGroup;
 			children = (
@@ -474,6 +502,7 @@
 				CA11A00000000000000000A1 /* VoiceAudioActivation.swift */,
 				CA11A00000000000000000A6 /* VoiceHandsFreeAccess.swift */,
 				CA11A00000000000000000B0 /* Calling */,
+				CP01A00000000000000000B0 /* CarPlay */,
 				89532A21EDFEC837F0AB3A5C /* VoiceToolRunner.swift */,
 				03E11DABDDB4EA90D97100D9 /* VoiceTranscript.swift */,
 				BAFF01F579AC57F9B68D2E5D /* VoiceSessionViewModel.swift */,
@@ -673,6 +702,7 @@
 				CA11A00000000000000000A5 /* VoiceCallCoordinatorTests.swift */,
 				CA11A00000000000000000A9 /* VoiceHandsFreeAccessTests.swift */,
 				CA11A00000000000000000AA /* VoiceCallRequestCenterTests.swift */,
+				CP01A0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift */,
 				6A272834699FEDEC1F4899A5 /* ChatLayoutBudgetTests.swift */,
 				B20021 /* StubPathMonitor.swift */,
 				B20022 /* SyncCoordinatorTests.swift */,
@@ -1009,6 +1039,12 @@
 				CA11B00000000000000000C7 /* VoiceHandsFreeAccess.swift in Sources */,
 				CA11B00000000000000000C8 /* VoiceCallRequestCenter.swift in Sources */,
 				CA11B00000000000000000C9 /* AssistantCallDonation.swift in Sources */,
+				CP01B0000000000000000001 /* CarPlayVoiceTelemetry.swift in Sources */,
+				CP01B0000000000000000002 /* CarPlayVoiceState.swift in Sources */,
+				CP01B0000000000000000003 /* CarPlayVoiceArtwork.swift in Sources */,
+				CP01B0000000000000000004 /* CarPlayVoiceSurface.swift in Sources */,
+				CP01B0000000000000000005 /* CarPlayVoiceCoordinator.swift in Sources */,
+				CP01B0000000000000000006 /* CarPlaySceneDelegate.swift in Sources */,
 				321751B615B790F311E52249 /* VoiceToolRunner.swift in Sources */,
 				655619EB2F1F9C5B87CD3B8E /* VoiceTranscript.swift in Sources */,
 				E8B69F70B36D06EDB7911C45 /* VoiceSessionViewModel.swift in Sources */,
@@ -1052,6 +1088,7 @@
 				CA11B00000000000000000C6 /* VoiceCallCoordinatorTests.swift in Sources */,
 				CA11B00000000000000000CA /* VoiceHandsFreeAccessTests.swift in Sources */,
 				CA11B00000000000000000CB /* VoiceCallRequestCenterTests.swift in Sources */,
+				CP01B0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift in Sources */,
 				369AFB32F99C2B9FB565EEE3 /* ChatLayoutBudgetTests.swift in Sources */,
 				2BBE7129F35F936A06F86C4E /* WatchVoiceLaunch.swift in Sources */,
 			);
@@ -1420,7 +1457,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FamilyAssistant/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Family Assistant";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -1451,7 +1487,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FamilyAssistant/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Family Assistant";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";

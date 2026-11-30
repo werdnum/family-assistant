@@ -12,14 +12,23 @@ import UIKit
 enum VoiceTabState: Equatable {
     /// A call is running, so the tab shows the call is where the conversation is.
     case deferringToCall
+    /// CarPlay is running a voice conversation, so the tab stands aside.
+    case deferringToCarPlay
     /// The tab is running a session of its own.
     case session
     /// Nothing is running: start a session.
     case startingSession
 
-    static func decide(isCallInProgress: Bool, hasSession: Bool) -> VoiceTabState {
+    static func decide(
+        isCallInProgress: Bool,
+        isCarPlayActive: Bool = false,
+        hasSession: Bool
+    ) -> VoiceTabState {
         if isCallInProgress {
             return .deferringToCall
+        }
+        if isCarPlayActive {
+            return .deferringToCarPlay
         }
         return hasSession ? .session : .startingSession
     }
@@ -32,6 +41,7 @@ struct VoiceView: View {
     /// Absent in UI-test and unit-test hosting, where no call machinery is
     /// installed and no call can be in progress.
     @Environment(VoiceCallStarter.self) private var callStarter: VoiceCallStarter?
+    @Environment(CarPlayVoiceCoordinator.self) private var carPlayCoordinator: CarPlayVoiceCoordinator?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
@@ -57,8 +67,16 @@ struct VoiceView: View {
         callStarter?.isCallActive ?? false
     }
 
+    private var isCarPlayActive: Bool {
+        carPlayCoordinator?.isSessionActive ?? false
+    }
+
     private var tabState: VoiceTabState {
-        .decide(isCallInProgress: isCallInProgress, hasSession: model != nil)
+        .decide(
+            isCallInProgress: isCallInProgress,
+            isCarPlayActive: isCarPlayActive,
+            hasSession: model != nil
+        )
     }
 
     var body: some View {
@@ -66,6 +84,8 @@ struct VoiceView: View {
             switch tabState {
             case .deferringToCall:
                 callInProgressNotice
+            case .deferringToCarPlay:
+                carPlayInProgressNotice
             case .session:
                 if let model {
                     VoiceSessionContent(
@@ -83,10 +103,14 @@ struct VoiceView: View {
         .task {
             prepareSiriCalling()
         }
-        // The attempt is re-run when a call ends as well as when the user asks
-        // for a new session, so leaving the tab open across a call lands back on
-        // a live session rather than on the notice.
-        .task(id: SessionAttempt(requestID: sessionRequestID, isCallInProgress: isCallInProgress)) {
+        // The attempt is re-run when a call or CarPlay session ends as well as
+        // when the user asks for a new session, so leaving the tab open across
+        // one lands back on a live session rather than on the notice.
+        .task(id: SessionAttempt(
+            requestID: sessionRequestID,
+            isCallInProgress: isCallInProgress,
+            isCarPlayActive: isCarPlayActive
+        )) {
             guard tabState == .startingSession else { return }
             let api = ChatAPIClient(authManager: authManager)
             let viewModel = VoiceSessionViewModel(
@@ -97,17 +121,27 @@ struct VoiceView: View {
                 profileID: profileID()
             )
             model = viewModel
+            carPlayCoordinator?.setTabSessionYieldHandler { [weak viewModel] in
+                viewModel?.end()
+            }
             await viewModel.start()
         }
-        // A call started while the tab was already talking takes the audio
-        // session over, so the tab's own session yields to it.
+        // A call or CarPlay session started while the tab was already talking
+        // takes the audio session over, so the tab's own session yields to it.
         .onChange(of: isCallInProgress) { _, isInProgress in
             if isInProgress {
                 model?.end()
                 model = nil
             }
         }
+        .onChange(of: isCarPlayActive) { _, isActive in
+            if isActive {
+                model?.end()
+                model = nil
+            }
+        }
         .onDisappear {
+            carPlayCoordinator?.setTabSessionYieldHandler(nil)
             model?.end()
         }
     }
@@ -119,6 +153,15 @@ struct VoiceView: View {
             Text("You are already talking to the assistant on a call. End the call to use the Voice tab.")
         }
         .accessibilityIdentifier("voice-call-in-progress")
+    }
+
+    private var carPlayInProgressNotice: some View {
+        ContentUnavailableView {
+            Label("Talking on CarPlay", systemImage: "car.fill")
+        } description: {
+            Text("You are already talking to the assistant on CarPlay. End the CarPlay session to use the Voice tab.")
+        }
+        .accessibilityIdentifier("voice-carplay-in-progress")
     }
 
     /// Opening the Voice tab is the moment the user has shown an interest in
@@ -152,10 +195,11 @@ struct VoiceView: View {
     }
 
     /// Identifies one attempt to run a session, so the tab tries again when the
-    /// call that was blocking it ends.
+    /// call or CarPlay session that was blocking it ends.
     private struct SessionAttempt: Equatable {
         let requestID: UUID
         let isCallInProgress: Bool
+        let isCarPlayActive: Bool
     }
 
     private static func makeAudioIO() -> VoiceAudioIO {
