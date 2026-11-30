@@ -17,6 +17,9 @@ struct VoiceTranscriptEntry: Identifiable, Equatable {
     var toolCallID: String? = nil
     var toolName: String? = nil
     var toolArguments: JSONValue? = nil
+    /// On an assistant line: the user talked over it, so `text` is only what
+    /// had been transcribed when Gemini reported the interruption.
+    var interrupted = false
 }
 
 /// Accumulates the streamed input/output transcription chunks Gemini emits into
@@ -41,6 +44,16 @@ struct VoiceTranscript: Equatable {
         canCoalesce = false
     }
 
+    /// Marks the latest assistant line as cut off and returns how much of it had
+    /// been transcribed. Whatever the assistant says next starts a new line.
+    @discardableResult
+    mutating func markLatestAssistantInterrupted() -> Int? {
+        guard let index = entries.lastIndex(where: { $0.speaker == .assistant }) else { return nil }
+        entries[index].interrupted = true
+        canCoalesce = false
+        return entries[index].text.count
+    }
+
     private mutating func append(_ speaker: VoiceSpeaker, _ text: String) {
         guard !text.isEmpty else { return }
         if canCoalesce, let index = entries.indices.last, entries[index].speaker == speaker {
@@ -50,4 +63,18 @@ struct VoiceTranscript: Equatable {
         }
         canCoalesce = true
     }
+}
+
+/// What the client saw of how a call went, beyond its transcript. Saved with the
+/// transcript onto the call's setup record.
+struct VoiceSessionOutcome: Equatable {
+    /// The session id Gemini gave in `setupComplete`.
+    var geminiSessionID: String?
+    /// The model version Gemini reported, when it reports one.
+    var reportedModelVersion: String?
+    /// Why the call ended: `client_ended`, `server_closed`, `session_timeout`,
+    /// `startup_timeout` or `failed`.
+    var endReason: String?
+    /// `timeLeft` from Gemini's goAway warning, when one arrived.
+    var goAwayTimeLeft: String?
 }

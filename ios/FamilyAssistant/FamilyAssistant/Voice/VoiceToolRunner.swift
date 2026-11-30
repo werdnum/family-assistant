@@ -9,6 +9,7 @@ protocol VoiceToolExecuting {
         arguments: JSONValue,
         profileID: String?,
         voiceConversationID: String?,
+        voiceSessionID: String?,
         taintMetadata: JSONValue
     ) async throws -> JSONValue
 }
@@ -36,6 +37,9 @@ final class VoiceToolRunner {
     /// same profile whose prompt the session was given. Only ever written before
     /// the session is connected, and so before any tool call can arrive.
     var profileID: String?
+    /// The backend's id for this call, from the token. Written before the
+    /// session is connected, like ``profileID``.
+    var voiceSessionID: String?
     let conversationID: String
     private var taintMetadata = VoiceToolRunner.initialTaintMetadata
 
@@ -61,6 +65,7 @@ final class VoiceToolRunner {
                 arguments: call.args,
                 profileID: profileID,
                 voiceConversationID: conversationID,
+                voiceSessionID: voiceSessionID,
                 taintMetadata: taintMetadata
             )
             if let returnedTaint = result["taint_metadata"] {

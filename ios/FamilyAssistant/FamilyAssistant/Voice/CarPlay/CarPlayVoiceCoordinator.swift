@@ -11,6 +11,8 @@ protocol CarPlayVoiceSession: AnyObject {
     var isAssistantSpeaking: Bool { get }
     var isWorking: Bool { get }
     var isMuted: Bool { get set }
+    /// The backend's id for the call, once its token has arrived.
+    var voiceSessionID: String? { get }
     func start() async
     func end()
 }
@@ -315,10 +317,12 @@ final class CarPlayVoiceCoordinator {
         previous?.end()
 
         if hadSession {
+            var extraData = ["reason": reason]
+            extraData["voice_session_id"] = previous?.voiceSessionID
             telemetry.record(
                 "CarPlay ended a voice session",
                 component: CarPlayTelemetryComponent.sessionEnded,
-                extraData: ["reason": reason]
+                extraData: extraData
             )
         }
     }

@@ -7,6 +7,7 @@ import XCTest
 final class VoiceToolRunnerTests: XCTestCase {
     private final class FakeToolExecutor: VoiceToolExecuting {
         var handler: (String, JSONValue) async throws -> JSONValue = { _, _ in .null }
+        private(set) var voiceSessionIDs: [String?] = []
         private(set) var calls: [(name: String, arguments: JSONValue, profileID: String?, voiceConversationID: String?, taintMetadata: JSONValue)] = []
 
         func executeTool(
@@ -14,8 +15,10 @@ final class VoiceToolRunnerTests: XCTestCase {
             arguments: JSONValue,
             profileID: String?,
             voiceConversationID: String?,
+            voiceSessionID: String?,
             taintMetadata: JSONValue
         ) async throws -> JSONValue {
+            voiceSessionIDs.append(voiceSessionID)
             calls.append((name, arguments, profileID, voiceConversationID, taintMetadata))
             return try await handler(name, arguments)
         }
@@ -167,12 +170,14 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
             arguments: .object(["city": .string("NYC")]),
             profileID: "research",
             voiceConversationID: "web_conv_12345678-1234-1234-1234-123456789abc",
+            voiceSessionID: "voice-session-1",
             taintMetadata: VoiceToolRunner.initialTaintMetadata
         )
 
         XCTAssertEqual((capturedBody["arguments"] as? [String: Any])?["city"] as? String, "NYC")
         XCTAssertEqual(capturedBody["profile_id"] as? String, "research")
         XCTAssertEqual(capturedBody["voice_conversation_id"] as? String, "web_conv_12345678-1234-1234-1234-123456789abc")
+        XCTAssertEqual(capturedBody["voice_session_id"] as? String, "voice-session-1")
         XCTAssertEqual(
             (capturedBody["taint_metadata"] as? [String: Any])?["max_tier"] as? String,
             "trusted_user"
@@ -192,6 +197,7 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
             arguments: .null,
             profileID: nil,
             voiceConversationID: nil,
+            voiceSessionID: nil,
             taintMetadata: VoiceToolRunner.initialTaintMetadata
         )
 
@@ -215,6 +221,7 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
                 arguments: .object(["city": .string("NYC")]),
                 profileID: nil,
                 voiceConversationID: nil,
+                voiceSessionID: nil,
                 taintMetadata: VoiceToolRunner.initialTaintMetadata
             )
             XCTFail("Expected an auth-wall HTML body to throw authWall")
@@ -236,6 +243,7 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
                 arguments: .object(["city": .string("NYC")]),
                 profileID: nil,
                 voiceConversationID: nil,
+                voiceSessionID: nil,
                 taintMetadata: VoiceToolRunner.initialTaintMetadata
             )
             XCTFail("Expected a non-success auth-wall body to throw authWall")
@@ -252,6 +260,7 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
             arguments: .object([:]),
             profileID: nil,
             voiceConversationID: nil,
+            voiceSessionID: nil,
             taintMetadata: VoiceToolRunner.initialTaintMetadata
         )
 

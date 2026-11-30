@@ -198,6 +198,7 @@ from family_assistant.task_worker import (
     handle_stale_automation_cleanup,
     handle_system_error_log_cleanup,
     handle_system_event_cleanup,
+    handle_voice_session_cleanup,
 )
 from family_assistant.task_worker import (
     handle_log_message as original_handle_log_message,
@@ -2973,6 +2974,19 @@ class Assistant:
                 # If task already exists, this is fine - just log it
                 logger.info(f"System error log cleanup task setup: {e}")
 
+            try:
+                await db_ctx.tasks.enqueue(
+                    task_id="system_voice_session_cleanup_daily",
+                    task_type="voice_session_cleanup",
+                    payload={},
+                    scheduled_at=next_3am_utc,
+                    recurrence_rule="FREQ=DAILY;BYHOUR=3;BYMINUTE=0",
+                    max_retries_override=5,
+                    priority=TaskPriority.BACKGROUND,
+                )
+            except Exception as e:
+                logger.info(f"Voice session cleanup task setup: {e}")
+
             # Upsert the stale delegation run reaper (runs hourly so a
             # stranded run that never retried is surfaced reasonably soon).
             try:
@@ -3208,6 +3222,9 @@ class Assistant:
         )
         worker.register_task_handler(
             "system_error_log_cleanup", handle_system_error_log_cleanup
+        )
+        worker.register_task_handler(
+            "voice_session_cleanup", handle_voice_session_cleanup
         )
         worker.register_task_handler(
             "script_execution", handle_script_execution, workload=Workload.BACKGROUND

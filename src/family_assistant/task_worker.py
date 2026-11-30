@@ -1163,6 +1163,13 @@ class SystemErrorLogCleanupPayload(TypedDict, total=False):
     retention_days: int
 
 
+class VoiceSessionCleanupPayload(TypedDict, total=False):
+    """Payload for voice_session_cleanup tasks."""
+
+    instruction_retention_days: int
+    record_retention_days: int
+
+
 class CompletedAutomationCleanupPayload(TypedDict, total=False):
     """Payload for completed_automation_cleanup tasks."""
 
@@ -7541,6 +7548,36 @@ async def handle_system_event_cleanup(
         raise
 
 
+VOICE_SESSION_INSTRUCTION_RETENTION_DAYS = 7
+VOICE_SESSION_RECORD_RETENTION_DAYS = 90
+
+
+async def handle_voice_session_cleanup(
+    exec_context: ToolExecutionContext,
+    payload: VoiceSessionCleanupPayload,
+) -> None:
+    """Clear old voice call instructions, then delete old voice call records."""
+    now = datetime.now(UTC)
+    instruction_days = payload.get(
+        "instruction_retention_days", VOICE_SESSION_INSTRUCTION_RETENTION_DAYS
+    )
+    record_days = payload.get(
+        "record_retention_days", VOICE_SESSION_RECORD_RETENTION_DAYS
+    )
+    cleared, deleted = await exec_context.db_context.voice_sessions.expire_old(
+        instruction_cutoff=now - timedelta(days=instruction_days),
+        record_cutoff=now - timedelta(days=record_days),
+    )
+    logger.info(
+        "Voice session cleanup: cleared %d instructions older than %d days, "
+        "deleted %d records older than %d days.",
+        cleared,
+        instruction_days,
+        deleted,
+        record_days,
+    )
+
+
 async def handle_system_error_log_cleanup(
     exec_context: ToolExecutionContext,
     payload: SystemErrorLogCleanupPayload,
@@ -9206,4 +9243,5 @@ __all__ = [
     "handle_stale_automation_cleanup",
     "handle_system_error_log_cleanup",
     "handle_system_event_cleanup",
+    "handle_voice_session_cleanup",
 ]  # Export class and relevant handlers

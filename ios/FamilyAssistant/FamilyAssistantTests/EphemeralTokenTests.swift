@@ -49,7 +49,8 @@ final class EphemeralTokenTests: XCTestCase {
       },
       "profile_id": "default_assistant",
       "voice_reminder_key": "voice_mode_reminder",
-      "voice_reminder_after_seconds": 20
+      "voice_reminder_after_seconds": 20,
+      "voice_session_id": "3f2b1c4e-0000-4000-8000-000000000001"
     }
     """
 
@@ -80,6 +81,7 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertEqual(token.profileID, "default_assistant")
         XCTAssertEqual(token.voiceReminderKey, "voice_mode_reminder")
         XCTAssertEqual(token.voiceReminderAfterSeconds, 20)
+        XCTAssertEqual(token.voiceSessionID, "3f2b1c4e-0000-4000-8000-000000000001")
     }
 
     func testDecodeUsesConfigDefaultsWhenSectionsMissing() throws {
@@ -166,12 +168,14 @@ final class EphemeralTokenTests: XCTestCase {
 
         let entries = [
             VoiceTranscriptEntry(speaker: .user, text: "hi"),
-            VoiceTranscriptEntry(speaker: .assistant, text: "hello"),
+            VoiceTranscriptEntry(speaker: .assistant, text: "hello", interrupted: true),
         ]
         let conversationID = try await makeClient().saveVoiceSession(
             turns: entries,
             conversationID: nil,
-            profileID: "complex_tasks"
+            profileID: "complex_tasks",
+            voiceSessionID: "voice-session-1",
+            outcome: VoiceSessionOutcome(geminiSessionID: "gemini-1", endReason: "client_ended")
         )
 
         XCTAssertEqual(conversationID, "web_conv_42")
@@ -181,6 +185,11 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertTrue(turns.allSatisfy { ($0["timestamp"] as? String)?.contains("T") == true })
         XCTAssertTrue((capturedBody["client_saved_at"] as? String)?.contains("T") == true)
         XCTAssertEqual(capturedBody["profile_id"] as? String, "complex_tasks")
+        XCTAssertEqual(capturedBody["voice_session_id"] as? String, "voice-session-1")
+        XCTAssertEqual(turns.map { $0["interrupted"] as? Bool }, [nil, true])
+        let outcome = try XCTUnwrap(capturedBody["outcome"] as? [String: Any])
+        XCTAssertEqual(outcome["gemini_session_id"] as? String, "gemini-1")
+        XCTAssertEqual(outcome["end_reason"] as? String, "client_ended")
     }
 
     private func makeClient() -> ChatAPIClient {

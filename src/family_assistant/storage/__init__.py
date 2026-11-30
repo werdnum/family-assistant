@@ -78,6 +78,7 @@ from family_assistant.storage.scripts import scripts_table
 from family_assistant.storage.taint_audit import taint_audit_events_table
 from family_assistant.storage.tasks import tasks_table
 from family_assistant.storage.turn_feedback import turn_feedback_table
+from family_assistant.storage.voice_sessions import voice_sessions_table
 
 logger = logging.getLogger(__name__)
 
@@ -410,6 +411,7 @@ __all__ = [
     "tasks_table",
     "turn_feedback_table",
     "user_oauth_connections_table",
+    "voice_sessions_table",
     # Vector Storage Exports are added conditionally below
     # The names themselves will be defined (real or placeholder)
     # __all__ controls `from .storage import *` and documents the public API

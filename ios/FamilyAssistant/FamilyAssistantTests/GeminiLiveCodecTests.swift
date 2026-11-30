@@ -405,6 +405,13 @@ final class GeminiLiveCodecTests: XCTestCase {
         XCTAssertEqual(events, [.setupComplete])
     }
 
+    func testDecodeSetupCompleteReportsGeminiSessionID() throws {
+        let events = try GeminiLiveCodec.decodeServerMessage(
+            Data(#"{"setupComplete":{"sessionId":"gemini-session-1"}}"#.utf8)
+        )
+        XCTAssertEqual(events, [.setupComplete, .sessionInfo(geminiSessionID: "gemini-session-1", modelVersion: nil)])
+    }
+
     func testDecodeAudioTranscriptionAndTurnCompleteInOrder() throws {
         let pcm = Data([0x10, 0x20, 0x30, 0x40])
         let frame = """

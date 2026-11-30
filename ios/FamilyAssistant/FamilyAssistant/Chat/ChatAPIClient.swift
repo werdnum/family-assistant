@@ -480,7 +480,9 @@ struct ChatAPIClient {
     func saveVoiceSession(
         turns: [VoiceTranscriptEntry],
         conversationID: String?,
-        profileID: String?
+        profileID: String?,
+        voiceSessionID: String?,
+        outcome: VoiceSessionOutcome
     ) async throws -> String {
         let timestampFormatter = ISO8601DateFormatter()
         timestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -500,10 +502,13 @@ struct ChatAPIClient {
                         timestamp: timestampFormatter.string(from: $0.timestamp),
                         toolCallID: $0.toolCallID,
                         toolName: $0.toolName,
-                        toolArguments: $0.toolArguments
+                        toolArguments: $0.toolArguments,
+                        interrupted: $0.interrupted ? true : nil
                     )
                 },
-                profileID: profileID
+                profileID: profileID,
+                voiceSessionID: voiceSessionID,
+                outcome: VoiceSessionOutcomeBody(outcome)
             )
         )
         let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
@@ -521,6 +526,7 @@ struct ChatAPIClient {
         arguments: JSONValue,
         profileID: String?,
         voiceConversationID: String?,
+        voiceSessionID: String?,
         taintMetadata: JSONValue
     ) async throws -> JSONValue {
         var request = try await authManager.authorizedRequest(
@@ -537,6 +543,7 @@ struct ChatAPIClient {
                 arguments: argumentsObject,
                 profileID: profileID,
                 voiceConversationID: voiceConversationID,
+                voiceSessionID: voiceSessionID,
                 taintMetadata: taintMetadata
             )
         )
@@ -1374,12 +1381,14 @@ private struct ToolExecuteBody: Encodable {
     let arguments: JSONValue
     let profileID: String?
     let voiceConversationID: String?
+    let voiceSessionID: String?
     let taintMetadata: JSONValue
 
     enum CodingKeys: String, CodingKey {
         case arguments
         case profileID = "profile_id"
         case voiceConversationID = "voice_conversation_id"
+        case voiceSessionID = "voice_session_id"
         case taintMetadata = "taint_metadata"
     }
 }
@@ -1391,12 +1400,35 @@ private struct VoiceSessionTurnBody: Encodable {
     let toolCallID: String?
     let toolName: String?
     let toolArguments: JSONValue?
+    let interrupted: Bool?
 
     enum CodingKeys: String, CodingKey {
         case role, text, timestamp
         case toolCallID = "tool_call_id"
         case toolName = "tool_name"
         case toolArguments = "tool_arguments"
+        case interrupted
+    }
+}
+
+private struct VoiceSessionOutcomeBody: Encodable {
+    let geminiSessionID: String?
+    let reportedModelVersion: String?
+    let endReason: String?
+    let goAwayTimeLeft: String?
+
+    init(_ outcome: VoiceSessionOutcome) {
+        geminiSessionID = outcome.geminiSessionID
+        reportedModelVersion = outcome.reportedModelVersion
+        endReason = outcome.endReason
+        goAwayTimeLeft = outcome.goAwayTimeLeft
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case geminiSessionID = "gemini_session_id"
+        case reportedModelVersion = "reported_model_version"
+        case endReason = "end_reason"
+        case goAwayTimeLeft = "go_away_time_left"
     }
 }
 
@@ -1405,12 +1437,16 @@ private struct VoiceSessionBody: Encodable {
     let clientSavedAt: String
     let turns: [VoiceSessionTurnBody]
     let profileID: String?
+    let voiceSessionID: String?
+    let outcome: VoiceSessionOutcomeBody
 
     enum CodingKeys: String, CodingKey {
         case conversationID = "conversation_id"
         case clientSavedAt = "client_saved_at"
         case turns
         case profileID = "profile_id"
+        case voiceSessionID = "voice_session_id"
+        case outcome
     }
 }
 
