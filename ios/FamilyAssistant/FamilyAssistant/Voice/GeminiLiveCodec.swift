@@ -171,8 +171,13 @@ enum GeminiLiveCodec {
         let root = try JSONDecoder().decode(JSONValue.self, from: data)
         var events: [GeminiLiveServerEvent] = []
 
-        if root["setupComplete"] != nil {
+        if let setup = root["setupComplete"] {
             events.append(.setupComplete)
+            let sessionID = boundedIdentifier(setup["sessionId"])
+            let modelVersion = boundedIdentifier(setup["modelVersion"])
+            if sessionID != nil || modelVersion != nil {
+                events.append(.sessionInfo(geminiSessionID: sessionID, modelVersion: modelVersion))
+            }
         }
 
         if let serverContent = root["serverContent"] {
@@ -246,6 +251,13 @@ enum GeminiLiveCodec {
         let isEnumName = (1 ... 64).contains(reason.count)
             && reason.allSatisfy { ("A" ... "Z").contains($0) || $0 == "_" }
         return isEnumName ? reason : "other"
+    }
+
+    /// Identifiers go into diagnostics, so an implausibly long one is dropped
+    /// rather than stored.
+    private static func boundedIdentifier(_ value: JSONValue?) -> String? {
+        guard let text = value?.stringValue, (1 ... 255).contains(text.count) else { return nil }
+        return text
     }
 
     private static func decodeFunctionCall(_ value: JSONValue) -> GeminiFunctionCall? {

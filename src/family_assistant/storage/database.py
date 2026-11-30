@@ -96,6 +96,7 @@ if TYPE_CHECKING:
         TasksRepository,
         TurnFeedbackRepository,
         VectorRepository,
+        VoiceSessionsRepository,
         WorkerTasksRepository,
     )
     from family_assistant.storage.repositories.a2a_tasks import A2ATasksRepository
@@ -630,6 +631,15 @@ class DatabaseExecutor(ABC):
         )
 
         return self._repository(TurnFeedbackRepository)
+
+    @property
+    def voice_sessions(self) -> VoiceSessionsRepository:
+        """Get the voice session setup record repository instance."""
+        from family_assistant.storage.repositories import (  # noqa: PLC0415
+            VoiceSessionsRepository,
+        )
+
+        return self._repository(VoiceSessionsRepository)
 
     @property
     def message_history(self) -> MessageHistoryRepository:

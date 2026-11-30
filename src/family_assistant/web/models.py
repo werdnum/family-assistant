@@ -302,6 +302,40 @@ class VoiceSessionTurn(BaseModel):
     tool_call_id: str | None = None
     tool_name: str | None = None
     tool_arguments: dict[str, object] | None = None
+    interrupted: bool = Field(
+        default=False,
+        description=(
+            "On an assistant line: the user talked over it, so ``text`` is only "
+            "what had been spoken when the model was interrupted."
+        ),
+    )
+
+
+class VoiceSessionOutcomeReport(BaseModel):
+    """What the client saw of how a voice call went, beyond its transcript."""
+
+    gemini_session_id: str | None = Field(
+        default=None,
+        max_length=255,
+        description="The session id Gemini reported in setupComplete.",
+    )
+    reported_model_version: str | None = Field(
+        default=None,
+        max_length=255,
+        description="The model version Gemini reported, if it reported one.",
+    )
+    end_reason: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Why the call ended, e.g. user_ended, server_closed, session_timeout, failed."
+        ),
+    )
+    go_away_time_left: str | None = Field(
+        default=None,
+        max_length=64,
+        description="timeLeft from Gemini's goAway warning, if one arrived.",
+    )
 
 
 class VoiceSessionRequest(BaseModel):
@@ -321,6 +355,15 @@ class VoiceSessionRequest(BaseModel):
             "default profile, which is what an omitted profile resolves to there."
         ),
     )
+    voice_session_id: str | None = Field(
+        default=None,
+        max_length=36,
+        description=(
+            "The voice_session_id /api/gemini/ephemeral-token issued for this "
+            "call. Links the transcript to the call's setup record."
+        ),
+    )
+    outcome: VoiceSessionOutcomeReport | None = None
 
 
 class VoiceSessionResponse(BaseModel):

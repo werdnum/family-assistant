@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from family_assistant.llm.messages import UserMessage
 from family_assistant.processing import ProcessingService
@@ -42,6 +42,9 @@ class ToolExecutionRequest(BaseModel):
     taint_metadata: TaintMetadata | None = None
     profile_id: str | None = None
     voice_conversation_id: str | None = None
+    # The voice call this tool call belongs to, as issued with its token. Only
+    # read together with voice_conversation_id.
+    voice_session_id: str | None = Field(default=None, max_length=36)
 
 
 def _serialize_tool_result(result: object) -> object:
@@ -200,6 +203,18 @@ async def execute_tool_api(
             )
         conversation_id = voice_conversation_id
         interface_type = "voice"
+        if payload.voice_session_id is not None:
+            await db_context.voice_sessions.link_conversation(
+                session_id=payload.voice_session_id,
+                user_id=current_user["user_identifier"],
+                conversation_id=voice_conversation_id,
+            )
+            logger.info(
+                "voice_session tool_call voice_session_id=%s conversation_id=%s tool=%s",
+                payload.voice_session_id,
+                voice_conversation_id,
+                tool_name,
+            )
 
     async def error_response(*, status_code: int, detail: str) -> JSONResponse:
         return JSONResponse(

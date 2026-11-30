@@ -35,6 +35,10 @@ struct EphemeralToken: Equatable {
     /// an instruction that does not mention the key either.
     let voiceReminderKey: String?
     let voiceReminderAfterSeconds: Int?
+    /// The id the backend recorded this call's setup under. Attached to every
+    /// voice breadcrumb, tool call and the saved transcript so one id finds the
+    /// whole call. Nil against a server that predates the field.
+    let voiceSessionID: String?
 
     init(
         token: String,
@@ -45,7 +49,8 @@ struct EphemeralToken: Equatable {
         config: VoiceLiveConfig,
         profileID: String? = nil,
         voiceReminderKey: String? = nil,
-        voiceReminderAfterSeconds: Int? = nil
+        voiceReminderAfterSeconds: Int? = nil,
+        voiceSessionID: String? = nil
     ) {
         self.token = token
         self.expiresAt = expiresAt
@@ -56,6 +61,7 @@ struct EphemeralToken: Equatable {
         self.profileID = profileID
         self.voiceReminderKey = voiceReminderKey
         self.voiceReminderAfterSeconds = voiceReminderAfterSeconds
+        self.voiceSessionID = voiceSessionID
     }
 }
 
@@ -70,6 +76,7 @@ extension EphemeralToken: Decodable {
         case profileID = "profile_id"
         case voiceReminderKey = "voice_reminder_key"
         case voiceReminderAfterSeconds = "voice_reminder_after_seconds"
+        case voiceSessionID = "voice_session_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -84,6 +91,7 @@ extension EphemeralToken: Decodable {
         voiceReminderAfterSeconds = try container.decodeIfPresent(
             Int.self, forKey: .voiceReminderAfterSeconds
         )
+        voiceSessionID = try container.decodeIfPresent(String.self, forKey: .voiceSessionID)
         let expiresRaw = try container.decodeIfPresent(String.self, forKey: .expiresAt)
         expiresAt = expiresRaw.flatMap(VoiceLiveDateParser.date(from:))
     }
@@ -326,6 +334,10 @@ struct GeminiFunctionResponse: Equatable {
 enum GeminiLiveServerEvent: Equatable {
     /// The session is established; safe to start streaming microphone audio.
     case setupComplete
+    /// What `setupComplete` said about the session, emitted right after it when
+    /// it said anything: Gemini's own session id, and the model version if it
+    /// ever reports one (the configured model name can be an alias).
+    case sessionInfo(geminiSessionID: String?, modelVersion: String?)
     /// A chunk of assistant speech: 24 kHz, mono, signed 16-bit little-endian PCM.
     case audio(Data)
     /// Incremental transcript of the user's speech.

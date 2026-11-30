@@ -147,6 +147,7 @@ private final class FakeTokenProvider: VoiceTokenProviding {
     /// How long the assistant may stay silent before a tool result carries a
     /// reminder. Nil models a server that serves neither field.
     var voiceReminderAfterSeconds: Int?
+    var voiceSessionID: String?
     private(set) var requestedProfileIDs: [String?] = []
 
     func fetchEphemeralToken(profileID: String?) async throws -> EphemeralToken {
@@ -169,7 +170,8 @@ private final class FakeTokenProvider: VoiceTokenProviding {
             ),
             profileID: resolvedProfileID,
             voiceReminderKey: voiceReminderAfterSeconds == nil ? nil : "voice_mode_reminder",
-            voiceReminderAfterSeconds: voiceReminderAfterSeconds
+            voiceReminderAfterSeconds: voiceReminderAfterSeconds,
+            voiceSessionID: voiceSessionID
         )
     }
 }
@@ -179,14 +181,17 @@ private final class FakeToolExecutor: VoiceToolExecuting {
     var handler: (String, JSONValue) async throws -> JSONValue = { _, _ in .null }
     private(set) var profileIDs: [String?] = []
     private(set) var conversationIDs: [String?] = []
+    private(set) var voiceSessionIDs: [String?] = []
     func executeTool(
         name: String,
         arguments: JSONValue,
         profileID: String?,
         voiceConversationID: String?,
+        voiceSessionID: String?,
         taintMetadata: JSONValue
     ) async throws -> JSONValue {
         profileIDs.append(profileID)
+        voiceSessionIDs.append(voiceSessionID)
         conversationIDs.append(voiceConversationID)
         _ = taintMetadata
         return try await handler(name, arguments)
@@ -199,13 +204,19 @@ private final class FakeTranscriptStore: VoiceTranscriptStoring {
     private(set) var saved: [[VoiceTranscriptEntry]] = []
     private(set) var savedProfileIDs: [String?] = []
     private(set) var savedConversationIDs: [String?] = []
+    private(set) var savedVoiceSessionIDs: [String?] = []
+    private(set) var savedOutcomes: [VoiceSessionOutcome] = []
     func saveVoiceSession(
         turns: [VoiceTranscriptEntry],
         conversationID: String?,
-        profileID: String?
+        profileID: String?,
+        voiceSessionID: String?,
+        outcome: VoiceSessionOutcome
     ) async throws -> String {
         if let error { throw error }
         saved.append(turns)
+        savedVoiceSessionIDs.append(voiceSessionID)
+        savedOutcomes.append(outcome)
         savedProfileIDs.append(profileID)
         savedConversationIDs.append(conversationID)
         return "web_conv_test"
@@ -1056,6 +1067,85 @@ final class VoiceSessionViewModelTests: XCTestCase {
         session.emit(.toolCall([GeminiFunctionCall(id: "1", name: "get_notes", args: .object([:]))]))
         try await waitUntil { self.toolExecutor.profileIDs.isEmpty == false }
         XCTAssertEqual(toolExecutor.profileIDs, ["default_assistant"])
+    }
+
+    /// One id from the token ties the call's breadcrumbs, tool calls and saved
+    /// transcript to the setup record the backend kept for it.
+    func testVoiceSessionIDReachesTelemetryToolCallsAndTranscript() async throws {
+        tokenProvider.voiceSessionID = "voice-session-1"
+        let recorder = VoiceDiagnosticRecorder()
+        let model = makeModel(diagnostics: recorder.diagnostics)
+        await model.start()
+        session.emit(.setupComplete)
+        try await waitUntil { model.phase == .active }
+        session.emit(.toolCall([GeminiFunctionCall(id: "1", name: "get_notes", args: .object([:]))]))
+        try await waitUntil { self.toolExecutor.voiceSessionIDs.isEmpty == false }
+
+        model.end()
+        try await waitUntil { self.store.saved.isEmpty == false }
+        XCTAssertEqual(toolExecutor.voiceSessionIDs, ["voice-session-1"])
+        XCTAssertEqual(store.savedVoiceSessionIDs, ["voice-session-1"])
+        let setup = try XCTUnwrap(recorder.records.first { $0.0 == "setup_complete" })
+        XCTAssertEqual(setup.1["voice_session_id"], "voice-session-1")
+    }
+
+    func testInterruptedAssistantLineIsMarkedAndANewLineFollows() async throws {
+        let model = makeModel()
+        await model.start()
+        session.emit(.outputTranscription("It's Sunday the"))
+        session.emit(.interrupted)
+        session.emit(.inputTranscription("today"))
+        session.emit(.outputTranscription("It's Monday."))
+        try await waitUntil { model.transcript.entries.count == 3 }
+
+        XCTAssertEqual(model.transcript.entries.map(\.interrupted), [true, false, false])
+        XCTAssertEqual(model.transcript.entries[0].text, "It's Sunday the")
+    }
+
+    /// An interruption after the assistant's turn already ended cuts off nothing
+    /// it said, so the finished line is left alone.
+    func testInterruptionAfterTheTurnEndedLeavesTheLastLineWhole() async throws {
+        let model = makeModel()
+        await model.start()
+        session.emit(.outputTranscription("Done."))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false))
+        session.emit(.interrupted)
+        try await waitUntil { self.audio.flushCount == 1 }
+
+        XCTAssertEqual(model.transcript.entries.map(\.interrupted), [false])
+    }
+
+    func testOutcomeIsSavedWithTheTranscript() async throws {
+        let model = makeModel()
+        await model.start()
+        session.emit(.setupComplete)
+        session.emit(.sessionInfo(geminiSessionID: "gemini-1", modelVersion: nil))
+        session.emit(.inputTranscription("hi"))
+        session.emit(.goAway(timeLeft: "10s"))
+        try await waitUntil { model.transcript.entries.isEmpty == false }
+        session.finish(withError: nil)
+
+        try await waitUntil { self.store.saved.isEmpty == false }
+        XCTAssertEqual(
+            store.savedOutcomes,
+            [VoiceSessionOutcome(
+                geminiSessionID: "gemini-1",
+                reportedModelVersion: nil,
+                endReason: "server_closed",
+                goAwayTimeLeft: "10s"
+            )]
+        )
+    }
+
+    func testEndingTheCallIsRecordedAsClientEnded() async throws {
+        let model = makeModel()
+        await model.start()
+        session.emit(.inputTranscription("hi"))
+        try await waitUntil { model.transcript.entries.isEmpty == false }
+
+        model.end()
+        try await waitUntil { self.store.saved.isEmpty == false }
+        XCTAssertEqual(store.savedOutcomes.first?.endReason, "client_ended")
     }
 
     func testEmptyTranscriptIsNotPersisted() async {

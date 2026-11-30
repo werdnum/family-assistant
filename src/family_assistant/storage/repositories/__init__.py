@@ -30,6 +30,7 @@ from .taint_audit import TaintAuditEventsRepository
 from .tasks import TasksRepository
 from .turn_feedback import TurnFeedbackRepository
 from .vector import VectorRepository
+from .voice_sessions import VoiceSessionsRepository
 from .worker_tasks import WorkerTasksRepository
 
 __all__ = [
@@ -63,5 +64,6 @@ __all__ = [
     "TasksRepository",
     "TurnFeedbackRepository",
     "VectorRepository",
+    "VoiceSessionsRepository",
     "WorkerTasksRepository",
 ]

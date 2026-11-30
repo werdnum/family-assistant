@@ -14,6 +14,10 @@ from family_assistant.config_models import AppConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import LLMOutput
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
+from family_assistant.storage.database import Database
+from family_assistant.storage.repositories.voice_sessions import (
+    system_instruction_sha256,
+)
 from family_assistant.tools.infrastructure import LocalToolsProvider
 from family_assistant.tools.metadata import (
     ToolRegistration,
@@ -33,6 +37,7 @@ from tests.mocks.mock_llm import RuleBasedMockLLMClient
 
 if TYPE_CHECKING:
     from google.genai.types import HttpOptions
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
     from family_assistant.tools.types import (
         ToolDefinition,
@@ -143,9 +148,9 @@ class _FakeGenAIClient:
 
 
 @pytest.mark.asyncio
-@pytest.mark.no_db
 async def test_ephemeral_token_uses_confirmation_aware_tool_advertisement(
     monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
 
@@ -176,6 +181,7 @@ async def test_ephemeral_token_uses_confirmation_aware_tool_advertisement(
 
     app = FastAPI()
     app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
     app.state.processing_service = processing_service
     app.state.config = AppConfig()
 
@@ -219,9 +225,9 @@ class _RecordingContextProvider:
 
 
 @pytest.mark.asyncio
-@pytest.mark.no_db
 async def test_ephemeral_token_builds_context_for_the_signed_in_user(
     monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
     fake_google = cast("Any", types.ModuleType("google"))
@@ -251,6 +257,7 @@ async def test_ephemeral_token_builds_context_for_the_signed_in_user(
     )
     app = FastAPI()
     app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
     app.state.processing_service = processing_service
     app.state.config = AppConfig()
 
@@ -296,9 +303,9 @@ def _voice_processing_service(
 
 
 @pytest.mark.asyncio
-@pytest.mark.no_db
 async def test_profile_with_a_voice_prompt_uses_it_and_others_keep_their_own(
     monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
     fake_google = cast("Any", types.ModuleType("google"))
@@ -307,6 +314,7 @@ async def test_profile_with_a_voice_prompt_uses_it_and_others_keep_their_own(
 
     app = FastAPI()
     app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
     app.state.processing_service = _voice_processing_service(
         "default-profile", voice_system_prompt="On a call as {profile_id}."
     )
@@ -329,9 +337,9 @@ async def test_profile_with_a_voice_prompt_uses_it_and_others_keep_their_own(
 
 
 @pytest.mark.asyncio
-@pytest.mark.no_db
 async def test_ephemeral_token_reports_the_profile_it_resolved(
     monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
 ) -> None:
     """The token names the profile whose prompt and tools it carries.
 
@@ -351,6 +359,7 @@ async def test_ephemeral_token_reports_the_profile_it_resolved(
 
     app = FastAPI()
     app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
     app.state.processing_service = default_service
     app.state.processing_services = {"named-profile": named_service}
     app.state.config = AppConfig()
@@ -370,6 +379,48 @@ async def test_ephemeral_token_reports_the_profile_it_resolved(
     # An unknown profile falls back to the default, and says so rather than
     # echoing back a profile that never ran.
     assert unknown.json()["profile_id"] == "default-profile"
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_token_records_the_setup_it_handed_out(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+) -> None:
+    """A voice call can be investigated from what the server gave the client.
+
+    The record holds the time line exactly as the instruction states it, and
+    the instruction itself, under the id the client was given.
+    """
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+    fake_google = cast("Any", types.ModuleType("google"))
+    fake_google.genai = types.SimpleNamespace(Client=_FakeGenAIClient)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+
+    app = FastAPI()
+    app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
+    app.state.processing_service = _voice_processing_service("default-profile")
+    app.state.config = AppConfig()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/api/gemini/ephemeral-token", json={})
+
+    body = response.json()
+    record = await Database(db_engine).voice_sessions.get(body["voice_session_id"])
+    assert record is not None
+    assert record.user_id == "test_user"
+    assert record.profile_id == "default-profile"
+    assert record.model == body["model"]
+    assert record.tool_names == ["safe_tool"]
+    assert record.timezone == "UTC"
+    assert record.live_config["vad"] == body["config"]["vad"]
+    assert record.session_time_line is not None
+    assert body["system_instruction"].startswith(record.session_time_line)
+    assert record.system_instruction == body["system_instruction"]
+    assert record.system_instruction_sha256 == system_instruction_sha256(
+        body["system_instruction"]
+    )
 
 
 async def _live_noop_tool(**_kwargs: object) -> str:
@@ -398,9 +449,9 @@ def _live_registration(name: str) -> ToolRegistration:
 
 
 @pytest.mark.asyncio
-@pytest.mark.no_db
 async def test_ephemeral_token_declares_meta_tools_for_on_demand_tools(
     monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
 ) -> None:
     """A live session cannot gain declarations later, so it gets the meta-tools.
 
@@ -446,6 +497,7 @@ async def test_ephemeral_token_declares_meta_tools_for_on_demand_tools(
 
     app = FastAPI()
     app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
     app.state.processing_service = processing_service
     app.state.config = AppConfig()
 
@@ -463,9 +515,9 @@ async def test_ephemeral_token_declares_meta_tools_for_on_demand_tools(
 
 
 @pytest.mark.asyncio
-@pytest.mark.no_db
 async def test_ephemeral_token_declares_everything_when_on_demand_is_off(
     monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
 
@@ -505,6 +557,7 @@ async def test_ephemeral_token_declares_everything_when_on_demand_is_off(
 
     app = FastAPI()
     app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
     app.state.processing_service = processing_service
     app.state.config = AppConfig.model_validate({
         "gemini_live_config": {"tools": {"on_demand": False}}
