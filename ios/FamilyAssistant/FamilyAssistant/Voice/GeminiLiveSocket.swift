@@ -7,6 +7,8 @@ final class VoiceConnectionDiagnostics: @unchecked Sendable {
     private let id = UUID().uuidString
     private let started = Date()
     private let sink: Sink
+    private let lock = NSLock()
+    private var voiceSessionID: String?
 
     init(sink: @escaping Sink = { event, fields, failure in
         ErrorReporter.shared.report(
@@ -18,9 +20,18 @@ final class VoiceConnectionDiagnostics: @unchecked Sendable {
         self.sink = sink
     }
 
+    /// Stamps every later breadcrumb with the backend's id for this call, so
+    /// the telemetry lines up with the call's setup record and transcript.
+    func setVoiceSessionID(_ id: String?) {
+        lock.withLock { voiceSessionID = id }
+    }
+
     func record(_ event: String, fields: [String: String] = [:], error: Error? = nil) {
         var fields = fields
         fields["attempt_id"] = id
+        if let voiceSessionID = lock.withLock({ voiceSessionID }) {
+            fields["voice_session_id"] = voiceSessionID
+        }
         fields["event"] = event
         fields["occurred_at"] = ISO8601DateFormatter().string(from: Date())
         fields["elapsed_ms"] = String(Int(Date().timeIntervalSince(started) * 1000))

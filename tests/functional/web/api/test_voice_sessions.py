@@ -667,3 +667,134 @@ async def test_voice_session_persists_tool_activity_without_transcription(
             "assistant",
             "tool",
         ]
+
+
+async def _create_voice_session_record(db: Database, *, user_id: str) -> str:
+    session_id = str(uuid4())
+    await db.voice_sessions.create(
+        session_id=session_id,
+        user_id=user_id,
+        profile_id="default_assistant",
+        model="gemini-3.8-live",
+        live_config={},
+        tool_names=["send_to_my_chat"],
+        session_time_line="2026-12-01 08:15:00 AEDT",
+        timezone="Australia/Sydney",
+        system_instruction="Session started at: 2026-12-01 08:15:00 AEDT",
+        created_at=datetime.now(UTC),
+    )
+    return session_id
+
+
+@pytest.mark.asyncio
+async def test_voice_session_transcript_is_linked_to_its_setup_record(
+    web_only_assistant: Assistant,
+) -> None:
+    assert web_only_assistant.fastapi_app is not None
+    assert web_only_assistant.database_engine is not None
+    db = Database(web_only_assistant.database_engine)
+    session_id = await _create_voice_session_record(db, user_id="test_user")
+    transport = httpx.ASGITransport(app=web_only_assistant.fastapi_app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/api/v1/chat/voice-sessions",
+            json={
+                "voice_session_id": session_id,
+                "outcome": {
+                    "gemini_session_id": "gemini-session-1",
+                    "end_reason": "server_closed",
+                    "go_away_time_left": "10s",
+                },
+                "turns": [
+                    {"role": "user", "text": "What's the date?"},
+                    {
+                        "role": "assistant",
+                        "text": "It's Sunday the",
+                        "interrupted": True,
+                    },
+                    {"role": "user", "text": "No, today."},
+                    {"role": "assistant", "text": "It's Monday."},
+                ],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    record = await db.voice_sessions.get(session_id)
+    assert record is not None
+    assert record.conversation_id == response.json()["conversation_id"]
+    assert record.gemini_session_id == "gemini-session-1"
+    assert record.end_reason == "server_closed"
+    assert record.go_away_time_left == "10s"
+    assert record.ended_at is not None
+    assert record.interrupted_turns is not None
+    assert [turn["partial_text"] for turn in record.interrupted_turns] == [
+        "It's Sunday the"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_voice_tool_call_links_its_session_to_the_call_conversation(
+    web_only_assistant: Assistant,
+) -> None:
+    """The first tool call links the call, so an unsaved call is still findable."""
+    assert web_only_assistant.fastapi_app is not None
+    assert web_only_assistant.database_engine is not None
+    web_only_assistant.fastapi_app.state.processing_service.tools_provider = (
+        LocalToolsProvider(
+            registrations=[
+                registration
+                for registration in LOCAL_TOOL_REGISTRATIONS
+                if registration.name == "send_to_my_chat"
+            ]
+        )
+    )
+    db = Database(web_only_assistant.database_engine)
+    session_id = await _create_voice_session_record(db, user_id="test_user")
+    conversation_id = f"web_conv_{uuid4()}"
+    transport = httpx.ASGITransport(app=web_only_assistant.fastapi_app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/api/tools/execute/send_to_my_chat",
+            json={
+                "voice_conversation_id": conversation_id,
+                "voice_session_id": session_id,
+                "arguments": {"title": "Note", "content": "Remember the milk."},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    record = await db.voice_sessions.get(session_id)
+    assert record is not None
+    assert record.conversation_id == conversation_id
+
+
+@pytest.mark.asyncio
+async def test_voice_transcript_does_not_touch_another_users_session(
+    web_only_assistant: Assistant,
+) -> None:
+    assert web_only_assistant.fastapi_app is not None
+    assert web_only_assistant.database_engine is not None
+    db = Database(web_only_assistant.database_engine)
+    session_id = await _create_voice_session_record(db, user_id="someone_else")
+    transport = httpx.ASGITransport(app=web_only_assistant.fastapi_app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/api/v1/chat/voice-sessions",
+            json={
+                "voice_session_id": session_id,
+                "outcome": {"end_reason": "user_ended"},
+                "turns": [{"role": "user", "text": "Hello"}],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    record = await db.voice_sessions.get(session_id)
+    assert record is not None
+    assert record.conversation_id is None
+    assert record.end_reason is None

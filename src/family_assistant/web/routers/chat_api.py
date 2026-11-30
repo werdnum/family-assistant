@@ -85,6 +85,10 @@ from family_assistant.storage.repositories.turn_feedback import (
     TurnFeedback,
     TurnRating,
 )
+from family_assistant.storage.repositories.voice_sessions import (
+    InterruptedVoiceTurn,
+    VoiceSessionOutcome,
+)
 from family_assistant.storage.types import (
     MessageHistoryRow,
     ReviewRejectionNoticeDict,
@@ -134,6 +138,7 @@ from family_assistant.web.models import (
     ChatMessageResponse,
     ChatPromptRequest,
     ToolCallResponseItem,
+    VoiceSessionOutcomeReport,
     VoiceSessionRequest,
     VoiceSessionResponse,
 )
@@ -4509,7 +4514,67 @@ async def api_chat_save_voice_session(
         )
         saved += 1
 
+    if payload.voice_session_id is not None:
+        await _record_voice_session_end(
+            db_context,
+            payload,
+            user_id=raw_user_id,
+            conversation_id=conversation_id,
+            ended_at=base_time,
+            interrupted_turns=[
+                InterruptedVoiceTurn(
+                    partial_text=turn.text, timestamp=timestamps[index]
+                )
+                for index, turn in enumerate(payload.turns)
+                if turn.role == "assistant" and turn.interrupted
+            ],
+        )
+
     return VoiceSessionResponse(conversation_id=conversation_id, message_count=saved)
+
+
+async def _record_voice_session_end(
+    db_context: Database,
+    payload: VoiceSessionRequest,
+    *,
+    user_id: str,
+    conversation_id: str,
+    ended_at: datetime,
+    interrupted_turns: list[InterruptedVoiceTurn],
+) -> None:
+    """Link a saved voice transcript to its call's setup record, with its outcome.
+
+    The transcript itself is stored as ordinary ``web`` messages, since that is
+    the interface a text follow-up continues it on; this record is what marks
+    the conversation as a voice call.
+    """
+    assert payload.voice_session_id is not None
+    outcome = payload.outcome or VoiceSessionOutcomeReport()
+    await db_context.voice_sessions.link_conversation(
+        session_id=payload.voice_session_id,
+        user_id=user_id,
+        conversation_id=conversation_id,
+    )
+    await db_context.voice_sessions.record_outcome(
+        session_id=payload.voice_session_id,
+        user_id=user_id,
+        outcome=VoiceSessionOutcome(
+            gemini_session_id=outcome.gemini_session_id,
+            reported_model_version=outcome.reported_model_version,
+            end_reason=outcome.end_reason,
+            go_away_time_left=outcome.go_away_time_left,
+            interrupted_turns=interrupted_turns,
+            ended_at=ended_at,
+        ),
+    )
+    logger.info(
+        "voice_session transcript_saved voice_session_id=%s conversation_id=%s "
+        "end_reason=%s interrupted_turns=%d",
+        payload.voice_session_id,
+        conversation_id,
+        outcome.end_reason,
+        len(interrupted_turns),
+    )
 
 
 @chat_api_router.post("/v1/chat/confirm_tool")

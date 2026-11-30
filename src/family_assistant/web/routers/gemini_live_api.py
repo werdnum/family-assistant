@@ -10,7 +10,9 @@ This router provides endpoints for:
 import datetime
 import logging
 import os
+import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -20,10 +22,15 @@ from family_assistant.processing import ProcessingService
 from family_assistant.processing.household_context import (
     render_live_session_context,
 )
+from family_assistant.storage.database import Database
 from family_assistant.tools.infrastructure import get_tool_definitions_for_advertisement
 from family_assistant.tools.types import normalize_json_schema_type
 from family_assistant.web.auth import get_user_from_request
-from family_assistant.web.dependencies import get_current_user, get_processing_service
+from family_assistant.web.dependencies import (
+    get_current_user,
+    get_db,
+    get_processing_service,
+)
 from family_assistant.web.live_tools import resolve_live_tools
 from family_assistant.web.models import GeminiLiveConfig
 
@@ -79,6 +86,13 @@ class EphemeralTokenResponse(BaseModel):
             "How long the assistant may stay silent, in seconds, before the "
             "client attaches that reminder to the next tool result."
         ),
+    )
+    voice_session_id: str = Field(
+        description=(
+            "Identifies this call. The server recorded the setup it handed out "
+            "under this id; the client attaches it to its voice telemetry, tool "
+            "calls and saved transcript so they can all be found together."
+        )
     )
     profile_id: str = Field(
         description=(
@@ -211,13 +225,21 @@ def convert_tools_to_gemini_format(
     return [{"functionDeclarations": gemini_functions}]
 
 
+@dataclass(frozen=True, slots=True)
+class VoicePrompt:
+    """A system instruction and the session time line stated in it."""
+
+    text: str
+    session_time_line: str | None
+
+
 async def _get_formatted_system_prompt(
     request: Request,
     processing_service: ProcessingService,
     *,
     acting_user_id: str | None,
     tools_addition: str | None = None,
-) -> str:
+) -> VoicePrompt:
     """Get the formatted system prompt with context injected."""
     try:
         return await _format_system_prompt(
@@ -229,7 +251,10 @@ async def _get_formatted_system_prompt(
 
     except Exception as e:
         logger.exception(f"Error getting system prompt: {e}")
-        return "You are a helpful voice assistant. Keep responses concise and conversational."
+        return VoicePrompt(
+            text="You are a helpful voice assistant. Keep responses concise and conversational.",
+            session_time_line=None,
+        )
 
 
 async def _format_system_prompt(
@@ -238,7 +263,7 @@ async def _format_system_prompt(
     *,
     acting_user_id: str | None,
     tools_addition: str | None = None,
-) -> str:
+) -> VoicePrompt:
     service_config = processing_service.service_config
 
     aggregated_context = ""
@@ -297,12 +322,16 @@ async def _format_system_prompt(
         "with a notification when available. You will not be woken to handle that "
         "result. Do not promise to resume speaking in this live call."
     )
+    current_time_str = processing_service.current_time_str()
     session_context = render_live_session_context(
-        current_time_str=processing_service.current_time_str(),
+        current_time_str=current_time_str,
         aggregated_context=aggregated_context,
     )
 
-    return f"{formatted.strip()}\n\n{voice_instruction}\n\n{session_context}"
+    return VoicePrompt(
+        text=f"{formatted.strip()}\n\n{voice_instruction}\n\n{session_context}",
+        session_time_line=current_time_str,
+    )
 
 
 def _create_token_response(
@@ -312,6 +341,7 @@ def _create_token_response(
     system_instruction: str,
     gemini_live_config: GeminiLiveConfig,
     profile_id: str,
+    voice_session_id: str,
 ) -> EphemeralTokenResponse:
     from family_assistant.llm.genai_sdk import (  # noqa: PLC0415 - Import here to handle missing dependency gracefully
         gemini_http_options,
@@ -341,7 +371,16 @@ def _create_token_response(
         model=gemini_live_config.model,
         config=gemini_live_config,
         profile_id=profile_id,
+        voice_session_id=voice_session_id,
     )
+
+
+def _tool_names(gemini_tools: list[GeminiToolDeclaration]) -> list[str]:
+    return [
+        declaration["name"]
+        for group in gemini_tools
+        for declaration in group.get("functionDeclarations", [])
+    ]
 
 
 @gemini_live_router.post("/ephemeral-token")
@@ -350,6 +389,7 @@ async def create_ephemeral_token(
     payload: EphemeralTokenRequest,
     processing_service: Annotated[ProcessingService, Depends(get_processing_service)],
     current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[Database, Depends(get_db)],
 ) -> EphemeralTokenResponse:
     """
     Generate an ephemeral token for Gemini Live API access.
@@ -417,21 +457,23 @@ async def create_ephemeral_token(
     logger.info(f"Converted {tool_count} tools to Gemini format for voice mode")
 
     # Get formatted system prompt with context
-    system_instruction = await _get_formatted_system_prompt(
+    prompt = await _get_formatted_system_prompt(
         request,
         target_service,
         acting_user_id=current_user["user_identifier"],
         tools_addition=tools_addition,
     )
 
+    voice_session_id = str(uuid.uuid4())
     # Create ephemeral token via Google GenAI SDK
     try:
-        return _create_token_response(
+        response = _create_token_response(
             api_key=api_key,
             gemini_tools=gemini_tools,
-            system_instruction=system_instruction,
+            system_instruction=prompt.text,
             gemini_live_config=gemini_live_config,
             profile_id=target_service.service_config.id,
+            voice_session_id=voice_session_id,
         )
     except ImportError as e:
         logger.error(f"google-genai SDK not available: {e}")
@@ -445,6 +487,30 @@ async def create_ephemeral_token(
             status_code=500,
             detail=f"Failed to create voice session: {e!s}",
         ) from e
+
+    # Recorded only once a token exists: a session id the client never
+    # received would be a record of a call that cannot have happened.
+    await db.voice_sessions.create(
+        session_id=voice_session_id,
+        user_id=current_user["user_identifier"],
+        profile_id=response.profile_id,
+        model=response.model,
+        live_config=gemini_live_config.model_dump(mode="json"),
+        tool_names=_tool_names(gemini_tools),
+        session_time_line=prompt.session_time_line,
+        timezone=str(target_service.service_config.timezone),
+        system_instruction=prompt.text,
+        created_at=datetime.datetime.now(tz=datetime.UTC),
+    )
+    logger.info(
+        "voice_session issued voice_session_id=%s profile_id=%s model=%s "
+        "session_time_line=%r",
+        voice_session_id,
+        response.profile_id,
+        response.model,
+        prompt.session_time_line,
+    )
+    return response
 
 
 class GeminiLiveStatus(BaseModel):

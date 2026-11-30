@@ -70,6 +70,7 @@ private final class FakeCarPlayVoiceSession: CarPlayVoiceSession {
     var isAssistantSpeaking = false
     var isWorking = false
     var isMuted = false
+    var voiceSessionID: String?
     private(set) var startCount = 0
     private(set) var endCount = 0
 

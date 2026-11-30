@@ -31,7 +31,9 @@ protocol VoiceTranscriptStoring {
     func saveVoiceSession(
         turns: [VoiceTranscriptEntry],
         conversationID: String?,
-        profileID: String?
+        profileID: String?,
+        voiceSessionID: String?,
+        outcome: VoiceSessionOutcome
     ) async throws -> String
 }
 
@@ -79,6 +81,14 @@ final class VoiceSessionViewModel {
     /// transcript is filed under it so reopening the conversation in text lands on
     /// the profile that holds its history.
     private var resolvedProfileID: String?
+    /// The backend's id for this call, from the token. Nil until the token
+    /// arrives, or against a server that predates it.
+    private(set) var voiceSessionID: String?
+    /// Filled in as the call goes and saved with the transcript.
+    private var outcome = VoiceSessionOutcome()
+    /// Whether the assistant has said anything in the current turn, so an
+    /// interruption marks its line and not the previous turn's.
+    private var turnHasAssistantTranscript = false
     private let reportError: @MainActor (Error) -> Void
     private let sessionTimeoutOverride: Duration?
     private let diagnostics: VoiceConnectionDiagnostics
@@ -239,6 +249,9 @@ final class VoiceSessionViewModel {
         // requested profile the same way we asked for it, so keep that.
         resolvedProfileID = token.profileID ?? requestedProfileID
         toolRunner.profileID = resolvedProfileID
+        voiceSessionID = token.voiceSessionID
+        toolRunner.voiceSessionID = token.voiceSessionID
+        diagnostics.setVoiceSessionID(token.voiceSessionID)
         if let key = token.voiceReminderKey, let afterSeconds = token.voiceReminderAfterSeconds {
             voiceReminder = (key: key, afterSeconds: afterSeconds)
         } else {
@@ -329,6 +342,7 @@ final class VoiceSessionViewModel {
     /// End the session at the user's request.
     func end() {
         guard !isTerminal else { return }
+        outcome.endReason = outcome.endReason ?? "client_ended"
         diagnostics.record("ended", fields: sessionSummaryFields)
         phase = .finished
         teardown()
@@ -357,6 +371,13 @@ final class VoiceSessionViewModel {
                 // The Live API is ready; begin forwarding captured microphone audio.
                 startAudioPump(session: session)
             }
+        case let .sessionInfo(geminiSessionID, modelVersion):
+            outcome.geminiSessionID = geminiSessionID
+            outcome.reportedModelVersion = modelVersion
+            var fields: [String: String] = [:]
+            fields["gemini_session_id"] = geminiSessionID
+            fields["model_version"] = modelVersion
+            diagnostics.record("session_info", fields: fields)
         case let .audio(data):
             if let toolResultsSentAt {
                 diagnostics.record("audio_after_tool_results", fields: [
@@ -374,6 +395,7 @@ final class VoiceSessionViewModel {
             }
             isAssistantSpeaking = isPlaying
         case let .outputTranscription(text):
+            turnHasAssistantTranscript = true
             transcript.appendAssistant(text)
         case let .inputTranscription(text):
             // While the user is talking there is no dead air to apologise for.
@@ -396,16 +418,23 @@ final class VoiceSessionViewModel {
             handleToolCalls(calls, session: session)
         case let .toolCallCancellation(ids):
             cancelToolCalls(ids)
-        case .goAway:
+        case let .goAway(timeLeft):
             // goAway warns that the server will close soon; it is not the close
             // itself. Let the in-flight turn finish — the subsequent socket close
             // drives teardown via handleDisconnect — rather than cutting it short.
-            break
+            outcome.goAwayTimeLeft = timeLeft.map { String($0.prefix(64)) }
+            var fields = sessionSummaryFields
+            fields["time_left"] = outcome.goAwayTimeLeft
+            diagnostics.record("go_away", fields: fields)
         }
     }
 
     private func recordInterruption() {
         interruptionCount += 1
+        // The partial line itself goes to the saved transcript, not telemetry,
+        // which never carries spoken words.
+        let partialChars = turnHasAssistantTranscript ? transcript.markLatestAssistantInterrupted() : nil
+        turnHasAssistantTranscript = false
         var fields = [
             "interruption_index": String(interruptionCount),
             "vad_profile": activityDetectionProfile,
@@ -419,6 +448,7 @@ final class VoiceSessionViewModel {
         if let firstPlaybackAt {
             fields["since_first_playback_ms"] = Self.milliseconds(since: firstPlaybackAt)
         }
+        fields["partial_transcript_chars"] = partialChars.map { String($0) } ?? "0"
         diagnostics.record("interrupted", fields: fields.merging(audio.routeSnapshot.telemetryFields) { current, _ in current })
     }
 
@@ -442,6 +472,7 @@ final class VoiceSessionViewModel {
         diagnostics.record(event, fields: fields)
         toolResultsSentAt = nil
         turnProducedAudio = false
+        turnHasAssistantTranscript = false
         isAwaitingModelTurn = false
     }
 
@@ -606,6 +637,7 @@ final class VoiceSessionViewModel {
         if let error = session.lastError {
             fail(error)
         } else {
+            outcome.endReason = "server_closed"
             diagnostics.record("disconnected", fields: sessionSummaryFields)
             phase = .finished
             teardown()
@@ -636,6 +668,7 @@ final class VoiceSessionViewModel {
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.diagnostics.record("session_timeout", fields: ["stage": self?.startupStage ?? "unknown"])
+            self?.outcome.endReason = "session_timeout"
             self?.end()
         }
     }
@@ -646,6 +679,7 @@ final class VoiceSessionViewModel {
         guard !isTerminal else { return }
         var fields = sessionSummaryFields
         fields["failure_kind"] = error is VoiceConnectionTimeout ? "startup_timeout" : "operation"
+        outcome.endReason = error is VoiceConnectionTimeout ? "startup_timeout" : "failed"
         diagnostics.record("failed", fields: fields, error: error)
         reportError(error)
         phase = .failed(error.localizedDescription)
@@ -665,12 +699,16 @@ final class VoiceSessionViewModel {
         let reportError = reportError
         let profileID = resolvedProfileID
         let conversationID = toolRunner.conversationID
+        let voiceSessionID = voiceSessionID
+        let outcome = outcome
         Task {
             do {
                 _ = try await transcriptStore.saveVoiceSession(
                     turns: turns,
                     conversationID: conversationID,
-                    profileID: profileID
+                    profileID: profileID,
+                    voiceSessionID: voiceSessionID,
+                    outcome: outcome
                 )
             } catch {
                 diagnostics.record("transcript_save_failed", error: error)
