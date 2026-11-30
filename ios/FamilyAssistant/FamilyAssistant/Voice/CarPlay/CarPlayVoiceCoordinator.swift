@@ -117,6 +117,9 @@ final class CarPlayVoiceCoordinator {
         surface.onAction = { [weak self] action in
             self?.handleAction(action)
         }
+        surface.onVoicePresentationFailed = { [weak self] message in
+            self?.handleVoicePresentationFailed(message)
+        }
         isSceneConnected = true
         telemetry.record(
             "CarPlay scene connected",
@@ -176,6 +179,7 @@ final class CarPlayVoiceCoordinator {
         )
         endSession(reason: "disconnect")
         surface?.onAction = nil
+        surface?.onVoicePresentationFailed = nil
         surface = nil
         isSceneConnected = false
         currentStatusScreen = nil
@@ -226,6 +230,15 @@ final class CarPlayVoiceCoordinator {
                 await self?.endCall()
             }
         }
+    }
+
+    /// Tears down the live session and releases audio whenever CarPlay cannot
+    /// present `CPVoiceControlTemplate`, so the microphone is never left active
+    /// without on-screen Mute/End controls.
+    private func handleVoicePresentationFailed(_ message: String) {
+        guard isSceneConnected, isSessionActive else { return }
+        endSession(reason: "template_failed")
+        presentStatus(.failed(message), animated: false)
     }
 
     // MARK: - Session management

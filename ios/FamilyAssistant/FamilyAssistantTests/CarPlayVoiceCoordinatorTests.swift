@@ -31,6 +31,7 @@ private final class FakeCarPlaySurface: CarPlayVoiceSurface {
     }
 
     var onAction: ((CarPlayVoiceAction) -> Void)?
+    var onVoicePresentationFailed: ((String) -> Void)?
     private(set) var events: [Event] = []
     private(set) var lastStatus: CarPlayStatusScreen?
     private(set) var activeStage: CarPlayVoiceControlStage?
@@ -54,6 +55,11 @@ private final class FakeCarPlaySurface: CarPlayVoiceSurface {
 
     func trigger(_ action: CarPlayVoiceAction) {
         onAction?(action)
+    }
+
+    func failVoicePresentation(_ message: String) {
+        activeStage = nil
+        onVoicePresentationFailed?(message)
     }
 }
 
@@ -491,6 +497,36 @@ final class CarPlayVoiceCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.isSessionActive)
         XCTAssertEqual(session.endCount, 1)
         XCTAssertEqual(surface.lastStatus, .callInProgress)
+    }
+
+    /// If CarPlay cannot present `CPVoiceControlTemplate`, the audio session
+    /// must be torn down immediately so the microphone is not left running
+    /// without CarPlay Mute/End controls.
+    func testVoiceTemplatePresentationFailureTearsDownSessionAndShowsError() async {
+        let surface = FakeCarPlaySurface()
+        let telemetry = RecordingCarPlayTelemetry()
+        let session = FakeCarPlayVoiceSession()
+        let coordinator = CarPlayVoiceCoordinator(
+            isAuthenticated: { true },
+            isCallActive: { false },
+            endCall: {},
+            telemetry: telemetry,
+            makeSession: { session }
+        )
+
+        coordinator.connect(surface: surface)
+        await settleMainActor()
+        XCTAssertTrue(coordinator.isSessionActive)
+
+        surface.failVoicePresentation("Voice control template rejected")
+
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertEqual(session.endCount, 1)
+        XCTAssertEqual(surface.lastStatus, .failed("Voice control template rejected"))
+        XCTAssertEqual(
+            telemetry.extraData(for: CarPlayTelemetryComponent.sessionEnded).last?["reason"],
+            "template_failed"
+        )
     }
 
     func testVoiceTabDefersToCarPlayAndCallKitTakesPrecedence() {

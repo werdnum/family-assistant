@@ -7,6 +7,7 @@ import UIKit
 @MainActor
 protocol CarPlayVoiceSurface: AnyObject {
     var onAction: ((CarPlayVoiceAction) -> Void)? { get set }
+    var onVoicePresentationFailed: ((String) -> Void)? { get set }
     func showVoiceControl(initialStage: CarPlayVoiceControlStage, animated: Bool)
     func activateVoiceControlStage(_ stage: CarPlayVoiceControlStage)
     func showStatus(_ status: CarPlayStatusScreen, animated: Bool)
@@ -21,6 +22,7 @@ protocol CarPlayVoiceSurface: AnyObject {
 @MainActor
 final class SystemCarPlayVoiceSurface: NSObject, CarPlayVoiceSurface {
     var onAction: ((CarPlayVoiceAction) -> Void)?
+    var onVoicePresentationFailed: ((String) -> Void)?
 
     private let interfaceController: CPInterfaceController
     private let telemetry: CarPlayTelemetryRecording
@@ -54,7 +56,13 @@ final class SystemCarPlayVoiceSurface: NSObject, CarPlayVoiceSurface {
             Task { @MainActor [weak self] in
                 guard let self, self.rootGeneration == generation else { return }
                 if !success {
+                    self.voiceTemplate = nil
+                    self.isVoiceTemplatePresented = false
+                    self.pendingVoiceStage = nil
                     self.recordTemplateFailure(template: "CPVoiceControlTemplate", error: error)
+                    self.onVoicePresentationFailed?(
+                        error?.localizedDescription ?? "Could not display CarPlay voice controls."
+                    )
                     return
                 }
                 self.isVoiceTemplatePresented = true
