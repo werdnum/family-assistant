@@ -1314,3 +1314,80 @@ async def test_calendar_search_lists_literal_matches_first(
     )
 
     assert result.index("Mia's birthday party") < result.index("Birthdate check")
+
+
+_AFTERNOON_EVENT_ICS = "\r\n".join([
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//FamilyAssistant Test//EN",
+    "BEGIN:VEVENT",
+    "UID:afternoon-meeting-1",
+    "DTSTART:20261130T130000Z",
+    "DTEND:20261130T170000Z",
+    "SUMMARY:Afternoon meeting",
+    "END:VEVENT",
+    "END:VCALENDAR",
+    "",
+])
+
+
+async def _search_afternoon_event(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+    *,
+    start_date: str,
+    end_date: str,
+) -> str:
+    async def fake_get(
+        self: httpx.AsyncClient, url: str, **kwargs: object
+    ) -> httpx.Response:
+        return httpx.Response(200, text=_AFTERNOON_EVENT_ICS)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    config: CalendarConfig = {
+        "ical": {
+            "urls": [{"id": "feed", "name": "Feed", "url": "https://example.com/f.ics"}]
+        }
+    }
+    return await search_calendar_events_tool(
+        _create_context(db_engine),
+        config,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_calendar_events_same_day_date_range_covers_the_day(
+    monkeypatch: pytest.MonkeyPatch, db_engine: AsyncEngine
+) -> None:
+    result = await _search_afternoon_event(
+        monkeypatch, db_engine, start_date="2026-11-30", end_date="2026-11-30"
+    )
+
+    assert "Afternoon meeting" in result
+
+
+@pytest.mark.asyncio
+async def test_search_calendar_events_includes_events_on_date_only_end_date(
+    monkeypatch: pytest.MonkeyPatch, db_engine: AsyncEngine
+) -> None:
+    result = await _search_afternoon_event(
+        monkeypatch, db_engine, start_date="2026-11-29", end_date="2026-11-30"
+    )
+
+    assert "Afternoon meeting" in result
+
+
+@pytest.mark.asyncio
+async def test_search_calendar_events_keeps_explicit_end_time(
+    monkeypatch: pytest.MonkeyPatch, db_engine: AsyncEngine
+) -> None:
+    result = await _search_afternoon_event(
+        monkeypatch,
+        db_engine,
+        start_date="2026-11-29",
+        end_date="2026-11-30T12:00:00",
+    )
+
+    assert "Afternoon meeting" not in result

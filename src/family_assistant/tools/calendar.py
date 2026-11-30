@@ -1514,6 +1514,24 @@ async def _delete_google_event(
     return f"OK. Event '{summary}' deleted from Google calendar {source_id}."
 
 
+def _parse_search_bound(
+    value: str, local_tz: ZoneInfo, *, end_of_day: bool
+) -> datetime:
+    """Parses a search bound; a date-only value covers that whole local day.
+
+    ``isoparse`` turns a date-only string into a midnight ``datetime``, so
+    whether the caller gave a date is decided from the string itself.
+    """
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        parsed = isoparse(value)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=local_tz)
+    return datetime.combine(
+        day, time(23, 59, 59) if end_of_day else time.min, tzinfo=local_tz
+    )
+
+
 def _parse_search_date_range(
     start_date: str | None,
     end_date: str | None,
@@ -1521,20 +1539,12 @@ def _parse_search_date_range(
     now: datetime,
 ) -> tuple[datetime, datetime]:
     if start_date:
-        search_start = isoparse(start_date)
-        if isinstance(search_start, date) and not isinstance(search_start, datetime):
-            search_start = datetime.combine(search_start, time.min, tzinfo=local_tz)
-        elif search_start.tzinfo is None:
-            search_start = search_start.replace(tzinfo=local_tz)
+        search_start = _parse_search_bound(start_date, local_tz, end_of_day=False)
     else:
         search_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     if end_date:
-        search_end = isoparse(end_date)
-        if isinstance(search_end, date) and not isinstance(search_end, datetime):
-            search_end = datetime.combine(search_end, time(23, 59, 59), tzinfo=local_tz)
-        elif search_end.tzinfo is None:
-            search_end = search_end.replace(tzinfo=local_tz)
+        search_end = _parse_search_bound(end_date, local_tz, end_of_day=True)
     else:
         search_end = search_start + timedelta(days=90)
 
