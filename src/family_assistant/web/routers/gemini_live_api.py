@@ -297,12 +297,11 @@ async def _format_system_prompt(
         "with a notification when available. You will not be woken to handle that "
         "result. Do not promise to resume speaking in this live call."
     )
-    session_context = render_live_session_context(
-        current_time_str=processing_service.current_time_str(),
+    return render_live_session_context(
+        local_now=processing_service.local_now(),
         aggregated_context=aggregated_context,
+        instruction=f"{formatted.strip()}\n\n{voice_instruction}",
     )
-
-    return f"{formatted.strip()}\n\n{voice_instruction}\n\n{session_context}"
 
 
 def _create_token_response(
