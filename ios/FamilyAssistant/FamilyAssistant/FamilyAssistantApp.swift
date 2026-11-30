@@ -8,6 +8,7 @@ struct FamilyAssistantApp: App {
     @State private var watchAuthentication: WatchAuthentication
     @State private var sharedAttachmentInbox = SharedAttachmentInbox()
     @State private var voiceCallStarter: VoiceCallStarter
+    @State private var carPlayCoordinator: CarPlayVoiceCoordinator
     @State private var callDonor = AssistantCallDonor()
 
     init() {
@@ -38,13 +39,23 @@ struct FamilyAssistantApp: App {
         // through the environment, because the Voice tab has to know whether a
         // call already owns the audio session.
         let voiceCallStarter = VoiceCallStarter(authManager: authManager)
+        let carPlayCoordinator = CarPlayVoiceCoordinator.system(
+            authManager: authManager,
+            voiceCallStarter: voiceCallStarter
+        )
+        voiceCallStarter.onBeforeStartCall = { [weak carPlayCoordinator] in
+            carPlayCoordinator?.yieldToCall()
+        }
         _voiceCallStarter = State(initialValue: voiceCallStarter)
+        _carPlayCoordinator = State(initialValue: carPlayCoordinator)
         #if DEBUG
         if !UITestConfiguration.isEnabled, !UITestConfiguration.isHostingUnitTests {
             voiceCallStarter.install(into: .shared)
+            CarPlayRuntime.shared.coordinator = carPlayCoordinator
         }
         #else
         voiceCallStarter.install(into: .shared)
+        CarPlayRuntime.shared.coordinator = carPlayCoordinator
         #endif
     }
 
@@ -72,6 +83,7 @@ struct FamilyAssistantApp: App {
             .environment(notificationManager)
             .environment(sharedAttachmentInbox)
             .environment(voiceCallStarter)
+            .environment(carPlayCoordinator)
             .onAppear {
                 watchAuthentication.activate()
                 appDelegate.notificationManager = notificationManager
@@ -89,6 +101,14 @@ struct FamilyAssistantApp: App {
             .onChange(of: authManager.isAuthenticated) {
                 donateAssistantCallHandle()
                 voiceCallStarter.signedInStateChanged(to: authManager.isAuthenticated)
+                carPlayCoordinator.signedInStateChanged(
+                    to: authManager.isAuthenticated && !authManager.authRequired
+                )
+            }
+            .onChange(of: authManager.authRequired) {
+                carPlayCoordinator.signedInStateChanged(
+                    to: authManager.isAuthenticated && !authManager.authRequired
+                )
             }
             .task {
                 await ErrorReporter.shared.flushPersisted()

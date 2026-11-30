@@ -148,6 +148,24 @@ in a web view. Native Voice requests microphone permission, streams microphone f
 Gemini Live session client, shows capture/playback state, and reports microphone startup failures as
 visible errors instead of staying connected silently.
 
+### CarPlay Voice-Based Conversation
+
+The app implements Apple's CarPlay Voice-Based Conversational capability (iOS 26.4+) using the
+`com.apple.developer.carplay-voice-based-conversation` entitlement in `FamilyAssistant.entitlements`
+and a `CPTemplateApplicationScene` configuration in `Info.plist` routed to `CarPlaySceneDelegate`.
+
+- Opening Family Assistant on CarPlay launches straight into a Gemini Live voice session on
+  `CPVoiceControlTemplate` (with `connecting`, `listening`, `working`, `speaking`, and `muted`
+  states, plus `Mute`/`Unmute` and `End` actions).
+- Ending a session, disconnecting CarPlay, signing out, or deferring to an active CallKit call
+  immediately tears down `VoiceAudioEngine` (deactivating `AVAudioSession` with
+  `.notifyOthersOnDeactivation`) and switches to a single-screen `CPInformationTemplate`.
+- CarPlay, CallKit (`VoiceCallStarter`), and the in-app `VoiceView` coordinate exclusivity so only
+  one surface owns `AVAudioSession` at a time.
+- Enable the **CarPlay Voice Based Conversation** managed capability on the App ID in the Apple
+  Developer portal before signing device or TestFlight builds. See
+  [docs/design/ios-carplay-voice.md](../../docs/design/ios-carplay-voice.md) for the full design.
+
 ### Native Notifications
 
 The app can register with APNs and send the device token to the Family Assistant server. Users turn

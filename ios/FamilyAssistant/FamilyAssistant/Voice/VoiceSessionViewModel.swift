@@ -118,6 +118,7 @@ final class VoiceSessionViewModel {
     /// Whether any assistant audio arrived since the last turnComplete.
     private var turnProducedAudio = false
     private var activityDetectionProfile = "default"
+    private let preferCarAudioVAD: Bool
 
     var pendingToolCallIDs: Set<String> {
         Set(toolTasks.keys)
@@ -137,6 +138,7 @@ final class VoiceSessionViewModel {
         audio: VoiceAudioIO = VoiceAudioEngine(),
         permission: VoiceMicrophonePermission = SystemMicrophonePermission(),
         profileID: String? = nil,
+        preferCarAudioVAD: Bool = false,
         sessionFactory: (@MainActor () -> VoiceLiveSession)? = nil,
         sessionTimeoutOverride: Duration? = nil,
         connectionTimeout: Duration = .seconds(30),
@@ -150,6 +152,7 @@ final class VoiceSessionViewModel {
         self.permission = permission
         requestedProfileID = profileID
         resolvedProfileID = profileID
+        self.preferCarAudioVAD = preferCarAudioVAD
         self.diagnostics = diagnostics
         self.connectionTimeout = connectionTimeout
         self.sessionFactory = sessionFactory ?? { GeminiLiveClient(diagnostics: diagnostics) }
@@ -295,8 +298,9 @@ final class VoiceSessionViewModel {
         config: VoiceLiveConfig,
         route: VoiceAudioRouteSnapshot
     ) -> VoiceActivityDetectionConfig {
-        let selected = route.isCarAudio ? config.carAudioActivityDetection : config.activityDetection
-        activityDetectionProfile = route.isCarAudio ? "car_audio" : "default"
+        let useCarAudioVAD = preferCarAudioVAD || route.isCarAudio
+        let selected = useCarAudioVAD ? config.carAudioActivityDetection : config.activityDetection
+        activityDetectionProfile = useCarAudioVAD ? "car_audio" : "default"
         let (wire, issues) = GeminiLiveCodec.automaticActivityDetection(for: selected)
         var fields = ["vad_profile": activityDetectionProfile]
         for (key, value) in wire {

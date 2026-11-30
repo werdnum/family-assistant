@@ -244,6 +244,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         timeout: Duration? = nil,
         connectionTimeout: Duration = .seconds(30),
         profileID: String? = nil,
+        preferCarAudioVAD: Bool = false,
         diagnostics: VoiceConnectionDiagnostics = VoiceConnectionDiagnostics(sink: { _, _, _ in })
     ) -> VoiceSessionViewModel {
         VoiceSessionViewModel(
@@ -253,6 +254,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
             audio: audio,
             permission: FakePermission(granted: permissionGranted),
             profileID: profileID,
+            preferCarAudioVAD: preferCarAudioVAD,
             sessionFactory: { [session] in session! },
             sessionTimeoutOverride: timeout,
             connectionTimeout: connectionTimeout,
@@ -543,6 +545,21 @@ final class VoiceSessionViewModelTests: XCTestCase {
         let model = makeModel()
         await model.start()
         XCTAssertEqual(session.connectedActivityDetection, tokenProvider.activityDetection)
+    }
+
+    func testPreferCarAudioVADConnectsWithCarAudioActivityDetectionOnNonCarRoute() async throws {
+        let recorder = VoiceDiagnosticRecorder()
+        tokenProvider.activityDetection = VoiceActivityDetectionConfig(silenceDurationMs: 800)
+        tokenProvider.carAudioActivityDetection = VoiceActivityDetectionConfig(
+            startOfSpeechSensitivity: "START_SENSITIVITY_LOW",
+            prefixPaddingMs: 300
+        )
+        let model = makeModel(preferCarAudioVAD: true, diagnostics: recorder.diagnostics)
+        await model.start()
+
+        XCTAssertEqual(session.connectedActivityDetection, tokenProvider.carAudioActivityDetection)
+        let selected = try XCTUnwrap(recorder.records.first { $0.0 == "vad_selected" })
+        XCTAssertEqual(selected.1["vad_profile"], "car_audio")
     }
 
     func testUnusableActivityDetectionIsRecordedAsFailure() async throws {

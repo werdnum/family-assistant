@@ -19,6 +19,9 @@ final class VoiceCallStarter {
     private let makeCoordinator: @MainActor () -> VoiceCallCoordinator
     private let telemetry: VoiceCallTelemetryRecording
     private var coordinator: VoiceCallCoordinator?
+    /// Invoked synchronously before placing a CallKit call so another surface
+    /// (such as CarPlay) can release `AVAudioSession` before CallKit claims it.
+    var onBeforeStartCall: (@MainActor () -> Void)?
 
     /// Whether a call is running right now. The single answer to that question:
     /// the coordinator owns the call, and this is the only way anything outside
@@ -54,6 +57,17 @@ final class VoiceCallStarter {
     func install(into center: VoiceCallRequestCenter) {
         center.installHandler { [self] _ in
             Task { await startCall() }
+        }
+    }
+
+    /// End a running call when the user asks from another surface (such as
+    /// CarPlay's "End Call" button).
+    func endCallIfActive() async {
+        guard let coordinator, coordinator.isCallActive else { return }
+        do {
+            try await coordinator.endCall()
+        } catch {
+            ErrorReporter.shared.report(error, component: "Voice.call.end")
         }
     }
 
@@ -116,6 +130,7 @@ final class VoiceCallStarter {
             )
             return
         }
+        onBeforeStartCall?()
         do {
             try await coordinator.startCall()
         } catch {
