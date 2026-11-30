@@ -121,22 +121,33 @@ final class CarPlayVoiceCoordinatorTests: XCTestCase {
         XCTAssertEqual(CarPlayVoiceControlStage.allCases.first, .connecting)
     }
 
-    /// State images must stay within CarPlay's 150×150 pt cap and button images
-    /// within `CPButtonMaximumImageSize`.
+    /// State images must stay within CarPlay's 150×150 pt cap (preserving
+    /// animation frames for repeating states), and action button images must
+    /// remain native SF Symbols (`isSymbolImage == true`) through `CPButton` so
+    /// CarPlay renders them with native pill padding instead of `.fill` cropping.
     func testArtworkSizesRespectCarPlayLimits() {
         let traits = UITraitCollection(displayScale: 2.0)
         for stage in CarPlayVoiceControlStage.allCases {
-            let (image, _) = CarPlayVoiceArtwork.stateImage(for: stage, traitCollection: traits)
+            let (image, repeats) = CarPlayVoiceArtwork.stateImage(for: stage, traitCollection: traits)
             XCTAssertLessThanOrEqual(image.size.width, 150)
             XCTAssertLessThanOrEqual(image.size.height, 150)
             XCTAssertGreaterThan(image.size.width, 0)
+            if repeats {
+                XCTAssertGreaterThan(image.images?.count ?? 0, 1)
+                XCTAssertGreaterThanOrEqual(image.duration, 0.3)
+                XCTAssertLessThanOrEqual(image.duration, 5.0)
+            }
         }
 
-        for icon in [CarPlayVoiceArtwork.ButtonIcon.mute, .unmute, .end] {
+        for icon in CarPlayVoiceArtwork.ButtonIcon.allCases {
             let image = CarPlayVoiceArtwork.buttonImage(icon, traitCollection: traits)
+            XCTAssertTrue(image.isSymbolImage)
             XCTAssertLessThanOrEqual(image.size.width, CPButtonMaximumImageSize.width)
             XCTAssertLessThanOrEqual(image.size.height, CPButtonMaximumImageSize.height)
             XCTAssertGreaterThan(image.size.width, 0)
+
+            let button = CPButton(image: image, handler: nil)
+            XCTAssertEqual(button.image?.isSymbolImage, true)
         }
     }
 
