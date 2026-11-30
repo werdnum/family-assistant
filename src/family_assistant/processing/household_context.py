@@ -44,22 +44,13 @@ def _place_name(local_now: datetime) -> str:
     return local_now.strftime("%Z")
 
 
-def _utc_offset(local_now: datetime) -> str:
-    offset = local_now.utcoffset()
-    assert offset is not None, "local_now must be timezone-aware"
-    minutes = int(offset.total_seconds()) // 60
-    sign = "+" if minutes >= 0 else "-"
-    hours, mins = divmod(abs(minutes), 60)
-    return f"UTC{sign}{hours}" + (f":{mins:02d}" if mins else "")
-
-
 def render_live_date_preamble(local_now: datetime) -> str:
-    """The opening lines of a Live session's system instruction.
+    """The opening line of a Live session's system instruction.
 
     Gemini Live appears to hand the model a UTC clock of its own, and before
     the local and UTC dates agree the model mixed the two (Monday from UTC, the
     1st from ours). So the local date is stated first, in words with its
-    weekday, and the model is told which source wins and how to say it aloud.
+    weekday, and the model is told to use it rather than UTC.
     """
     place = _place_name(local_now)
     hour = local_now.hour % 12 or 12
@@ -68,13 +59,7 @@ def render_live_date_preamble(local_now: datetime) -> str:
     spoken_time = f"{hour}:{local_now:%M} {am_pm}"
     return (
         f"Today is {spoken_date}. This call started at {spoken_time} {place} "
-        f"time ({local_now:%Z}, {_utc_offset(local_now)}; exactly "
-        f"{local_now:%Y-%m-%d %H:%M:%S %Z}).\n"
-        f"The user is in {place}. Always state dates and times in {place} time, "
-        "never in UTC. If any other date or time source disagrees with this one, "
-        "trust this one. If you are unsure of the current time, check it with a "
-        "time tool such as `get_current_time` if you have one, rather than "
-        "guessing. Say dates and times in words; never read out a raw timestamp."
+        f"time ({local_now:%Z}). Use {place} time, not UTC."
     )
 
 

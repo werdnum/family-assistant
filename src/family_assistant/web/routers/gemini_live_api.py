@@ -331,7 +331,7 @@ async def _format_system_prompt(
     )
     return VoicePrompt(
         text=text,
-        session_time_line=render_live_date_preamble(local_now).splitlines()[0],
+        session_time_line=render_live_date_preamble(local_now),
     )
 
 

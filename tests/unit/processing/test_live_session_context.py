@@ -17,23 +17,20 @@ def test_preamble_states_sydney_date_in_words_before_utc_date_catches_up() -> No
 
     preamble = render_live_date_preamble(local_now)
 
-    assert preamble.splitlines()[0] == (
+    assert preamble == (
         "Today is Tuesday, 1 December 2026. This call started at 10:15 am Sydney "
-        "time (AEDT, UTC+11; exactly 2026-12-01 10:15:16 AEDT)."
+        "time (AEDT). Use Sydney time, not UTC."
     )
-    assert "Always state dates and times in Sydney time, never in UTC." in preamble
-    assert "trust this one" in preamble
-    assert "never read out a raw timestamp" in preamble
 
 
-def test_preamble_renders_afternoon_half_hour_offset_zone() -> None:
+def test_preamble_renders_afternoon_in_another_zone() -> None:
     local_now = datetime(2026, 6, 15, 13, 5, tzinfo=ZoneInfo("Australia/Adelaide"))
 
-    first_line = render_live_date_preamble(local_now).splitlines()[0]
+    preamble = render_live_date_preamble(local_now)
 
-    assert first_line == (
+    assert preamble == (
         "Today is Monday, 15 June 2026. This call started at 1:05 pm Adelaide "
-        "time (ACST, UTC+9:30; exactly 2026-06-15 13:05:00 ACST)."
+        "time (ACST). Use Adelaide time, not UTC."
     )
 
 
