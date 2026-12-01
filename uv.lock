@@ -640,7 +640,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "jsonschema" },
-    { name = "mcp" },
+    { name = "mcp", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
     { name = "sniffio" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/6d/39/f63f07bd2abc2ff9e2ebd3e894f16fb47343a6c58f580cb7880ee94d2fa6/claude_agent_sdk-0.2.188.tar.gz", hash = "sha256:0937793651dcde582f83adf81f0e89a7209bcf2684b8a193326903fd1c743ffc", size = 409297, upload-time = "2026-11-23T22:26:11.789Z" }
@@ -981,7 +982,8 @@ dependencies = [
     { name = "markdown-it-py" },
     { name = "markdownify" },
     { name = "markitdown", extra = ["all"] },
-    { name = "mcp" },
+    { name = "mcp", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
     { name = "mdit-py-plugins" },
     { name = "numpy" },
     { name = "openai" },
@@ -2421,21 +2423,27 @@ wheels = [
 name = "mcp"
 version = "1.30.0"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'emscripten'",
+    "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "sys_platform == 'darwin'",
+]
 dependencies = [
-    { name = "anyio" },
-    { name = "httpx" },
-    { name = "httpx-sse" },
-    { name = "jsonschema" },
-    { name = "pydantic" },
-    { name = "pydantic-settings" },
-    { name = "pyjwt", extra = ["crypto"] },
-    { name = "python-multipart" },
-    { name = "pywin32", marker = "sys_platform == 'win32'" },
-    { name = "sse-starlette" },
-    { name = "starlette" },
-    { name = "typing-extensions" },
-    { name = "typing-inspection" },
-    { name = "uvicorn", marker = "sys_platform != 'emscripten'" },
+    { name = "anyio", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "httpx", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "httpx-sse", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "jsonschema", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pydantic", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pydantic-settings", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pyjwt", extra = ["crypto"], marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "python-multipart", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pywin32", marker = "(sys_platform == 'win32' and extra == 'extra-16-family-assistant-local-embeddings') or (extra == 'extra-16-family-assistant-dev' and extra == 'extra-16-family-assistant-local-embeddings')" },
+    { name = "sse-starlette", version = "2.3.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "starlette", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "typing-extensions", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "typing-inspection", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
+    { name = "uvicorn", marker = "(sys_platform != 'emscripten' and extra == 'extra-16-family-assistant-local-embeddings') or (extra == 'extra-16-family-assistant-dev' and extra == 'extra-16-family-assistant-local-embeddings')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ba/93/0142dc84a666daf8ad51a34268f34c12fd6fda4f3810c4be2504eecc8212/mcp-1.30.0.tar.gz", hash = "sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4", size = 680511, upload-time = "2026-09-07T14:34:15.845Z" }
 wheels = [
@@ -2443,39 +2451,75 @@ wheels = [
 ]
 
 [[package]]
+name = "mcp"
+version = "2.3.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'emscripten'",
+    "sys_platform != 'emscripten' and sys_platform != 'win32'",
+]
+dependencies = [
+    { name = "anyio", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "httpx2", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "jsonschema", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "mcp-types", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "opentelemetry-api", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pydantic", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pyjwt", extra = ["crypto"], marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "python-multipart", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "pywin32", marker = "(sys_platform == 'win32' and extra != 'extra-16-family-assistant-local-embeddings') or (extra == 'extra-16-family-assistant-dev' and extra == 'extra-16-family-assistant-local-embeddings')" },
+    { name = "sse-starlette", version = "3.7.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "starlette", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "typing-extensions", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "typing-inspection", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "uvicorn", marker = "(sys_platform != 'emscripten' and extra != 'extra-16-family-assistant-local-embeddings') or (extra == 'extra-16-family-assistant-dev' and extra == 'extra-16-family-assistant-local-embeddings')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9d/8d/e0d339616f4810e9051d4aba6887afab289ab1f81875fe908b606cdfd0e3/mcp-2.3.0.tar.gz", hash = "sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8", size = 4171955, upload-time = "2026-10-02T22:06:56.091Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl", hash = "sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377", size = 368664, upload-time = "2026-10-02T22:06:52.119Z" },
+]
+
+[[package]]
 name = "mcp-proxy"
-version = "0.15.0"
+version = "0.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio" },
-    { name = "certifi" },
-    { name = "cryptography" },
     { name = "httpx-auth" },
-    { name = "mcp" },
-    { name = "pydantic-settings" },
-    { name = "pyjwt" },
-    { name = "python-multipart" },
-    { name = "starlette" },
+    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" } },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/de/e7/688b3a38d9d23799f2aa7d938f2c2f967861d265a4875893f149dfc9505b/mcp_proxy-0.15.0.tar.gz", hash = "sha256:f1f51cf1166af1a0928098b3b9fff77b165104d271c6e9e0c2d4a00852e73baa", size = 119123, upload-time = "2026-11-09T14:05:24.341Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/59/140a08a3282ee66b9c4726db4fb168844110f773cd1248bf051409bef04a/mcp_proxy-0.12.0.tar.gz", hash = "sha256:bbe09d6760534e28e716c4662a9e0830b8f7a2804463c9791114889813ccb5d1", size = 38888, upload-time = "2026-05-14T20:13:07.418Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a1/af/2b78c507887f4832bbc890d25670576893e056525d35353af1cea308e0f4/mcp_proxy-0.15.0-py3-none-any.whl", hash = "sha256:615d6bce70e20beb26de5d3a9caa5ceca70148b6962cb88fb800866f83b00b7a", size = 39596, upload-time = "2026-11-09T14:05:23.028Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/4f/3ce993e1746ba239516a23ad363dffc788ca0c414ac6f119368eaed720d0/mcp_proxy-0.12.0-py3-none-any.whl", hash = "sha256:69b118e5c86dd46a32769a47c114ce8acb1162e0e38fb6f21283d7b56aa7faaa", size = 23394, upload-time = "2026-05-14T20:13:05.732Z" },
 ]
 
 [[package]]
 name = "mcp-server-time"
-version = "2025.8.4"
+version = "2026.10.28"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mcp" },
+    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" } },
     { name = "pydantic" },
     { name = "tzdata" },
     { name = "tzlocal" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/1c/0593458e9bd1aba06fb981092e213ee668b739f58c58e87a0880d67c7e6f/mcp_server_time-2025.8.4.tar.gz", hash = "sha256:5605e5222b8d2814160c09c38947731cf816fa977a4158c344a95f6a363ca124", size = 30140, upload-time = "2025-08-04T14:52:29.944Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4f/0c/a7c371ab33f33ca89394c3a230341ad8bac23993b78e02ed82a10241eeb7/mcp_server_time-2026.10.28.tar.gz", hash = "sha256:b2b62b442bb81836be259ec413cdc13dbc6f0fd2976e70b0e8fa5c78eed42cf3", size = 88464, upload-time = "2026-10-28T21:06:33.69Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5e/f7/c961382d84df694682ebc76486b2a98cfce429c7d15b1eb3ce89e9cf7ff0/mcp_server_time-2025.8.4-py3-none-any.whl", hash = "sha256:8c7bf9ce770fc0df9268cb1ed29d1a6f0ba8e96dac68ee505d1533e58db3ae74", size = 6510, upload-time = "2025-08-04T14:52:28.891Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/80/7dd02586d71de86aa433fa5d269104c0acccd613564be1e59fc50b4987c9/mcp_server_time-2026.10.28-py3-none-any.whl", hash = "sha256:4b8a1865e8c45da2d2247e72ca83ea087e5c8bc597c9ca93c63e9103aeb46c31", size = 10049, upload-time = "2026-10-28T21:06:32.196Z" },
+]
+
+[[package]]
+name = "mcp-types"
+version = "2.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydantic", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "typing-extensions", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9e/2d/7c251e34207f6c51000312fc8839111ac45cfe02023f90b44e7f1051dd8e/mcp_types-2.3.0.tar.gz", hash = "sha256:d1e46549edb35ee19a94940fcee6d1addd7e589ab7ea92dda83f5d84781fc362", size = 65898, upload-time = "2026-10-02T22:06:57.863Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl", hash = "sha256:968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d", size = 69108, upload-time = "2026-10-02T22:06:54.099Z" },
 ]
 
 [[package]]
@@ -4672,12 +4716,36 @@ wheels = [
 name = "sse-starlette"
 version = "2.3.6"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'emscripten'",
+    "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "sys_platform == 'darwin'",
+]
 dependencies = [
-    { name = "anyio" },
+    { name = "anyio", marker = "extra == 'extra-16-family-assistant-local-embeddings'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/8c/f4/989bc70cb8091eda43a9034ef969b25145291f3601703b82766e5172dfed/sse_starlette-2.3.6.tar.gz", hash = "sha256:0382336f7d4ec30160cf9ca0518962905e1b69b72d6c1c995131e0a703b436e3", size = 18284, upload-time = "2025-05-30T13:34:12.914Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/81/05/78850ac6e79af5b9508f8841b0f26aa9fd329a1ba00bf65453c2d312bcc8/sse_starlette-2.3.6-py3-none-any.whl", hash = "sha256:d49a8285b182f6e2228e2609c350398b2ca2c36216c2675d875f81e93548f760", size = 10606, upload-time = "2025-05-30T13:34:11.703Z" },
+]
+
+[[package]]
+name = "sse-starlette"
+version = "3.7.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'emscripten'",
+    "sys_platform != 'emscripten' and sys_platform != 'win32'",
+]
+dependencies = [
+    { name = "anyio", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+    { name = "starlette", marker = "extra == 'extra-16-family-assistant-dev' or extra != 'extra-16-family-assistant-local-embeddings'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/12/c0/eb8c9eec5c0e29ce2a1c4d4654ddfb06c77b52b4db63ab40226198456be6/sse_starlette-3.7.1.tar.gz", hash = "sha256:9a8256e3e80a0fdc8d1dec14f2bb0b3f304c99f23a6d4d26c61ff50145761597", size = 45764, upload-time = "2026-11-22T19:19:59.535Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl", hash = "sha256:c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f", size = 18969, upload-time = "2026-11-22T19:19:58.344Z" },
 ]
 
 [[package]]
