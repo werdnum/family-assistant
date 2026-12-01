@@ -195,17 +195,6 @@ def _is_turn_closing_assistant_message(message: LLMMessage) -> bool:
     return isinstance(message, AssistantMessage) and not message.tool_calls
 
 
-def _tool_row_attachment_ids(message: LLMMessage) -> set[str]:
-    """Attachment ids a tool result records on its own history row."""
-    if not isinstance(message, ToolMessage) or not message.attachments:
-        return set()
-    return {
-        attachment_id
-        for attachment in message.attachments
-        if (attachment_id := attachment.get("attachment_id"))
-    }
-
-
 def _delegation_presets(eligibility: ModelTierEligibility) -> list[ModelTierOption]:
     """Exact-model presets a target admits beyond its own tiers."""
     tier_ids = {option.id for option in eligibility.auto_options} | {
@@ -288,28 +277,29 @@ def _referenced_attachment_metadata(
 
 def _response_attachment_references(
     response_attachment_ids: Sequence[str] | None,
-    *,
-    recorded_on_tool_rows: Collection[str],
 ) -> list[MessageAttachmentMetadata] | None:
     """Attachment references to store on the assistant row that ends a turn.
 
     A turn's response attachments are otherwise only announced live (the web
-    stream's per-file events, a Telegram media send), so a client loading the
-    conversation afterwards has no way to know the reply carried them. Recording
-    them as references keeps them in history; the read path resolves each id to
-    its mime type and URL.
-
-    Ids a tool result already recorded on its own row are skipped: both rows are
-    visible to clients, so listing the attachment on each would show it twice.
+    stream's per-file events, a Telegram media send) or left on an earlier tool
+    row inside a collapsed tool group, so a client rendering the closing reply
+    bubble — or a single-message share of that reply — would not see them.
+    Recording every delivered attachment as a reference on the closing assistant
+    row keeps the reply self-contained in history; the read path resolves each
+    id to its mime type, name, size, and URL, and clients deduplicate across
+    the turn's tool rows and closing reply.
     """
-    references = [
-        MessageAttachmentMetadata(
-            type="attachment_reference",
-            attachment_id=attachment_id,
-        )
-        for attachment_id in response_attachment_ids or ()
-        if attachment_id not in recorded_on_tool_rows
-    ]
+    seen: set[str] = set()
+    references: list[MessageAttachmentMetadata] = []
+    for attachment_id in response_attachment_ids or ():
+        if attachment_id not in seen:
+            seen.add(attachment_id)
+            references.append(
+                MessageAttachmentMetadata(
+                    type="attachment_reference",
+                    attachment_id=attachment_id,
+                )
+            )
     return references or None
 
 
@@ -2643,9 +2633,6 @@ class ProcessingService:
             final_text_reply = ""
             final_assistant_message_internal_id = None
             ended_quietly = False
-            # Ids already recorded on a tool row of this turn, so the closing
-            # assistant row doesn't repeat them.
-            recorded_on_tool_rows: set[str] = set()
             async for event, turn_msg in self.process_message_stream(
                 context_length_compactor=compact_for_context_length,
                 trailing_instruction=trailing_instruction,
@@ -2693,7 +2680,6 @@ class ProcessingService:
                     # ContextPreparer.format_history) and rewriting it would
                     # break replay continuity.
                     turn_msg.content = normalize_latex_to_unicode(turn_msg.content)
-                recorded_on_tool_rows |= _tool_row_attachment_ids(turn_msg)
                 saved_turn_msg_record = await self._save_history_message(
                     db_context,
                     message=turn_msg,
@@ -2716,7 +2702,6 @@ class ProcessingService:
                     attachments=(
                         _response_attachment_references(
                             event.metadata.get("attachment_ids"),
-                            recorded_on_tool_rows=recorded_on_tool_rows,
                         )
                         if _is_turn_closing_assistant_message(turn_msg)
                         and event.metadata
@@ -2913,9 +2898,6 @@ class ProcessingService:
             completed_iterations = (
                 await self._completed_tool_rounds(db_context, turn_id) if resume else 0
             )
-            # Ids already recorded on a tool row of this turn, so the
-            # closing assistant row doesn't repeat them.
-            recorded_on_tool_rows: set[str] = set()
             async for event, stream_msg in self.process_message_stream(
                 context_length_compactor=compact_for_context_length,
                 trailing_instruction=trailing_instruction,
@@ -2969,7 +2951,6 @@ class ProcessingService:
                         stream_msg.content = normalize_latex_to_unicode(
                             stream_msg.content
                         )
-                    recorded_on_tool_rows |= _tool_row_attachment_ids(stream_msg)
                     # Every assistant message in the turn carries its
                     # own call's usage and timing, not just the one that
                     # closes it -- the intermediate iterations of a tool
@@ -2985,7 +2966,6 @@ class ProcessingService:
                     response_attachments = (
                         _response_attachment_references(
                             event.metadata.get("attachment_ids"),
-                            recorded_on_tool_rows=recorded_on_tool_rows,
                         )
                         if _is_turn_closing_assistant_message(stream_msg)
                         and event.metadata

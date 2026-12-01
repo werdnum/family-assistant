@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
-import { http, HttpResponse } from 'msw';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import userEvent from '@testing-library/user-event';
+import { HttpResponse, http } from 'msw';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { vi } from 'vitest';
 import { server } from '../../test/setup.js';
 import SharedConversationPage from '../SharedConversationPage';
@@ -580,6 +580,68 @@ describe('SharedConversationPage', () => {
     renderSharedPage('attachments');
 
     expect(await screen.findByAltText('chart.png')).toBeInTheDocument();
+  });
+
+  it('renders a turn attachment once when both the tool row and closing reply carry it', async () => {
+    server.use(
+      http.get('/api/v1/shared-conversations/attachments-dedupe/messages', () =>
+        HttpResponse.json({
+          messages: [
+            {
+              internal_id: '1',
+              turn_id: 'turn-1',
+              role: 'assistant',
+              timestamp: '2026-08-10T12:00:00Z',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'call_1',
+                  type: 'function',
+                  function: { name: 'execute_script', arguments: '{}' },
+                },
+              ],
+            },
+            {
+              internal_id: '2',
+              turn_id: 'turn-1',
+              role: 'tool',
+              timestamp: '2026-08-10T12:00:01Z',
+              tool_call_id: 'call_1',
+              content: 'exported csv',
+              attachments: [
+                {
+                  attachment_id: 'att_csv',
+                  name: 'mnt_info.csv',
+                  mime_type: 'text/csv',
+                  content_url:
+                    '/api/v1/shared-conversations/attachments-dedupe/attachments/att_csv',
+                },
+              ],
+            },
+            {
+              internal_id: '3',
+              turn_id: 'turn-1',
+              role: 'assistant',
+              timestamp: '2026-08-10T12:00:02Z',
+              content: 'Here is mnt_info.csv.',
+              attachments: [
+                {
+                  attachment_id: 'att_csv',
+                  name: 'mnt_info.csv',
+                  mime_type: 'text/csv',
+                  content_url:
+                    '/api/v1/shared-conversations/attachments-dedupe/attachments/att_csv',
+                },
+              ],
+            },
+          ],
+        })
+      )
+    );
+    renderSharedPage('attachments-dedupe');
+
+    const links = await screen.findAllByRole('link', { name: 'mnt_info.csv' });
+    expect(links).toHaveLength(1);
   });
 
   it('shows an unavailable state for a revoked link', async () => {

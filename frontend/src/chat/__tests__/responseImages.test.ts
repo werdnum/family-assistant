@@ -1,4 +1,4 @@
-import { collectResponseImages } from '../responseImages';
+import { collectResponseFiles, collectResponseImages } from '../responseImages';
 
 describe('collectResponseImages', () => {
   it('returns nothing for content without tool calls', () => {
@@ -110,5 +110,100 @@ describe('collectResponseImages', () => {
     ]);
 
     expect(images.map((image) => image.key)).toEqual(['att-4', 'att-5']);
+  });
+
+  it('omits suppressed attachment keys already shown on a later reply row', () => {
+    const images = collectResponseImages(
+      [
+        {
+          type: 'tool-call',
+          toolName: 'generate_image',
+          attachments: [
+            {
+              attachment_id: 'att-4',
+              mime_type: 'image/png',
+              content_url: '/api/attachments/att-4',
+            },
+            {
+              attachment_id: 'att-5',
+              mime_type: 'image/png',
+              content_url: '/api/attachments/att-5',
+            },
+          ],
+        },
+      ],
+      new Set(['att-4'])
+    );
+
+    expect(images.map((image) => image.key)).toEqual(['att-5']);
+  });
+});
+
+describe('collectResponseFiles', () => {
+  it('collects non-image downloadable files and skips images', () => {
+    const files = collectResponseFiles([
+      {
+        type: 'tool-call',
+        toolName: 'attach_to_response',
+        attachments: [
+          {
+            attachment_id: 'csv-1',
+            description: 'mnt_info.csv',
+            mime_type: 'text/csv',
+            content_url: '/api/attachments/csv-1',
+            size: 2048,
+          },
+          {
+            attachment_id: 'img-1',
+            description: 'chart.png',
+            mime_type: 'image/png',
+            content_url: '/api/attachments/img-1',
+          },
+        ],
+      },
+    ]);
+
+    expect(files).toEqual([
+      {
+        key: 'csv-1',
+        url: '/api/attachments/csv-1',
+        name: 'mnt_info.csv',
+        mimeType: 'text/csv',
+        size: 2048,
+      },
+    ]);
+  });
+
+  it('derives the URL from attachment_id, deduplicates, and respects suppressed keys', () => {
+    const files = collectResponseFiles(
+      [
+        {
+          type: 'tool-call',
+          toolName: 'execute_script',
+          attachments: [
+            { attachment_id: 'file-1', description: 'report.pdf', mime_type: 'application/pdf' },
+          ],
+        },
+        {
+          type: 'tool-call',
+          toolName: 'attach_to_response',
+          attachments: [
+            { attachment_id: 'file-1', description: 'report.pdf', mime_type: 'application/pdf' },
+            { attachment_id: 'file-2', description: 'mnt_info.csv', mime_type: 'text/csv' },
+          ],
+        },
+      ],
+      new Set(['file-1'])
+    );
+
+    expect(files).toEqual([
+      {
+        key: 'file-2',
+        url: '/api/attachments/file-2',
+        name: 'mnt_info.csv',
+        mimeType: 'text/csv',
+        size: undefined,
+      },
+    ]);
   });
 });

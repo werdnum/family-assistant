@@ -750,16 +750,22 @@ struct MessageBubble: View {
         message.role == .user
     }
 
-    /// Images hoisted into the reply itself. Everything else stays on the strip
-    /// it came from.
+    /// Images hoisted into the reply itself.
     private var inlineImages: [ChatAttachment] {
         message.inlineImageAttachments
     }
 
-    /// The hoisted images' identities, so neither the message's own strip nor
-    /// the tool group renders a second copy of what is already shown inline.
+    /// Non-image files hoisted out of collapsed tool groups so they remain
+    /// directly visible and downloadable on the bubble.
+    private var hoistedFiles: [ChatAttachment] {
+        message.hoistedFileAttachments
+    }
+
+    /// The hoisted attachments' identities, so neither the message's own strip
+    /// nor the tool group renders a second copy of what is already shown on the
+    /// bubble.
     private var hoistedKeys: Set<String> {
-        Set(inlineImages.map(\.dedupeKey))
+        Set(inlineImages.map(\.dedupeKey)).union(hoistedFiles.map(\.dedupeKey))
     }
 
     var body: some View {
@@ -880,15 +886,19 @@ struct MessageBubble: View {
                     }
                 }
             }
-            // Images belong with the answer, not behind a disclosure arrow: a
-            // tool group stays collapsed, so an image left inside it would be
-            // invisible even though the reply produced it.
+            // Attachments belong with the answer, not behind a disclosure arrow:
+            // a tool group stays collapsed, so an image or downloadable file
+            // left inside it would be invisible even though the reply produced it.
             if !inlineImages.isEmpty {
                 ResponseImageGallery(images: inlineImages, attachmentLoader: attachmentLoader)
             }
-            let strayAttachments = message.attachments.filter { !hoistedKeys.contains($0.dedupeKey) }
-            if !strayAttachments.isEmpty {
-                AttachmentStrip(attachments: strayAttachments, attachmentLoader: attachmentLoader)
+            let stripAttachments: [ChatAttachment] = if isUser {
+                message.attachments
+            } else {
+                hoistedFiles + message.attachments.filter { !hoistedKeys.contains($0.dedupeKey) }
+            }
+            if !stripAttachments.isEmpty {
+                AttachmentStrip(attachments: stripAttachments, attachmentLoader: attachmentLoader)
             }
             if let retryViewModel, let failed = retryViewModel.failedSend(for: message) {
                 Button {
@@ -3157,6 +3167,12 @@ private struct AttachmentPreview: View {
     let attachmentLoader: any ChatAttachmentLoading
     @State private var shareURL: URL?
 
+    private func triggerDownload() {
+        Task {
+            shareURL = await attachmentLoader.downloadAttachmentForSharing(attachment)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if attachment.type == .image {
@@ -3164,21 +3180,20 @@ private struct AttachmentPreview: View {
                     .frame(width: 160, height: 110)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
             } else {
-                Image(systemName: attachment.type == .document ? "doc.text" : "paperclip")
-                    .font(.largeTitle)
-                    .frame(width: 160, height: 80)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                Button(action: triggerDownload) {
+                    Image(systemName: attachment.type == .document ? "doc.text" : "paperclip")
+                        .font(.largeTitle)
+                        .frame(width: 160, height: 80)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
             }
             HStack {
                 Text(attachment.name)
                     .font(.caption)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    Task {
-                        shareURL = await attachmentLoader.downloadAttachmentForSharing(attachment)
-                    }
-                } label: {
+                Button(action: triggerDownload) {
                     Image(systemName: "square.and.arrow.down")
                 }
                 .accessibilityLabel("Download \(attachment.name)")

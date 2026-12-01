@@ -2,8 +2,8 @@ import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { vi } from 'vitest';
-import { mockLocalStorage, resetLocalStorageMock } from '../../test/mocks/localStorageMock';
 import { capturedTurnModelTiers } from '../../test/mocks/handlers';
+import { mockLocalStorage, resetLocalStorageMock } from '../../test/mocks/localStorageMock';
 import { server } from '../../test/setup.js';
 import { renderChatApp } from '../../test/utils/renderChatApp';
 import { waitForMessageSent } from '../../test/utils/waitHelpers';
@@ -781,6 +781,125 @@ describe('ChatApp', () => {
     const lightboxImage = await screen.findByTestId('image-lightbox-image');
     expect(lightboxImage).toHaveAttribute('src', '/api/attachments/chart-image');
     expect(screen.getByTestId('image-lightbox-caption')).toHaveTextContent('Revenue chart');
+  });
+
+  it('renders non-image attached files directly on the reply once without expanding tool groups', async () => {
+    const { server } = await import('../../test/setup.js');
+    const { http, HttpResponse } = await import('msw');
+
+    server.use(
+      http.get('/api/v1/chat/conversations/:conversationId/messages', ({ params }) => {
+        if (params.conversationId !== 'web_conv_assistant_csv') {
+          return HttpResponse.json({ messages: [] });
+        }
+
+        return HttpResponse.json({
+          messages: [
+            {
+              internal_id: 301,
+              turn_id: 'turn-csv-1',
+              role: 'user',
+              content: 'Download mnt_info.csv from the printer',
+              timestamp: '2026-06-24T12:00:00Z',
+            },
+            {
+              internal_id: 302,
+              turn_id: 'turn-csv-1',
+              role: 'assistant',
+              content: null,
+              timestamp: '2026-06-24T12:00:01Z',
+              tool_calls: [
+                {
+                  id: 'call_fetch_csv',
+                  type: 'function',
+                  function: { name: 'execute_script', arguments: '{}' },
+                },
+                {
+                  id: 'call_attach_csv',
+                  type: 'function',
+                  function: {
+                    name: 'attach_to_response',
+                    arguments: JSON.stringify({ attachment_ids: ['csv-att-1'] }),
+                  },
+                },
+              ],
+            },
+            {
+              internal_id: 303,
+              turn_id: 'turn-csv-1',
+              role: 'tool',
+              tool_call_id: 'call_fetch_csv',
+              content: 'Downloaded mnt_info.csv',
+              timestamp: '2026-06-24T12:00:02Z',
+              attachments: [
+                {
+                  attachment_id: 'csv-att-1',
+                  type: 'tool_result',
+                  description: 'mnt_info.csv',
+                  mime_type: 'text/csv',
+                  content_url: '/api/attachments/csv-att-1',
+                  size: 2048,
+                },
+              ],
+            },
+            {
+              internal_id: 304,
+              turn_id: 'turn-csv-1',
+              role: 'tool',
+              tool_call_id: 'call_attach_csv',
+              content: JSON.stringify({
+                status: 'attachments_queued',
+                attachment_ids: ['csv-att-1'],
+              }),
+              timestamp: '2026-06-24T12:00:03Z',
+              attachments: [
+                {
+                  attachment_id: 'csv-att-1',
+                  type: 'tool_result',
+                  description: 'mnt_info.csv',
+                  mime_type: 'text/csv',
+                  content_url: '/api/attachments/csv-att-1',
+                  size: 2048,
+                },
+              ],
+            },
+            {
+              internal_id: 305,
+              turn_id: 'turn-csv-1',
+              role: 'assistant',
+              content: 'Downloaded a fresh mnt_info.csv and attached it to this message.',
+              timestamp: '2026-06-24T12:00:04Z',
+              attachments: [
+                {
+                  attachment_id: 'csv-att-1',
+                  type: 'attachment_reference',
+                  description: 'mnt_info.csv',
+                  mime_type: 'text/csv',
+                  content_url: '/api/attachments/csv-att-1',
+                  size: 2048,
+                },
+              ],
+            },
+          ],
+        });
+      })
+    );
+    mockLocalStorage.getItem.mockImplementation((key: string) =>
+      key === 'lastConversationId' ? 'web_conv_assistant_csv' : null
+    );
+
+    await renderChatApp({ waitForReady: true });
+
+    expect(
+      await screen.findByText('Downloaded a fresh mnt_info.csv and attached it to this message.')
+    ).toBeInTheDocument();
+    // Visible for download without expanding any tool group, and rendered once
+    // (suppressed on the earlier tool-call bubble of the same turn).
+    const downloadLinks = await screen.findAllByTestId('response-file-download');
+    expect(downloadLinks).toHaveLength(1);
+    expect(downloadLinks[0]).toHaveAttribute('href', '/api/attachments/csv-att-1');
+    expect(downloadLinks[0]).toHaveAttribute('download', 'mnt_info.csv');
+    expect(downloadLinks[0]).toHaveTextContent('mnt_info.csv');
   });
 
   it('adopts the opened conversation profile and sends the follow-up under it', async () => {

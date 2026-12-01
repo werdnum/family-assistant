@@ -399,6 +399,19 @@ extension ChatAttachment {
         return image
     }
 
+    /// A copy with a resolved download URL when one is present or can be
+    /// derived from the server attachment id.
+    var withResolvedContentURL: ChatAttachment {
+        guard contentURL == nil,
+              let url = Self.canonicalContentURL(forAttachmentID: attachmentID)
+        else {
+            return self
+        }
+        var copy = self
+        copy.contentURL = url
+        return copy
+    }
+
     private static func canonicalContentURL(forAttachmentID attachmentID: String?) -> String? {
         guard let attachmentID,
               let encoded = attachmentID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
@@ -439,7 +452,11 @@ extension ChatMessage {
         }
         var seen: Set<String> = []
         var images: [ChatAttachment] = []
-        for attachment in attachments + toolCalls.flatMap(\.attachments) {
+        let candidates = attachments
+            + toolCalls.flatMap(\.attachments).filter {
+                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
+            }
+        for attachment in candidates {
             guard images.count < Self.maxInlineImages else {
                 break
             }
@@ -451,6 +468,41 @@ extension ChatMessage {
             images.append(image)
         }
         return images
+    }
+
+    /// Non-image file attachments to show visibly on the assistant bubble (with
+    /// their name and download button) rather than leaving them hidden inside a
+    /// collapsed tool group.
+    ///
+    /// Mirrors `inlineImageAttachments`: collects from both the bubble's own
+    /// attachments and its tool calls (skipping tool-call attachments already
+    /// carried by a later bubble of the same turn), de-duplicated by attachment
+    /// id. User uploads and images are excluded (images are handled by
+    /// `inlineImageAttachments`, with overflow past `maxInlineImages` staying
+    /// on its original strip).
+    var hoistedFileAttachments: [ChatAttachment] {
+        guard role != .user else {
+            return []
+        }
+        var seen: Set<String> = []
+        var files: [ChatAttachment] = []
+        let candidates = attachments
+            + toolCalls.flatMap(\.attachments).filter {
+                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
+            }
+        for attachment in candidates {
+            guard attachment.type != .image else {
+                continue
+            }
+            let resolved = attachment.withResolvedContentURL
+            guard resolved.contentURL != nil,
+                  seen.insert(resolved.dedupeKey).inserted
+            else {
+                continue
+            }
+            files.append(resolved)
+        }
+        return files
     }
 }
 
@@ -477,6 +529,10 @@ struct ChatMessage: Identifiable, Equatable {
     var createdAt: Date
     var toolCalls: [ChatToolCall]
     var attachments: [ChatAttachment]
+    /// Attachment dedupe keys already carried by a later assistant bubble in
+    /// the same turn (such as the closing reply). Tool-call bubbles suppress
+    /// hoisting those keys so one attachment is not rendered on both bubbles.
+    var suppressedHoistedAttachmentKeys: Set<String> = []
     var isLoading: Bool
     var status: ChatMessageStatus
     var processingProfileID: String?

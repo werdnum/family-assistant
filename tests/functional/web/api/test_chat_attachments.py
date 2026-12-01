@@ -4,6 +4,8 @@ import base64
 import io
 import itertools
 import json
+import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
@@ -587,13 +589,15 @@ async def test_tool_result_attachments_include_complete_metadata(
 
 
 @pytest.mark.asyncio
-async def test_tool_produced_attachment_is_not_repeated_on_the_assistant_row(
+async def test_tool_produced_attachment_is_recorded_on_closing_assistant_row(
     api_test_client: AsyncClient, api_mock_llm_client: RuleBasedMockLLMClient
 ) -> None:
-    """A tool's own attachment stays on the tool row only.
+    """A turn's closing assistant row records its delivered attachments too.
 
-    Both rows are visible to clients, so recording the response attachment on the
-    closing assistant row as well would render the same image twice.
+    Even when a tool recorded the attachment on its own row, the closing
+    assistant row is rendered as its own bubble (and shared on its own in
+    single-message shares), so it carries the attachment reference as well;
+    clients deduplicate across the turn's tool rows and closing reply.
     """
 
     def call_generate_image_matcher(args: dict) -> bool:
@@ -625,7 +629,7 @@ async def test_tool_produced_attachment_is_not_repeated_on_the_assistant_row(
     ]
     api_mock_llm_client.default_response = LLMOutput(content="Here's your image!")
 
-    conversation_id = "web_conv_tool_attachment_not_repeated"
+    conversation_id = "web_conv_tool_attachment_on_closing_row"
     response = await run_chat_turn_stream(
         api_test_client,
         {
@@ -650,13 +654,21 @@ async def test_tool_produced_attachment_is_not_repeated_on_the_assistant_row(
     }
     assert len(tool_attachment_ids) == 1
 
-    assistant_attachment_ids = {
-        attachment["attachment_id"]
+    assistant_rows_with_attachments = [
+        message
         for message in messages
-        if message["role"] == "assistant"
-        for attachment in message["attachments"] or []
-    }
-    assert assistant_attachment_ids == set()
+        if message["role"] == "assistant" and (message["attachments"] or [])
+    ]
+    assert len(assistant_rows_with_attachments) == 1
+    closing_row = assistant_rows_with_attachments[0]
+    assert closing_row["tool_calls"] is None
+    assert {
+        attachment["attachment_id"] for attachment in closing_row["attachments"]
+    } == tool_attachment_ids
+    persisted = closing_row["attachments"][0]
+    assert persisted["type"] == "attachment_reference"
+    assert persisted["mime_type"] == "image/png"
+    assert persisted["content_url"] == f"/api/attachments/{persisted['attachment_id']}"
 
 
 @pytest.mark.asyncio
@@ -746,6 +758,129 @@ async def test_explicitly_attached_response_attachment_is_persisted(
     # lets a client know this is an image it should render inline.
     assert persisted["mime_type"] == "image/png"
     assert persisted["content_url"] == f"/api/attachments/{attachment.attachment_id}"
+
+    attach_tool_rows = [
+        message
+        for message in messages
+        if message["role"] == "tool"
+        and message["tool_call_id"] == "call_attach_existing"
+    ]
+    assert len(attach_tool_rows) == 1
+    tool_attachments = attach_tool_rows[0]["attachments"] or []
+    assert len(tool_attachments) == 1
+    assert tool_attachments[0]["attachment_id"] == attachment.attachment_id
+    assert tool_attachments[0]["mime_type"] == "image/png"
+    assert (
+        tool_attachments[0]["content_url"]
+        == f"/api/attachments/{attachment.attachment_id}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_attach_to_response_persists_same_turn_tool_attachment_on_closing_reply(
+    api_test_client: AsyncClient, api_mock_llm_client: RuleBasedMockLLMClient
+) -> None:
+    """Calling attach_to_response on an attachment produced earlier in the same
+    turn still persists it on both the attach_to_response tool row and the
+    closing assistant reply.
+    """
+    conversation_id = "web_conv_same_turn_attach_to_response"
+    generated_id_holder: list[str] = []
+
+    def round_matcher(step: int) -> Callable[[MatcherArgs], bool]:
+        def _match(args: MatcherArgs) -> bool:
+            messages = args.get("messages", [])
+            tool_messages = [msg for msg in messages if msg.role == "tool"]
+            if len(tool_messages) != step:
+                return False
+            if step == 1:
+                match = re.search(
+                    r"Attachment ID\(s\):\s*([0-9a-f-]+)",
+                    str(tool_messages[0].content or ""),
+                )
+                if match:
+                    generated_id_holder[:] = [match.group(1)]
+            return True
+
+        return _match
+
+    api_mock_llm_client.rules = [
+        (
+            round_matcher(0),
+            LLMOutput(
+                content="Generating it.",
+                tool_calls=[
+                    ToolCallItem(
+                        id="call_gen_first",
+                        type="function",
+                        function=ToolCallFunction(
+                            name="generate_image",
+                            arguments=json.dumps({"prompt": "A chart"}),
+                        ),
+                    )
+                ],
+            ),
+        ),
+        (
+            round_matcher(1),
+            lambda args: LLMOutput(
+                content="Attaching it.",
+                tool_calls=[
+                    ToolCallItem(
+                        id="call_attach_second",
+                        type="function",
+                        function=ToolCallFunction(
+                            name="attach_to_response",
+                            arguments=json.dumps({
+                                "attachment_ids": list(generated_id_holder)
+                            }),
+                        ),
+                    )
+                ],
+            ),
+        ),
+    ]
+    api_mock_llm_client.default_response = LLMOutput(
+        content="Here is the file I attached."
+    )
+
+    response = await run_chat_turn_stream(
+        api_test_client,
+        {
+            "prompt": "Generate and attach the chart",
+            "conversation_id": conversation_id,
+            "interface_type": "web",
+        },
+    )
+    assert response.status_code == 200
+    assert len(generated_id_holder) == 1
+    attachment_id = generated_id_holder[0]
+
+    history_response = await api_test_client.get(
+        f"/api/v1/chat/conversations/{conversation_id}/messages"
+    )
+    assert history_response.status_code == 200
+    messages = history_response.json()["messages"]
+
+    attach_row = next(
+        message
+        for message in messages
+        if message["role"] == "tool" and message["tool_call_id"] == "call_attach_second"
+    )
+    assert [att["attachment_id"] for att in attach_row["attachments"] or []] == [
+        attachment_id
+    ]
+
+    closing_rows = [
+        message
+        for message in messages
+        if message["role"] == "assistant" and message["tool_calls"] is None
+    ]
+    assert len(closing_rows) == 1
+    closing_attachments = closing_rows[0]["attachments"] or []
+    assert [att["attachment_id"] for att in closing_attachments] == [attachment_id]
+    assert closing_attachments[0]["content_url"] == f"/api/attachments/{attachment_id}"
+    assert closing_attachments[0]["mime_type"] == "image/png"
 
 
 @pytest.mark.asyncio

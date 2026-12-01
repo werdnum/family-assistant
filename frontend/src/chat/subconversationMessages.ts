@@ -1,5 +1,6 @@
 import { LOADING_MARKER } from './constants';
 import { interleaveTextAndToolCalls, isToolCallDisplay } from './orderedParts';
+import { responseAttachmentKey, suppressDuplicateTurnAttachments } from './responseImages';
 import { isTerminalToolOutcome, type TerminalToolOutcome } from './toolOutcome';
 import type {
   ActiveTurnInfo,
@@ -232,6 +233,10 @@ export function buildSubconversationMessages(
         content.push({ type: 'text', text: '' });
       }
 
+      const ownAttachmentKeys = (msg.attachments ?? [])
+        .map(responseAttachmentKey)
+        .filter((key): key is string => key !== null);
+
       processed.push({
         id: `sub_msg_${msg.internal_id}`,
         role: 'assistant',
@@ -242,6 +247,7 @@ export function buildSubconversationMessages(
         reasoning_info: msg.reasoning_info ?? undefined,
         internalId: Number(msg.internal_id),
         hasOwnAttachments: (msg.attachments?.length ?? 0) > 0,
+        ownAttachmentKeys: ownAttachmentKeys.length > 0 ? ownAttachmentKeys : undefined,
         processing_profile_id: msg.processing_profile_id ?? undefined,
       });
       continue;
@@ -298,7 +304,7 @@ export function buildSubconversationMessages(
     }
     merged.push(message);
   }
-  return merged;
+  return suppressDuplicateTurnAttachments(merged);
 }
 
 /** Build the live streaming assistant `Message` bubble for an active subconversation turn. */
@@ -396,6 +402,7 @@ export function convertSubconversationMessage(message: Message) {
         reasoning_info: message.reasoning_info,
         internal_id: message.internalId,
         has_own_attachments: message.hasOwnAttachments,
+        suppressed_response_attachment_keys: message.suppressedResponseAttachmentKeys,
         turn_id: message.turnId,
         unrateable: true,
       },

@@ -41,6 +41,7 @@ import { interleaveTextAndToolCalls, isToolCallDisplay, toolCallParts } from './
 import ProfileSelector from './ProfileSelector';
 import { getProfileDisplayName } from './profileNames';
 import { type ModelTier, useProfiles } from './profilesContext';
+import { responseAttachmentKey, suppressDuplicateTurnAttachments } from './responseImages';
 import { ShareConversationButton } from './ShareConversationButton';
 import { ShareMessageDialog, sharedReplyId } from './ShareMessageDialog';
 import { type ContinueAnchor, StartThreadDialog, threadProfiles } from './StartThreadDialog';
@@ -436,6 +437,15 @@ export function mergeConsecutiveToolOnlyAssistantMessages(messages: Message[]): 
         content: [...previousMessage.content, ...message.content],
         internalId: message.internalId ?? previousMessage.internalId,
         hasOwnAttachments: message.hasOwnAttachments,
+        ownAttachmentKeys:
+          previousMessage.ownAttachmentKeys || message.ownAttachmentKeys
+            ? Array.from(
+                new Set([
+                  ...(previousMessage.ownAttachmentKeys ?? []),
+                  ...(message.ownAttachmentKeys ?? []),
+                ])
+              )
+            : undefined,
         status:
           previousMessage.status?.type === 'running' || message.status?.type === 'running'
             ? { type: 'running' }
@@ -1756,6 +1766,10 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
                 const args = parseToolArguments(argumentSource);
                 const argsText =
                   typeof argumentSource === 'string' ? argumentSource : JSON.stringify(args);
+                const directToolAttachments =
+                  toolName === 'attach_to_response'
+                    ? toolAttachments.get(toolCall.id)?.map(normalizeAttachmentForToolArtifact)
+                    : undefined;
 
                 content.push({
                   type: 'tool-call',
@@ -1764,6 +1778,12 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
                   args: args as Record<string, unknown>,
                   argsText: argsText,
                   result: toolResponse ?? undefined,
+                  ...(directToolAttachments && directToolAttachments.length > 0
+                    ? {
+                        attachments: directToolAttachments,
+                        artifact: { attachments: directToolAttachments },
+                      }
+                    : {}),
                   outcome: toolOutcomes.get(toolCall.id),
                   awaitingResult:
                     toolResponse === undefined &&
@@ -1782,6 +1802,10 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
 
             if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
               msg.tool_calls.forEach((toolCall) => {
+                const toolName = toolCall.function?.name || toolCall.name || 'unknown';
+                if (toolName === 'attach_to_response') {
+                  return;
+                }
                 const attachments = toolAttachments.get(toolCall.id);
                 if (attachments && attachments.length > 0) {
                   allToolAttachments.push(...attachments.map(normalizeAttachmentForToolArtifact));
@@ -1809,6 +1833,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
             }
 
             const assistantAttachments = msg.attachments;
+            const ownAttachmentKeys: string[] = [];
             if (Array.isArray(assistantAttachments) && assistantAttachments.length > 0) {
               allToolAttachments.push(
                 ...assistantAttachments.map(normalizeAttachmentForToolArtifact)
@@ -1816,6 +1841,10 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               assistantAttachments.forEach((att) => {
                 if (typeof att.attachment_id === 'string') {
                   allAttachmentIds.push(att.attachment_id);
+                }
+                const key = responseAttachmentKey(att);
+                if (key) {
+                  ownAttachmentKeys.push(key);
                 }
               });
             }
@@ -1849,6 +1878,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               reasoning_info: msg.reasoning_info ?? undefined,
               internalId: Number(msg.internal_id),
               hasOwnAttachments: (msg.attachments?.length ?? 0) > 0,
+              ownAttachmentKeys: ownAttachmentKeys.length > 0 ? ownAttachmentKeys : undefined,
               echoed_from_thread: msg.echoed_from_thread ?? undefined,
               moved_to_thread: msg.moved_to_thread ?? undefined,
               started_thread: msg.started_thread ?? undefined,
@@ -1930,11 +1960,13 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         });
 
         // Ensure all messages have content as arrays before setting
-        let messagesWithArrayContent = mergeConsecutiveToolOnlyAssistantMessages(
-          processedMessages.map((msg) => ({
-            ...msg,
-            content: Array.isArray(msg.content) ? msg.content : msg.content ? [msg.content] : [],
-          }))
+        let messagesWithArrayContent = suppressDuplicateTurnAttachments(
+          mergeConsecutiveToolOnlyAssistantMessages(
+            processedMessages.map((msg) => ({
+              ...msg,
+              content: Array.isArray(msg.content) ? msg.content : msg.content ? [msg.content] : [],
+            }))
+          )
         );
 
         // In-app notification for out-of-band assistant replies. The hub's
@@ -2940,6 +2972,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           review_rejection: message.review_rejection,
           internal_id: message.internalId,
           has_own_attachments: message.hasOwnAttachments,
+          suppressed_response_attachment_keys: message.suppressedResponseAttachmentKeys,
           turn_id: message.turnId,
           feedback: message.feedback,
           unrateable: message.unrateable,

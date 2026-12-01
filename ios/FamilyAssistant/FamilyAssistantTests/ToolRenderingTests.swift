@@ -427,6 +427,163 @@ final class ToolRenderingTests: XCTestCase {
         """)
 
         XCTAssertTrue(try XCTUnwrap(messages.first).inlineImageAttachments.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(messages.first).hoistedFileAttachments.isEmpty)
+    }
+
+    /// A non-image file produced by a tool (such as a CSV export) must still be
+    /// hoisted onto the bubble with a download URL rather than buried inside
+    /// the collapsed tool group.
+    func testNonImageToolAttachmentIsHoistedWithResolvedDownloadURL() throws {
+        let messages = try renderMessages("""
+        [
+          {
+            "internal_id": 61,
+            "turn_id": "turn-csv-legacy",
+            "role": "assistant",
+            "content": "",
+            "timestamp": "2026-07-01T12:00:00Z",
+            "tool_calls": [
+              {"id": "call-csv", "type": "function",
+               "function": {"name": "execute_script", "arguments": "{}"}}
+            ]
+          },
+          {
+            "internal_id": 62,
+            "turn_id": "turn-csv-legacy",
+            "role": "tool",
+            "tool_call_id": "call-csv",
+            "content": "ok",
+            "timestamp": "2026-07-01T12:00:01Z",
+            "attachments": [
+              {
+                "type": "tool_result",
+                "attachment_id": "att-csv-1",
+                "mime_type": "text/csv",
+                "description": "mnt_info.csv"
+              }
+            ]
+          },
+          {
+            "internal_id": 63,
+            "turn_id": "turn-csv-legacy",
+            "role": "assistant",
+            "content": "Downloaded mnt_info.csv.",
+            "timestamp": "2026-07-01T12:00:02Z"
+          }
+        ]
+        """)
+
+        let grouped = ChatViewModel.groupToolCallTurns(messages)
+        XCTAssertEqual(grouped.count, 2)
+        // Legacy turn: closing reply has no attachments, so the tool bubble
+        // hoists the CSV file visibly out of its collapsed tool group.
+        XCTAssertEqual(grouped[0].hoistedFileAttachments.map(\.attachmentID), ["att-csv-1"])
+        XCTAssertEqual(grouped[0].hoistedFileAttachments.first?.contentURL, "/api/attachments/att-csv-1")
+        XCTAssertEqual(grouped[0].hoistedFileAttachments.first?.name, "mnt_info.csv")
+        XCTAssertTrue(grouped[1].hoistedFileAttachments.isEmpty)
+    }
+
+    /// When the closing assistant reply carries the turn's delivered file (or
+    /// image), earlier tool-call bubbles of the same turn suppress hoisting it
+    /// so the attachment renders once — right on the reply bubble.
+    func testClosingReplyAttachmentSuppressesHoistingFromEarlierToolBubbleInSameTurn() throws {
+        let messages = try renderMessages("""
+        [
+          {
+            "internal_id": 64,
+            "turn_id": "turn-csv-new",
+            "role": "assistant",
+            "content": "",
+            "timestamp": "2026-07-01T12:00:00Z",
+            "tool_calls": [
+              {"id": "call-fetch", "type": "function",
+               "function": {"name": "execute_script", "arguments": "{}"}},
+              {"id": "call-attach", "type": "function",
+               "function": {"name": "attach_to_response", "arguments": "{\\"attachment_ids\\":[\\"att-csv-2\\",\\"att-img-2\\"]}"}}
+            ]
+          },
+          {
+            "internal_id": 65,
+            "turn_id": "turn-csv-new",
+            "role": "tool",
+            "tool_call_id": "call-fetch",
+            "content": "ok",
+            "timestamp": "2026-07-01T12:00:01Z",
+            "attachments": [
+              {
+                "type": "tool_result",
+                "attachment_id": "att-csv-2",
+                "mime_type": "text/csv",
+                "description": "mnt_info.csv",
+                "content_url": "/api/attachments/att-csv-2"
+              },
+              {
+                "type": "tool_result",
+                "attachment_id": "att-img-2",
+                "mime_type": "image/png",
+                "description": "chart.png",
+                "content_url": "/api/attachments/att-img-2"
+              }
+            ]
+          },
+          {
+            "internal_id": 66,
+            "turn_id": "turn-csv-new",
+            "role": "tool",
+            "tool_call_id": "call-attach",
+            "content": "{\\"status\\":\\"attachments_queued\\"}",
+            "timestamp": "2026-07-01T12:00:02Z",
+            "attachments": [
+              {
+                "type": "tool_result",
+                "attachment_id": "att-csv-2",
+                "mime_type": "text/csv",
+                "description": "mnt_info.csv",
+                "content_url": "/api/attachments/att-csv-2"
+              },
+              {
+                "type": "tool_result",
+                "attachment_id": "att-img-2",
+                "mime_type": "image/png",
+                "description": "chart.png",
+                "content_url": "/api/attachments/att-img-2"
+              }
+            ]
+          },
+          {
+            "internal_id": 67,
+            "turn_id": "turn-csv-new",
+            "role": "assistant",
+            "content": "Downloaded mnt_info.csv and attached it.",
+            "timestamp": "2026-07-01T12:00:03Z",
+            "attachments": [
+              {
+                "type": "attachment_reference",
+                "attachment_id": "att-csv-2",
+                "mime_type": "text/csv",
+                "description": "mnt_info.csv",
+                "content_url": "/api/attachments/att-csv-2"
+              },
+              {
+                "type": "attachment_reference",
+                "attachment_id": "att-img-2",
+                "mime_type": "image/png",
+                "description": "chart.png",
+                "content_url": "/api/attachments/att-img-2"
+              }
+            ]
+          }
+        ]
+        """)
+
+        let grouped = ChatViewModel.groupToolCallTurns(messages)
+        XCTAssertEqual(grouped.count, 2)
+        // Tool bubble stays collapsed without hoisting duplicates.
+        XCTAssertTrue(grouped[0].hoistedFileAttachments.isEmpty)
+        XCTAssertTrue(grouped[0].inlineImageAttachments.isEmpty)
+        // Closing reply bubble presents both visibly.
+        XCTAssertEqual(grouped[1].hoistedFileAttachments.map(\.attachmentID), ["att-csv-2"])
+        XCTAssertEqual(grouped[1].inlineImageAttachments.map(\.attachmentID), ["att-img-2"])
     }
 
     /// The collector decides *what* to show; this checks the bubble actually

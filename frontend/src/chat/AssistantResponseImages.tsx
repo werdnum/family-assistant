@@ -1,8 +1,43 @@
 import { useAuiState } from '@assistant-ui/react';
-import { ImageOffIcon } from 'lucide-react';
+import { DownloadIcon, FileIcon, ImageOffIcon } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ImageLightbox } from '@/components/ui/image-lightbox';
-import { collectResponseImages, type ResponseImage } from './responseImages';
+import {
+  collectResponseFiles,
+  collectResponseImages,
+  type ResponseFile,
+  type ResponseImage,
+} from './responseImages';
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const FileAttachmentCard: React.FC<{ file: ResponseFile }> = ({ file }) => (
+  <a
+    href={file.url}
+    target="_blank"
+    rel="noopener noreferrer"
+    download={file.name}
+    className="flex max-w-full items-center gap-2.5 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-sm transition-colors hover:bg-accent/50"
+    data-testid="response-file-download"
+  >
+    <FileIcon size={16} className="shrink-0 text-muted-foreground" />
+    <div className="min-w-0 flex-1">
+      <div className="truncate font-medium text-foreground">{file.name}</div>
+      {file.size !== undefined && (
+        <div className="text-xs text-muted-foreground">{formatFileSize(file.size)}</div>
+      )}
+    </div>
+    <DownloadIcon size={14} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+  </a>
+);
 
 const ImageTile: React.FC<{ image: ResponseImage; onOpen: () => void }> = ({ image, onOpen }) => {
   const [failed, setFailed] = useState(false);
@@ -45,12 +80,8 @@ const ImageTile: React.FC<{ image: ResponseImage; onOpen: () => void }> = ({ ima
 };
 
 /**
- * Images the assistant attached to its reply, rendered inline in the response.
- *
- * The attachments themselves ride along as `attach_to_response` tool-call parts,
- * which live inside a tool group that collapses once the turn completes — so
- * without this the user only sees a paperclip they have to expand. Non-image
- * attachments stay in the tool group, where the name and download link are.
+ * Images and downloadable files the assistant attached to its reply, rendered
+ * directly in the response rather than hidden inside a collapsed tool group.
  */
 export const AssistantResponseImages: React.FC = () => {
   // Serialize inside the selector so a fresh array on every store read doesn't
@@ -60,30 +91,53 @@ export const AssistantResponseImages: React.FC = () => {
     if (!message) {
       return undefined;
     }
-    return JSON.stringify(collectResponseImages(message.content));
+    const rawSuppressed = (
+      message.metadata?.custom as { suppressed_response_attachment_keys?: unknown } | undefined
+    )?.suppressed_response_attachment_keys;
+    const suppressedKeys = Array.isArray(rawSuppressed)
+      ? new Set(rawSuppressed.filter((key): key is string => typeof key === 'string'))
+      : undefined;
+    return JSON.stringify({
+      images: collectResponseImages(message.content, suppressedKeys),
+      files: collectResponseFiles(message.content, suppressedKeys),
+    });
   });
-  const images = useMemo<ResponseImage[]>(
-    () => (serialized ? (JSON.parse(serialized) as ResponseImage[]) : []),
+  const { images, files } = useMemo<{ images: ResponseImage[]; files: ResponseFile[] }>(
+    () =>
+      serialized
+        ? (JSON.parse(serialized) as { images: ResponseImage[]; files: ResponseFile[] })
+        : { images: [], files: [] },
     [serialized]
   );
 
   const [openIndex, setOpenIndex] = useState<number | null>(null);
 
-  if (images.length === 0) {
+  if (images.length === 0 && files.length === 0) {
     return null;
   }
 
   return (
-    <div className="mt-2 flex flex-wrap gap-3" data-testid="assistant-response-images">
-      {images.map((image, index) => (
-        <ImageTile key={image.key} image={image} onOpen={() => setOpenIndex(index)} />
-      ))}
-      <ImageLightbox
-        images={images}
-        index={openIndex}
-        onIndexChange={setOpenIndex}
-        onClose={() => setOpenIndex(null)}
-      />
-    </div>
+    <>
+      {images.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-3" data-testid="assistant-response-images">
+          {images.map((image, index) => (
+            <ImageTile key={image.key} image={image} onOpen={() => setOpenIndex(index)} />
+          ))}
+          <ImageLightbox
+            images={images}
+            index={openIndex}
+            onIndexChange={setOpenIndex}
+            onClose={() => setOpenIndex(null)}
+          />
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2" data-testid="assistant-response-files">
+          {files.map((file) => (
+            <FileAttachmentCard key={file.key} file={file} />
+          ))}
+        </div>
+      )}
+    </>
   );
 };

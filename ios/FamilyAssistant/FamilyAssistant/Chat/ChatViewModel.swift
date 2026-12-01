@@ -6468,6 +6468,26 @@ final class ChatViewModel {
                 grouped.append(message)
             }
         }
+        // When a turn's closing assistant bubble already carries an attachment,
+        // suppress hoisting that same attachment from earlier tool-call bubbles
+        // of the same turn so it renders once (on the closing reply).
+        var ownAttachmentKeysByTurn: [String: Set<String>] = [:]
+        for index in grouped.indices.reversed() {
+            let message = grouped[index]
+            guard message.role == .assistant, let turnID = message.turnID else {
+                continue
+            }
+            if !message.toolCalls.isEmpty,
+               let laterKeys = ownAttachmentKeysByTurn[turnID],
+               !laterKeys.isEmpty {
+                grouped[index].suppressedHoistedAttachmentKeys = laterKeys
+            }
+            if !message.attachments.isEmpty {
+                ownAttachmentKeysByTurn[turnID, default: []].formUnion(
+                    message.attachments.map(\.dedupeKey)
+                )
+            }
+        }
         return grouped
     }
 
