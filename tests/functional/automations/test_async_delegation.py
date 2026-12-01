@@ -398,6 +398,7 @@ class FakeWakeCapableSourceService:
             visibility_grants=None,
             default_note_visibility_labels=None,
         )
+        self.app_config = AppConfig()
         self.processing_services_registry = {"target_profile": target_service}
         self.plugins = None
         self.attachment_registry = None
