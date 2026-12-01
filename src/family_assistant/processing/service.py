@@ -69,6 +69,7 @@ from family_assistant.storage.delegation_runs import (
 from family_assistant.storage.history_compaction import HistoryScope
 from family_assistant.threads.echo import announce_home_change, echo_finished_turn
 from family_assistant.tools.live_meta import LiveMetaToolsProvider
+from family_assistant.tools.on_demand import OnDemandToolsView
 from family_assistant.utils.clock import Clock, SystemClock
 from family_assistant.utils.text_normalization import normalize_latex_to_unicode
 
@@ -135,7 +136,6 @@ if TYPE_CHECKING:
     from family_assistant.telegram.protocols import ConfirmationUIManager
     from family_assistant.threads.echo import HomeActivityPublisher
     from family_assistant.tools.infrastructure import ToolsProvider
-    from family_assistant.tools.on_demand import OnDemandToolsView
     from family_assistant.tools.types import EventSourcesById
 
 logger = logging.getLogger(__name__)
@@ -1584,16 +1584,30 @@ class ProcessingService:
 
         See docs/design/voice-mode-on-demand-tools.md.
         """
-        if self.on_demand_view is None:
-            return self.tools_provider
         if self._live_tools_provider is None:
+            view = self._live_on_demand_view()
+            if view is None:
+                return self.tools_provider
             self._live_tools_provider = LiveMetaToolsProvider(
-                self.on_demand_view,
+                view,
                 excluded_tool_names=frozenset(
                     self.app_config.gemini_live_config.tools.excluded_tools
                 ),
             )
         return self._live_tools_provider
+
+    def _live_on_demand_view(self) -> OnDemandToolsView | None:
+        """The profile's on-demand view, widened by the Live-only on-demand list."""
+        voice_on_demand = set(self.app_config.gemini_live_config.tools.on_demand_tools)
+        if not voice_on_demand:
+            return self.on_demand_view
+        if self.on_demand_view is None:
+            return OnDemandToolsView(self.tools_provider, voice_on_demand)
+        return OnDemandToolsView(
+            self.on_demand_view.wrapped_provider,
+            set(self.on_demand_view.on_demand_tool_names) | voice_on_demand,
+            set(self.on_demand_view.on_demand_mcp_server_ids),
+        )
 
     async def delegation_catalog_addition(self) -> str:
         """Return a system-prompt section listing delegation targets, or "".

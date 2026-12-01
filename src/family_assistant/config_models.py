@@ -1375,6 +1375,15 @@ class GeminiLiveToolsConfig(BaseModel):
     docs/design/voice-mode-on-demand-tools.md.
     """
 
+    on_demand_tools: list[str] = Field(default_factory=list)
+    """Tools a Live session reaches through ``search_tools``, though chat declares them.
+
+    Added to the profile's own on-demand set for Live sessions only: every
+    declared tool's schema is paid for in every call's setup, and a voice call
+    uses a narrower set of tools than chat. Names a profile does not have are
+    ignored, since one list serves every profile a call can use.
+    """
+
     excluded_tools: list[str] = Field(default_factory=list)
     """Tools a Live session never offers or runs, though chat may.
 

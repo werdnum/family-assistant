@@ -474,6 +474,48 @@ gemini_live_config:
     # call_tool meta-tools instead. Set false to declare every advertisable
     # tool up front. See docs/design/voice-mode-on-demand-tools.md.
     on_demand: true
+    # Declared in chat but reached through search_tools in a call. Every
+    # declared schema is sent in every call's setup, and a call (mostly from
+    # the car) uses far fewer tools than chat. What stays declared is what a
+    # hands-free call reaches for often enough that a miss would be noticed:
+    # notes, calendar, reminders, messages, weather, home status, web search,
+    # delegation and the core Maps tools. See docs/design/voice-tool-surface.md.
+    on_demand_tools:
+      # Gmail and Drive, reached through the Email and Drive skill
+      - "gmail_search"
+      - "gmail_get_message"
+      - "gmail_get_attachment"
+      - "gmail_create_draft"
+      - "drive_search"
+      - "drive_get_file"
+      - "drive_write_file"
+      # Self-describing utilities, listed by name in the search_tools catalog
+      - "get_message_history"
+      - "get_full_document_content"
+      - "ingest_document_from_url"
+      - "report_technical_problem"
+      - "read_text_attachment"
+      - "get_user_documentation_content"
+      - "post_to_conversation"
+      - "jq_query"
+      - "attach_to_response"
+      - "get_attachment_info"
+      - "delete_note"
+      - "list_calendars"
+      - "read_home_messages"
+      - "convert_time"
+      - "maps_geocode"
+      - "maps_reverse_geocode"
+      - "maps_elevation"
+      - "brave_news_search"
+    # Never offered in a call. Threads are a chat-screen concept, and memory
+    # curation runs after a conversation, not inside one. An operator list
+    # replaces this one, so restate these there.
+    excluded_tools:
+      - "start_thread"
+      - "finish_thread"
+      - "list_threads"
+      - "propose_memory_edits"
   # Voice configuration
   voice:
     # Prebuilt voice name (e.g., "Puck", "Kore", "Charon", "Fenrir", "Aoede")
