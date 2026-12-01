@@ -1303,12 +1303,10 @@ def resolve_delegation_target(
 
     live_targets = (
         processing_service.app_config.gemini_live_config.tools.delegation_targets
+        if exec_context.interface_type in LIVE_INTERFACE_TYPES
+        else None
     )
-    if (
-        exec_context.interface_type in LIVE_INTERFACE_TYPES
-        and live_targets is not None
-        and target_service_id not in live_targets
-    ):
+    if live_targets is not None and target_service_id not in live_targets:
         return (
             None,
             None,
