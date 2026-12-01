@@ -508,6 +508,12 @@ gemini_live_config:
       - "maps_reverse_geocode"
       - "maps_elevation"
       - "brave_news_search"
+    # The only profile a call delegates to. A call rarely delegates (none of
+    # 662 delegations in the 60 days to 2026-12-01 started in one), and the
+    # full catalog of targets cost 10 KB of every call's instruction. The
+    # default assistant gets a whole chat turn and sub-delegates from there.
+    delegation_targets:
+      - "default_assistant"
     # Never offered in a call. Threads are a chat-screen concept, and memory
     # curation runs after a conversation, not inside one. An operator list
     # replaces this one, so restate these there.

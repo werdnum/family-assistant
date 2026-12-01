@@ -1513,12 +1513,14 @@ class ProcessingService:
                 return index + 1
         return len(messages_for_llm)
 
-    def render_available_service_profiles(self) -> str:
+    def render_available_service_profiles(
+        self, *, only: Collection[str] | None = None
+    ) -> str:
         """Render the catalog of delegatable service profiles.
 
         Sourced from the live processing-services registry so it reflects the
         operator's configured profiles (including custom ones). Returns an empty
-        string when no registry is available.
+        string when no registry is available. *only* narrows it to those ids.
         """
         if not self.processing_services_registry:
             return ""
@@ -1528,13 +1530,16 @@ class ProcessingService:
         registry = {
             profile_id: service
             for profile_id, service in self.processing_services_registry.items()
-            if (
-                allowed := getattr(
-                    service.service_config, "allowed_delegation_sources", None
+            if (only is None or profile_id in only)
+            and (
+                (
+                    allowed := getattr(
+                        service.service_config, "allowed_delegation_sources", None
+                    )
                 )
+                is None
+                or source_id in allowed
             )
-            is None
-            or source_id in allowed
         }
         if not registry:
             return ""
@@ -1609,7 +1614,9 @@ class ProcessingService:
             set(self.on_demand_view.on_demand_mcp_server_ids),
         )
 
-    async def delegation_catalog_addition(self) -> str:
+    async def delegation_catalog_addition(
+        self, *, only: Collection[str] | None = None
+    ) -> str:
         """Return a system-prompt section listing delegation targets, or "".
 
         This used to live in the delegate_to_service schema. It is now appended
@@ -1619,7 +1626,7 @@ class ProcessingService:
         otherwise miss it). Returns "" when the profile cannot delegate or the
         registry is empty.
         """
-        catalog = self.render_available_service_profiles()
+        catalog = self.render_available_service_profiles(only=only)
         if not catalog:
             return ""
         from family_assistant.tools.infrastructure import (  # noqa: PLC0415

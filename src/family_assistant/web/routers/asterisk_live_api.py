@@ -1606,7 +1606,11 @@ async def asterisk_live_endpoint(
 
                 aggregated_context = ""
                 if isinstance(telephone_service, ProcessingService):
-                    addition = await telephone_service.delegation_catalog_addition()
+                    addition = await telephone_service.delegation_catalog_addition(
+                        only=(
+                            telephone_service.app_config.gemini_live_config.tools.delegation_targets
+                        )
+                    )
                     if addition:
                         system_instruction = f"{system_instruction}\n\n{addition}"
                     if telephone_service.service_config.include_aggregated_context:

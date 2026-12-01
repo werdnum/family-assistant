@@ -287,7 +287,9 @@ async def _format_system_prompt(
     for key, value in format_args.items():
         formatted = formatted.replace(f"{{{key}}}", str(value))
 
-    delegation_addition = await processing_service.delegation_catalog_addition()
+    delegation_addition = await processing_service.delegation_catalog_addition(
+        only=processing_service.app_config.gemini_live_config.tools.delegation_targets
+    )
     if delegation_addition:
         formatted = f"{formatted}\n\n{delegation_addition}"
     if tools_addition:

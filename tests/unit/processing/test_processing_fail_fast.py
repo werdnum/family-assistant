@@ -971,6 +971,17 @@ def test_the_catalog_lists_delegation_presets_apart_from_tiers() -> None:
 
 
 @pytest.mark.no_db
+def test_the_catalog_can_be_narrowed_to_named_targets() -> None:
+    service = _make_service()
+    service.processing_services_registry = _registry_with_profiles()
+
+    rendered = service.render_available_service_profiles(only={"bare_profile"})
+
+    assert "- ID: bare_profile," in rendered
+    assert "browser_profile" not in rendered
+
+
+@pytest.mark.no_db
 def test_the_catalog_lists_presets_most_profiles_share_once() -> None:
     """Inherited presets would otherwise repeat under nearly every profile."""
     sol = ModelTierOption(id="gpt_6_sol", label="GPT-6 Sol")

@@ -1384,6 +1384,15 @@ class GeminiLiveToolsConfig(BaseModel):
     ignored, since one list serves every profile a call can use.
     """
 
+    delegation_targets: list[str] | None = None
+    """The only profiles a Live session may delegate to; ``None`` allows all.
+
+    A call rarely delegates, and the full catalog of targets is one of the
+    largest parts of its system instruction. Narrowing it to a general profile
+    that can sub-delegate keeps the catalog to a line without losing reach.
+    Both the catalog and ``delegate_to_service`` apply it.
+    """
+
     excluded_tools: list[str] = Field(default_factory=list)
     """Tools a Live session never offers or runs, though chat may.
 
