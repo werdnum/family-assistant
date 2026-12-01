@@ -1301,9 +1301,13 @@ def resolve_delegation_target(
             ),
         )
 
+    # A delegated turn runs in a subconversation and keeps the telephone
+    # interface type, so only the call's own turn is limited; the target it
+    # hands off to may delegate onward.
     live_targets = (
         processing_service.app_config.gemini_live_config.tools.delegation_targets
         if exec_context.interface_type in LIVE_INTERFACE_TYPES
+        and exec_context.subconversation_id is None
         else None
     )
     if live_targets is not None and target_service_id not in live_targets:

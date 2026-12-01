@@ -12,7 +12,9 @@ from family_assistant.tools.services import resolve_delegation_target
 from family_assistant.tools.types import ToolExecutionContext
 
 
-def _context(interface_type: str) -> ToolExecutionContext:
+def _context(
+    interface_type: str, subconversation_id: str | None = None
+) -> ToolExecutionContext:
     """Only what target resolution reads: the registry, config and interface."""
 
     def profile(profile_id: str) -> SimpleNamespace:
@@ -36,7 +38,9 @@ def _context(interface_type: str) -> ToolExecutionContext:
     return cast(
         "ToolExecutionContext",
         SimpleNamespace(
-            interface_type=interface_type, processing_service=processing_service
+            interface_type=interface_type,
+            subconversation_id=subconversation_id,
+            processing_service=processing_service,
         ),
     )
 
@@ -64,6 +68,15 @@ def test_a_call_can_delegate_to_a_named_target() -> None:
 
 def test_chat_is_not_limited_by_the_call_targets() -> None:
     target, _, error = resolve_delegation_target(_context("web"), "browser_profile")
+
+    assert error is None
+    assert target is not None
+
+
+def test_a_turn_delegated_from_a_call_can_delegate_onward() -> None:
+    target, _, error = resolve_delegation_target(
+        _context("telephone", subconversation_id="sub-1"), "browser_profile"
+    )
 
     assert error is None
     assert target is not None
