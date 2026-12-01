@@ -71,6 +71,7 @@ private final class FakeAudioIO: VoiceAudioIO {
     private(set) var started = false
     private(set) var stopped = false
     private(set) var enqueued: [Data] = []
+    private(set) var playedCues: [Data] = []
     private(set) var flushCount = 0
     private(set) var muted = false
 
@@ -89,6 +90,10 @@ private final class FakeAudioIO: VoiceAudioIO {
     func enqueue(_ pcm24k: Data) {
         enqueued.append(pcm24k)
         isDucked = !pcm24k.isEmpty
+    }
+
+    func playCue(_ pcm24k: Data) {
+        playedCues.append(pcm24k)
     }
 
     func finishPlayback() {
@@ -256,6 +261,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         connectionTimeout: Duration = .seconds(30),
         profileID: String? = nil,
         preferCarAudioVAD: Bool = false,
+        playConnectChime: Bool = true,
         diagnostics: VoiceConnectionDiagnostics = VoiceConnectionDiagnostics(sink: { _, _, _ in })
     ) -> VoiceSessionViewModel {
         VoiceSessionViewModel(
@@ -266,6 +272,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
             permission: FakePermission(granted: permissionGranted),
             profileID: profileID,
             preferCarAudioVAD: preferCarAudioVAD,
+            playConnectChime: playConnectChime,
             sessionFactory: { [session] in session! },
             sessionTimeoutOverride: timeout,
             connectionTimeout: connectionTimeout,
@@ -571,6 +578,75 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(session.connectedActivityDetection, tokenProvider.carAudioActivityDetection)
         let selected = try XCTUnwrap(recorder.records.first { $0.0 == "vad_selected" })
         XCTAssertEqual(selected.1["vad_profile"], "car_audio")
+    }
+
+    func testSetupCompletePlaysConnectChimeOnceWithoutMarkingAssistantSpeaking() async throws {
+        let model = makeModel()
+        await model.start()
+        XCTAssertTrue(audio.playedCues.isEmpty)
+
+        session.emit(.setupComplete)
+        try await waitUntil { model.phase == .active }
+
+        XCTAssertEqual(audio.playedCues, [VoiceAudioCue.connectedChimePCM24k])
+        XCTAssertFalse(model.isAssistantSpeaking)
+
+        // Duplicate setupComplete events must not replay the chime.
+        session.emit(.setupComplete)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(audio.playedCues.count, 1)
+    }
+
+    func testConnectChimeCanBeDisabled() async throws {
+        let model = makeModel(playConnectChime: false)
+        await model.start()
+
+        session.emit(.setupComplete)
+        try await waitUntil { model.phase == .active }
+
+        XCTAssertTrue(audio.playedCues.isEmpty)
+    }
+
+    func testConnectedChimeAudioIsBoundedAndClickFree() {
+        let data = VoiceAudioCue.connectedChimePCM24k
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        XCTAssertEqual(data.count % MemoryLayout<Int16>.size, 0)
+        XCTAssertEqual(sampleCount, Int((0.220 * VoiceAudioFormat.outputSampleRate).rounded()))
+
+        let samples = data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        XCTAssertEqual(samples.first, 0)
+        XCTAssertLessThanOrEqual(abs(Int(samples.last ?? 0)), 16)
+
+        let peak = samples.map { abs(Int($0)) }.max() ?? 0
+        XCTAssertGreaterThan(peak, 2000)
+        XCTAssertLessThan(peak, Int(Int16.max))
+    }
+
+    func testVoiceCueGateSilencesUntilReleaseAndSupportsFallback() {
+        var gate = VoiceCueGate()
+        XCTAssertFalse(gate.isSilencingMic)
+
+        let first = gate.cueScheduled()
+        XCTAssertTrue(gate.isSilencingMic)
+        let releaseToken = gate.cueFinished(generation: first.generation)
+        XCTAssertEqual(releaseToken, first.token)
+        XCTAssertTrue(gate.isSilencingMic)
+
+        // Stale token is ignored.
+        XCTAssertFalse(gate.release(token: first.token - 1))
+        XCTAssertTrue(gate.isSilencingMic)
+
+        XCTAssertTrue(gate.release(token: first.token))
+        XCTAssertFalse(gate.isSilencingMic)
+
+        // Safety fallback releases a cue whose playback callback never arrived,
+        // without clobbering a newer cue.
+        let second = gate.cueScheduled()
+        let third = gate.cueScheduled()
+        XCTAssertFalse(gate.forceRelease(token: second.token))
+        XCTAssertTrue(gate.isSilencingMic)
+        XCTAssertTrue(gate.forceRelease(token: third.token))
+        XCTAssertFalse(gate.isSilencingMic)
     }
 
     func testUnusableActivityDetectionIsRecordedAsFailure() async throws {

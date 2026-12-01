@@ -129,6 +129,7 @@ final class VoiceSessionViewModel {
     private var turnProducedAudio = false
     private var activityDetectionProfile = "default"
     private let preferCarAudioVAD: Bool
+    private let playConnectChime: Bool
 
     var pendingToolCallIDs: Set<String> {
         Set(toolTasks.keys)
@@ -149,6 +150,7 @@ final class VoiceSessionViewModel {
         permission: VoiceMicrophonePermission = SystemMicrophonePermission(),
         profileID: String? = nil,
         preferCarAudioVAD: Bool = false,
+        playConnectChime: Bool = true,
         sessionFactory: (@MainActor () -> VoiceLiveSession)? = nil,
         sessionTimeoutOverride: Duration? = nil,
         connectionTimeout: Duration = .seconds(30),
@@ -163,6 +165,7 @@ final class VoiceSessionViewModel {
         requestedProfileID = profileID
         resolvedProfileID = profileID
         self.preferCarAudioVAD = preferCarAudioVAD
+        self.playConnectChime = playConnectChime
         self.diagnostics = diagnostics
         self.connectionTimeout = connectionTimeout
         self.sessionFactory = sessionFactory ?? { GeminiLiveClient(diagnostics: diagnostics) }
@@ -368,6 +371,9 @@ final class VoiceSessionViewModel {
                 connectionTimeoutTask = nil
                 startupStage = "active"
                 diagnostics.record("setup_complete")
+                if playConnectChime {
+                    audio.playCue(VoiceAudioCue.connectedChimePCM24k)
+                }
                 // The Live API is ready; begin forwarding captured microphone audio.
                 startAudioPump(session: session)
             }
