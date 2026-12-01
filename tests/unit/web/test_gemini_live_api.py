@@ -337,6 +337,33 @@ async def test_profile_with_a_voice_prompt_uses_it_and_others_keep_their_own(
 
 
 @pytest.mark.asyncio
+async def test_voice_prompt_names_the_authenticated_user(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+) -> None:
+    # The native app authenticates with a token and has no browser session, so
+    # the name has to come from the authenticated user, not the session.
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+    fake_google = cast("Any", types.ModuleType("google"))
+    fake_google.genai = types.SimpleNamespace(Client=_FakeGenAIClient)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+
+    app = FastAPI()
+    app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
+    app.state.processing_service = _voice_processing_service(
+        "default-profile", voice_system_prompt="On a call with {user_name}."
+    )
+    app.state.config = AppConfig()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/api/gemini/ephemeral-token", json={})
+
+    assert "On a call with test_user." in response.json()["system_instruction"]
+
+
+@pytest.mark.asyncio
 async def test_ephemeral_token_reports_the_profile_it_resolved(
     monkeypatch: pytest.MonkeyPatch,
     db_engine: AsyncEngine,

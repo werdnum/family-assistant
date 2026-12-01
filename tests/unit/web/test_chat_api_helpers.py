@@ -3,10 +3,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from family_assistant.storage.types import MessageHistoryRow
-from family_assistant.web.routers.chat_api import (
-    _user_name_for_chat,  # noqa: PLC2701 - testing private helper directly
-    serialize_conversation_messages,
-)
+from family_assistant.web.routers.chat_api import serialize_conversation_messages
+from family_assistant.web.user_names import user_display_name
 
 
 def test_prefers_configured_user_label() -> None:
@@ -16,7 +14,7 @@ def test_prefers_configured_user_label() -> None:
         "user_identifier": "andrew@example.com",
     }
 
-    assert _user_name_for_chat(current_user) == "Andrew"
+    assert user_display_name(current_user) == "Andrew"
 
 
 def test_falls_back_to_oidc_name_when_label_missing() -> None:
@@ -25,13 +23,13 @@ def test_falls_back_to_oidc_name_when_label_missing() -> None:
         "user_identifier": "andrew@example.com",
     }
 
-    assert _user_name_for_chat(current_user) == "Andrew Garrett"
+    assert user_display_name(current_user) == "Andrew Garrett"
 
 
 def test_falls_back_to_user_identifier_when_name_missing() -> None:
     current_user = {"user_identifier": "andrew@example.com"}
 
-    assert _user_name_for_chat(current_user) == "andrew@example.com"
+    assert user_display_name(current_user) == "andrew@example.com"
 
 
 def test_token_auth_skips_stale_name_claim() -> None:
@@ -44,7 +42,7 @@ def test_token_auth_skips_stale_name_claim() -> None:
         "identity_source": "api_token",
     }
 
-    assert _user_name_for_chat(current_user) == "andrew@example.com"
+    assert user_display_name(current_user) == "andrew@example.com"
 
 
 def test_token_auth_still_prefers_configured_label() -> None:
@@ -55,7 +53,7 @@ def test_token_auth_still_prefers_configured_label() -> None:
         "source": "app_token_session",
     }
 
-    assert _user_name_for_chat(current_user) == "Andrew"
+    assert user_display_name(current_user) == "Andrew"
 
 
 def test_blank_values_are_skipped() -> None:
@@ -65,11 +63,11 @@ def test_blank_values_are_skipped() -> None:
         "user_identifier": "andrew@example.com",
     }
 
-    assert _user_name_for_chat(current_user) == "andrew@example.com"
+    assert user_display_name(current_user) == "andrew@example.com"
 
 
 def test_defaults_to_api_user_when_nothing_available() -> None:
-    assert _user_name_for_chat({}) == "API User"
+    assert user_display_name({}) == "API User"
 
 
 def _history_row(timestamp: datetime) -> MessageHistoryRow:

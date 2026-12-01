@@ -26,7 +26,6 @@ from family_assistant.processing.household_context import (
 from family_assistant.storage.database import Database
 from family_assistant.tools.infrastructure import get_tool_definitions_for_advertisement
 from family_assistant.tools.types import normalize_json_schema_type
-from family_assistant.web.auth import get_user_from_request
 from family_assistant.web.dependencies import (
     get_current_user,
     get_db,
@@ -34,6 +33,7 @@ from family_assistant.web.dependencies import (
 )
 from family_assistant.web.live_tools import resolve_live_tools
 from family_assistant.web.models import GeminiLiveConfig
+from family_assistant.web.user_names import user_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -235,18 +235,18 @@ class VoicePrompt:
 
 
 async def _get_formatted_system_prompt(
-    request: Request,
     processing_service: ProcessingService,
     *,
     acting_user_id: str | None,
+    user_name: str,
     tools_addition: str | None = None,
 ) -> VoicePrompt:
     """Get the formatted system prompt with context injected."""
     try:
         return await _format_system_prompt(
-            request,
             processing_service,
             acting_user_id=acting_user_id,
+            user_name=user_name,
             tools_addition=tools_addition,
         )
 
@@ -259,10 +259,10 @@ async def _get_formatted_system_prompt(
 
 
 async def _format_system_prompt(
-    request: Request,
     processing_service: ProcessingService,
     *,
     acting_user_id: str | None,
+    user_name: str,
     tools_addition: str | None = None,
 ) -> VoicePrompt:
     service_config = processing_service.service_config
@@ -277,8 +277,6 @@ async def _format_system_prompt(
     system_prompt_template = service_config.prompts.get(
         "voice_system_prompt"
     ) or service_config.prompts.get("system_prompt", "You are a helpful assistant.")
-    user = get_user_from_request(request)
-    user_name = user.get("name") if user else "User"
     format_args = {
         "user_name": user_name,
         "server_url": processing_service.server_url,
@@ -459,9 +457,9 @@ async def create_ephemeral_token(
 
     # Get formatted system prompt with context
     prompt = await _get_formatted_system_prompt(
-        request,
         target_service,
         acting_user_id=current_user["user_identifier"],
+        user_name=user_display_name(current_user),
         tools_addition=tools_addition,
     )
 
