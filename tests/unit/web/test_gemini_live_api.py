@@ -337,6 +337,33 @@ async def test_profile_with_a_voice_prompt_uses_it_and_others_keep_their_own(
 
 
 @pytest.mark.asyncio
+async def test_voice_prompt_names_the_authenticated_user(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+) -> None:
+    # The native app authenticates with a token and has no browser session, so
+    # the name has to come from the authenticated user, not the session.
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+    fake_google = cast("Any", types.ModuleType("google"))
+    fake_google.genai = types.SimpleNamespace(Client=_FakeGenAIClient)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+
+    app = FastAPI()
+    app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
+    app.state.processing_service = _voice_processing_service(
+        "default-profile", voice_system_prompt="On a call with {user_name}."
+    )
+    app.state.config = AppConfig()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/api/gemini/ephemeral-token", json={})
+
+    assert "On a call with test_user." in response.json()["system_instruction"]
+
+
+@pytest.mark.asyncio
 async def test_ephemeral_token_reports_the_profile_it_resolved(
     monkeypatch: pytest.MonkeyPatch,
     db_engine: AsyncEngine,
@@ -512,6 +539,76 @@ async def test_ephemeral_token_declares_meta_tools_for_on_demand_tools(
     }
     assert declared == {"list_notes", "search_tools", "call_tool"}
     assert "generate_image" in body["system_instruction"]
+
+
+@pytest.mark.asyncio
+async def test_voice_only_on_demand_tools_leave_chat_declarations_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+) -> None:
+    """A voice-only on-demand tool moves behind search_tools in the call only."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+
+    fake_google = cast("Any", types.ModuleType("google"))
+    fake_google.genai = types.SimpleNamespace(Client=_FakeGenAIClient)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+
+    tools_provider = LocalToolsProvider(
+        registrations=[
+            _live_registration("list_notes"),
+            _live_registration("gmail_search"),
+            _live_registration("generate_image"),
+        ]
+    )
+    on_demand_view = OnDemandToolsView(
+        wrapped_provider=tools_provider,
+        on_demand_tool_names={"generate_image"},
+    )
+    app_config = AppConfig.model_validate({
+        "gemini_live_config": {"tools": {"on_demand_tools": ["gmail_search"]}}
+    })
+    processing_service = ProcessingService(
+        llm_client=RuleBasedMockLLMClient(
+            rules=[],
+            default_response=LLMOutput(content="ok", tool_calls=None),
+        ),
+        tools_provider=tools_provider,
+        service_config=ProcessingServiceConfig(
+            prompts={"system_prompt": "You are a voice assistant."},
+            timezone=ZoneInfo("UTC"),
+            history_budget_chars=100_000,
+            history_max_age_hours=1,
+            tools_config=ToolsConfig(),
+            delegation_security_level=DelegationSecurityLevel.CONFIRM,
+            id="voice-profile",
+        ),
+        context_providers=[],
+        server_url="http://testserver",
+        app_config=app_config,
+        on_demand_view=on_demand_view,
+    )
+
+    app = FastAPI()
+    app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
+    app.state.processing_service = processing_service
+    app.state.config = app_config
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/api/gemini/ephemeral-token", json={})
+
+    body = response.json()
+    declared = {
+        declaration["name"] for declaration in body["tools"][0]["functionDeclarations"]
+    }
+    assert declared == {"list_notes", "search_tools", "call_tool"}
+    assert "gmail_search" in body["system_instruction"]
+    chat_visible = await on_demand_view.get_visible_definitions(can_confirm=True)
+    assert {d["function"]["name"] for d in chat_visible.definitions} == {
+        "list_notes",
+        "gmail_search",
+    }
 
 
 @pytest.mark.asyncio

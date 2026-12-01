@@ -153,6 +153,7 @@ from family_assistant.web.turn_producer import (
     persist_stopped_reply,
 )
 from family_assistant.web.turn_resumption import WEB_STREAM_RESUMER
+from family_assistant.web.user_names import user_display_name
 from family_assistant.web.web_mid_turn_controller import WebMidTurnController
 
 if TYPE_CHECKING:
@@ -165,8 +166,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 chat_api_router = APIRouter()
-
-_TOKEN_IDENTITY_SOURCES = {"api_token", "app_token_session"}
 
 
 def _attachment_type_label(mime_type: str) -> str:
@@ -182,35 +181,6 @@ def _attachment_type_label(mime_type: str) -> str:
         if mime_type.startswith(prefix):
             return prefix.rstrip("/")
     return "document"
-
-
-def _user_name_for_chat(current_user: Mapping[str, object]) -> str:
-    """Derive a human-friendly name for the authenticated web user.
-
-    The name surfaces in the assistant's system prompt and in stored message
-    history, so prefer the explicitly configured user label, then the OIDC
-    display name claim, then the canonical user identifier, before falling back
-    to a generic label.
-
-    For token-based auth the "name" claim is only a copy of the token owner
-    identifier (which identity resolution may already have rewritten to a
-    canonical user id), not a real display name, so it is skipped in favour of
-    the canonical identifier.
-    """
-    is_token_auth = (
-        current_user.get("identity_source") in _TOKEN_IDENTITY_SOURCES
-        or current_user.get("source") in _TOKEN_IDENTITY_SOURCES
-    )
-    candidate_keys = (
-        ("user_label", "user_identifier")
-        if is_token_auth
-        else ("user_label", "name", "user_identifier")
-    )
-    for key in candidate_keys:
-        value = current_user.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return "API User"
 
 
 def _get_confirmation_service(request: Request) -> ConfirmationService:
@@ -1806,7 +1776,7 @@ async def start_chat_turn(
         if pinned_thread is not None
         else payload.interface_type or "api"
     )
-    user_name = _user_name_for_chat(current_user)
+    user_name = user_display_name(current_user)
     hub = get_stream_hub(request)
 
     # Enforce ownership before persisting anything: a brand-new conversation is
@@ -2744,7 +2714,7 @@ async def api_chat_steer_turn(
     queued = await controller.add_input(
         MidTurnUserInput(
             content=payload.prompt,
-            user_name=_user_name_for_chat(current_user),
+            user_name=user_display_name(current_user),
             interface_message_id=payload.input_id,
         )
     )
@@ -3204,7 +3174,7 @@ async def run_non_streaming_turn(
 
         # user_name surfaces in the system prompt and message history, so derive it
         # from the authenticated user rather than a generic placeholder.
-        user_name_for_api = _user_name_for_chat(current_user)
+        user_name_for_api = user_display_name(current_user)
 
         # Get chat_interfaces registry from app state for cross-interface messaging
         chat_interfaces = getattr(request.app.state, "chat_interfaces", None)

@@ -94,6 +94,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Interfaces whose turns run in a Gemini Live call (app voice and telephony).
+LIVE_INTERFACE_TYPES = frozenset({"voice", "telephone"})
+
 DELEGATED_PROFILE_RUN_TASK_TYPE = "delegated_profile_run"
 
 
@@ -1294,6 +1297,29 @@ def resolve_delegation_target(
             None,
             ToolResult(
                 text=f"Error: Target service profile '{target_service_id}' not found.",
+                attachments=None,
+            ),
+        )
+
+    # A delegated turn runs in a subconversation and keeps the telephone
+    # interface type, so only the call's own turn is limited; the target it
+    # hands off to may delegate onward.
+    live_targets = (
+        processing_service.app_config.gemini_live_config.tools.delegation_targets
+        if exec_context.interface_type in LIVE_INTERFACE_TYPES
+        and exec_context.subconversation_id is None
+        else None
+    )
+    if live_targets is not None and target_service_id not in live_targets:
+        return (
+            None,
+            None,
+            ToolResult(
+                text=(
+                    f"Error: A call can delegate only to {', '.join(live_targets)}, "
+                    f"not '{target_service_id}'. Delegate to one of those; it can "
+                    "hand the work on from there."
+                ),
                 attachments=None,
             ),
         )
