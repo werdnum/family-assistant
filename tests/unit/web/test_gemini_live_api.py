@@ -416,9 +416,7 @@ async def test_ephemeral_token_records_the_setup_it_handed_out(
     assert record.timezone == "UTC"
     assert record.live_config["vad"] == body["config"]["vad"]
     assert record.session_time_line is not None
-    assert (
-        f"Session started at: {record.session_time_line}" in body["system_instruction"]
-    )
+    assert body["system_instruction"].startswith(record.session_time_line)
     assert record.system_instruction == body["system_instruction"]
     assert record.system_instruction_sha256 == system_instruction_sha256(
         body["system_instruction"]

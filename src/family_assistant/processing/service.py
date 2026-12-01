@@ -1682,18 +1682,19 @@ class ProcessingService:
         """
         return SystemMessage(content=content, stable_prefix_len=len(content) or None)
 
-    def current_time_str(self, *, fmt: str = DEFAULT_TIME_FORMAT) -> str:
-        """Now, in the profile's timezone, as the model is shown it.
+    def local_now(self) -> datetime:
+        """Now, in the profile's timezone.
 
         Public because the surfaces that state the time outright -- the two Live
-        API paths and single-shot agent submissions -- must not spell it out for
+        API paths and single-shot agent submissions -- must not work it out for
         themselves. It reads the injected clock, so a test that pins the clock
         pins these too.
-
-        *fmt* exists for telephony, which has the model speak the time aloud and
-        wants a more speakable rendering than the machine-readable default.
         """
-        return self.clock.now().astimezone(self.service_config.timezone).strftime(fmt)
+        return self.clock.now().astimezone(self.service_config.timezone)
+
+    def current_time_str(self) -> str:
+        """Now, in the profile's timezone, in the machine-readable form."""
+        return self.local_now().strftime(DEFAULT_TIME_FORMAT)
 
     async def build_system_prompt(
         self, *, user_name: str, user_id: str | None

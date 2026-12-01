@@ -1616,15 +1616,11 @@ async def asterisk_live_endpoint(
                             )
                         )
 
-                # A spoken time, not the machine-readable one the chat path uses:
-                # the model reads this aloud.
-                session_context = render_live_session_context(
-                    current_time_str=telephone_service.current_time_str(
-                        fmt="%I:%M %p, %A, %B %d, %Y"
-                    ),
+                system_instruction = render_live_session_context(
+                    local_now=telephone_service.local_now(),
                     aggregated_context=aggregated_context,
+                    instruction=system_instruction,
                 )
-                system_instruction = f"{system_instruction}\n\n{session_context}"
 
             # Get tools
             if telephone_service.tools_provider:

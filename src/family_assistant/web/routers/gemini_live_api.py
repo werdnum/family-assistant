@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from family_assistant.processing import ProcessingService
 from family_assistant.processing.household_context import (
+    render_live_date_preamble,
     render_live_session_context,
 )
 from family_assistant.storage.database import Database
@@ -322,15 +323,15 @@ async def _format_system_prompt(
         "with a notification when available. You will not be woken to handle that "
         "result. Do not promise to resume speaking in this live call."
     )
-    current_time_str = processing_service.current_time_str()
-    session_context = render_live_session_context(
-        current_time_str=current_time_str,
+    local_now = processing_service.local_now()
+    text = render_live_session_context(
+        local_now=local_now,
         aggregated_context=aggregated_context,
+        instruction=f"{formatted.strip()}\n\n{voice_instruction}",
     )
-
     return VoicePrompt(
-        text=f"{formatted.strip()}\n\n{voice_instruction}\n\n{session_context}",
-        session_time_line=current_time_str,
+        text=text,
+        session_time_line=render_live_date_preamble(local_now),
     )
 
 
