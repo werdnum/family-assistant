@@ -3,18 +3,19 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { MarkdownText } from './MarkdownText';
+import { isToolCallDisplay } from './orderedParts';
+import { responseAttachmentKey } from './responseImages';
+import { ToolGroupShell } from './ToolGroupShell';
+import { type ToolGroupCall, toolCallPhrase } from './toolGroupSummary';
+import { getToolIconInfo } from './toolIconMapping';
+import { isTerminalToolOutcome, TOOL_OUTCOME_LABELS, type ToolOutcome } from './toolOutcome';
 import type {
   BackendAttachment,
   BackendConversationMessage,
   BackendToolCall,
   ToolCallDisplay,
 } from './types';
-import { MarkdownText } from './MarkdownText';
-import { isToolCallDisplay } from './orderedParts';
-import { type ToolGroupCall, toolCallPhrase } from './toolGroupSummary';
-import { ToolGroupShell } from './ToolGroupShell';
-import { getToolIconInfo } from './toolIconMapping';
-import { isTerminalToolOutcome, TOOL_OUTCOME_LABELS, type ToolOutcome } from './toolOutcome';
 
 function messageText(message: BackendConversationMessage): string {
   if (typeof message.content === 'string') {
@@ -249,7 +250,8 @@ const SharedAttachments: React.FC<{ attachments?: BackendAttachment[] }> = ({ at
 const SharedMessage: React.FC<{
   message: BackendConversationMessage;
   toolResults: Map<string, ToolResult>;
-}> = ({ message, toolResults }) => {
+  suppressedToolAttachmentKeys?: ReadonlySet<string>;
+}> = ({ message, toolResults, suppressedToolAttachmentKeys }) => {
   const isUser = message.role === 'user';
   // A tool result only reaches here when no tool call in the transcript claimed
   // it; show it collapsed rather than dropping it or dumping it as prose.
@@ -275,10 +277,31 @@ const SharedMessage: React.FC<{
     : buildSharedToolCalls(message, toolResults);
   // Attachments produced by this message's tools belong with the response, not
   // inside the collapsed group — they are usually the point of the answer.
-  const attachments = [
-    ...(message.attachments ?? []),
-    ...toolCalls.flatMap((toolCall) => toolResults.get(toolCall.id)?.attachments ?? []),
-  ];
+  // Skip tool attachments already carried by a later reply row of the same turn
+  // and deduplicate within this message.
+  const seenAttachmentKeys = new Set<string>();
+  const attachments: BackendAttachment[] = [];
+  for (const att of message.attachments ?? []) {
+    const key = responseAttachmentKey(att);
+    if (!key || !seenAttachmentKeys.has(key)) {
+      if (key) {
+        seenAttachmentKeys.add(key);
+      }
+      attachments.push(att);
+    }
+  }
+  for (const toolCall of toolCalls) {
+    for (const att of toolResults.get(toolCall.id)?.attachments ?? []) {
+      const key = responseAttachmentKey(att);
+      if (key && (suppressedToolAttachmentKeys?.has(key) || seenAttachmentKeys.has(key))) {
+        continue;
+      }
+      if (key) {
+        seenAttachmentKeys.add(key);
+      }
+      attachments.push(att);
+    }
+  }
   if (!text && !attachments.length && !toolCalls.length) {
     return null;
   }
@@ -329,6 +352,35 @@ const SharedConversationPage: React.FC = () => {
       )
     );
   }, [messages]);
+
+  const suppressedToolAttachmentKeysByIndex = useMemo(() => {
+    const laterOwnKeysByTurn = new Map<string, Set<string>>();
+    const suppressed = new Map<number, Set<string>>();
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      const msg = visibleMessages[i];
+      if (msg.role !== 'assistant' || !msg.turn_id) {
+        continue;
+      }
+      const laterKeys = laterOwnKeysByTurn.get(msg.turn_id);
+      if (laterKeys && laterKeys.size > 0) {
+        suppressed.set(i, new Set(laterKeys));
+      }
+      if (msg.attachments && msg.attachments.length > 0) {
+        let set = laterOwnKeysByTurn.get(msg.turn_id);
+        if (!set) {
+          set = new Set<string>();
+          laterOwnKeysByTurn.set(msg.turn_id, set);
+        }
+        for (const att of msg.attachments) {
+          const key = responseAttachmentKey(att);
+          if (key) {
+            set.add(key);
+          }
+        }
+      }
+    }
+    return suppressed;
+  }, [visibleMessages]);
 
   useEffect(() => {
     setLoadState('loading');
@@ -436,8 +488,13 @@ const SharedConversationPage: React.FC = () => {
           </Card>
         )}
         {loadState === 'ready' &&
-          visibleMessages.map((message) => (
-            <SharedMessage key={message.internal_id} message={message} toolResults={toolResults} />
+          visibleMessages.map((message, index) => (
+            <SharedMessage
+              key={message.internal_id}
+              message={message}
+              toolResults={toolResults}
+              suppressedToolAttachmentKeys={suppressedToolAttachmentKeysByIndex.get(index)}
+            />
           ))}
       </main>
     </div>

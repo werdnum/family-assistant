@@ -74,8 +74,8 @@ a file it fetched from your email — it arrives with the answer itself:
   click one to open it full screen, and use the download button to save or share it.
 - **Other files** (PDFs, documents, data files) appear as a named attachment with a download button
   rather than a preview.
-- Images are part of the saved reply, so reopening the conversation later shows them again — they
-  are not just a live-stream effect.
+- Attached images and files are part of the saved reply, so reopening the conversation later shows
+  them again — they are not just a live-stream effect.
 
 In the web app, the full-screen viewer fills the window with the image and its name. Click the image
 to switch between fitting the window and full size, and scroll around when it's larger than the

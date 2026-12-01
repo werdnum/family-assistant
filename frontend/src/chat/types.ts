@@ -118,6 +118,10 @@ export interface Message {
   internalId?: number;
   /** The stored row itself holds attachments, not just the tool rows of its turn. */
   hasOwnAttachments?: boolean;
+  /** Keys of attachments recorded directly on this stored row (not tool rows). */
+  ownAttachmentKeys?: string[];
+  /** Keys already carried by a later assistant row of the same turn, suppressed here. */
+  suppressedResponseAttachmentKeys?: string[];
   /** On a Home message echoing a thread's outcome: that thread's conversation. */
   echoed_from_thread?: string;
   /** On the Home marker left by a turn moved into a thread: that thread's conversation. */
