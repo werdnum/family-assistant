@@ -8,6 +8,7 @@ This router provides endpoints for:
 """
 
 import datetime
+import json
 import logging
 import os
 import uuid
@@ -505,11 +506,15 @@ async def create_ephemeral_token(
     )
     logger.info(
         "voice_session issued voice_session_id=%s profile_id=%s model=%s "
-        "session_time_line=%r",
+        "session_time_line=%r tools=%d tool_declaration_bytes=%d "
+        "system_instruction_bytes=%d",
         voice_session_id,
         response.profile_id,
         response.model,
         prompt.session_time_line,
+        len(_tool_names(gemini_tools)),
+        len(json.dumps(gemini_tools).encode()),
+        len(prompt.text.encode()),
     )
     return response
 

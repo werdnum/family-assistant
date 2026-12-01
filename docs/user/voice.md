@@ -26,10 +26,16 @@ with the assistant:
 
 ## Tool access and approvals in voice
 
-A voice session starts with the assistant's everyday tools ready immediately. Any other tool your
-profile allows — smart home scenes, image generation, scripts, automations — is loaded on demand via
-`search_tools` followed by `call_tool` (which appears in the transcript and adds only a brief
-pause).
+A voice session starts with the assistant's everyday tools ready immediately: notes, calendar,
+reminders, messages, weather, home status, web search, and Maps directions and places. Any other
+tool your profile allows — email and Drive, smart home scenes, image generation, scripts,
+automations — is loaded on demand via `search_tools` followed by `call_tool` (which appears in the
+transcript and adds only a brief pause). Asking about your email works the same way: "check my email
+for the school newsletter".
+
+When a request needs more than a call can do, the assistant hands it to the chat assistant, which
+can pass it on to a specialist (browsing, research, coding). The result arrives in the call's Chat
+conversation. Threads are not available in a call.
 
 **Actions that require confirmation cannot run in voice:** because a voice call cannot display an
 approval prompt, the assistant will ask you to run confirmation-gated actions in Chat instead.

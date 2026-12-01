@@ -3606,7 +3606,32 @@ server's own tool search, which `search_tools` already covers. They are left out
 one is refused all the same. To hide a tool from every interface, use a `deny` rule in
 `tools_policy` instead.
 
-See [voice-mode-on-demand-tools.md](../design/voice-mode-on-demand-tools.md).
+```yaml
+gemini_live_config:
+  tools:
+    on_demand_tools:
+      - "gmail_search"
+    delegation_targets:
+      - "default_assistant"
+```
+
+`on_demand_tools` (default empty) names tools that chat declares but a voice session reaches through
+`search_tools`, on top of the profile's own on-demand set. Every declared tool's schema is sent in
+every call's setup, and a call uses far fewer tools than chat, so `defaults.yaml` keeps about twenty
+declared (notes, calendar, reminders, messages, weather, home status, web search, delegation and the
+core Maps tools) and lists the rest here. A name no profile has is ignored, since one list serves
+every profile a call can use.
+
+`delegation_targets` (default unset, meaning every target) names the only profiles a voice or phone
+call may delegate to. It narrows the catalog in the call's system instruction and is enforced by
+`delegate_to_service`. `defaults.yaml` ships `[default_assistant]`, which gets a whole chat turn and
+can sub-delegate from there.
+
+All three lists replace, rather than add to, the shipped ones when an operator sets them, so an
+operator config that sets `excluded_tools` must restate the shipped entries it wants to keep.
+
+See [voice-mode-on-demand-tools.md](../design/voice-mode-on-demand-tools.md) and
+[voice-tool-surface.md](../design/voice-tool-surface.md).
 
 ______________________________________________________________________
 
