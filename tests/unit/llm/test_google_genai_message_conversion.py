@@ -4,6 +4,7 @@ Tests the internal message conversion logic, particularly for thought signatures
 and their association with function calls.
 """
 
+import json
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -26,6 +27,7 @@ from family_assistant.llm.providers.google_genai_client import (
     GeminiThoughtSignature,
     GoogleGenAIClient,
 )
+from family_assistant.tools.types import ToolAttachment
 
 
 class TestThoughtSignatureConversion:
@@ -505,3 +507,94 @@ class TestThoughtSignatureConversion:
             for e in events
             if e.type == "tool_call" and e.tool_call is not None
         ] == ["first_tool"]
+
+
+class TestToolAttachmentConversion:
+    """Tool attachments reach Gemini as media blobs only when they are media."""
+
+    @pytest.fixture
+    def google_client(self) -> GoogleGenAIClient:
+        return GoogleGenAIClient(
+            api_key="test_key_for_unit_tests",
+            model="gemini-3.1-pro-preview",
+            use_interactions_api=False,
+        )
+
+    @staticmethod
+    def _function_response(
+        client: GoogleGenAIClient, attachment: ToolAttachment
+    ) -> genai_types.FunctionResponse:
+        messages: list[LLMMessage] = [
+            AssistantMessage(
+                content=None,
+                tool_calls=[
+                    ToolCallItem(
+                        id="call_1",
+                        type="function",
+                        function=ToolCallFunction(name="fetch", arguments="{}"),
+                    )
+                ],
+            ),
+            ToolMessage(
+                tool_call_id="call_1",
+                name="fetch",
+                content="Fetched",
+                _attachments=[attachment],
+            ),
+        ]
+        contents = client._convert_messages_to_genai_format(messages)
+        parts = cast("genai_types.Content", contents[-1]).parts
+        assert parts is not None
+        function_response = parts[0].function_response
+        assert function_response is not None
+        return function_response
+
+    def test_large_json_attachment_is_summarised_not_inlined(
+        self, google_client: GoogleGenAIClient
+    ) -> None:
+        records = [
+            {"entity_id": "sensor.temp", "state": str(i), "last_changed": "x" * 40}
+            for i in range(20_000)
+        ]
+        attachment = ToolAttachment(
+            mime_type="application/json",
+            content=json.dumps(records).encode(),
+            attachment_id="att-history",
+            description="State history",
+        )
+
+        function_response = self._function_response(google_client, attachment)
+
+        assert not function_response.parts
+        rendered = json.dumps(function_response.response)
+        assert len(rendered) < 10_000
+        assert "att-history" in rendered
+        assert "JSON Schema" in rendered
+
+    def test_small_json_attachment_is_inlined_as_text(
+        self, google_client: GoogleGenAIClient
+    ) -> None:
+        attachment = ToolAttachment(
+            mime_type="application/json",
+            content=b'{"state": "on"}',
+            attachment_id="att-small",
+        )
+
+        function_response = self._function_response(google_client, attachment)
+
+        assert not function_response.parts
+        assert function_response.response is not None
+        assert '{"state": "on"}' in function_response.response["attachments"][0]
+
+    def test_image_attachment_stays_an_inline_blob(
+        self, google_client: GoogleGenAIClient
+    ) -> None:
+        attachment = ToolAttachment(mime_type="image/png", content=b"png bytes")
+
+        function_response = self._function_response(google_client, attachment)
+
+        assert function_response.parts is not None
+        blob = function_response.parts[0].inline_data
+        assert blob is not None
+        assert blob.data == b"png bytes"
+        assert function_response.response == {"result": "Fetched"}
