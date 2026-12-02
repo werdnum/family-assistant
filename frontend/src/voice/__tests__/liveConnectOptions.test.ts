@@ -1,6 +1,6 @@
 import { EndSensitivity, StartSensitivity } from '@google/genai';
 import { describe, expect, it } from 'vitest';
-import { configuredLiveOptions } from '../liveConnectOptions';
+import { configuredLiveOptions, inputAudioTranscriptionConfig } from '../liveConnectOptions';
 import type { GeminiLiveConfig } from '../types';
 
 const defaultVad = {
@@ -67,6 +67,33 @@ describe('configuredLiveOptions', () => {
         prefixPaddingMs: 300,
         silenceDurationMs: 800,
       },
+    });
+  });
+});
+
+describe('inputAudioTranscriptionConfig', () => {
+  it('omits unset language codes and custom vocabulary', () => {
+    expect(
+      inputAudioTranscriptionConfig({
+        input_enabled: true,
+        output_enabled: true,
+        language_codes: [],
+        custom_vocabulary: [],
+      })
+    ).toEqual({});
+  });
+
+  it('forwards configured language codes and custom vocabulary', () => {
+    expect(
+      inputAudioTranscriptionConfig({
+        input_enabled: true,
+        output_enabled: true,
+        language_codes: ['en-AU'],
+        custom_vocabulary: ['Teija', 'Parramatta'],
+      })
+    ).toEqual({
+      languageCodes: ['en-AU'],
+      customVocabulary: ['Teija', 'Parramatta'],
     });
   });
 });

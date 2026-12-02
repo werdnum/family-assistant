@@ -14,7 +14,7 @@ import os
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -64,6 +64,9 @@ PropertySchema = dict[str, Any]
 # ast-grep-ignore-end
 
 
+LiveAPIVersion = Literal["v1alpha", "v1beta"]
+
+
 class EphemeralTokenResponse(BaseModel):
     """Response model for ephemeral token endpoint."""
 
@@ -73,6 +76,14 @@ class EphemeralTokenResponse(BaseModel):
     system_instruction: str
     model: str
     config: GeminiLiveConfig
+    api_version: LiveAPIVersion = Field(
+        default="v1alpha",
+        description=(
+            "Gemini Live API version the ephemeral token was minted against. "
+            "Matches the client's requested api_version (defaulting to v1alpha "
+            "for older installed iOS builds that omit the field)."
+        ),
+    )
     voice_reminder_key: str = Field(
         default=VOICE_SILENCE_REMINDER_KEY,
         description=(
@@ -111,6 +122,7 @@ class EphemeralTokenRequest(BaseModel):
     """Request model for ephemeral token endpoint."""
 
     profile_id: str | None = None
+    api_version: LiveAPIVersion = "v1alpha"
 
 
 def _convert_json_schema_type_to_gemini(
@@ -344,6 +356,7 @@ def _create_token_response(
     gemini_live_config: GeminiLiveConfig,
     profile_id: str,
     voice_session_id: str,
+    api_version: LiveAPIVersion = "v1alpha",
 ) -> EphemeralTokenResponse:
     from family_assistant.llm.genai_sdk import (  # noqa: PLC0415 - Import here to handle missing dependency gracefully
         gemini_http_options,
@@ -351,7 +364,7 @@ def _create_token_response(
     )
 
     client = new_genai_client(
-        api_key=api_key, http_options=gemini_http_options(api_version="v1alpha")
+        api_key=api_key, http_options=gemini_http_options(api_version=api_version)
     )
 
     now = datetime.datetime.now(tz=datetime.UTC)
@@ -364,7 +377,10 @@ def _create_token_response(
     )
     expires_at = (now + datetime.timedelta(minutes=30)).isoformat()
 
-    logger.info("Successfully created Gemini Live ephemeral token")
+    logger.info(
+        "Successfully created Gemini Live ephemeral token (api_version=%s)",
+        api_version,
+    )
     return EphemeralTokenResponse(
         token=token_response.name,
         expires_at=expires_at,
@@ -372,6 +388,7 @@ def _create_token_response(
         system_instruction=system_instruction,
         model=gemini_live_config.model,
         config=gemini_live_config,
+        api_version=api_version,
         profile_id=profile_id,
         voice_session_id=voice_session_id,
     )
@@ -476,6 +493,7 @@ async def create_ephemeral_token(
             gemini_live_config=gemini_live_config,
             profile_id=target_service.service_config.id,
             voice_session_id=voice_session_id,
+            api_version=payload.api_version,
         )
     except ImportError as e:
         logger.error(f"google-genai SDK not available: {e}")

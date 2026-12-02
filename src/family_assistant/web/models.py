@@ -56,7 +56,8 @@ class GeminiLiveTranscriptionConfig(BaseModel):
 
     input_enabled: bool = True
     output_enabled: bool = True
-    language_codes: list[str] = []
+    language_codes: list[str] = Field(default_factory=list)
+    custom_vocabulary: list[str] = Field(default_factory=list, max_length=1000)
 
 
 class GeminiLiveVADConfig(BaseModel):

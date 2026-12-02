@@ -12,7 +12,7 @@
 import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { arrayBufferToBase64, base64ToArrayBuffer, generateTranscriptId } from './audioUtils';
-import { configuredLiveOptions } from './liveConnectOptions';
+import { configuredLiveOptions, inputAudioTranscriptionConfig } from './liveConnectOptions';
 import type {
   EphemeralTokenResponse,
   GeminiLiveState,
@@ -575,7 +575,7 @@ export function useGeminiLive(): GeminiLiveState {
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ profile_id: profileId }),
+          body: JSON.stringify({ profile_id: profileId, api_version: 'v1beta' }),
         });
 
         if (!tokenResponse.ok) {
@@ -636,7 +636,7 @@ export function useGeminiLive(): GeminiLiveState {
           const client = new GoogleGenAI({
             apiKey: tokenData.token,
             httpOptions: {
-              apiVersion: 'v1alpha',
+              apiVersion: tokenData.api_version ?? 'v1alpha',
               baseUrl: `https://${GEMINI_API_HOST}`,
             },
           });
@@ -678,7 +678,9 @@ export function useGeminiLive(): GeminiLiveState {
                   : {}),
               },
               // Enable transcription for UI display (always on for frontend)
-              inputAudioTranscription: {},
+              inputAudioTranscription: inputAudioTranscriptionConfig(
+                tokenData.config.transcription
+              ),
               outputAudioTranscription: {},
               ...configuredLiveOptions(tokenData.config),
             },

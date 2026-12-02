@@ -27,7 +27,9 @@ final class GeminiLiveClient {
     typealias SocketFactory = @Sendable (URL) -> GeminiLiveSocket
 
     nonisolated static let defaultHost = "generativelanguage.googleapis.com"
-    nonisolated static let apiVersion = "v1alpha"
+    nonisolated static let apiVersion = "v1beta"
+    /// Used when connecting with a token from an older backend that omitted `api_version`.
+    nonisolated static let fallbackAPIVersion = "v1alpha"
 
     /// Ordered stream of decoded server events. Finishes when the connection ends
     /// (via ``close()`` or a socket failure); inspect ``lastError`` afterward to
@@ -63,9 +65,10 @@ final class GeminiLiveClient {
     /// Open the socket and send the setup frame. Begins receiving on success.
     func connect(token: EphemeralToken, activityDetection: VoiceActivityDetectionConfig) async throws {
         guard socket == nil, !isClosed else { return }
-        let url = try Self.endpointURL(token: token.token, host: host)
+        let apiVersion = Self.resolvedAPIVersion(for: token)
+        let url = try Self.endpointURL(token: token.token, host: host, apiVersion: apiVersion)
         let setup = try GeminiLiveCodec.setupMessage(for: token, activityDetection: activityDetection)
-        diagnostics?.record("socket_start", fields: ["api_version": Self.apiVersion, "setup_bytes": String(setup.utf8.count)])
+        diagnostics?.record("socket_start", fields: ["api_version": apiVersion, "setup_bytes": String(setup.utf8.count)])
         let socket = socketFactory(url)
         self.socket = socket
         do {
@@ -148,7 +151,20 @@ final class GeminiLiveClient {
     /// the `access_token` query parameter against the *Constrained* RPC; a raw API
     /// key would use `key=` against plain `BidiGenerateContent`. The backend always
     /// mints ephemeral tokens.
-    static func endpointURL(token: String, host: String) throws -> URL {
+    static func resolvedAPIVersion(for token: EphemeralToken) -> String {
+        switch token.apiVersion {
+        case "v1beta", "v1alpha":
+            token.apiVersion ?? fallbackAPIVersion
+        default:
+            fallbackAPIVersion
+        }
+    }
+
+    static func endpointURL(
+        token: String,
+        host: String,
+        apiVersion: String = GeminiLiveClient.apiVersion
+    ) throws -> URL {
         let isEphemeral = token.hasPrefix("auth_tokens/")
         let method = isEphemeral ? "BidiGenerateContentConstrained" : "BidiGenerateContent"
         let queryName = isEphemeral ? "access_token" : "key"

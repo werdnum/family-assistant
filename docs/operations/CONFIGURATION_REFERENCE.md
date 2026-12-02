@@ -3670,18 +3670,25 @@ the web client, the native iOS app and telephone calls.
 
 ______________________________________________________________________
 
-## Voice Transcription Language (`gemini_live_config.transcription.language_codes`)
+## Voice Transcription (`gemini_live_config.transcription`)
 
 ```yaml
 gemini_live_config:
   transcription:
     language_codes: ["en-AU"]
+    custom_vocabulary:
+      - "Teija"
+      - "Parramatta"
 ```
 
-BCP-47 codes for the language(s) the user speaks, sent by the native iOS app as a hint for
-transcribing the user's speech. With an empty list Gemini auto-detects the language, which misreads
-short or noisy phrases (common in a car) as another language. `defaults.yaml` ships `["en"]`; set a
-regional code to hint the accent as well. The web client's SDK does not yet accept the setting.
+- `language_codes` — BCP-47 codes for the language(s) the user speaks, sent by the web client,
+  native iOS app, and Asterisk telephone bridge as a hint for transcribing the user's speech. With
+  an empty list Gemini auto-detects the language, which misreads short or noisy phrases (common in a
+  car) as another language. `defaults.yaml` ships `["en"]`; set a regional code to hint the accent
+  as well.
+- `custom_vocabulary` — Domain-specific phrases (family names, suburbs, Home Assistant devices) that
+  bias input speech recognition toward the right spelling. Recommended up to ~100 terms; Gemini caps
+  the list at 1,000. Sent by all three voice clients.
 
 ______________________________________________________________________
 

@@ -129,13 +129,37 @@ final class GeminiLiveCodecTests: XCTestCase {
                 maxSessionMinutes: 15,
                 inputTranscriptionEnabled: true,
                 outputTranscriptionEnabled: true,
-                inputTranscriptionLanguageCodes: ["en-AU"]
+                inputTranscriptionLanguageCodes: ["en-AU"],
+                inputTranscriptionCustomVocabulary: ["Teija", "Parramatta"]
             )
         )
         let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
         let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
         let transcription = try XCTUnwrap(setup["inputAudioTranscription"] as? [String: Any])
         XCTAssertEqual(transcription["languageCodes"] as? [String], ["en-AU"])
+        XCTAssertEqual(transcription["customVocabulary"] as? [String], ["Teija", "Parramatta"])
+    }
+
+    func testSetupMessageCarriesCustomVocabularyWithoutLanguageCodes() throws {
+        let token = EphemeralToken(
+            token: "auth_tokens/abc",
+            expiresAt: nil,
+            model: "gemini-3.8-live",
+            systemInstruction: "You are helpful.",
+            tools: [],
+            config: VoiceLiveConfig(
+                voiceName: "Puck",
+                maxSessionMinutes: 15,
+                inputTranscriptionEnabled: true,
+                outputTranscriptionEnabled: true,
+                inputTranscriptionCustomVocabulary: ["Teija"]
+            )
+        )
+        let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
+        let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
+        let transcription = try XCTUnwrap(setup["inputAudioTranscription"] as? [String: Any])
+        XCTAssertNil(transcription["languageCodes"])
+        XCTAssertEqual(transcription["customVocabulary"] as? [String], ["Teija"])
     }
 
     func testSetupMessageOmitsLanguageCodesWhenUnset() throws {

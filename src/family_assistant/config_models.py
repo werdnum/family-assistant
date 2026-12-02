@@ -1287,6 +1287,10 @@ class GeminiTranscriptionConfig(BaseModel):
     # BCP-47 codes for the user's speech. Empty means Gemini auto-detects, which
     # misreads short or noisy utterances as another language.
     language_codes: list[str] = Field(default_factory=list)
+    # Domain-specific phrases (family names, suburbs, Home Assistant devices) to
+    # bias input speech recognition. Recommended up to ~100 terms; Gemini caps
+    # the list at 1,000.
+    custom_vocabulary: list[str] = Field(default_factory=list, max_length=1000)
 
 
 class GeminiVADConfig(BaseModel):
