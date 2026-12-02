@@ -85,15 +85,41 @@ final class GeminiLiveCodecTests: XCTestCase {
                 outputTranscriptionEnabled: true,
                 affectiveDialogEnabled: true,
                 proactiveAudio: true,
-                includeThoughts: true
+                includeThoughts: true,
+                thinkingLevel: "low"
             )
         )
         let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
         let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
         let generationConfig = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
         XCTAssertEqual(generationConfig["enableAffectiveDialog"] as? Bool, true)
-        XCTAssertEqual((generationConfig["thinkingConfig"] as? [String: Any])?["includeThoughts"] as? Bool, true)
+        let thinkingConfig = try XCTUnwrap(generationConfig["thinkingConfig"] as? [String: Any])
+        XCTAssertEqual(thinkingConfig["includeThoughts"] as? Bool, true)
+        XCTAssertEqual(thinkingConfig["thinkingLevel"] as? String, "LOW")
         XCTAssertEqual((setup["proactivity"] as? [String: Any])?["proactiveAudio"] as? Bool, true)
+    }
+
+    func testSetupMessageCarriesThinkingLevelWithoutIncludeThoughts() throws {
+        let token = EphemeralToken(
+            token: "auth_tokens/abc",
+            expiresAt: nil,
+            model: "gemini-3.8-live",
+            systemInstruction: "You are helpful.",
+            tools: [],
+            config: VoiceLiveConfig(
+                voiceName: "Puck",
+                maxSessionMinutes: 15,
+                inputTranscriptionEnabled: true,
+                outputTranscriptionEnabled: true,
+                thinkingLevel: "MEDIUM"
+            )
+        )
+        let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
+        let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
+        let generationConfig = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
+        let thinkingConfig = try XCTUnwrap(generationConfig["thinkingConfig"] as? [String: Any])
+        XCTAssertNil(thinkingConfig["includeThoughts"])
+        XCTAssertEqual(thinkingConfig["thinkingLevel"] as? String, "MEDIUM")
     }
 
     func testSetupMessageSpeechLanguageCode() throws {
@@ -442,19 +468,33 @@ final class GeminiLiveCodecTests: XCTestCase {
         {"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"\(pcm.base64EncodedString())"}}]},"outputTranscription":{"text":"hello"},"turnComplete":true}}
         """
         let events = try GeminiLiveCodec.decodeServerMessage(Data(frame.utf8))
-        XCTAssertEqual(events, [.audio(pcm), .outputTranscription("hello"), .turnComplete(reason: nil, waitingForInput: false)])
+        XCTAssertEqual(events, [.audio(pcm), .outputTranscription("hello"), .turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil)])
     }
 
     func testDecodeTurnCompleteReasonAndWaitingForInput() throws {
         let frame = #"{"serverContent":{"waitingForInput":true,"turnComplete":true,"turnCompleteReason":"NEED_MORE_INPUT"}}"#
         let events = try GeminiLiveCodec.decodeServerMessage(Data(frame.utf8))
-        XCTAssertEqual(events, [.turnComplete(reason: "NEED_MORE_INPUT", waitingForInput: true)])
+        XCTAssertEqual(events, [.turnComplete(reason: "NEED_MORE_INPUT", waitingForInput: true, interactionStatus: nil)])
+    }
+
+    func testDecodeTurnCompleteWithInteractionStatus() throws {
+        let inProgress = #"{"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}"#
+        XCTAssertEqual(
+            try GeminiLiveCodec.decodeServerMessage(Data(inProgress.utf8)),
+            [.turnComplete(reason: nil, waitingForInput: false, interactionStatus: "IN_PROGRESS")]
+        )
+
+        let standalone = #"{"serverContent":{"interactionStatus":"IDLE"}}"#
+        XCTAssertEqual(
+            try GeminiLiveCodec.decodeServerMessage(Data(standalone.utf8)),
+            [.interactionStatus("IDLE")]
+        )
     }
 
     func testTurnCompleteReasonThatIsNotAnEnumNameIsNotPassedOn() throws {
         let frame = #"{"serverContent":{"turnComplete":true,"turnCompleteReason":"call 0412 555 000"}}"#
         let events = try GeminiLiveCodec.decodeServerMessage(Data(frame.utf8))
-        XCTAssertEqual(events, [.turnComplete(reason: "other", waitingForInput: false)])
+        XCTAssertEqual(events, [.turnComplete(reason: "other", waitingForInput: false, interactionStatus: nil)])
     }
 
     func testDecodeInputTranscriptionAndInterrupted() throws {

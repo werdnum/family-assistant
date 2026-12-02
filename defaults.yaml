@@ -587,6 +587,11 @@ gemini_live_config:
   thinking:
     # Include thought summaries in responses (for debugging)
     include_thoughts: false
+    # Background reasoning depth on gemini-4-live: "LOW", "MEDIUM", or "HIGH".
+    # Leave null for fast default mode (~0.39s TTFA, blocking tools). Setting a
+    # level marks tools NON_BLOCKING for capable clients and unlocks background
+    # reasoning and spoken fillers while tools run.
+    thinking_level: null
   # Telephone-specific overrides for Asterisk Live API
   # These override the base settings above for telephone calls
   # Telephone audio has different characteristics (narrowband, potential noise)

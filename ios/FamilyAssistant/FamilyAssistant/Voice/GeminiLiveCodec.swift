@@ -40,8 +40,16 @@ enum GeminiLiveCodec {
         if token.config.affectiveDialogEnabled {
             generationConfig["enableAffectiveDialog"] = .bool(true)
         }
+        var thinkingConfig: [String: JSONValue] = [:]
         if token.config.includeThoughts {
-            generationConfig["thinkingConfig"] = .object(["includeThoughts": .bool(true)])
+            thinkingConfig["includeThoughts"] = .bool(true)
+        }
+        if let thinkingLevel = token.config.thinkingLevel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !thinkingLevel.isEmpty {
+            thinkingConfig["thinkingLevel"] = .string(thinkingLevel.uppercased())
+        }
+        if !thinkingConfig.isEmpty {
+            generationConfig["thinkingConfig"] = .object(thinkingConfig)
         }
         var setup: [String: JSONValue] = [
             "model": .string(qualifiedModelName(token.model)),
@@ -242,19 +250,27 @@ enum GeminiLiveCodec {
             events.append(.generationComplete)
         }
         let waitingForInput = serverContent["waitingForInput"]?.boolValue == true
+        let interactionStatus = enumName(serverContent["interactionStatus"])
         if serverContent["turnComplete"]?.boolValue == true {
             events.append(.turnComplete(
-                reason: turnCompleteReason(serverContent["turnCompleteReason"]),
-                waitingForInput: waitingForInput
+                reason: enumName(serverContent["turnCompleteReason"]),
+                waitingForInput: waitingForInput,
+                interactionStatus: interactionStatus
             ))
-        } else if waitingForInput {
-            events.append(.waitingForInput)
+        } else {
+            if waitingForInput {
+                events.append(.waitingForInput)
+            }
+            if let interactionStatus {
+                events.append(.interactionStatus(interactionStatus))
+            }
         }
     }
 
-    /// The reason goes into diagnostics, so only an enum-shaped name is kept;
-    /// anything else is reported as `other` rather than as server text.
-    private static func turnCompleteReason(_ value: JSONValue?) -> String? {
+    /// Enum-shaped server fields go into diagnostics, so only uppercase
+    /// `A-Z`/`_` identifiers are kept; anything else is reported as `other`
+    /// rather than as server text.
+    private static func enumName(_ value: JSONValue?) -> String? {
         guard let reason = value?.stringValue else { return nil }
         let isEnumName = (1 ... 64).contains(reason.count)
             && reason.allSatisfy { ("A" ... "Z").contains($0) || $0 == "_" }

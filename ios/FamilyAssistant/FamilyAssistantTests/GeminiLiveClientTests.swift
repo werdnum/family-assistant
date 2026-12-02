@@ -268,8 +268,8 @@ final class GeminiLiveClientTests: XCTestCase {
         socket.push(#"{"setupComplete":{}}"#)
         socket.push(#"{"serverContent":{"outputTranscription":{"text":"hi"},"turnComplete":true}}"#)
 
-        try await waitUntil { collector.events.contains(.turnComplete(reason: nil, waitingForInput: false)) }
-        XCTAssertEqual(collector.events, [.setupComplete, .outputTranscription("hi"), .turnComplete(reason: nil, waitingForInput: false)])
+        try await waitUntil { collector.events.contains(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil)) }
+        XCTAssertEqual(collector.events, [.setupComplete, .outputTranscription("hi"), .turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil)])
 
         client.close()
         collector.stop()
