@@ -675,7 +675,7 @@ async def _create_voice_session_record(db: Database, *, user_id: str) -> str:
         session_id=session_id,
         user_id=user_id,
         profile_id="default_assistant",
-        model="gemini-3.8-live",
+        model="gemini-4-live",
         live_config={},
         tool_names=["send_to_my_chat"],
         session_time_line="2026-12-01 08:15:00 AEDT",
