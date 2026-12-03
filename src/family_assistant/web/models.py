@@ -105,7 +105,7 @@ class GeminiLiveToolsConfig(BaseModel):
 class GeminiLiveConfig(BaseModel):
     """Full Gemini Live Voice API configuration."""
 
-    model: str = "gemini-3.8-live"
+    model: str = "gemini-4-live"
     tools: GeminiLiveToolsConfig = GeminiLiveToolsConfig()
     voice: GeminiLiveVoiceConfig = GeminiLiveVoiceConfig()
     session: GeminiLiveSessionConfig = GeminiLiveSessionConfig()

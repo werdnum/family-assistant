@@ -31,13 +31,13 @@ final class EphemeralTokenTests: XCTestCase {
     {
       "token": "auth_tokens/xyz",
       "expires_at": "2026-06-20T12:30:00Z",
-      "model": "gemini-3.8-live",
+      "model": "gemini-4-live",
       "system_instruction": "You are a helpful voice assistant.",
       "tools": [
         {"functionDeclarations": [{"name": "get_weather", "description": "Weather"}]}
       ],
       "config": {
-        "model": "gemini-3.8-live",
+        "model": "gemini-4-live",
         "voice": {"name": "Charon", "language_code": "en-AU"},
         "session": {"max_duration_minutes": 10},
         "transcription": {"input_enabled": true, "output_enabled": false, "language_codes": ["en-AU"], "custom_vocabulary": ["Teija", "Parramatta"]},
@@ -61,7 +61,7 @@ final class EphemeralTokenTests: XCTestCase {
             from: Data(Self.sampleResponse.utf8)
         )
         XCTAssertEqual(token.token, "auth_tokens/xyz")
-        XCTAssertEqual(token.model, "gemini-3.8-live")
+        XCTAssertEqual(token.model, "gemini-4-live")
         XCTAssertEqual(token.systemInstruction, "You are a helpful voice assistant.")
         XCTAssertEqual(token.tools.count, 1)
         XCTAssertEqual(token.config.voiceName, "Charon")

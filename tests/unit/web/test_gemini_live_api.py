@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from family_assistant.config_loader import load_config
 from family_assistant.config_models import AppConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import LLMOutput
@@ -798,3 +799,14 @@ async def test_ephemeral_token_negotiates_api_version_with_v1alpha_default(
     assert modern.json()["api_version"] == "v1beta"
     assert invalid.status_code == 422
     assert _FakeGenAIClient.requested_api_versions == ["v1alpha", "v1beta"]
+
+
+def test_default_voice_model_is_gemini_4_live() -> None:
+    shipped = load_config(
+        config_file_path="nonexistent-so-only-defaults.yaml",
+        defaults_file_path="defaults.yaml",
+        load_dotenv_file=False,
+    )
+    assert shipped.gemini_live_config.model == "gemini-4-live"
+    assert AppConfig().gemini_live_config.model == "gemini-4-live"
+    assert GeminiLiveConfig().model == "gemini-4-live"
