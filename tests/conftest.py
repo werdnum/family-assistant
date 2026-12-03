@@ -703,12 +703,23 @@ def postgres_schema_template(
             engine = create_engine_with_sqlite_optimizations(
                 _postgres_database_url(admin_url, template_name), instrument=True
             )
+            initialized = False
             try:
                 await init_vector_db(Database(engine=engine))
                 await init_db(engine)
+                initialized = True
             finally:
                 # PostgreSQL refuses to clone a database that has connections.
                 await dispose_engine(engine)
+                if not initialized:
+                    try:
+                        await _drop_postgres_database(admin_url, template_name)
+                    except Exception:
+                        logger.warning(
+                            "Failed to drop incomplete template database %s after setup error",
+                            template_name,
+                            exc_info=True,
+                        )
             built = True
         return template_name
 

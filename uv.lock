@@ -1175,8 +1175,8 @@ requires-dist = [
     { name = "passlib", extras = ["bcrypt"], specifier = ">=1.7.4" },
     { name = "pgvector", specifier = ">=0.2.0" },
     { name = "pillow-heif", specifier = ">=1.8.1" },
-    { name = "pixeltable-pgserver", marker = "extra == 'dev'", specifier = ">=0.4.0" },
-    { name = "pixeltable-pgserver", marker = "extra == 'pgserver'", specifier = ">=0.4.0" },
+    { name = "pixeltable-pgserver", marker = "extra == 'dev'", specifier = ">=0.4.0,!=0.7.2" },
+    { name = "pixeltable-pgserver", marker = "extra == 'pgserver'", specifier = ">=0.4.0,!=0.7.2" },
     { name = "playwright", marker = "extra == 'dev'", specifier = "==1.52.0" },
     { name = "poethepoet", marker = "extra == 'dev'", specifier = ">=0.11.0" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.6.1" },
@@ -3236,7 +3236,7 @@ wheels = [
 
 [[package]]
 name = "pixeltable-pgserver"
-version = "0.7.2"
+version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fasteners" },
@@ -3245,12 +3245,12 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6f/ca/ae6846e00e5def3fc3be88dad6bda9fea334eab9ff46299ab7d853e81ed2/pixeltable_pgserver-0.7.2-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:731b974a4fc9167393ab47167d0621b321e9d031deba44d915097d5177199f39", size = 21796626, upload-time = "2026-11-03T19:30:02.665Z" },
-    { url = "https://files.pythonhosted.org/packages/46/99/b9e6b97dc6f1f4e5c7cac7c7750cd8595700e5dadb1aa1f4b91152be95b4/pixeltable_pgserver-0.7.2-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:5046455ec873fefd92cadb50708cbe3f82e663de8931391abd3d522b91853114", size = 20889190, upload-time = "2026-11-03T19:30:05.479Z" },
-    { url = "https://files.pythonhosted.org/packages/36/11/514ff1653a406accd52f83cf992cda09cf4735c86806ce7adc903efa2659/pixeltable_pgserver-0.7.2-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:50af8669df5cb86557931a7602c3378c5d336401ee91f8ddd28e81a0082f280b", size = 24611288, upload-time = "2026-11-03T19:30:08.066Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/b3/8f345c7981a36f4fce2bdd3f7b58978981c8868ef2399976b3be55c048cb/pixeltable_pgserver-0.7.2-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:37591389b6e69587d318ec09435cadd9dc012a13fd9b03e19eb197c52c29cada", size = 24721823, upload-time = "2026-11-03T19:30:11.069Z" },
-    { url = "https://files.pythonhosted.org/packages/08/b2/8982e0178cba085199059f02a934922effa3378a66d827fe09a84e538f2a/pixeltable_pgserver-0.7.2-cp314-cp314-win_amd64.whl", hash = "sha256:87a509a17d88f4de6dd01163e925a8feaf1fff60b5bae717615398a542736478", size = 30426300, upload-time = "2026-11-03T19:30:13.892Z" },
-    { url = "https://files.pythonhosted.org/packages/5e/1c/0b36e30853f12237d455649cd90f0370d01a164857131b3b0b2763a9ad9a/pixeltable_pgserver-0.7.2-cp314-cp314-win_arm64.whl", hash = "sha256:01856dd48355a434fd7535702eb5b918554a38ae29b4448e83ab3c8324ee81e4", size = 30425174, upload-time = "2026-11-03T19:30:16.812Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/f2/4b6ecc09cad65f519cb871f3e2ccc2213f6b2b3688879e8718ca6b974049/pixeltable_pgserver-0.7.1-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:4c087a8ecd2650e1423b99ae5160dc9e127637320c89651a19df3791df9ff092", size = 21750203, upload-time = "2026-10-29T19:02:15.719Z" },
+    { url = "https://files.pythonhosted.org/packages/20/0f/da913650314e9a9c933c256598c538d17a4d1ab4ab00b3de9e3b2e6d90fe/pixeltable_pgserver-0.7.1-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:57e2f8114ace48ab81997dddfd3bf7401a43f0090d8fefab454b1d31871ccaf1", size = 20843471, upload-time = "2026-10-29T19:02:19.512Z" },
+    { url = "https://files.pythonhosted.org/packages/01/e5/598ad1e76e819dc86b757adade71514b01d62bcd131cab94dd4b9d96612d/pixeltable_pgserver-0.7.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4206226caec87041f4b0888be6e9f0c6b98f77c4e278a6401d6212e4201e5d0f", size = 24565043, upload-time = "2026-10-29T19:02:23.176Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/84/6bf6fa6c7b2a30d9b8adbc3603634b0ce0c4ec14e02943cb806ed5f921a6/pixeltable_pgserver-0.7.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5577ba9112506f1eaad82ec79843fd62f9a852902acbc23fa306413aa5f28de4", size = 24675749, upload-time = "2026-10-29T19:02:27.25Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/ce/a49c10aa5b0aba7b5cd30c47c6cf7054d49dbb07c3c7278afb5303f3b65e/pixeltable_pgserver-0.7.1-cp314-cp314-win_amd64.whl", hash = "sha256:5e9a53c6e7a7cd1b0650191bb7b6f5f4068150ddfe88523f25d1dbfd4f8097ac", size = 30356470, upload-time = "2026-10-29T19:02:31.527Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/17/4c3636f7d449e9d7b7132ca3f9d00ced5dfbf8bb34853820b3ecc9791ea1/pixeltable_pgserver-0.7.1-cp314-cp314-win_arm64.whl", hash = "sha256:69b8f5f6de2ec44fbdfef148fb786c6a72d0fafe861403b31ae750d5caa46df9", size = 30355340, upload-time = "2026-10-29T19:02:35.7Z" },
 ]
 
 [[package]]
