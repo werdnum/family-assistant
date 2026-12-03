@@ -54,10 +54,18 @@ enum GeminiLiveCodec {
             setup["tools"] = .array(token.tools)
         }
         if token.config.inputTranscriptionEnabled {
-            let languageCodes = token.config.inputTranscriptionLanguageCodes
-            setup["inputAudioTranscription"] = .object(
-                languageCodes.isEmpty ? [:] : ["languageCodes": .array(languageCodes.map(JSONValue.string))]
-            )
+            var inputTranscription: [String: JSONValue] = [:]
+            if !token.config.inputTranscriptionLanguageCodes.isEmpty {
+                inputTranscription["languageCodes"] = .array(
+                    token.config.inputTranscriptionLanguageCodes.map(JSONValue.string)
+                )
+            }
+            if !token.config.inputTranscriptionCustomVocabulary.isEmpty {
+                inputTranscription["customVocabulary"] = .array(
+                    token.config.inputTranscriptionCustomVocabulary.map(JSONValue.string)
+                )
+            }
+            setup["inputAudioTranscription"] = .object(inputTranscription)
         }
         if token.config.outputTranscriptionEnabled {
             setup["outputAudioTranscription"] = .object([:])

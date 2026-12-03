@@ -541,8 +541,11 @@ gemini_live_config:
     output_enabled: true
     # BCP-47 codes for the language(s) the user speaks, e.g. ["en-AU"]. An empty
     # list lets Gemini auto-detect, which misreads short or noisy phrases as
-    # another language. Sent by the native iOS app.
+    # another language. Sent by the web client, native iOS app, and Asterisk.
     language_codes: ["en"]
+    # Domain-specific phrases (family names, suburbs, Home Assistant devices) to
+    # bias input speech recognition (recommended up to ~100 terms; max 1,000).
+    custom_vocabulary: []
   # Voice Activity Detection (VAD) configuration
   # Controls automatic speech detection and turn-taking
   vad:
@@ -568,7 +571,7 @@ gemini_live_config:
     end_of_speech_sensitivity: "DEFAULT"
     prefix_padding_ms: 300
     silence_duration_ms: null
-  # Advanced features (require v1alpha API)
+  # Advanced features
   # Affective dialog lets the model adapt its response style to the user's tone.
   # Must stay off: no Live model we can run accepts it. The configured model
   # takes the setup frame, returns setupComplete, and then closes the session

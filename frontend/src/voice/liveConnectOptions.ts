@@ -6,12 +6,13 @@
  */
 
 import {
+  type AudioTranscriptionConfig,
   EndSensitivity,
   type LiveConnectConfig,
   type RealtimeInputConfig,
   StartSensitivity,
 } from '@google/genai';
-import type { GeminiLiveConfig, GeminiLiveVADConfig } from './types';
+import type { GeminiLiveConfig, GeminiLiveTranscriptionConfig, GeminiLiveVADConfig } from './types';
 
 type ConfiguredLiveOptions = Pick<
   LiveConnectConfig,
@@ -87,6 +88,19 @@ export function realtimeInputConfig(vad: GeminiLiveVADConfig): RealtimeInputConf
     detection.silenceDurationMs = vad.silence_duration_ms;
   }
   return Object.keys(detection).length > 0 ? { automaticActivityDetection: detection } : undefined;
+}
+
+export function inputAudioTranscriptionConfig(
+  transcription: GeminiLiveTranscriptionConfig
+): AudioTranscriptionConfig {
+  const config: AudioTranscriptionConfig = {};
+  if (transcription.language_codes.length > 0) {
+    config.languageCodes = transcription.language_codes;
+  }
+  if (transcription.custom_vocabulary && transcription.custom_vocabulary.length > 0) {
+    config.customVocabulary = transcription.custom_vocabulary;
+  }
+  return config;
 }
 
 export function configuredLiveOptions(config: GeminiLiveConfig): ConfiguredLiveOptions {

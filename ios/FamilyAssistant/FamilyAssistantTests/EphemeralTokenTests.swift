@@ -40,13 +40,14 @@ final class EphemeralTokenTests: XCTestCase {
         "model": "gemini-3.8-live",
         "voice": {"name": "Charon", "language_code": "en-AU"},
         "session": {"max_duration_minutes": 10},
-        "transcription": {"input_enabled": true, "output_enabled": false, "language_codes": ["en-AU"]},
+        "transcription": {"input_enabled": true, "output_enabled": false, "language_codes": ["en-AU"], "custom_vocabulary": ["Teija", "Parramatta"]},
         "vad": {"automatic": true, "start_of_speech_sensitivity": "DEFAULT", "silence_duration_ms": 700},
         "car_audio_vad": {"start_of_speech_sensitivity": "START_SENSITIVITY_LOW", "prefix_padding_ms": 300},
         "affective_dialog": {"enabled": true},
         "proactivity": {"enabled": true, "proactive_audio": true},
         "thinking": {"include_thoughts": true}
       },
+      "api_version": "v1beta",
       "profile_id": "default_assistant",
       "voice_reminder_key": "voice_mode_reminder",
       "voice_reminder_after_seconds": 20,
@@ -69,6 +70,8 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertTrue(token.config.inputTranscriptionEnabled)
         XCTAssertFalse(token.config.outputTranscriptionEnabled)
         XCTAssertEqual(token.config.inputTranscriptionLanguageCodes, ["en-AU"])
+        XCTAssertEqual(token.config.inputTranscriptionCustomVocabulary, ["Teija", "Parramatta"])
+        XCTAssertEqual(token.apiVersion, "v1beta")
         XCTAssertEqual(token.config.activityDetection, VoiceActivityDetectionConfig(silenceDurationMs: 700))
         XCTAssertEqual(
             token.config.carAudioActivityDetection,
@@ -101,6 +104,9 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertEqual(token.config.maxSessionMinutes, VoiceLiveConfig.defaultMaxSessionMinutes)
         XCTAssertTrue(token.config.inputTranscriptionEnabled)
         XCTAssertTrue(token.config.outputTranscriptionEnabled)
+        XCTAssertTrue(token.config.inputTranscriptionLanguageCodes.isEmpty)
+        XCTAssertTrue(token.config.inputTranscriptionCustomVocabulary.isEmpty)
+        XCTAssertNil(token.apiVersion)
         XCTAssertEqual(token.config.activityDetection, VoiceActivityDetectionConfig())
         XCTAssertEqual(token.config.carAudioActivityDetection, VoiceActivityDetectionConfig())
         XCTAssertFalse(token.config.affectiveDialogEnabled)
@@ -126,6 +132,7 @@ final class EphemeralTokenTests: XCTestCase {
         let token = try await makeClient().fetchEphemeralToken(profileID: "complex_tasks")
 
         XCTAssertEqual(capturedBody["profile_id"] as? String, "complex_tasks")
+        XCTAssertEqual(capturedBody["api_version"] as? String, "v1beta")
         XCTAssertEqual(token.token, "auth_tokens/xyz")
         XCTAssertEqual(token.config.voiceName, "Charon")
     }

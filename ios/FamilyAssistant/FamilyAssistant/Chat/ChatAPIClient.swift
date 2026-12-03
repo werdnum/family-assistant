@@ -459,7 +459,9 @@ struct ChatAPIClient {
             method: "POST"
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(EphemeralTokenRequestBody(profileID: profileID))
+        request.httpBody = try JSONEncoder().encode(
+            EphemeralTokenRequestBody(profileID: profileID, apiVersion: GeminiLiveClient.apiVersion)
+        )
         let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
         do {
             try validate(response: response, data: data)
@@ -1371,9 +1373,11 @@ struct ChatTurnStart {
 
 private struct EphemeralTokenRequestBody: Encodable {
     let profileID: String?
+    let apiVersion: String
 
     enum CodingKeys: String, CodingKey {
         case profileID = "profile_id"
+        case apiVersion = "api_version"
     }
 }
 

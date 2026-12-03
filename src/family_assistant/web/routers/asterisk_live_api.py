@@ -201,6 +201,16 @@ def build_live_connect_config(
             proactive_audio=live_config.proactivity.proactive_audio
         )
 
+    input_audio_transcription = None
+    if live_config.transcription.input_enabled:
+        input_audio_transcription = AudioTranscriptionConfig(
+            language_codes=live_config.transcription.language_codes or None,
+            custom_vocabulary=live_config.transcription.custom_vocabulary or None,
+        )
+    output_audio_transcription = (
+        AudioTranscriptionConfig() if live_config.transcription.output_enabled else None
+    )
+
     return LiveConnectConfig(
         response_modalities=[Modality.AUDIO],
         speech_config=SpeechConfig(
@@ -215,8 +225,8 @@ def build_live_connect_config(
         if system_instruction
         else None,
         tools=tools if tools else None,
-        input_audio_transcription=AudioTranscriptionConfig(),
-        output_audio_transcription=AudioTranscriptionConfig(),
+        input_audio_transcription=input_audio_transcription,
+        output_audio_transcription=output_audio_transcription,
         realtime_input_config=realtime_input_config,
         proactivity=proactivity,
         enable_affective_dialog=True if live_config.affective_dialog.enabled else None,
