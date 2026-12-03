@@ -4,18 +4,19 @@ name: Alembic heads
 # runs, so two PRs that each add a migration on the same parent both pass and break main once both
 # land. Re-checking on every push to main fails the second PR as soon as the first merges.
 #
-# pull_request_target runs this workflow from main with a token that can write statuses, including
-# for fork and Dependabot PRs. That is safe only because the script reads PR files as git objects
-# and parses them with `ast`; it never checks out, imports or runs PR code. Keep it that way.
+# Uses workflow_run (on CI with Dev Container) rather than pull_request_target (blocked by default
+# on public repos) or pull_request (whose token is read-only on Dependabot and fork PRs). The
+# workflow always checks out main and never runs PR code: check_alembic_heads.py reads PR migration
+# files as git objects and parses them with `ast`. Keep it that way.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-    branches: [main]
+  workflow_run:
+    workflows: ["CI with Dev Container"]
+    types: [requested]
   push:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha || github.ref }}
   cancel-in-progress: false
 permissions:
   contents: read
@@ -23,6 +24,7 @@ permissions:
   statuses: write
 jobs:
   alembic-heads:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -35,11 +37,11 @@ jobs:
       - name: Report merged alembic heads
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [[ -n "$PR_NUMBER" ]]; then
-            python3 scripts/check_alembic_heads.py statuses --pr "$PR_NUMBER"
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            python3 scripts/check_alembic_heads.py statuses --head-sha "$HEAD_SHA"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             # Backfills every open PR, e.g. those opened before this check was required.
             python3 scripts/check_alembic_heads.py statuses --all
