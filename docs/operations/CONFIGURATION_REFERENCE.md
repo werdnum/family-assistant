@@ -1312,7 +1312,10 @@ model_routing:
   mode: "shadow" # off | shadow | active
   classifier:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   timeout_seconds: 10
   history_messages: 6
 ```
@@ -1737,7 +1740,7 @@ shows the latest message.
 | Key                      | Default (shipped)  | Meaning                                                                               |
 | ------------------------ | ------------------ | ------------------------------------------------------------------------------------- |
 | `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.                            |
-| `model`                  | `gemini-3.8-flash` | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
+| `model`                  | `gemini-4-hydrogen` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
 | `sweep_interval_minutes` | `2`                | How often the sweep runs.                                                             |
 | `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                                       |
 | `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.                          |
@@ -2545,7 +2548,10 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-3.8-flash"
+      model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
   timeout_seconds: 30.0
   max_reviews_per_turn: 60
   escalation:
@@ -4123,7 +4129,7 @@ revision); a value that is not an Antigravity id is a startup error.
 and on an Antigravity profile a tier's single chain entry is that model. So the profile must name a
 tier and must not set `provider`, `llm_model` or `retry_config`, and every tier it can reach must be
 exactly one Google model with no `llm_parameters` (the agent has no fallback and takes no request
-parameters). The shipped `coder` defaults to `gemini_3_8_flash` and admits `gemini_4_hydrogen`,
+parameters). The shipped `coder` defaults to `gemini_4_hydrogen` and admits
 `gemini_4_argon` and `gemini_4_neon` from a person (`allowed_model_tiers`) and from a delegating
 model (`delegation_model_tiers`); a deployment can add another model the agent accepts as a
 one-model tier and list it the same way.
@@ -4235,7 +4241,7 @@ agent works in a Google-hosted sandbox with no access to household data. See
 service_profiles:
   - id: "coder"
     processing_config:
-      model_tier: "gemini_3_8_flash"
+      model_tier: "gemini_4_hydrogen"
       antigravity_config:
         agent: "antigravity-preview-09-2026"
         max_total_tokens: 250000

@@ -75,7 +75,14 @@ async def test_llm_call_async(llm_client: RuleBasedMockLLMClient) -> None:
     with _factory_serving(llm_client) as factory:
         result = await llm_call_async("Hello")
 
-    assert factory.configs == [{"model": DEFAULT_MODEL}]
+    assert factory.configs == [
+        {
+            "model": DEFAULT_MODEL,
+            "model_parameters": {
+                DEFAULT_MODEL: {"thinking_config": {"thinking_level": "medium"}}
+            },
+        }
+    ]
     assert result == "Test LLM response"
 
 
@@ -233,5 +240,11 @@ async def test_script_llm_calls_get_the_deployment_llm_parameters(
         await engine.evaluate_async("llm('Summarise this')", execution_context=context)
 
     assert factory.configs == [
-        {"model": DEFAULT_MODEL, "model_parameters": llm_parameters}
+        {
+            "model": DEFAULT_MODEL,
+            "model_parameters": {
+                DEFAULT_MODEL: {"thinking_config": {"thinking_level": "medium"}},
+                **llm_parameters,
+            },
+        }
     ]

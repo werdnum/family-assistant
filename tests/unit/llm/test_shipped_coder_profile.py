@@ -47,7 +47,11 @@ def _coder_eligibility(shipped_config: AppConfig) -> ModelTierEligibility:
     )
 
 
-_STRONG_CODER_TIERS = ["gemini_4_hydrogen", "gemini_4_argon", "gemini_4_neon"]
+_STRONG_CODER_TIERS = ["gemini_4_argon", "gemini_4_neon"]
+
+
+def test_coder_defaults_to_hydrogen(shipped_config: AppConfig) -> None:
+    assert _coder_eligibility(shipped_config).default_tier == "gemini_4_hydrogen"
 
 
 @pytest.mark.parametrize("tier", _STRONG_CODER_TIERS)
@@ -66,7 +70,7 @@ def test_the_tier_picker_offers_strong_models_on_coder(
 def test_auto_routing_never_puts_coder_on_a_strong_model(
     shipped_config: AppConfig, tier: str
 ) -> None:
-    """These cost many times Flash, so only someone's explicit choice reaches them."""
+    """These cost many times Hydrogen, so only someone's explicit choice reaches them."""
     with pytest.raises(ModelTierNotPermitted):
         resolve_model_selection(
             _coder_eligibility(shipped_config),
