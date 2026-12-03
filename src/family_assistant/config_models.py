@@ -1416,7 +1416,7 @@ class GeminiLiveConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "gemini-3.8-live"
+    model: str = "gemini-4-live"
     tools: GeminiLiveToolsConfig = Field(default_factory=GeminiLiveToolsConfig)
     voice: GeminiVoiceConfig = Field(default_factory=GeminiVoiceConfig)
     session: GeminiSessionConfig = Field(default_factory=GeminiSessionConfig)
