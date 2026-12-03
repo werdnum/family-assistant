@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -10183,6 +10184,102 @@ final class ChatViewModelTests: XCTestCase {
         textView.setNeedsLayout()
         textView.layoutIfNeeded()
         XCTAssertFalse(textView.isScrollEnabled)
+    }
+
+    func testChatComposerExpandsToFullWidthWhenStreamingAndOnWideScreens() throws {
+        let model = makeViewModel(conversationID: "composer-layout-test")
+
+        let host = UIHostingController(rootView: ChatComposerView(viewModel: model))
+        let phoneWidth: CGFloat = 402
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: phoneWidth, height: 240))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func flushLayout(width: CGFloat) {
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 240)
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+
+        func findComposerTextView(in view: UIView) -> ComposerTextView? {
+            if let tv = view as? ComposerTextView { return tv }
+            for subview in view.subviews {
+                if let found = findComposerTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        // 1. Idle state on phone width: attachment buttons share the row with the text view.
+        flushLayout(width: phoneWidth)
+        let textView = try XCTUnwrap(findComposerTextView(in: host.view))
+        let idlePhoneSize = host.sizeThatFits(in: CGSize(width: phoneWidth, height: 240))
+        XCTAssertEqual(
+            idlePhoneSize.width,
+            phoneWidth,
+            accuracy: 1,
+            "Composer bar must span the full screen width when idle"
+        )
+        let idleWidth = textView.bounds.width
+        XCTAssertGreaterThan(idleWidth, 50, "Idle composer text input should have space on phone width")
+        XCTAssertLessThan(idleWidth, phoneWidth - 150, "Idle composer text input should leave room for attachment buttons")
+
+        // 2. Streaming state on phone width: attachment buttons hide, so the text input
+        //    must expand to fill the freed width rather than staying frozen at its idle width.
+        model.isStreaming = true
+        flushLayout(width: phoneWidth)
+        let streamingPhoneSize = host.sizeThatFits(in: CGSize(width: phoneWidth, height: 240))
+        XCTAssertEqual(
+            streamingPhoneSize.width,
+            phoneWidth,
+            accuracy: 1,
+            "Composer bar must span the full screen width while streaming"
+        )
+        // Outer padding (32) + pill padding (12) + text padding (8) + spacing (4) + stop button (44) = 100pt.
+        XCTAssertGreaterThan(
+            textView.bounds.width,
+            phoneWidth - 120,
+            "Streaming composer text input must expand to fill available width (got \(textView.bounds.width))"
+        )
+
+        // 3. Returning to idle state must shrink the text input cleanly so buttons fit inside phoneWidth.
+        model.isStreaming = false
+        flushLayout(width: phoneWidth)
+        let restoredIdleSize = host.sizeThatFits(in: CGSize(width: phoneWidth, height: 240))
+        XCTAssertEqual(
+            restoredIdleSize.width,
+            phoneWidth,
+            accuracy: 1,
+            "Composer bar must stay within full screen width when attachment buttons reappear"
+        )
+        XCTAssertLessThan(
+            textView.bounds.width,
+            phoneWidth - 150,
+            "Composer text input must shrink again when attachment buttons reappear (got \(textView.bounds.width))"
+        )
+
+        // 4. Wide width (iPad / landscape) in idle mode must expand past the 200pt fallback.
+        let wideWidth: CGFloat = 768
+        flushLayout(width: wideWidth)
+        let wideSize = host.sizeThatFits(in: CGSize(width: wideWidth, height: 240))
+        XCTAssertEqual(
+            wideSize.width,
+            wideWidth,
+            accuracy: 1,
+            "Composer bar must span full width on wide screens"
+        )
+        XCTAssertGreaterThan(
+            textView.bounds.width,
+            400,
+            "Composer text input must expand beyond 200pt on wide screens (got \(textView.bounds.width))"
+        )
     }
 
     func testCapturedImageEncodesAsSupportedJPEG() throws {

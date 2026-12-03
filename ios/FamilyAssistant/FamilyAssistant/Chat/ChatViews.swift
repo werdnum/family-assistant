@@ -1247,7 +1247,7 @@ struct StickyBottomScroll<Content: View>: View {
     }
 }
 
-private struct ChatComposerView: View {
+struct ChatComposerView: View {
     @Environment(\.homeThreads) private var homeThreads
     var viewModel: ChatViewModel
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -1386,7 +1386,7 @@ private struct ChatComposerView: View {
                         )
                     }
                 )
-                    .frame(minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .padding(.horizontal, 4)
 
                 Button {
@@ -1445,6 +1445,7 @@ private struct ChatComposerView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
         .background(.bar)
         .onChange(of: viewModel.composerFocusRequestID, initial: true) { _, requestID in
             guard let requestID, handledFocusRequestID != requestID else {
@@ -1662,16 +1663,17 @@ private struct ChatComposerTextInput: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerTextView, context: Context) -> CGSize? {
-        let width: CGFloat
-        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
-            width = proposedWidth
-        } else if uiView.bounds.width > 0 {
-            width = uiView.bounds.width
-        } else {
-            width = 200
+        let fallbackWidth = uiView.bounds.width > 0 ? uiView.bounds.width : 200
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            let width = max(0, proposedWidth)
+            let height = uiView.preferredHeight(
+                forWidth: width > 0 ? width : fallbackWidth,
+                maxLines: Self.maxLines
+            )
+            return CGSize(width: width, height: height)
         }
-        let height = uiView.preferredHeight(forWidth: width, maxLines: Self.maxLines)
-        return CGSize(width: width, height: height)
+        let height = uiView.preferredHeight(forWidth: fallbackWidth, maxLines: Self.maxLines)
+        return CGSize(width: fallbackWidth, height: height)
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
