@@ -132,6 +132,9 @@ struct VoiceLiveConfig: Equatable, Decodable {
     /// Asks for thought summaries. They arrive as text parts marked `thought`,
     /// which the codec ignores along with every other non-audio part.
     let includeThoughts: Bool
+    /// Background reasoning level for Gemini 4 Live (`"LOW"`, `"MEDIUM"`, or
+    /// `"HIGH"`). Nil keeps fast default mode.
+    let thinkingLevel: String?
 
     init(
         voiceName: String,
@@ -145,7 +148,8 @@ struct VoiceLiveConfig: Equatable, Decodable {
         carAudioActivityDetection: VoiceActivityDetectionConfig = VoiceActivityDetectionConfig(),
         affectiveDialogEnabled: Bool = false,
         proactiveAudio: Bool? = nil,
-        includeThoughts: Bool = false
+        includeThoughts: Bool = false,
+        thinkingLevel: String? = nil
     ) {
         self.voiceName = voiceName
         self.voiceLanguageCode = voiceLanguageCode
@@ -159,6 +163,7 @@ struct VoiceLiveConfig: Equatable, Decodable {
         self.affectiveDialogEnabled = affectiveDialogEnabled
         self.proactiveAudio = proactiveAudio
         self.includeThoughts = includeThoughts
+        self.thinkingLevel = thinkingLevel
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -174,7 +179,10 @@ struct VoiceLiveConfig: Equatable, Decodable {
         case enabled
         case proactiveAudio = "proactive_audio"
     }
-    private enum ThinkingKeys: String, CodingKey { case includeThoughts = "include_thoughts" }
+    private enum ThinkingKeys: String, CodingKey {
+        case includeThoughts = "include_thoughts"
+        case thinkingLevel = "thinking_level"
+    }
 
     private enum VoiceKeys: String, CodingKey {
         case name
@@ -247,8 +255,10 @@ struct VoiceLiveConfig: Equatable, Decodable {
         }
         if let thinking = try? container.nestedContainer(keyedBy: ThinkingKeys.self, forKey: .thinking) {
             includeThoughts = try thinking.decodeIfPresent(Bool.self, forKey: .includeThoughts) ?? false
+            thinkingLevel = try thinking.decodeIfPresent(String.self, forKey: .thinkingLevel)
         } else {
             includeThoughts = false
+            thinkingLevel = nil
         }
     }
 
@@ -363,11 +373,14 @@ enum GeminiLiveServerEvent: Equatable {
     case inputTranscription(String)
     /// Incremental transcript of the assistant's speech.
     case outputTranscription(String)
-    /// The model is done generating and will only start again in response to
-    /// something the client sends. `reason` is Gemini's `turnCompleteReason`
+    /// The model finished a turn. `reason` is Gemini's `turnCompleteReason`
     /// when it gives one, such as `NEED_MORE_INPUT` or `MALFORMED_FUNCTION_CALL`;
-    /// `waitingForInput` is whether the same message also carried that flag.
-    case turnComplete(reason: String?, waitingForInput: Bool)
+    /// `waitingForInput` is whether the same message also carried that flag;
+    /// `interactionStatus` is Gemini 4 Live's session activity status
+    /// (`IN_PROGRESS`, `REQUIRES_ACTION`, or `IDLE`) when present.
+    case turnComplete(reason: String?, waitingForInput: Bool, interactionStatus: String?)
+    /// A standalone `interactionStatus` update without `turnComplete`.
+    case interactionStatus(String)
     /// The model is not generating because it expects the user to say more,
     /// sent without a turnComplete.
     case waitingForInput

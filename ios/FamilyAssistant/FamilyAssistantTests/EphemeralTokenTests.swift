@@ -45,7 +45,7 @@ final class EphemeralTokenTests: XCTestCase {
         "car_audio_vad": {"start_of_speech_sensitivity": "START_SENSITIVITY_LOW", "prefix_padding_ms": 300},
         "affective_dialog": {"enabled": true},
         "proactivity": {"enabled": true, "proactive_audio": true},
-        "thinking": {"include_thoughts": true}
+        "thinking": {"include_thoughts": true, "thinking_level": "LOW"}
       },
       "api_version": "v1beta",
       "profile_id": "default_assistant",
@@ -80,6 +80,7 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertTrue(token.config.affectiveDialogEnabled)
         XCTAssertEqual(token.config.proactiveAudio, true)
         XCTAssertTrue(token.config.includeThoughts)
+        XCTAssertEqual(token.config.thinkingLevel, "LOW")
         XCTAssertNotNil(token.expiresAt)
         XCTAssertEqual(token.profileID, "default_assistant")
         XCTAssertEqual(token.voiceReminderKey, "voice_mode_reminder")
@@ -112,6 +113,7 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertFalse(token.config.affectiveDialogEnabled)
         XCTAssertNil(token.config.proactiveAudio)
         XCTAssertFalse(token.config.includeThoughts)
+        XCTAssertNil(token.config.thinkingLevel)
         XCTAssertTrue(token.tools.isEmpty)
         // A server that predates the fields sends an instruction that never
         // mentions the reminder either, so the client must not invent one.
@@ -133,6 +135,7 @@ final class EphemeralTokenTests: XCTestCase {
 
         XCTAssertEqual(capturedBody["profile_id"] as? String, "complex_tasks")
         XCTAssertEqual(capturedBody["api_version"] as? String, "v1beta")
+        XCTAssertEqual(capturedBody["supports_non_blocking_tools"] as? Bool, true)
         XCTAssertEqual(token.token, "auth_tokens/xyz")
         XCTAssertEqual(token.config.voiceName, "Charon")
     }

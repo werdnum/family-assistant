@@ -491,7 +491,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         await model.start()
         session.emit(.audio(Data([0x01, 0x02])))
         session.emit(.generationComplete)
-        session.emit(.turnComplete(reason: nil, waitingForInput: false))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
         session.emit(.outputTranscription("done"))
         try await waitUntil { !model.transcript.entries.isEmpty }
         XCTAssertTrue(model.isAssistantSpeaking)
@@ -730,7 +730,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { self.session.sentToolResponses.isEmpty == false && model.pendingToolCallIDs.isEmpty }
         XCTAssertTrue(model.isWorking, "the model has the results and owes an answer")
 
-        session.emit(.turnComplete(reason: "NEED_MORE_INPUT", waitingForInput: false))
+        session.emit(.turnComplete(reason: "NEED_MORE_INPUT", waitingForInput: false, interactionStatus: nil))
         try await waitUntil { model.isWorking == false }
         let turn = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
         XCTAssertEqual(turn.1["after_tool_results"], "true")
@@ -739,7 +739,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(turn.1["turn_complete_reason"], "NEED_MORE_INPUT")
         XCTAssertNotNil(turn.1["since_tool_results_ms"])
 
-        session.emit(.turnComplete(reason: nil, waitingForInput: false))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
         try await waitUntil { recorder.records.filter { $0.0 == "turn_complete" }.count == 2 }
         let next = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
         XCTAssertNil(next.1["silent_after_tool_results"], "the results belonged to the earlier turn")
@@ -754,12 +754,39 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { model.isWorking && model.pendingToolCallIDs.isEmpty }
 
         session.emit(.audio(Data([0x01, 0x02])))
-        session.emit(.turnComplete(reason: nil, waitingForInput: false))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
         try await waitUntil { model.isWorking == false }
         let turn = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
         XCTAssertEqual(turn.1["produced_audio"], "true")
         XCTAssertNil(turn.1["silent_after_tool_results"])
         XCTAssertNil(turn.1["turn_complete_reason"])
+    }
+
+    func testInteractionStatusInProgressKeepsWorkingAcrossFillerTurnComplete() async throws {
+        let recorder = VoiceDiagnosticRecorder()
+        toolExecutor.handler = { _, _ in .object(["result": .string("ok")]) }
+        let model = makeModel(diagnostics: recorder.diagnostics)
+        await model.start()
+        session.emit(.toolCall([GeminiFunctionCall(id: "c1", name: "noop", args: .object([:]))]))
+        try await waitUntil { model.isWorking && model.pendingToolCallIDs.isEmpty }
+
+        // Filler turn ends while the interaction is still IN_PROGRESS: model stays working
+        // and does not misreport silent_after_tool_results.
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: "IN_PROGRESS"))
+        try await waitUntil { recorder.records.contains { $0.0 == "turn_complete" } }
+        XCTAssertTrue(model.isWorking)
+        let fillerTurn = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
+        XCTAssertEqual(fillerTurn.1["interaction_status"], "IN_PROGRESS")
+        XCTAssertNil(fillerTurn.1["silent_after_tool_results"])
+
+        // Final answer arrives and interactionStatus transitions to IDLE.
+        session.emit(.audio(Data([0x01, 0x02])))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: "IDLE"))
+        try await waitUntil { model.isWorking == false }
+        let finalTurn = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
+        XCTAssertEqual(finalTurn.1["interaction_status"], "IDLE")
+        XCTAssertEqual(finalTurn.1["produced_audio"], "true")
+        XCTAssertNil(finalTurn.1["silent_after_tool_results"])
     }
 
     func testWaitingForInputEndsWorking() async throws {
@@ -782,7 +809,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { model.isWorking && model.pendingToolCallIDs.isEmpty }
 
         session.emit(.waitingForInput)
-        session.emit(.turnComplete(reason: nil, waitingForInput: false))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
         try await waitUntil { recorder.records.contains { $0.0 == "turn_complete" } }
         let waiting = try XCTUnwrap(recorder.records.last { $0.0 == "waiting_for_input" })
         XCTAssertEqual(waiting.1["silent_after_tool_results"], "true")
@@ -796,7 +823,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         let model = makeModel(diagnostics: recorder.diagnostics)
         await model.start()
         session.duringSendToolResponses = { [session] in
-            session?.emit(.turnComplete(reason: nil, waitingForInput: false))
+            session?.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
             try? await self.waitUntil { recorder.records.contains { $0.0 == "turn_complete" } }
         }
 
@@ -1184,7 +1211,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         let model = makeModel()
         await model.start()
         session.emit(.outputTranscription("Done."))
-        session.emit(.turnComplete(reason: nil, waitingForInput: false))
+        session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
         session.emit(.interrupted)
         try await waitUntil { self.audio.flushCount == 1 }
 

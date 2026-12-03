@@ -810,3 +810,91 @@ def test_default_voice_model_is_gemini_4_live() -> None:
     assert shipped.gemini_live_config.model == "gemini-4-live"
     assert AppConfig().gemini_live_config.model == "gemini-4-live"
     assert GeminiLiveConfig().model == "gemini-4-live"
+
+
+def test_thinking_level_normalizes_and_validates() -> None:
+    app_config = AppConfig.model_validate({
+        "gemini_live_config": {"thinking": {"thinking_level": "low"}}
+    })
+
+    config = GeminiLiveConfig.from_dict(app_config.gemini_live_config.model_dump())
+    assert config.thinking.thinking_level == "LOW"
+
+    with pytest.raises(ValueError):
+        AppConfig.model_validate({
+            "gemini_live_config": {"thinking": {"thinking_level": "EXTREME"}}
+        })
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_token_gates_thinking_level_and_non_blocking_on_client_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+
+    fake_google = cast("Any", types.ModuleType("google"))
+    fake_google.genai = types.SimpleNamespace(Client=_FakeGenAIClient)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+
+    configured = AppConfig.model_validate({
+        "gemini_live_config": {"thinking": {"thinking_level": "LOW"}}
+    })
+    processing_service = ProcessingService(
+        llm_client=RuleBasedMockLLMClient(
+            rules=[],
+            default_response=LLMOutput(content="ok", tool_calls=None),
+        ),
+        tools_provider=VoiceModeStubToolsProvider(),
+        service_config=ProcessingServiceConfig(
+            prompts={"system_prompt": "You are a voice assistant."},
+            timezone=ZoneInfo("UTC"),
+            history_budget_chars=100_000,
+            history_max_age_hours=1,
+            tools_config=ToolsConfig(),
+            delegation_security_level=DelegationSecurityLevel.CONFIRM,
+            id="voice-profile",
+        ),
+        context_providers=[],
+        server_url="http://testserver",
+        app_config=configured,
+    )
+
+    app = FastAPI()
+    app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
+    app.state.processing_service = processing_service
+    app.state.config = configured
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        legacy = await client.post("/api/gemini/ephemeral-token", json={})
+        capable = await client.post(
+            "/api/gemini/ephemeral-token",
+            json={"api_version": "v1beta", "supports_non_blocking_tools": True},
+        )
+
+    assert legacy.status_code == 200
+    legacy_body = legacy.json()
+    assert legacy_body["config"]["thinking"]["thinking_level"] is None
+    assert "behavior" not in legacy_body["tools"][0]["functionDeclarations"][0]
+
+    assert capable.status_code == 200
+    capable_body = capable.json()
+    assert capable_body["config"]["thinking"]["thinking_level"] == "LOW"
+    assert (
+        capable_body["tools"][0]["functionDeclarations"][0]["behavior"]
+        == "NON_BLOCKING"
+    )
+
+    # When thinking_level is unset, capable clients still receive default blocking tools.
+    app.state.config = AppConfig()
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        default_mode = await client.post(
+            "/api/gemini/ephemeral-token",
+            json={"api_version": "v1beta", "supports_non_blocking_tools": True},
+        )
+    assert default_mode.status_code == 200
+    default_body = default_mode.json()
+    assert default_body["config"]["thinking"]["thinking_level"] is None
+    assert "behavior" not in default_body["tools"][0]["functionDeclarations"][0]

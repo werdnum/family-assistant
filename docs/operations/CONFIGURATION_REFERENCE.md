@@ -1312,7 +1312,10 @@ model_routing:
   mode: "shadow" # off | shadow | active
   classifier:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   timeout_seconds: 10
   history_messages: 6
 ```
@@ -1737,7 +1740,7 @@ shows the latest message.
 | Key                      | Default (shipped)  | Meaning                                                                               |
 | ------------------------ | ------------------ | ------------------------------------------------------------------------------------- |
 | `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.                            |
-| `model`                  | `gemini-3.8-flash` | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
+| `model`                  | `gemini-4-hydrogen` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
 | `sweep_interval_minutes` | `2`                | How often the sweep runs.                                                             |
 | `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                                       |
 | `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.                          |
@@ -2545,7 +2548,10 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-3.8-flash"
+      model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
   timeout_seconds: 30.0
   max_reviews_per_turn: 60
   escalation:
@@ -3740,6 +3746,27 @@ and drops within a second.
 The failure is only visible as a close code, so a session that dies this way is recorded in the
 `Voice.connection` telemetry lane as `close_reason_category: "invalid_setup"` after a
 `setup_complete` breadcrumb. `proactivity` in the same block is unaffected and safe to enable.
+
+______________________________________________________________________
+
+## Voice Background Thinking (`gemini_live_config.thinking`)
+
+```yaml
+gemini_live_config:
+  thinking:
+    include_thoughts: false
+    thinking_level: "LOW" # null (default fast mode) | LOW | MEDIUM | HIGH
+```
+
+- `thinking_level` — Controls background reasoning depth on `gemini-4-live`. Leave `null` (the
+  default) for fast default mode (~0.39s time-to-first-audio, blocking tools). Setting `LOW`,
+  `MEDIUM`, or `HIGH` enables background reasoning and native spoken fillers while tools run:
+  - The backend automatically marks tool declarations `behavior: "NON_BLOCKING"` for clients that
+    support `interactionStatus` lifecycle tracking (Web, Asterisk, and updated iOS builds).
+  - Older installed iOS builds that do not advertise `supports_non_blocking_tools` are automatically
+    kept in fast default blocking mode (`thinking_level: null`) so rollout is zero-downtime.
+- `include_thoughts` — Requests thought summaries in server frames (stripped from speech and
+  transcripts; useful for debugging).
 
 ______________________________________________________________________
 
