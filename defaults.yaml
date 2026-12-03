@@ -189,16 +189,22 @@ model_tiers:
     chain:
       # Gemini is the primary on the interactive path because it is the only
       # configured provider whose adapter represents audio and video at all, so
-      # media users send is read in the turn it arrives. Sonnet is the safety
-      # net, at medium effort because this path answers interactively, where
-      # time-to-first-token is felt directly. Sonnet 5.5 takes the `adaptive`
-      # thinking shape and rejects `enabled` + `budget_tokens` mid-conversation.
-      # Background calls (automations, callbacks, email intake, indexing) go at
-      # Flex, about half price, falling back to Standard when Flex is full;
-      # interactive calls never do. See docs/design/flex-inference.md.
+      # media users send is read in the turn it arrives. Hydrogen runs at medium
+      # thinking on `standard` to balance quality and interactive latency (while
+      # the `gemini_4_hydrogen` preset stays at its default `high` thinking).
+      # Sonnet is the safety net, at medium effort because this path answers
+      # interactively, where time-to-first-token is felt directly. Sonnet 5.5
+      # takes the `adaptive` thinking shape and rejects `enabled` +
+      # `budget_tokens` mid-conversation. Background calls (automations,
+      # callbacks, email intake, indexing) go at Flex, about half price, falling
+      # back to Standard when Flex is full; interactive calls never do. See
+      # docs/design/flex-inference.md.
       - provider: "google"
-        model: "gemini-3.8-flash"
+        model: "gemini-4-hydrogen"
         flex: true
+        llm_parameters:
+          thinking_config:
+            thinking_level: "medium"
       - &sonnet_5_5_chat
         #
         # The Sonnet entry also carries a completion policy (`custom_instructions`,
@@ -378,10 +384,9 @@ model_tiers:
     chain:
       - provider: "google"
         model: "gemini-4-neon"
-  # Google's recommended successor to 3.8 Flash, at its default `high`
-  # thinking level. Twice Flash's introductory price per token (the same as
-  # Flash's from 2027), so it is trialled as an arm before it replaces Flash
-  # anywhere.
+  # Google's fast, efficient Gemini 4 model at its default `high` thinking
+  # level (no `llm_parameters`, so it also serves `coder` and the high-thinking
+  # experiment arm; `standard` runs the same model at `medium` thinking).
   gemini_4_hydrogen:
     label: "Gemini 4 Hydrogen"
     description: "Google's fast, efficient Gemini 4 model, at its default thinking level."
@@ -397,8 +402,8 @@ model_tiers:
     chain:
       - provider: "google"
         model: "gemini-4-carbon"
-  # `standard` minus its fallback, for a profile that cannot fall back: coder's
-  # default, where the tier is the Antigravity agent's reasoning model.
+  # One-model Flash preset: `coder`'s default (pinned by replayed Antigravity
+  # integration cassettes) and legacy browser eval baselines (`candidates.py`).
   gemini_3_8_flash:
     label: "Gemini 3.8 Flash"
     description: "Google's fast, inexpensive Gemini model."
@@ -421,11 +426,14 @@ model_routing:
   # One classifier for every profile. What varies per request is the tier list
   # and the profile's `auto_routing_guidance`, both of which travel with the
   # call, so a second classifier would be another model to evaluate for no
-  # decision it could make better. Flash because routing must cost far less
-  # than the difference between the tiers it is choosing between.
+  # decision it could make better. Hydrogen at medium thinking keeps routing
+  # cheap relative to the difference between the tiers it is choosing between.
   classifier:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   # A classification that has not answered by here is abandoned and the run
   # continues on the profile's configured tier: a lost turn is worse than a
   # weaker one. The outcome is recorded either way.
@@ -442,10 +450,14 @@ model_routing:
 # is only ever displayed, never read back into a prompt.
 conversation_summaries:
   enabled: true
-  # Flash because a list label must cost far less than the conversation.
+  # Hydrogen at medium thinking keeps list labels cheap relative to the
+  # conversation.
   model:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   sweep_interval_minutes: 2
   idle_seconds: 60
   # Conversations quiet for longer than this are not summarized, which also
@@ -915,7 +927,10 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-3.8-flash"
+      model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
   timeout_seconds: 30.0
   # A runaway guard, not a quota: past it every reviewed call falls back to
   # confirm. 25 was hit by ordinary long turns (42 direct sandbox commands in a
@@ -2093,7 +2108,7 @@ service_profiles:
   - id: "reminder"
     description: "Assistant profile for handling system reminders. Its sole purpose is to formulate the reminder message to be sent to the user."
     # Writing a reminder sentence is a small text-only task run at volume, which
-    # is what Luna is for -- a fraction of gemini-3.8-flash per token.
+    # is what Luna is for -- a fraction of gemini-4-hydrogen per token.
     # Gemini stays as the fallback because a reminder that never fires is
     # user-visible.
     processing_config:
@@ -2103,7 +2118,10 @@ service_profiles:
           model: "gpt-6-luna"
         fallback:
           provider: "google"
-          model: "gemini-3.8-flash"
+          model: "gemini-4-hydrogen"
+          llm_parameters:
+            thinking_config:
+              thinking_level: "medium"
       prompts:
         system_prompt: "You are a reminder delivery system. Your goal is to write the text of the reminder message that will be sent to the user.\n\nInstructions:\n1. Read the reminder context provided.\n2. You may use read-only tools (calendar, notes, docs) to gather context if the reminder is vague or refers to stored information.\n3. Write a clear, friendly reminder message addressed to {user_name}.\n4. Your final response must be ONLY the message content. Do NOT describe your actions.\n5. If the reminder context contains a task, simply state the task.\n\nExample:\nContext: 'Pick up milk'\nResponse: 'Hi {user_name}, this is your reminder to pick up milk.'"
     tools_policy:
@@ -2504,7 +2522,7 @@ service_profiles:
     # 'event_logs' is granted so the handler can read back its own notes.
     visibility_grants: ["default", "event_logs"]
     # Event wakes are high-volume and text-shaped, so Luna carries them at a
-    # fraction of gemini-3.8-flash's cost, with Gemini as the fallback.
+    # fraction of gemini-4-hydrogen's cost, with Gemini as the fallback.
     processing_config:
       include_aggregated_context: true
       retry_config:
@@ -2513,7 +2531,10 @@ service_profiles:
           model: "gpt-6-luna"
         fallback:
           provider: "google"
-          model: "gemini-3.8-flash"
+          model: "gemini-4-hydrogen"
+          llm_parameters:
+            thinking_config:
+              thinking_level: "medium"
       # Notes written while handling an untrusted event are confined to the
       # event_logs label (floor and ceiling), enforced in the repository.
       default_note_visibility_labels: ["event_logs"]
@@ -2585,7 +2606,10 @@ service_profiles:
     # hold all five.
     processing_config:
       provider: "google"
-      llm_model: "gemini-3.8-flash"
+      llm_model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
       excluded_context_providers:
         - "notes"
         - "known_users"

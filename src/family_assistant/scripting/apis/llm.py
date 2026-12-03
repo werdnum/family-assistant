@@ -32,7 +32,7 @@ async def llm_call_async(
     Args:
         prompt: The user prompt to send.
         system: Optional system message.
-        model: Model identifier (default: gemini-3.8-flash).
+        model: Model identifier (default: gemini-4-hydrogen).
         llm_parameters: The deployment's ``llm_parameters`` map.
 
     Returns:
@@ -67,7 +67,7 @@ async def llm_call_json_async(
         prompt: The user prompt to send.
         schema: Optional JSON schema to include in the system prompt.
         system: Optional additional system message.
-        model: Model identifier (default: gemini-3.8-flash).
+        model: Model identifier (default: gemini-4-hydrogen).
         llm_parameters: The deployment's ``llm_parameters`` map.
 
     Returns:

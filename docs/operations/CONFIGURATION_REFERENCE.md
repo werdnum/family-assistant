@@ -1312,7 +1312,10 @@ model_routing:
   mode: "shadow" # off | shadow | active
   classifier:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   timeout_seconds: 10
   history_messages: 6
 ```
@@ -1737,7 +1740,7 @@ shows the latest message.
 | Key                      | Default (shipped)  | Meaning                                                                               |
 | ------------------------ | ------------------ | ------------------------------------------------------------------------------------- |
 | `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.                            |
-| `model`                  | `gemini-3.8-flash` | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
+| `model`                  | `gemini-4-hydrogen` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
 | `sweep_interval_minutes` | `2`                | How often the sweep runs.                                                             |
 | `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                                       |
 | `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.                          |
@@ -2545,7 +2548,10 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-3.8-flash"
+      model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
   timeout_seconds: 30.0
   max_reviews_per_turn: 60
   escalation:

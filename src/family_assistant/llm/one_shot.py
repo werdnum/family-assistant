@@ -12,7 +12,10 @@ from family_assistant.llm import JsonObject, LLMInterface
 from family_assistant.llm.factory import LLMClientFactory
 from family_assistant.llm.messages import LLMMessage, SystemMessage, UserMessage
 
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_MODEL_PARAMETERS: Mapping[str, object] = {
+    "thinking_config": {"thinking_level": "medium"},
+}
 
 # The deployment's model-keyed `llm_parameters` map, as AppConfig holds it.
 LLMParameters = Mapping[str, Mapping[str, object]]
@@ -20,6 +23,20 @@ LLMParameters = Mapping[str, Mapping[str, object]]
 
 def _client(model: str, llm_parameters: LLMParameters | None) -> LLMInterface:
     """A client for ``model``, served with the deployment's request parameters."""
+    if model == DEFAULT_MODEL:
+        merged: dict[str, dict[str, object]] = {
+            DEFAULT_MODEL: dict(DEFAULT_MODEL_PARAMETERS)
+        }
+        if llm_parameters is not None:
+            for pattern, params in llm_parameters.items():
+                if pattern == DEFAULT_MODEL:
+                    merged[DEFAULT_MODEL] = {**merged[DEFAULT_MODEL], **params}
+                else:
+                    merged[pattern] = dict(params)
+        return LLMClientFactory.create_client({
+            "model": model,
+            "model_parameters": merged,
+        })
     if llm_parameters is None:
         return LLMClientFactory.create_client({"model": model})
     return LLMClientFactory.create_client({
@@ -40,7 +57,7 @@ async def one_shot(
     Args:
         prompt: The user prompt to send.
         system: Optional system message.
-        model: Model identifier (default: gemini-3.8-flash).
+        model: Model identifier (default: gemini-4-hydrogen).
         llm_parameters: The deployment's ``llm_parameters`` map, so the call
             gets the same request parameters the model is configured with.
 
@@ -79,7 +96,7 @@ async def one_shot_structured[T: BaseModel](
         prompt: The user prompt to send.
         response_model: Pydantic model class for the response.
         system: Optional system message.
-        model: Model identifier (default: gemini-3.8-flash).
+        model: Model identifier (default: gemini-4-hydrogen).
         llm_parameters: The deployment's ``llm_parameters`` map, so the call
             gets the same request parameters the model is configured with.
 
@@ -111,7 +128,7 @@ async def one_shot_json(
     Args:
         prompt: The user prompt to send.
         system: Optional system message.
-        model: Model identifier (default: gemini-3.8-flash).
+        model: Model identifier (default: gemini-4-hydrogen).
         llm_parameters: The deployment's ``llm_parameters`` map, so the call
             gets the same request parameters the model is configured with.
 
