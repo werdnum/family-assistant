@@ -7,6 +7,9 @@ name: Alembic heads
 # pull_request_target runs this workflow from main with a token that can write statuses, including
 # for fork and Dependabot PRs. That is safe only because the script reads PR files as git objects
 # and parses them with `ast`; it never checks out, imports or runs PR code. Keep it that way.
+# GitHub blocks pull_request_target by default on public repositories unless an Actions event
+# policy explicitly allows it; keep the repository policy scoped to this workflow file allowing
+# pull_request_target, push, and workflow_dispatch.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]

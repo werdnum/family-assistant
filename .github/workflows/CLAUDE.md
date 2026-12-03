@@ -19,7 +19,10 @@ This file provides guidance for working with GitHub Actions workflows.
   (`scripts/check_alembic_heads.py`). It runs on PR events and again on every push to `main`, so two
   PRs that add migrations on the same parent cannot both merge. It runs from `pull_request_target`
   and must never check out or run PR code: the script reads migrations as git objects and parses
-  them with `ast`. A manual dispatch backfills the status on every open PR.
+  them with `ast`. Because GitHub blocks `pull_request_target` by default on public repositories,
+  the repository has an Actions event policy scoped to `.github/workflows/alembic-heads.yml`
+  allowing `pull_request_target`, `push`, and `workflow_dispatch`. A manual dispatch backfills the
+  status on every open PR.
 - **`build-containers.yml`**: builds and pushes the application and devcontainer images.
 - **`ios-tests.yml`**: iOS app tests (`workflow_call` / `workflow_dispatch`).
 - **`auto-request-review.yml`**: requests reviewers when a PR is opened or marked ready.
