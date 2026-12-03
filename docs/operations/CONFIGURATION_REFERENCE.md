@@ -4636,6 +4636,10 @@ Operator merge note for service profiles:
 - `service_profiles` in `config.yaml` are **merged by ID** with `defaults.yaml`.
 - Profiles with new IDs are added alongside the built-in defaults.
 - Profiles whose ID matches a default override that default.
+- Set `enabled: false` on a profile entry (e.g. `- id: "coder"\n  enabled: false`) to disable a
+  shipped profile for your deployment; disabled profiles are omitted during resolution and cannot be
+  selected, invoked via slash commands, or delegated to. The default profile
+  (`default_service_profile_id`) cannot be disabled.
 - You do not need to re-list all default profiles to add a new one.
 - An override is deep-merged onto the shipped profile, so it states only what it changes. Lists are
   replaced wholesale, with one exception: `tools_policy.rules` in an override is **added to** the

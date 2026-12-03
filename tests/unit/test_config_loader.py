@@ -3030,6 +3030,7 @@ def test_every_service_profile_field_is_accounted_for() -> None:
         "auto_routing_guidance",
         # Set from the profile definition directly rather than merged.
         "id",
+        "enabled",
         "description",
         "user_selectable",
         # Injected by the operator-policy layer, never from a profile block.
@@ -3043,6 +3044,59 @@ def test_every_service_profile_field_is_accounted_for() -> None:
         "resolve_service_profile, so setting them on a profile would be "
         "silently ignored. Add explicit handling and list them here."
     )
+
+
+def test_disabling_shipped_profile_omits_it_from_resolved_config(
+    tmp_path: Path,
+) -> None:
+    """Setting enabled: false on an operator override retires a shipped profile."""
+    config = _loaded_with_operator_config(
+        tmp_path,
+        """
+service_profiles:
+  - id: "coder"
+    enabled: false
+""",
+    )
+
+    profile_ids = {p.id for p in config.service_profiles}
+    assert "coder" not in profile_ids
+    assert "default_assistant" in profile_ids
+    assert "engineer" in profile_ids
+    slash_commands = {cmd for p in config.service_profiles for cmd in p.slash_commands}
+    assert "/coder" not in slash_commands
+
+
+def test_disabling_custom_profile_omits_it_from_resolved_config(
+    tmp_path: Path,
+) -> None:
+    """A newly declared profile with enabled: false is omitted too."""
+    config = _loaded_with_operator_config(
+        tmp_path,
+        """
+service_profiles:
+  - id: "disabled_custom"
+    enabled: false
+    description: "Not active"
+""",
+    )
+
+    profile_ids = {p.id for p in config.service_profiles}
+    assert "disabled_custom" not in profile_ids
+    assert "default_assistant" in profile_ids
+
+
+def test_disabling_default_profile_raises(tmp_path: Path) -> None:
+    """Disabling default_service_profile_id is a startup configuration error."""
+    with pytest.raises(ValueError, match="Cannot disable the default service profile"):
+        _loaded_with_operator_config(
+            tmp_path,
+            """
+service_profiles:
+  - id: "default_assistant"
+    enabled: false
+""",
+        )
 
 
 def _loaded_with_operator_config(tmp_path: Path, operator_yaml: str) -> AppConfig:
