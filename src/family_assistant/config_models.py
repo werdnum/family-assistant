@@ -921,6 +921,11 @@ class ServiceProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    # Set to false on an operator override to retire a shipped profile from
+    # defaults.yaml. Disabled profiles are omitted during resolution so they
+    # are not instantiated, advertised in pickers, registered for slash
+    # commands, or offered as delegation targets.
+    enabled: bool = True
     description: str = ""
     processing_config: ProcessingConfig = Field(default_factory=ProcessingConfig)
     tools_config: ToolsConfig = Field(default_factory=ToolsConfig)
