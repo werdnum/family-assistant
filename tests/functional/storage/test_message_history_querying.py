@@ -446,6 +446,30 @@ async def test_get_message_history_tool_returns_structured_json(
     assert data["results"][0]["content"] == "The passports are in the blue folder"
 
 
+@pytest.mark.asyncio
+async def test_get_message_history_tool_from_a_voice_call_finds_web_rows(
+    db_engine: AsyncEngine,
+) -> None:
+    """A voice call's tools see the transcripts saved to the web conversation."""
+    db = Database(engine=db_engine)
+    await _store_user_message(
+        db,
+        conversation_id="current",
+        user_id="user-a",
+        content="Why did the call drop earlier?",
+        timestamp=datetime.now(UTC),
+        interface_type="web",
+    )
+    context = _build_exec_context(db, interface_type="voice")
+
+    result = await get_message_history_tool(exec_context=context, limit=10)
+
+    data = cast("dict[str, Any]", result.data)
+    assert [row["content"] for row in data["results"]] == [
+        "Why did the call drop earlier?"
+    ]
+
+
 async def _store_tool_turn(
     db: Database,
     *,
@@ -1664,10 +1688,11 @@ async def _store_user_message(
     content: str,
     timestamp: datetime,
     turn_id: str | None = None,
+    interface_type: str = "test",
 ) -> None:
     await db.message_history.add_message(
         UserMessage.from_trusted_user(content=content),
-        interface_type="test",
+        interface_type=interface_type,
         conversation_id=conversation_id,
         timestamp=timestamp,
         turn_id=turn_id,
@@ -1799,9 +1824,10 @@ def _build_exec_context(
     *,
     embedding_generator: EmbeddingGenerator | None = None,
     taint_tracker: InMemoryTurnTaintTracker | None = None,
+    interface_type: str = "test",
 ) -> ToolExecutionContext:
     return ToolExecutionContext(
-        interface_type="test",
+        interface_type=interface_type,
         conversation_id="current",
         user_name="Alex",
         user_id="user-a",
