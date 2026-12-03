@@ -446,6 +446,36 @@ async def test_get_message_history_tool_returns_structured_json(
     assert data["results"][0]["content"] == "The passports are in the blue folder"
 
 
+@pytest.mark.asyncio
+async def test_get_message_history_tool_in_a_voice_call_finds_web_rows(
+    db_engine: AsyncEngine,
+) -> None:
+    """A voice call's tool turn reads the web rows its transcripts are saved as."""
+    db = Database(engine=db_engine)
+    await db.message_history.add_message(
+        UserMessage.from_trusted_user(
+            content="Earlier on this call I asked about the boiler"
+        ),
+        interface_type="web",
+        conversation_id="current",
+        timestamp=datetime.now(UTC),
+        user_id="user-a",
+        processing_profile_id="default",
+    )
+
+    result = await get_message_history_tool(
+        exec_context=_build_exec_context(db, interface_type="voice"),
+        limit=10,
+    )
+
+    data = cast("dict[str, Any]", result.data)
+    assert "error" not in data, data
+    assert data["result_count"] == 1
+    assert data["results"][0]["content"] == (
+        "Earlier on this call I asked about the boiler"
+    )
+
+
 async def _store_tool_turn(
     db: Database,
     *,
@@ -1799,9 +1829,10 @@ def _build_exec_context(
     *,
     embedding_generator: EmbeddingGenerator | None = None,
     taint_tracker: InMemoryTurnTaintTracker | None = None,
+    interface_type: str = "test",
 ) -> ToolExecutionContext:
     return ToolExecutionContext(
-        interface_type="test",
+        interface_type=interface_type,
         conversation_id="current",
         user_name="Alex",
         user_id="user-a",

@@ -25,6 +25,7 @@ from family_assistant.storage.vector_search import (
     VectorSearchQuery,
     query_vector_store,
 )
+from family_assistant.threads.home import home_interface_type
 from family_assistant.tools.types import ToolResult
 from family_assistant.web.web_chat_interface import WebChatInterface
 
@@ -366,7 +367,7 @@ async def get_message_history_tool(
             turn_ids=(turn_id,) if turn_id else (),
             tool_call_ids=tuple(tool_call_ids or ()),
             after_message_id=after_message_id,
-            interface_type=exec_context.interface_type,
+            interface_type=home_interface_type(exec_context.interface_type),
             current_conversation_id=exec_context.conversation_id,
             current_user_id=exec_context.user_id,
         )

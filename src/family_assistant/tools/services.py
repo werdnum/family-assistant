@@ -50,6 +50,7 @@ from family_assistant.storage.delegation_runs import (
     delegated_subconversation_id,
 )
 from family_assistant.storage.tasks import TaskPriority
+from family_assistant.threads.home import home_interface_type
 from family_assistant.tools.browser_session import (
     BROWSER_BRIEF_REVIEW_PROFILES,
     browser_scope_key,
@@ -369,9 +370,7 @@ def delegation_belongs_to_caller(
 
 
 def delegation_interface_type(exec_context: ToolExecutionContext) -> str:
-    return (
-        "web" if exec_context.interface_type == "voice" else exec_context.interface_type
-    )
+    return home_interface_type(exec_context.interface_type)
 
 
 async def _resolve_resume_subconversation(
