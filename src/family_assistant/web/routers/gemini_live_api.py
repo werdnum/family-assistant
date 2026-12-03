@@ -123,6 +123,7 @@ class EphemeralTokenRequest(BaseModel):
 
     profile_id: str | None = None
     api_version: LiveAPIVersion = "v1alpha"
+    supports_non_blocking_tools: bool = False
 
 
 def _convert_json_schema_type_to_gemini(
@@ -177,13 +178,17 @@ def _convert_properties_to_gemini(properties: PropertySchema) -> PropertySchema:
     return result
 
 
-def _convert_tool_to_gemini_format(tool: ToolSchema) -> GeminiToolDeclaration:
+def _convert_tool_to_gemini_format(
+    tool: ToolSchema, *, non_blocking: bool = False
+) -> GeminiToolDeclaration:
     """Convert a single tool from OpenAI function format to Gemini FunctionDeclaration format."""
     func = tool.get("function", tool)
     gemini_func: GeminiToolDeclaration = {
         "name": func["name"],
         "description": func.get("description", ""),
     }
+    if non_blocking:
+        gemini_func["behavior"] = "NON_BLOCKING"
 
     if "parameters" in func:
         params = func["parameters"]
@@ -205,7 +210,10 @@ def _convert_tool_to_gemini_format(tool: ToolSchema) -> GeminiToolDeclaration:
 
 
 def convert_tools_to_gemini_format(
-    openai_tools: Sequence[ToolSchema], tools_to_exclude: set[str]
+    openai_tools: Sequence[ToolSchema],
+    tools_to_exclude: set[str],
+    *,
+    non_blocking: bool = False,
 ) -> list[GeminiToolDeclaration]:
     """
     Convert OpenAI function format tools to Gemini FunctionDeclaration format.
@@ -215,6 +223,8 @@ def convert_tools_to_gemini_format(
     Args:
         openai_tools: List of tools in OpenAI function calling format
         tools_to_exclude: Set of tool names to exclude (e.g., tools requiring confirmation)
+        non_blocking: Mark every declaration ``behavior: "NON_BLOCKING"`` (required for
+            Gemini 4 Live background thinking levels)
 
     Returns:
         List containing a single dict with functionDeclarations key
@@ -231,7 +241,9 @@ def convert_tools_to_gemini_format(
             )
             continue
 
-        gemini_functions.append(_convert_tool_to_gemini_format(tool))
+        gemini_functions.append(
+            _convert_tool_to_gemini_format(tool, non_blocking=non_blocking)
+        )
 
     if not gemini_functions:
         return []
@@ -456,6 +468,27 @@ async def create_ephemeral_token(
     # Get Gemini Live configuration from app state
     gemini_live_config = get_gemini_live_config(request)
 
+    # Background thinking levels require NON_BLOCKING tool declarations and
+    # interactionStatus lifecycle handling on the client. Older installed iOS
+    # builds omit supports_non_blocking_tools, so keep them in fast default
+    # blocking mode rather than handing them NON_BLOCKING declarations they
+    # cannot track properly.
+    use_non_blocking_thinking = (
+        gemini_live_config.thinking.thinking_level is not None
+        and payload.supports_non_blocking_tools
+    )
+    if (
+        gemini_live_config.thinking.thinking_level is not None
+        and not payload.supports_non_blocking_tools
+    ):
+        gemini_live_config = gemini_live_config.model_copy(
+            update={
+                "thinking": gemini_live_config.thinking.model_copy(
+                    update={"thinking_level": None}
+                )
+            }
+        )
+
     # A Live session cannot be handed a new tool declaration once it has
     # started, so on-demand tools are reached through search_tools/call_tool
     # rather than being flattened into the declaration list.
@@ -471,6 +504,7 @@ async def create_ephemeral_token(
     gemini_tools = convert_tools_to_gemini_format(
         cast("Sequence[ToolSchema]", tool_definitions),
         set(),
+        non_blocking=use_non_blocking_thinking,
     )
     tool_count = len(gemini_tools[0]["functionDeclarations"]) if gemini_tools else 0
     logger.info(f"Converted {tool_count} tools to Gemini format for voice mode")

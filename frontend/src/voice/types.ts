@@ -138,11 +138,14 @@ export interface GeminiLiveProactivityConfig {
   proactive_audio: boolean;
 }
 
+export type GeminiLiveThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+
 /**
  * Gemini Live thinking configuration from backend.
  */
 export interface GeminiLiveThinkingConfig {
   include_thoughts: boolean;
+  thinking_level?: GeminiLiveThinkingLevel | null;
 }
 
 /**

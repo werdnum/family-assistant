@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
 from google.genai.types import (
     AudioTranscriptionConfig,
     AutomaticActivityDetection,
+    Behavior,
     Blob,
     Content,
     EndSensitivity,
@@ -45,7 +46,10 @@ from google.genai.types import (
     SpeechConfig,
     StartSensitivity,
     ThinkingConfig,
+    ThinkingLevel,
+    Tool,
     ToolListUnion,
+    ToolUnion,
     VoiceConfig,
 )
 from starlette.websockets import WebSocketState
@@ -71,7 +75,7 @@ from family_assistant.web.voice_client import (  # noqa: TC001 - FastAPI resolve
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from google.genai.live import AsyncSession
     from starlette.applications import Starlette
@@ -211,6 +215,20 @@ def build_live_connect_config(
         AudioTranscriptionConfig() if live_config.transcription.output_enabled else None
     )
 
+    thinking_config = None
+    if (
+        live_config.thinking.include_thoughts
+        or live_config.thinking.thinking_level is not None
+    ):
+        thinking_config = ThinkingConfig(
+            include_thoughts=True if live_config.thinking.include_thoughts else None,
+            thinking_level=(
+                ThinkingLevel(live_config.thinking.thinking_level)
+                if live_config.thinking.thinking_level is not None
+                else None
+            ),
+        )
+
     return LiveConnectConfig(
         response_modalities=[Modality.AUDIO],
         speech_config=SpeechConfig(
@@ -230,10 +248,25 @@ def build_live_connect_config(
         realtime_input_config=realtime_input_config,
         proactivity=proactivity,
         enable_affective_dialog=True if live_config.affective_dialog.enabled else None,
-        thinking_config=ThinkingConfig(include_thoughts=True)
-        if live_config.thinking.include_thoughts
-        else None,
+        thinking_config=thinking_config,
     )
+
+
+def mark_tools_non_blocking(tools: Sequence[ToolUnion]) -> ToolListUnion:
+    """Return a copy of *tools* with every FunctionDeclaration set to NON_BLOCKING."""
+    updated = []
+    for tool in tools:
+        if isinstance(tool, Tool) and tool.function_declarations:
+            declarations = [
+                decl.model_copy(update={"behavior": Behavior.NON_BLOCKING})
+                for decl in tool.function_declarations
+            ]
+            updated.append(
+                tool.model_copy(update={"function_declarations": declarations})
+            )
+        else:
+            updated.append(tool)
+    return cast("ToolListUnion", updated)
 
 
 class SupportsRepr(Protocol):
@@ -341,6 +374,9 @@ class AsteriskLiveHandler:
         # One tracker per call session so taint accumulated by one tool call
         # (e.g. a note read) is visible to later calls in the same call.
         self._taint_tracker = InMemoryTurnTaintTracker()
+        self._tool_execution_lock = asyncio.Lock()
+        self._tool_tasks: dict[str, asyncio.Task[None]] = {}
+        self._interaction_status: str | None = None
         self._transcript_segments: list[tuple[str, str, float]] = []
         self._caller_transcript_buf: list[str] = []
         self._assistant_transcript_buf: list[str] = []
@@ -990,14 +1026,37 @@ class AsteriskLiveHandler:
         async def receive_messages() -> None:
             async for response in self._iter_gemini_messages():
                 if response.tool_call:
-                    await self._handle_tool_call(response.tool_call)
+                    if self.gemini_live_config.thinking.thinking_level is not None:
+                        self._schedule_tool_call(response.tool_call)
+                    else:
+                        await self._handle_tool_call(response.tool_call)
+                if (
+                    response.tool_call_cancellation
+                    and response.tool_call_cancellation.ids
+                ):
+                    self._cancel_tool_calls(response.tool_call_cancellation.ids)
+                    await self._trace_event(
+                        "tool_call_cancellation",
+                        "gemini->fa",
+                        ids=list(response.tool_call_cancellation.ids),
+                    )
                 await self._trace_event(
                     "gemini_message",
                     "gemini->fa",
                     payload=self._safe_serialize(response),
                 )
-                # Log transcripts for debugging
+                # Log transcripts and interaction lifecycle for debugging
                 if response.server_content:
+                    if response.server_content.interaction_status is not None:
+                        status_raw = response.server_content.interaction_status
+                        self._interaction_status = str(
+                            getattr(status_raw, "value", status_raw)
+                        )
+                        await self._trace_event(
+                            "interaction_status",
+                            "gemini->fa",
+                            status=self._interaction_status,
+                        )
                     # Accumulate input (user) transcription chunks
                     if response.server_content.input_transcription:
                         chunk = response.server_content.input_transcription
@@ -1206,6 +1265,49 @@ class AsteriskLiveHandler:
                 "fa",
                 error=str(e),
             )
+        finally:
+            await self._cancel_all_tool_tasks()
+
+    def _schedule_tool_call(self, tool_call: LiveServerToolCall) -> None:
+        """Run a NON_BLOCKING tool batch in the background so filler audio keeps streaming.
+
+        Batches serialize behind ``_tool_execution_lock`` so ``_taint_tracker``
+        updates stay ordered and race-free across overlapping tool calls.
+        """
+        function_calls = tool_call.function_calls or []
+        if not function_calls:
+            return
+        keys = [call.id or str(uuid.uuid4()) for call in function_calls]
+        task = asyncio.create_task(self._run_tool_call_serialized(tool_call, keys))
+        for key in keys:
+            self._tool_tasks[key] = task
+
+    async def _run_tool_call_serialized(
+        self, tool_call: LiveServerToolCall, keys: list[str]
+    ) -> None:
+        try:
+            async with self._tool_execution_lock:
+                await self._handle_tool_call(tool_call)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            for key in keys:
+                self._tool_tasks.pop(key, None)
+
+    def _cancel_tool_calls(self, ids: Sequence[str]) -> None:
+        for call_id in ids:
+            task = self._tool_tasks.pop(call_id, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    async def _cancel_all_tool_tasks(self) -> None:
+        pending = list(set(self._tool_tasks.values()))
+        self._tool_tasks.clear()
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _handle_tool_call(self, tool_call: LiveServerToolCall) -> None:
         if not self.gemini_session:
@@ -1654,6 +1756,8 @@ async def asterisk_live_endpoint(
                     live_provider, can_confirm=False
                 )
                 tools = cast("ToolListUnion", convert_tools_to_genai_format(raw_tools))
+                if gemini_live_config.thinking.thinking_level is not None and tools:
+                    tools = mark_tools_non_blocking(tools)
                 logger.info(
                     f"Loaded {len(tools)} tools (Gemini format) for '{profile_id}' profile"
                 )
