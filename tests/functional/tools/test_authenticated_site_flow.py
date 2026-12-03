@@ -775,6 +775,7 @@ async def test_other_callers_cannot_touch_a_parked_run(
         db_context=Database(engine=db_engine),
         conversation_id=harness.conversation_id,
         interface_type=TEST_INTERFACE,
+        stored_interface_type=lambda: TEST_INTERFACE,
         user_id=None,
         user_name=TEST_USER,
         processing_profile_id=CALLER_PROFILE_ID,
