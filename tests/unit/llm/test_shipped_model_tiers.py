@@ -179,18 +179,11 @@ def test_default_assistant_can_run_the_standard_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-@pytest.mark.parametrize(
-    "profile_id",
-    [
-        pytest.param("default_assistant", id="default-assistant"),
-        pytest.param("engineer", id="engineer"),
-    ],
-)
-def test_standard_tier_profiles_keep_the_gemini_sonnet_chain(
-    shipped_config: AppConfig, profile_id: str
+def test_default_assistant_keeps_the_gemini_sonnet_chain(
+    shipped_config: AppConfig,
 ) -> None:
     """Through the assistant, so the tier reaching the client is asserted too."""
-    assert _client_config_for(shipped_config, profile_id) == {
+    assert _client_config_for(shipped_config, "default_assistant") == {
         "retry_config": {
             "primary": {
                 "provider": "google",
@@ -235,23 +228,18 @@ def test_complex_tasks_can_run_the_deep_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-def test_engineer_offers_every_tier_with_standard_as_its_default(
-    shipped_config: AppConfig,
-) -> None:
-    """The engineer has the assistant's tier setup; a person may pick up from there.
-
-    `frontier` is absent from the automatic range for the same reason as on
-    the assistant: it is chosen when somebody decides a request is worth the
-    spend, not inferred.
-    """
+def test_engineer_runs_only_on_claude_code_tiers(shipped_config: AppConfig) -> None:
+    """Every tier the engineer can reach is billed to the Claude subscription."""
     profile = shipped_profile(shipped_config, "engineer")
+    eligibility = ModelTierEligibility.from_profile(profile, shipped_config.model_tiers)
+    runnable = {option.id for option in eligibility.runnable}
 
-    assert profile.processing_config.model_tier == "standard"
-    assert profile.processing_config.llm_model is None
-    assert profile.processing_config.provider is None
-    assert profile.allowed_model_tiers == ["standard", "deep", "frontier"]
-    assert profile.auto_model_tiers == ["standard", "deep"]
-    assert profile.auto_routing_guidance
+    assert profile.processing_config.model_tier == "deep"
+    assert profile.processing_config.model_selection == "explicit"
+    assert runnable == {"deep", "frontier"}
+    assert all(
+        shipped_config.model_tiers[tier].runtime == "claude_code" for tier in runnable
+    )
 
 
 def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
