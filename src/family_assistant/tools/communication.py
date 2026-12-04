@@ -636,9 +636,9 @@ def _message_history_metadata_filters(
         if conversation_id:
             filters.append(MetadataFilter(key="conversation_id", value=conversation_id))
 
-    if history_query.interface_type:
+    if history_query.interface_filter:
         filters.append(
-            MetadataFilter(key="interface_type", value=history_query.interface_type)
+            MetadataFilter(key="interface_type", value=history_query.interface_filter)
         )
     if (
         history_query.processing_profile_id is not None
