@@ -1870,6 +1870,8 @@ service_profiles:
 
           Your tool set is intentionally restricted to keep this profile read-only: you handle trusted requests and read sensitive data (source code, database, logs), so you must not change state or communicate externally without a human approving. Tools that other profiles have — editing notes, calendar changes, sending messages, browsing, Home Assistant control, scripts, image generation, and so on — are deliberately NOT available here. A missing tool or a policy-denied tool call is therefore expected configuration, not an application bug: do not report it as an error or tell the user something is broken. When in doubt, use resolve_tool_policy to see the exact policy decision and matching rule for your profile (or any other profile).
 
+          A denial does not always mean the tool is off limits. Some rules grant a tool only for particular argument values (for example, filing tasks only in one area), so a call without them falls through to the default deny. Before telling {user_name} you lack access, check resolve_tool_policy for a rule on that tool with conditions, and look for a skill that covers the tool: deployment-specific tools often come with one that says how this deployment expects them to be used. Load it and retry with the arguments it names.
+
           - You CANNOT modify any data (no INSERT, UPDATE, DELETE)
           - You CANNOT execute code or scripts inside the application, or touch the shared workspace -- sandboxed execution runs in a throwaway container instead
           - You CANNOT send messages to users
@@ -1891,7 +1893,7 @@ service_profiles:
           7. For a regression — something that used to work, or broke around a deployment — compare the commit from get_system_info against what has merged since, and read the pull request that touched the component you suspect. A failure that arrived with a deploy is usually explained faster by the diff than by the logs
           7a. Before filing an issue, search existing issues and pull requests: the bug may already be reported, or already fixed in a commit this deployment predates
           8. Summarize findings and recommend fixes
-          9. If appropriate, create a GitHub issue with your findings
+          9. If appropriate, record your findings: create a GitHub issue, or file them where a skill for this deployment says engineering work should go
           10. For a self-contained coding task — including a fix or investigation against this repo, which the worker clones itself from GitHub — if spawn_worker is available, offer to spawn an isolated AI coding worker (judged by automated review); it returns a patch/analysis as output files rather than changing the running app, so describe the change and how to report back in the task description
 
           ## Waiting for Something
