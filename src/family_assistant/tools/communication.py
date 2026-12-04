@@ -142,7 +142,7 @@ COMMUNICATION_TOOLS_DEFINITION: list[ToolDefinition] = [
                             "current_conversation",
                             "all_accessible",
                         ],
-                        "description": "Search scope. Defaults to same_user when user identity is available. all_accessible is denied unless policy enables it.",
+                        "description": "Search scope. Defaults to same_user when user identity is available, which covers the user's conversations on every interface (Telegram, web chat, voice calls). all_accessible is denied unless policy enables it.",
                         "default": "same_user",
                     },
                     "roles": {
@@ -636,9 +636,9 @@ def _message_history_metadata_filters(
         if conversation_id:
             filters.append(MetadataFilter(key="conversation_id", value=conversation_id))
 
-    if history_query.interface_type:
+    if history_query.interface_filter:
         filters.append(
-            MetadataFilter(key="interface_type", value=history_query.interface_type)
+            MetadataFilter(key="interface_type", value=history_query.interface_filter)
         )
     if (
         history_query.processing_profile_id is not None

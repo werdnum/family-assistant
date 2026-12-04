@@ -377,6 +377,19 @@ class MessageHistoryQuery:
     def is_exact_lookup(self) -> bool:
         return bool(self.message_ids or self.turn_ids or self.tool_call_ids)
 
+    @property
+    def interface_filter(self) -> str | None:
+        """The interface rows must match, or ``None`` when the scope spans them.
+
+        A same-user search with a known user covers that person's conversations
+        on every interface (Telegram, web, voice), since the user filter already
+        confines it to them. Without a user it is pinned to the current
+        conversation, and that conversation's id is only unique per interface.
+        """
+        if self.scope == "same_user" and self.current_user_id:
+            return None
+        return self.interface_type
+
 
 class MessageHistoryAccessDeniedError(ValueError):
     """Raised when a message-history query requests a disallowed scope."""
@@ -987,12 +1000,18 @@ class MessageHistoryRepository(BaseRepository):
                     query.conversation_id is None
                     or query.conversation_id == query.current_conversation_id
                 ):
-                    user_access_conditions.append(
-                        and_(
-                            message_history_table.c.user_id.is_(None),
-                            message_history_table.c.conversation_id
-                            == query.current_conversation_id,
+                    current_conversation_conditions = [
+                        message_history_table.c.user_id.is_(None),
+                        message_history_table.c.conversation_id
+                        == query.current_conversation_id,
+                    ]
+                    if query.interface_type:
+                        current_conversation_conditions.append(
+                            message_history_table.c.interface_type
+                            == query.interface_type
                         )
+                    user_access_conditions.append(
+                        and_(*current_conversation_conditions)
                     )
                 conditions.append(or_(*user_access_conditions))
                 if query.conversation_id:
@@ -1015,9 +1034,9 @@ class MessageHistoryRepository(BaseRepository):
                     message_history_table.c.conversation_id
                     == query.current_conversation_id
                 )
-            if query.interface_type:
+            if query.interface_filter:
                 conditions.append(
-                    message_history_table.c.interface_type == query.interface_type
+                    message_history_table.c.interface_type == query.interface_filter
                 )
 
         id_conditions: list[ColumnElement[bool]] = []
