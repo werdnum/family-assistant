@@ -630,6 +630,16 @@ class ToolExecutionContext:
     absent disposition -- the fail-closed state.
     """
 
+    def stored_interface_type(self) -> str:
+        """The interface type this caller's conversation rows are stored under.
+
+        A native voice call runs its tools with ``interface_type="voice"``, but
+        its transcript, delegations and threads are written to the speaker's web
+        conversation as ``"web"``. Anything that matches persisted rows against
+        the caller's interface goes through here, so a voice caller finds them.
+        """
+        return "web" if self.interface_type == "voice" else self.interface_type
+
     def inherited_task_priority(self) -> TaskPriority:
         """The lane work enqueued by this handler stays in.
 
