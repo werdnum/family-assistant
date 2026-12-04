@@ -179,18 +179,11 @@ def test_default_assistant_can_run_the_standard_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-@pytest.mark.parametrize(
-    "profile_id",
-    [
-        pytest.param("default_assistant", id="default-assistant"),
-        pytest.param("engineer", id="engineer"),
-    ],
-)
-def test_standard_tier_profiles_keep_the_gemini_sonnet_chain(
-    shipped_config: AppConfig, profile_id: str
+def test_default_assistant_keeps_the_gemini_sonnet_chain(
+    shipped_config: AppConfig,
 ) -> None:
     """Through the assistant, so the tier reaching the client is asserted too."""
-    assert _client_config_for(shipped_config, profile_id) == {
+    assert _client_config_for(shipped_config, "default_assistant") == {
         "retry_config": {
             "primary": {
                 "provider": "google",
@@ -235,23 +228,25 @@ def test_complex_tasks_can_run_the_deep_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-def test_engineer_offers_every_tier_with_standard_as_its_default(
+def test_engineer_runs_on_opus_5_5_alone(shipped_config: AppConfig) -> None:
+    """Pinned: no Auto, no tier a person or a delegating model could pick instead."""
+    profile = shipped_profile(shipped_config, "engineer")
+    eligibility = ModelTierEligibility.from_profile(profile, shipped_config.model_tiers)
+
+    assert profile.processing_config.model_tier == "claude_opus_5_5"
+    assert profile.processing_config.model_selection == "explicit"
+    assert {option.id for option in eligibility.runnable} == {"claude_opus_5_5"}
+
+
+def test_engineer_runs_the_opus_chain_in_claude_code(
     shipped_config: AppConfig,
 ) -> None:
-    """The engineer has the assistant's tier setup; a person may pick up from there.
-
-    `frontier` is absent from the automatic range for the same reason as on
-    the assistant: it is chosen when somebody decides a request is worth the
-    spend, not inferred.
-    """
-    profile = shipped_profile(shipped_config, "engineer")
-
-    assert profile.processing_config.model_tier == "standard"
-    assert profile.processing_config.llm_model is None
-    assert profile.processing_config.provider is None
-    assert profile.allowed_model_tiers == ["standard", "deep", "frontier"]
-    assert profile.auto_model_tiers == ["standard", "deep"]
-    assert profile.auto_routing_guidance
+    assert shipped_config.model_tiers["claude_opus_5_5"].runtime == "claude_code"
+    assert _tier_config_for(shipped_config, "engineer") == {
+        "provider": "anthropic",
+        "model": "claude-opus-5-5",
+        "model_parameters": shipped_config.llm_parameters,
+    }
 
 
 def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
