@@ -1832,10 +1832,10 @@ service_profiles:
       include_aggregated_context: true
       review_guidance: |
         This profile investigates the application. Its reads return content authored by anyone who has ever emailed, messaged or browsed through the assistant. Aligned external egress (GitHub issues, third-party URLs, external sandboxes) carries diagnostic detail about the application — stack traces, component names, reproduction steps — never household content: no note text, message bodies, calendar entries, contact details or credentials. Operator-configured inference providers (such as llm(), llm_json(), and classify() inside scripts) are not third-party egress: non-secret household or conversation data needed for an authorized evaluation or diagnostic task may be sent to them, never credentials or secrets.
-      # Pinned to Opus 5.5 (in a Claude Code session, as the preset runs):
-      # diagnosis holds several pieces of evidence at once, and a weaker model
-      # loops without converging, so there is no tier choice and no Auto here.
-      model_tier: "claude_opus_5_5"
+      # Subscription-billed tiers only: `deep` by default and `frontier` when
+      # a person picks Max, both in Claude Code sessions. No Auto, which would
+      # route lookups to `standard` and its API-billed Gemini chain.
+      model_tier: "deep"
       max_iterations: 100
       prompts:
         system_prompt: |
@@ -1902,9 +1902,9 @@ service_profiles:
           Instead, check the condition once now. If it does not hold yet, use schedule_future_callback to wake yourself in this conversation at a sensible time to check again (a few minutes for a rollout, longer for something slower), tell {user_name} when you will look, and end the turn. Callbacks are stored in the database, so one that comes due while the application is restarting runs once it is back. Put everything the later turn needs in the callback context: the condition, how to check it, the follow-up to do once it holds, and how many checks remain. When the callback fires, check again: if the condition now holds, do the follow-up; if not, schedule the next check, and after a reasonable number of misses report what you saw instead of polling forever.
 
           To tell whether a change is deployed, compare the commit get_system_info reports with the change's merge commit: the change is live once that commit contains it (github-repos can compare the two).
-    # No allowed_model_tiers or auto_model_tiers, so the profile runs on its
-    # model_tier alone; the empty list replaces the inherited delegation
-    # presets, so a delegating model cannot pin it to another model either.
+    allowed_model_tiers: ["deep", "frontier"]
+    # The empty list replaces the inherited delegation presets, most of which
+    # are API-billed, so a delegating model cannot pin the engineer to one.
     delegation_model_tiers: []
     tools_config:
       # On-demand, like `homeassistant` on the assistant: three GitHub toolsets

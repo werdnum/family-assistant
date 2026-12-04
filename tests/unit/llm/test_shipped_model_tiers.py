@@ -228,25 +228,18 @@ def test_complex_tasks_can_run_the_deep_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-def test_engineer_runs_on_opus_5_5_alone(shipped_config: AppConfig) -> None:
-    """Pinned: no Auto, no tier a person or a delegating model could pick instead."""
+def test_engineer_runs_only_on_claude_code_tiers(shipped_config: AppConfig) -> None:
+    """Every tier the engineer can reach is billed to the Claude subscription."""
     profile = shipped_profile(shipped_config, "engineer")
     eligibility = ModelTierEligibility.from_profile(profile, shipped_config.model_tiers)
+    runnable = {option.id for option in eligibility.runnable}
 
-    assert profile.processing_config.model_tier == "claude_opus_5_5"
+    assert profile.processing_config.model_tier == "deep"
     assert profile.processing_config.model_selection == "explicit"
-    assert {option.id for option in eligibility.runnable} == {"claude_opus_5_5"}
-
-
-def test_engineer_runs_the_opus_chain_in_claude_code(
-    shipped_config: AppConfig,
-) -> None:
-    assert shipped_config.model_tiers["claude_opus_5_5"].runtime == "claude_code"
-    assert _tier_config_for(shipped_config, "engineer") == {
-        "provider": "anthropic",
-        "model": "claude-opus-5-5",
-        "model_parameters": shipped_config.llm_parameters,
-    }
+    assert runnable == {"deep", "frontier"}
+    assert all(
+        shipped_config.model_tiers[tier].runtime == "claude_code" for tier in runnable
+    )
 
 
 def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
