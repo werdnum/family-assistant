@@ -7,6 +7,7 @@ const path = require("path");
 const MINIMUM = {
   undici: [6, 29, 1],
   "brace-expansion": [5, 0, 11],
+  "cross-spawn": [7, 1, 1],
 };
 const SKIP = new Set(["/proc", "/sys", "/dev"]);
 
