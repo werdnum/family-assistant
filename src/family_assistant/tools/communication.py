@@ -142,7 +142,7 @@ COMMUNICATION_TOOLS_DEFINITION: list[ToolDefinition] = [
                             "current_conversation",
                             "all_accessible",
                         ],
-                        "description": "Search scope. Defaults to same_user when user identity is available, which covers the user's conversations on every interface (Telegram, web chat, voice calls). all_accessible is denied unless policy enables it.",
+                        "description": "Search scope. Defaults to same_user when user identity is available. all_accessible is denied unless policy enables it.",
                         "default": "same_user",
                     },
                     "roles": {
