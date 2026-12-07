@@ -1119,11 +1119,63 @@ describe('Starting and moving threads from Home', () => {
     const marker = await within(homePane).findByTestId('started-thread-marker');
     expect(status).not.toHaveBeenCalled();
 
-    await user.click(within(marker).getByTestId('thread-card-share'));
+    await user.click(within(marker).getByTestId('thread-card-menu'));
+    await user.click(await screen.findByTestId('thread-share'));
 
     expect(await screen.findByRole('dialog', { name: 'Share thread' })).toBeInTheDocument();
     await waitFor(() => expect(status).toHaveBeenCalledOnce());
     expect(screen.queryByText(`Earlier in ${QUOTES.conversation_id}`)).not.toBeInTheDocument();
+  });
+
+  it('copies a thread ID from its Home card, sidebar row, and open header', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const home = serveHome();
+    home.homeRows = [
+      ...home.homeRows,
+      {
+        internal_id: 5,
+        role: 'assistant',
+        content: '(The user started a thread from here.)',
+        timestamp: '2026-10-18T09:30:00Z',
+        started_thread: QUOTES.conversation_id,
+      },
+    ];
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    await renderChatApp({ waitForReady: true });
+
+    // Home card menu copies without opening the thread.
+    const homePane = await findPane(HOME);
+    const marker = await within(homePane).findByTestId('started-thread-marker');
+    await user.click(within(marker).getByTestId('thread-card-menu'));
+    await user.click(await screen.findByRole('menuitem', { name: 'Copy thread ID' }));
+    expect(writeText).toHaveBeenLastCalledWith(QUOTES.conversation_id);
+    expect(paneFor(QUOTES.conversation_id)).toBeNull();
+
+    // Sidebar thread row menu copies without opening the thread.
+    await user.click(await screen.findByTestId(`thread-item-menu-${FLIGHTS.conversation_id}`));
+    await user.click(await screen.findByRole('menuitem', { name: 'Copy thread ID' }));
+    expect(writeText).toHaveBeenLastCalledWith(FLIGHTS.conversation_id);
+    expect(paneFor(FLIGHTS.conversation_id)).toBeNull();
+
+    // Open thread header menu copies its ID and can also open Share thread.
+    const status = vi.fn(() => HttpResponse.json({ active: false }));
+    server.use(http.get(`/api/v1/chat/conversations/${QUOTES.conversation_id}/share`, status));
+    await user.click(await screen.findByTestId(`thread-item-${QUOTES.conversation_id}`));
+    const panel = await findPane(QUOTES.conversation_id);
+    await within(panel).findByText(`Earlier in ${QUOTES.conversation_id}`);
+
+    await user.click(within(panel).getByTestId('thread-actions-menu'));
+    await user.click(await screen.findByRole('menuitem', { name: 'Copy thread ID' }));
+    expect(writeText).toHaveBeenLastCalledWith(QUOTES.conversation_id);
+
+    await user.click(within(panel).getByTestId('thread-actions-menu'));
+    await user.click(await screen.findByRole('menuitem', { name: 'Share thread…' }));
+    expect(await screen.findByRole('dialog', { name: 'Share thread' })).toBeInTheDocument();
+    await waitFor(() => expect(status).toHaveBeenCalledOnce());
   });
 
   it("offers no move for an echo or a message the user didn't start", async () => {
