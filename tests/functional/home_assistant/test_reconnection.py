@@ -107,7 +107,7 @@ async def test_exponential_backoff_reconnection() -> None:
 async def test_health_check_triggers_reconnection() -> None:
     """A silent connection whose API probe fails is marked unhealthy and its websocket is torn down."""
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_states.side_effect = ConnectionError(
+    home_assistant.api.get_states.side_effect = ConnectionError(
         "Home Assistant unreachable"
     )
 

@@ -162,9 +162,7 @@ async def test_download_state_history_success(
         ]
         yield History(states=tuple(humidity_states))
 
-    home_assistant.api.async_get_entity_histories.return_value = (
-        mock_history_generator()
-    )
+    home_assistant.api.get_entity_histories.return_value = mock_history_generator()
 
     # Mock async_get_states to return the entities we're querying for
     async def mock_get_states() -> list[State]:
@@ -190,7 +188,7 @@ async def test_download_state_history_success(
             ),
         ]
 
-    home_assistant.api.async_get_states.side_effect = mock_get_states
+    home_assistant.api.get_states.side_effect = mock_get_states
 
     tool_call_id = f"call_history_{uuid.uuid4()}"
 
@@ -322,9 +320,7 @@ async def test_download_state_history_direct_call(
         ]
         yield History(states=tuple(states))
 
-    home_assistant.api.async_get_entity_histories.return_value = (
-        mock_history_generator()
-    )
+    home_assistant.api.get_entity_histories.return_value = mock_history_generator()
 
     # Mock async_get_states to return the entities we're querying for
     async def mock_get_states() -> list[State]:
@@ -339,7 +335,7 @@ async def test_download_state_history_direct_call(
             ),
         ]
 
-    home_assistant.api.async_get_states.side_effect = mock_get_states
+    home_assistant.api.get_states.side_effect = mock_get_states
 
     # Create tool execution context
     exec_context = ToolExecutionContext(
@@ -379,7 +375,7 @@ async def test_download_state_history_direct_call(
     assert len(json_data["entities"]) == 1
     assert json_data["entities"][0]["entity_id"] == "light.living_room"
     assert len(json_data["entities"][0]["states"]) == 1
-    history_call = home_assistant.api.async_get_entity_histories.call_args
+    history_call = home_assistant.api.get_entity_histories.call_args
     assert [state.entity_id for state in history_call.kwargs["entities"]] == [
         "light.living_room"
     ]
@@ -434,7 +430,7 @@ async def test_download_state_history_empty(
         if False:  # pylint: disable=using-constant-test
             yield History(states=())
 
-    home_assistant.api.async_get_entity_histories.return_value = mock_empty_generator()
+    home_assistant.api.get_entity_histories.return_value = mock_empty_generator()
 
     # Mock async_get_states to return the entities we're querying for
     async def mock_get_states() -> list[State]:
@@ -449,7 +445,7 @@ async def test_download_state_history_empty(
             ),
         ]
 
-    home_assistant.api.async_get_states.side_effect = mock_get_states
+    home_assistant.api.get_states.side_effect = mock_get_states
 
     # Create tool execution context
     exec_context = ToolExecutionContext(
@@ -501,7 +497,7 @@ async def test_download_state_history_missing_entity(
             ),
         ]
 
-    home_assistant.api.async_get_states.side_effect = mock_get_states
+    home_assistant.api.get_states.side_effect = mock_get_states
 
     # Create tool execution context
     exec_context = ToolExecutionContext(

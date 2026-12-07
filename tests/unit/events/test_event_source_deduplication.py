@@ -104,4 +104,4 @@ class TestEventSourceDeduplication:
                 # Clean up using the Assistant's built-in stop_services method
                 await assistant.stop_services()
                 for client in built_clients:
-                    await client._client.async_cache_session.close()
+                    await client.aclose()

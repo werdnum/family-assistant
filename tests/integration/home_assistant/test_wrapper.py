@@ -20,10 +20,9 @@ async def test_camera_snapshot_retrieval(
     base_url, token = home_assistant_service
 
     # Create library client
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
 
     # Create our wrapper
@@ -47,7 +46,7 @@ async def test_camera_snapshot_retrieval(
         assert image_data[:2] in {b"\xff\xd8", b"\x89P"} or image_data[:3] == b"GIF"
 
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 @pytest.mark.integration
@@ -59,10 +58,9 @@ async def test_camera_snapshot_nonexistent_camera(
     base_url, token = home_assistant_service
 
     # Create library client
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
 
     # Create our wrapper
@@ -78,7 +76,7 @@ async def test_camera_snapshot_nonexistent_camera(
         assert caught.value.status == 404
 
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 BULK_ENTITY_COUNT = 1200
@@ -100,8 +98,8 @@ async def test_entity_list_on_an_install_too_large_for_one_template(
         for n in range(BULK_ENTITY_COUNT)
     }
     headers = {"Authorization": f"Bearer {token}"}
-    ha_lib_client = homeassistant_api.Client(
-        api_url=f"{base_url}/api", token=token or "test", use_async=True
+    ha_lib_client = homeassistant_api.AsyncClient(
+        api_url=f"{base_url}/api", token=token or "test"
     )
     wrapper = HomeAssistantClientWrapper(
         api_url=base_url, token=token or "test", client=ha_lib_client
@@ -124,7 +122,7 @@ async def test_entity_list_on_an_install_too_large_for_one_template(
                 for entity_id in bulk:
                     async with setup.delete(f"{base_url}/api/states/{entity_id}"):
                         pass
-            await ha_lib_client.async_cache_session.close()
+            await wrapper.aclose()
 
     names = {entity["entity_id"]: entity["name"] for entity in listed}
     assert {entity_id: names.get(entity_id) for entity_id in bulk} == bulk
