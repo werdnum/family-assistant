@@ -156,6 +156,33 @@ class DocumentRecord(Base):
     )
 
 
+# Message-history turns are most of the table by row count and nearly all of it
+# by text, and only the message-history search reads them, always narrowed to a
+# few thousand source ids first. The two search indexes below leave them out, so
+# that a document search walking either index is not wading through chat turns
+# it will discard.
+MESSAGE_TURN_EMBEDDING_TYPE = "message_turn"
+
+# The `embedding` column holds vectors of any dimension (and one-dimensional
+# placeholders for text that could not be embedded), so an approximate-nearest
+# neighbour index has to cast to one dimension and cover only rows of it. This
+# is the configured default (`embedding_dimensions`); a deployment on another
+# dimension still searches correctly, by exact scan.
+INDEXED_EMBEDDING_DIMENSIONS = 1536
+
+# Both search indexes are partial on this predicate, and a query can use one
+# only if its WHERE clause contains the predicate verbatim. The type test comes
+# first so that building the index skips a chat turn without detoasting its
+# vector.
+SEARCH_INDEX_PREDICATE = f"embedding_type <> '{MESSAGE_TURN_EMBEDDING_TYPE}'"
+VECTOR_INDEX_PREDICATE = (
+    f"{SEARCH_INDEX_PREDICATE}"
+    f" AND vector_dims(embedding) = {INDEXED_EMBEDDING_DIMENSIONS}"
+)
+VECTOR_INDEX_NAME = "idx_doc_embeddings_hnsw_cosine_1536"
+CONTENT_FTS_INDEX_NAME = "idx_doc_embeddings_content_fts_gin"
+
+
 class DocumentEmbeddingRecord(Base):
     """SQLAlchemy model for the 'document_embeddings' table, representing stored embeddings."""
 
@@ -189,9 +216,26 @@ class DocumentEmbeddingRecord(Base):
         sa.UniqueConstraint("document_id", "chunk_index", "embedding_type"),
         sa.Index("idx_doc_embeddings_type_model", embedding_type, embedding_model),
         sa.Index("idx_doc_embeddings_document_chunk", document_id, chunk_index),
-        # PostgreSQL-specific indexes (like HNSW or GIN on embedding/tsvector)
-        # should be created conditionally elsewhere (e.g., init_vector_db), not defined here
-        # to maintain compatibility with SQLite during metadata definition.
+        # PostgreSQL-only: pgvector and the full-text functions do not exist on
+        # SQLite. Expressions name the columns literally so the indexes attach
+        # to this table when it is built.
+        sa.Index(
+            VECTOR_INDEX_NAME,
+            sa.cast(
+                literal_column("embedding"), Vector(INDEXED_EMBEDDING_DIMENSIONS)
+            ).label("embedding"),
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+            postgresql_where=sa.text(VECTOR_INDEX_PREDICATE),
+        ).ddl_if(dialect="postgresql"),
+        sa.Index(
+            CONTENT_FTS_INDEX_NAME,
+            func.to_tsvector(
+                literal_column("'english'::regconfig"), literal_column("content")
+            ),
+            postgresql_using="gin",
+            postgresql_where=sa.text(SEARCH_INDEX_PREDICATE),
+        ).ddl_if(dialect="postgresql"),
     )
 
 
