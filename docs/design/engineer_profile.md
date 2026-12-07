@@ -167,7 +167,7 @@ engineer itself.
 | -------------------------- | ------------------------------------------------------------------ | ------------------------------------- |
 | `read_source_file`         | Read project source files with optional line ranges                | None                                  |
 | `search_source_code`       | Search codebase using ripgrep patterns                             | None                                  |
-| `query_database`           | Execute read-only SQL SELECT queries, or EXPLAIN of one          | None                                  |
+| `query_database`           | Execute read-only SQL SELECT queries, or EXPLAIN of one            | None                                  |
 | `read_error_logs`          | Read application error/warning logs                                | None                                  |
 | `resolve_tool_policy`      | Explain the live tool-policy decision for any profile              | None                                  |
 | `read_task_result`         | Read the result of an AI worker task                               | None                                  |
