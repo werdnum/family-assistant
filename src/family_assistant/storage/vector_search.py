@@ -351,6 +351,8 @@ def _add_vector_search(
     params: dict[str, object],
     doc_where_sql: str,
     embed_where_sql: str,
+    *,
+    approximate: bool,
 ) -> None:
     if query.search_type not in {"semantic", "hybrid"}:
         return
@@ -372,22 +374,44 @@ def _add_vector_search(
         f"(de_vec.embedding::vector({dimensions})) <=> "
         f"CAST(:query_embedding AS vector({dimensions}))"
     )
-    # The ordered LIMIT is what an index scan can satisfy, so the rank is
-    # numbered over its output: a window over the scan itself would need the
-    # distance of every row first.
-    parts.vector_cte = f"""
-        vector_candidates AS (
+    filter_sql = f"""
+            de_vec.document_id IN (SELECT id FROM documents d WHERE {doc_where_sql})
+            AND de_vec.embedding_model = :vector_model
+            AND vector_dims(de_vec.embedding) = {dimensions}
+            AND {embed_where_sql.replace("de.", "de_vec.")}"""
+    if approximate:
+        candidates_sql = f"""
           SELECT
               de_vec.id AS embedding_id,
               de_vec.document_id,
               {distance_sql} AS distance
           FROM document_embeddings de_vec
-          WHERE de_vec.document_id IN (SELECT id FROM documents d WHERE {doc_where_sql})
-            AND de_vec.embedding_model = :vector_model
-            AND vector_dims(de_vec.embedding) = {dimensions}
-            AND {embed_where_sql.replace("de.", "de_vec.")}
+          WHERE {filter_sql}
           ORDER BY {distance_sql} ASC
-          LIMIT {vector_limit}
+          LIMIT {vector_limit}"""
+        pool_cte = ""
+    else:
+        # Exact: rank every row that passes the filters. Materializing the ids
+        # first keeps the index out, since an HNSW scan filtered afterwards can
+        # run out of candidates before it reaches the rows a filter admits.
+        pool_cte = f"""
+        vector_pool AS MATERIALIZED (
+          SELECT de_vec.id FROM document_embeddings de_vec WHERE {filter_sql}
+        ),"""
+        candidates_sql = f"""
+          SELECT
+              de_vec.id AS embedding_id,
+              de_vec.document_id,
+              {distance_sql} AS distance
+          FROM document_embeddings de_vec
+          JOIN vector_pool pool ON pool.id = de_vec.id
+          ORDER BY {distance_sql} ASC
+          LIMIT {vector_limit}"""
+    # The ordered LIMIT is what an index scan can satisfy, so the rank is
+    # numbered over its output: a window over the scan itself would need the
+    # distance of every row first.
+    parts.vector_cte = f"""{pool_cte}
+        vector_candidates AS ({candidates_sql}
         ),
         vector_results AS (
           SELECT
@@ -478,6 +502,8 @@ def _build_search_sql(
     params: dict[str, object],
     doc_where_sql: str,
     embed_where_sql: str,
+    *,
+    approximate: bool,
 ) -> str | None:
     parts = _SearchParts()
     _add_vector_search(
@@ -487,6 +513,7 @@ def _build_search_sql(
         params,
         doc_where_sql,
         embed_where_sql,
+        approximate=approximate,
     )
     _add_keyword_search(parts, query, params, doc_where_sql, embed_where_sql)
     if not parts.vector_cte and not parts.fts_cte:
@@ -555,19 +582,47 @@ class SearchStatement:
     ef_search: int | None
 
 
+def _has_narrowing_filters(query: VectorSearchQuery) -> bool:
+    """Whether the caller narrowed the search beyond the defaults.
+
+    Visibility is not counted: it is a profile's standing confinement, and the
+    short-result fallback in ``query_vector_store`` covers a reader who sees
+    little.
+    """
+    return bool(
+        query.source_types
+        or query.source_ids
+        or query.embedding_types
+        or query.created_after
+        or query.created_before
+        or query.title_like
+        or query.metadata_filters
+    )
+
+
 def build_search_statement(
     query: VectorSearchQuery,
     query_embedding: list[float] | None,
     *,
     is_sqlite: bool,
+    approximate: bool,
 ) -> SearchStatement | None:
-    """Build the statement ``query_vector_store`` runs, or None if it runs none."""
+    """Build the statement ``query_vector_store`` runs, or None if it runs none.
+
+    ``approximate`` lets the vector step use the HNSW index; otherwise it ranks
+    every row the filters admit.
+    """
     _validate_query_embedding(query, query_embedding)
     params: dict[str, object] = {"limit": query.limit, "rrf_k": query.rrf_k}
     doc_where_sql = _build_document_filter_sql(query, is_sqlite, params)
     embed_where_sql = _build_embedding_filter_sql(query, is_sqlite, params)
     sql_query = _build_search_sql(
-        query, query_embedding, params, doc_where_sql, embed_where_sql
+        query,
+        query_embedding,
+        params,
+        doc_where_sql,
+        embed_where_sql,
+        approximate=approximate,
     )
     if sql_query is None:
         return None
@@ -575,7 +630,7 @@ def build_search_statement(
         params["query_embedding"] = str(params["query_embedding"])
     ef_search = (
         _hnsw_ef_search(query.limit * 5)
-        if query.search_type in {"semantic", "hybrid"}
+        if approximate and query.search_type in {"semantic", "hybrid"}
         else None
     )
     return SearchStatement(sql=sql_query, params=params, ef_search=ef_search)
@@ -603,15 +658,30 @@ async def query_vector_store(
     if _sqlite_search_is_unsupported(db_context, query):
         return []
 
+    is_sqlite = db_context.dialect_name == "sqlite"
+    # pgvector before 0.8 filters an index scan's output afterwards and cannot
+    # go back for more, so the index is only for searches nobody narrowed.
+    approximate = not _has_narrowing_filters(query)
     statement = build_search_statement(
-        query, query_embedding, is_sqlite=db_context.dialect_name == "sqlite"
+        query, query_embedding, is_sqlite=is_sqlite, approximate=approximate
     )
     if statement is None:
         logger.warning("Search query doesn't involve vector or FTS components.")
         return []
-    return await _execute_search(
+    results = await _execute_search(
         db_context, statement.sql, statement.params, statement.ef_search
     )
+    if not approximate or len(results) >= query.limit:
+        return results
+
+    # Short of what was asked for: the index scan may have run out of
+    # candidates the filters admit (a reader who sees little), so rank exactly.
+    exact = build_search_statement(
+        query, query_embedding, is_sqlite=is_sqlite, approximate=False
+    )
+    if exact is None:
+        return results
+    return await _execute_search(db_context, exact.sql, exact.params, exact.ef_search)
 
 
 __all__ = [

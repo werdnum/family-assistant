@@ -326,6 +326,11 @@ The system supports multiple ways to ingest documents:
      0.8, cannot go back for more, so a scan yields at most `hnsw.ef_search` rows (default 40)
      before the document filters remove some. The search sets `SET LOCAL hnsw.ef_search` to several
      times the candidates it wants (at least 200, at most pgvector's ceiling of 1000).
+   - **Rank exactly when the index could come up short.** However wide the scan, a selective filter
+     can reject every candidate it returns. So the index is used only for searches with no
+     caller-supplied filter (source or embedding types, source ids, dates, title, metadata), and a
+     search that used it and came back with fewer rows than asked for is rerun exactly. The exact
+     form materializes the ids the filters admit first, which keeps the planner off the index.
 
 5. \*\*Result Processing:\*\*The application receives the top N relevant embeddings, their source
    content (if applicable), and associated document metadata. It might need to de-duplicate results

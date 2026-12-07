@@ -29,6 +29,9 @@ from family_assistant.storage.vector_search import (
 )
 
 MODEL = "gemini/gemini-embedding-001"
+# Past the widest HNSW candidate list a limit-1 search asks for (see
+# _hnsw_ef_search), so an index scan alone would return only hidden rows.
+_HIDDEN_NEIGHBOURS = 220
 
 
 def _unit_vector(axis: int) -> list[float]:
@@ -110,26 +113,85 @@ def _query(
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.postgres
-async def test_document_search_plan_uses_both_indexes(
-    pg_vector_db_engine: AsyncEngine,
-) -> None:
-    await _seed(Database(engine=pg_vector_db_engine))
-    statement = build_search_statement(_query(), _unit_vector(0), is_sqlite=False)
+async def _plan(engine: AsyncEngine, *, approximate: bool) -> str:
+    statement = build_search_statement(
+        _query(), _unit_vector(0), is_sqlite=False, approximate=approximate
+    )
     assert statement is not None
-
-    async with pg_vector_db_engine.connect() as conn:
+    async with engine.connect() as conn:
         # A table this small is cheapest to scan; forbid that, so the plan
         # shows whether the indexes are usable at all.
         await conn.execute(text("SET enable_seqscan = off"))
         plan_rows = await conn.execute(
             text(f"EXPLAIN {statement.sql}"), statement.params
         )
-        plan = "\n".join(plan_rows.scalars().all())
+        return "\n".join(plan_rows.scalars().all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_document_search_plan_uses_both_indexes(
+    pg_vector_db_engine: AsyncEngine,
+) -> None:
+    await _seed(Database(engine=pg_vector_db_engine))
+
+    plan = await _plan(pg_vector_db_engine, approximate=True)
 
     assert VECTOR_INDEX_NAME in plan, plan
     assert CONTENT_FTS_INDEX_NAME in plan, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_exact_search_plan_stays_off_the_vector_index(
+    pg_vector_db_engine: AsyncEngine,
+) -> None:
+    """A filtered HNSW scan can run out of candidates, so exact must not use it."""
+    await _seed(Database(engine=pg_vector_db_engine))
+
+    plan = await _plan(pg_vector_db_engine, approximate=False)
+
+    assert VECTOR_INDEX_NAME not in plan, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_search_finds_visible_rows_beyond_the_index_candidate_budget(
+    pg_vector_db_engine: AsyncEngine,
+) -> None:
+    """More near neighbours than the HNSW candidate list, none of them visible.
+
+    On pgvector 0.5.1 (production) the index scan stops after ``ef_search``
+    candidates, so without the exact fallback this returns nothing. The test
+    server's pgvector may return more from the scan, so this pins the outcome
+    rather than proving the truncation.
+    """
+    db = Database(engine=pg_vector_db_engine)
+    near = [1.0] + [0.0] * 1535
+    for index in range(_HIDDEN_NEIGHBOURS):
+        doc_id = await add_document(
+            db,
+            _Doc(
+                "note",
+                f"note:hidden-{index}",
+                f"Hidden {index}",
+                visibility_labels=["private"],
+            ),
+        )
+        await add_embedding(db, doc_id, 0, "content_chunk", near, MODEL)
+    visible = await add_document(db, _Doc("note", "note:visible", "Visible"))
+    await add_embedding(db, visible, 0, "content_chunk", _unit_vector(1), MODEL)
+    query = VectorSearchQuery(
+        search_type="semantic",
+        semantic_query="anything",
+        embedding_model=MODEL,
+        limit=1,
+        read_policy=NoteReadPolicy(grants=frozenset()),
+    )
+
+    results = await query_vector_store(db, query, near)
+
+    assert [row["source_id"] for row in results] == ["note:visible"]
 
 
 @pytest.mark.asyncio
