@@ -73,23 +73,23 @@ CREATE TABLE document_embeddings (
     UNIQUE (document_id, chunk_index, embedding_type)
 );
 
--- Partial vector indexes for specific models/dimensions.
--- Choose index type (hnsw/ivfflat), distance metric (vector_cosine_ops, vector_l2_ops, vector_ip_ops),
--- and dimensions based on the embedding model.
--- based on the embedding model and performance characteristics.
--- Example for gemini-exp-03-07 (assuming 1536 dimensions, Cosine distance)
-CREATE INDEX idx_doc_embeddings_gemini_1536_hnsw_cos ON document_embeddings
-USING hnsw ((embedding::vector(1536)) vector_cosine_ops)
-WHERE embedding_model = 'gemini-exp-03-07';
-WITH (m = 16, ef_construction = 64); -- Tune M and ef_construction based on data/needs
-
 -- Indexes to aid filtering during search
 CREATE INDEX idx_doc_embeddings_type_model ON document_embeddings (embedding_type, embedding_model);
 CREATE INDEX idx_doc_embeddings_document_chunk ON document_embeddings (document_id, chunk_index);
--- CREATE INDEX idx_doc_embeddings_metadata ON document_embeddings USING GIN (embedding_metadata); -- Optional GIN index on embedding_metadata
--- GIN expression index for full-text search directly on the 'content' column
-CREATE INDEX idx_doc_embeddings_content_fts_gin ON document_embeddings USING GIN (to_tsvector('english', content)) WHERE content IS NOT NULL;
 
+-- Search indexes. Both are partial: message-history turns ('message_turn') are most of the
+-- table, document search never returns them, and message-history search narrows to a few
+-- thousand source ids before it reaches this table.
+-- The column holds vectors of mixed dimension (and one-dimensional placeholders for text
+-- that could not be embedded), so the HNSW index casts to the configured dimension and
+-- covers only rows of it.
+CREATE INDEX idx_doc_embeddings_hnsw_cosine_1536 ON document_embeddings
+USING hnsw ((embedding::vector(1536)) vector_cosine_ops)
+WHERE embedding_type <> 'message_turn' AND vector_dims(embedding) = 1536;
+
+CREATE INDEX idx_doc_embeddings_content_fts_gin ON document_embeddings
+USING gin (to_tsvector('english', content))
+WHERE embedding_type <> 'message_turn';
 ```
 
 **Metadata Schema Definition:**
@@ -132,11 +132,13 @@ types and potentially define required fields for specific `source_type`s.
 
 - **Indexes:** \*Standard B-tree indexes on `documents` columns frequently used for filtering
   (`source_type`, `created_at`). \*GIN index on `documents.metadata` for efficient querying within
-  the JSONB structure. \*Partial `pgvector` indexes (e.g.,
-  `idx_doc_embeddings_gemini_1536_hnsw_cos`) targeting specific `embedding_model` values and casting
-  the `embedding` column to the correct dimension are critical for fast similarity search.
-  \*Standard indexes on `document_embeddings` (`embedding_type`, `embedding_model`, `document_id`,
-  `chunk_index`) aid filtering before or after vector search.
+  the JSONB structure. \*The partial HNSW and full-text indexes above, declared beside
+  `DocumentEmbeddingRecord` in `storage/vector.py` (so `create_all` builds them) and created on
+  existing databases by the `add_document_search_indexes` migration. A query can use a partial
+  index only if its WHERE clause contains the index predicate, and an expression index only if it
+  repeats the expression exactly; `tests/functional/vector_search/test_search_indexes.py` checks the
+  plan. \*Standard indexes on `document_embeddings` (`embedding_type`, `embedding_model`,
+  `document_id`, `chunk_index`) aid filtering before or after vector search.
 
 - \*\*Uniqueness:\*\*The `UNIQUE (document_id, chunk_index, embedding_type)` constraint ensures data
   integrity, preventing duplicate embeddings for the same source aspect.
@@ -265,73 +267,65 @@ The system supports multiple ways to ingest documents:
      combine and re-rank the results. Reciprocal Rank Fusion (RRF) is a common technique.
 
    ```sql
-   WITH relevant_docs AS (
-       SELECT id
-       FROM documents
-       WHERE source_type IN ('pdf', 'image') -- Example filter based on query analysis
-         AND created_at >= '2024-01-01'      -- Example filter based on query analysis
-       WHERE source_type IN ('pdf', 'image') -- Example filter based on query analysis
-         AND created_at >= '2024-01-01'      -- Example filter based on query analysis
-         -- AND metadata->>'sender' = 'IRS' -- Example JSONB filter
-         -- AND title ILIKE '%IRS%'       -- Example title filter
-   )
-   , vector_results AS (
+   WITH vector_candidates AS (
      SELECT
          de.id AS embedding_id,
          de.document_id,
-         de.embedding <=> $<query_embedding>::vector AS distance,
-         ROW_NUMBER() OVER (ORDER BY de.embedding <=> $<query_embedding>::vector ASC) as vec_rank
+         (de.embedding::vector(1536)) <=> CAST(:query_embedding AS vector(1536)) AS distance
      FROM document_embeddings de
-     WHERE de.document_id IN (SELECT id FROM relevant_docs)
-       AND de.embedding_model = $<model_identifier> -- *REQUIRED*filter to use the correct partial index
-       AND de.embedding_model = $<model_identifier> -- *REQUIRED*filter to use the correct partial index
-       -- AND de.embedding_type IN ('title', 'summary', 'content_chunk') -- Optional filter
-     ORDER BY distance ASC
-     LIMIT 50 -- Retrieve more candidates for potential re-ranking
-   )
-   , fts_results AS (
+     WHERE de.document_id IN (SELECT id FROM documents d WHERE <document filters>)
+       AND de.embedding_model = :model
+       AND vector_dims(de.embedding) = 1536          -- with the type test, the HNSW index predicate
+       AND de.embedding_type <> 'message_turn'       -- when message history is excluded
+     ORDER BY (de.embedding::vector(1536)) <=> CAST(:query_embedding AS vector(1536))
+     LIMIT 50
+   ),
+   vector_results AS (
+     SELECT *, ROW_NUMBER() OVER (ORDER BY distance) AS vec_rank FROM vector_candidates
+   ),
+   fts_candidates AS (
      SELECT
          de.id AS embedding_id,
          de.document_id,
-         ts_rank(to_tsvector('english', de.content), plainto_tsquery('english', $<keywords>)) AS score,
-         ROW_NUMBER() OVER (ORDER BY ts_rank(to_tsvector('english', de.content), plainto_tsquery('english', $<keywords>)) DESC) as fts_rank
+         ts_rank(to_tsvector('english', de.content), plainto_tsquery('english', :keywords)) AS score
      FROM document_embeddings de
-     WHERE de.document_id IN (SELECT id FROM relevant_docs) AND de.content IS NOT NULL
-       AND to_tsvector('english', de.content) @@ plainto_tsquery('english', $<keywords>) -- Use expression in query
+     WHERE de.document_id IN (SELECT id FROM documents d WHERE <document filters>)
+       AND de.content IS NOT NULL
+       AND de.embedding_type <> 'message_turn'
+       AND to_tsvector('english', de.content) @@ plainto_tsquery('english', :keywords)
      ORDER BY score DESC
-     LIMIT 50 -- Retrieve more candidates for potential re-ranking
+     LIMIT 50
+   ),
+   fts_results AS (
+     SELECT *, ROW_NUMBER() OVER (ORDER BY score DESC) AS fts_rank FROM fts_candidates
    )
    SELECT
-       de.id AS embedding_id,
-       de.document_id,
-       d.title,
-       d.source_type,
-       d.created_at,
-       de.embedding_type,
-       de.embedding_metadata,
-       de.content AS embedding_source_content, -- The text that was embedded (if applicable)
-       vr.distance,
-       vr.vec_rank, -- Include rank for RRF
-       fr.score AS fts_score,
-       -- Calculate RRF score (k=60 is a common default)
+       de.id AS embedding_id, de.document_id, d.title, d.source_type, d.created_at,
+       de.embedding_type, de.content AS embedding_source_content,
+       vr.distance, vr.vec_rank, fr.score AS fts_score, fr.fts_rank,
        COALESCE(1.0 / (60 + vr.vec_rank), 0.0) + COALESCE(1.0 / (60 + fr.fts_rank), 0.0) AS rrf_score
    FROM document_embeddings de
    JOIN documents d ON de.document_id = d.id
    LEFT JOIN vector_results vr ON de.id = vr.embedding_id
    LEFT JOIN fts_results fr ON de.id = fr.embedding_id
-   WHERE vr.embedding_id IS NOT NULL OR fr.embedding_id IS NOT NULL -- Must appear in at least one result set
-   ORDER BY rrf_score DESC -- Order by the combined RRF score
-   LIMIT 10; -- Limit results
-
+   WHERE vr.embedding_id IS NOT NULL OR fr.embedding_id IS NOT NULL
+   ORDER BY rrf_score DESC
+   LIMIT 10;
    ```
 
-   *Replace `<query_embedding>` with the generated query vector and `<model_identifier>` with the
-   correct model name.* *Replace `<keywords>` with the keywords extracted for FTS.* *Use the
-   appropriate distance operator (`<=>` for cosine, `<->` for L2, `<#>` for inner product) matching
-   the index.* *Adjust the RRF formula and `LIMIT` in subqueries as needed.* \*The query \*\*must
-   filter by `embedding_model`\*\*to allow the query planner to select the correct partial index.
-   The query embedding *must*have the dimension specified in that partial index. *Ensure the FTS
-   configuration (`'english'`) in the query matches the one used in the GIN expression index.*
+   The real query is built in `storage/vector_search.py`; three things about it matter for speed:
+
+   - **Rank outside the limit.** The ordered `LIMIT` is what an index scan can satisfy. A
+     `ROW_NUMBER() OVER (ORDER BY distance)` in the same `SELECT` needs every row's distance first,
+     which rules the index out, so ranks are numbered over the candidates afterwards.
+   - **Repeat the index expressions and predicates exactly.** The cast to the query's dimension,
+     `vector_dims(...) = <dimension>`, `embedding_type <> 'message_turn'` and
+     `to_tsvector('english', content)` are what let the planner match the partial indexes. A
+     deployment whose `embedding_dimensions` is not 1536 still searches correctly, by exact scan.
+   - **Widen the HNSW scan.** pgvector filters an index scan's output after the scan and, before
+     0.8, cannot go back for more, so a scan yields at most `hnsw.ef_search` rows (default 40)
+     before the document filters remove some. The search sets `SET LOCAL hnsw.ef_search` to several
+     times the candidates it wants (at least 200, at most pgvector's ceiling of 1000).
 
 5. \*\*Result Processing:\*\*The application receives the top N relevant embeddings, their source
    content (if applicable), and associated document metadata. It might need to de-duplicate results
@@ -360,9 +354,9 @@ The system supports multiple ways to ingest documents:
 - \*\*OCR Quality:\*\*The quality of OCR significantly impacts the searchability of scanned
   documents/images.
 - \*\*Variable Vector Dimensions:\*\*Using the `VECTOR` type allows storing embeddings of different
-  dimensions in the same column (requires pgvector >= 0.5.0). Use partial indexes that cast the
-  vector to the specific dimension for each model (`embedding::vector(DIM)`) and filter queries by
-  `embedding_model` to utilize these indexes effectively.
+  dimensions in the same column (requires pgvector >= 0.5.0). An HNSW index must cast to one
+  dimension and be partial on `vector_dims(embedding)` for it; the query repeats both. Only the
+  configured default dimension (1536) is indexed.
 - \*\*Cost:\*\*Embedding generation (especially using external APIs) and potentially OCR services
   incur costs.
 
