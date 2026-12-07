@@ -193,6 +193,70 @@ async def test_file_of_an_unusual_type_can_be_attached_and_sent(
 
 @pytest.mark.playwright
 @pytest.mark.asyncio
+async def test_file_upload_without_text_completes_and_persists_across_reload(
+    web_test_with_console_check: WebTestFixture,
+    mock_llm_client: RuleBasedMockLLMClient,
+) -> None:
+    """Uploading a file by itself (no text) sends cleanly and survives a page reload."""
+    page = web_test_with_console_check.page
+    chat_page = ChatPage(page, web_test_with_console_check.base_url)
+
+    def image_matcher(args: dict) -> bool:
+        return any(
+            isinstance(msg, UserMessage)
+            and isinstance(msg.content, list)
+            and any(isinstance(part, ImageUrlContentPart) for part in msg.content)
+            for msg in args.get("messages", [])
+        )
+
+    mock_llm_client.rules = [
+        (image_matcher, LLMOutput(content="Received your standalone image!"))
+    ]
+    mock_llm_client.default_response = LLMOutput(
+        content="No image was attached to this turn."
+    )
+
+    await chat_page.navigate_to_chat()
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as temp_file:
+        Image.new("RGB", (60, 60), color="green").save(temp_file.name, "PNG")
+        temp_path = temp_file.name
+
+    try:
+        attachment_button = page.locator('[data-testid="add-attachment-button"]').first
+        await attachment_button.wait_for(state="visible", timeout=10000)
+
+        async with page.expect_file_chooser() as fc_info:
+            await attachment_button.click()
+        file_chooser = await fc_info.value
+        await file_chooser.set_files(temp_path)
+
+        attachment_preview = page.locator('[data-testid="attachment-preview"]').first
+        await attachment_preview.wait_for(state="visible", timeout=5000)
+
+        # Send with no text in the composer.
+        await page.locator('[data-testid="send-button"]').click(timeout=15000)
+
+        await chat_page.wait_for_assistant_response()
+        await chat_page.wait_for_streaming_complete()
+        await chat_page.wait_for_message_content(
+            "Received your standalone image!", timeout=30000
+        )
+
+        # Refresh and verify both the uploaded file and the reply persisted.
+        await page.reload(wait_until="networkidle")
+        await chat_page.wait_for_message_content(
+            "Received your standalone image!", timeout=30000
+        )
+        user_msg = page.locator('[data-testid="user-message"]').first
+        await user_msg.wait_for(state="visible", timeout=10000)
+        assert await user_msg.locator("img").count() >= 1
+    finally:
+        await anyio.Path(temp_path).unlink(missing_ok=True)
+
+
+@pytest.mark.playwright
+@pytest.mark.asyncio
 async def test_multiple_image_formats_support(
     web_test_fixture: WebTestFixture, mock_llm_client: RuleBasedMockLLMClient
 ) -> None:

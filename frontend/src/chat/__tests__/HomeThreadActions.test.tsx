@@ -200,11 +200,16 @@ function serveHome(threads: ThreadSummary[] = [QUOTES, BROWSING, FLIGHTS]): Acti
         state.refuseNextStart = null;
         return refusal();
       }
+      const hasPrompt = typeof body.prompt === 'string' && body.prompt.trim().length > 0;
+      const attachments = Array.isArray(body.attachments)
+        ? (body.attachments as Array<{ name?: string; content?: string }>)
+        : [];
+      const hasOpeningMessage = hasPrompt || attachments.length > 0;
       const started = thread({
         conversation_id: NEW_THREAD,
-        title: typeof body.prompt === 'string' ? body.prompt : 'Continued from Home',
+        title: hasPrompt ? String(body.prompt) : attachments[0]?.name || 'Continued from Home',
         profile_id: String(body.profile_id),
-        state: body.prompt ? 'working' : 'waiting',
+        state: hasOpeningMessage ? 'working' : 'waiting',
         preview: null,
         anchor_message_id: (body.anchor_message_id as number | undefined) ?? null,
       });
@@ -213,16 +218,25 @@ function serveHome(threads: ThreadSummary[] = [QUOTES, BROWSING, FLIGHTS]): Acti
       if (body.include_context) {
         rows.push({ ...HOME_ROWS[0], internal_id: 101 }, { ...HOME_ROWS[1], internal_id: 102 });
       }
-      if (typeof body.prompt === 'string') {
+      if (hasOpeningMessage) {
         rows.push({
           internal_id: 103,
           turn_id: body.turn_id,
           role: 'user',
-          content: body.prompt,
+          content: typeof body.prompt === 'string' ? body.prompt : '',
+          ...(attachments.length > 0
+            ? {
+                attachments: attachments.map((att) => ({
+                  type: 'document',
+                  name: att.name,
+                  content_url: att.content,
+                })),
+              }
+            : {}),
           timestamp: '2026-10-18T10:00:00Z',
         });
       }
-      if (state.startsAlreadyComplete && typeof body.prompt === 'string') {
+      if (state.startsAlreadyComplete && hasOpeningMessage) {
         rows.push({
           internal_id: 104,
           turn_id: body.turn_id,
@@ -234,7 +248,7 @@ function serveHome(threads: ThreadSummary[] = [QUOTES, BROWSING, FLIGHTS]): Acti
       threadRows.set(NEW_THREAD, rows);
       return HttpResponse.json({
         thread: started,
-        turn: body.prompt
+        turn: hasOpeningMessage
           ? {
               turn_id: body.turn_id,
               conversation_id: NEW_THREAD,
@@ -635,6 +649,35 @@ describe('Starting and moving threads from Home', () => {
     expect(within(homePane).getByTestId('chat-input')).toHaveValue('');
     // A tier chosen in Home is for one send.
     expect(intelligence).toHaveTextContent('Standard');
+  });
+
+  it('starts a thread from Home when uploading a file with no text', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const home = serveHome();
+    await renderChatApp({ waitForReady: true });
+    const homePane = await findPane(HOME);
+    await homeReply(GUTTER_REPLY);
+
+    await user.upload(
+      within(homePane).getByTestId('file-input'),
+      new File(['quote'], 'quote.pdf', { type: 'application/pdf' })
+    );
+    expect(within(homePane).getByTestId('send-as-thread-button')).toBeEnabled();
+    await user.click(within(homePane).getByTestId('send-button'));
+
+    const panel = await findPane(NEW_THREAD);
+    expect(await within(panel).findByText(`Reply in ${NEW_THREAD}`)).toBeInTheDocument();
+    expect(home.starts).toHaveLength(1);
+    expect(home.starts[0]).toMatchObject({
+      profile_id: 'default_assistant',
+      prompt: '',
+      attachments: [
+        expect.objectContaining({
+          name: 'quote.pdf',
+          content: expect.any(String),
+        }),
+      ],
+    });
   });
 
   it("opens the thread panel's own file picker from its attach button", async () => {
