@@ -84,8 +84,58 @@ def _validate_source_path(file_path: str) -> Path:
     return resolved
 
 
+# Keywords PostgreSQL accepts between EXPLAIN and the statement in the
+# unparenthesised (legacy) option syntax.
+_EXPLAIN_LEGACY_OPTIONS = frozenset({"ANALYZE", "ANALYSE", "VERBOSE"})
+
+
+def _explained_statement(statement: sqlparse.sql.Statement) -> str | None:
+    """Return the statement an ``EXPLAIN`` wraps, or None if it is not one.
+
+    Handles both ``EXPLAIN (option, ...) <stmt>`` and the legacy
+    ``EXPLAIN [ANALYZE] [VERBOSE] <stmt>`` forms. The parenthesised options are
+    left for PostgreSQL to validate: none of them change what the explained
+    statement does.
+    """
+    first = statement.token_first(skip_cm=True)
+    if first is None or first.normalized != "EXPLAIN":
+        return None
+    idx = statement.token_index(first)
+
+    def _advance(after: int) -> tuple[int | None, sqlparse.sql.Token | None]:
+        return statement.token_next(after, skip_cm=True) or (None, None)
+
+    idx, token = _advance(idx)
+    if isinstance(token, sqlparse.sql.Parenthesis) and idx is not None:
+        idx, token = _advance(idx)
+    else:
+        while (
+            token is not None
+            and idx is not None
+            and token.normalized in _EXPLAIN_LEGACY_OPTIONS
+        ):
+            idx, token = _advance(idx)
+    if token is None or idx is None:
+        return None
+    return "".join(str(t) for t in statement.tokens[idx:])
+
+
+def _is_select_statement(statement: sqlparse.sql.Statement) -> bool:
+    if statement.get_type() == "SELECT":
+        return True
+    # EXPLAIN ANALYZE executes the statement it explains, so the wrapped
+    # statement is held to the same SELECT-only rule as a bare one.
+    explained = _explained_statement(statement)
+    if explained is None:
+        return False
+    inner = [s for s in sqlparse.parse(explained) if str(s).strip()]
+    return len(inner) == 1 and inner[0].get_type() == "SELECT"
+
+
 def _is_select_only(sql: str) -> bool:
     """Validate that a SQL string contains only SELECT statements using sqlparse.
+
+    ``EXPLAIN`` (including ``EXPLAIN ANALYZE``) of a SELECT counts as a SELECT.
 
     Args:
         sql: The SQL query string to validate.
@@ -99,8 +149,7 @@ def _is_select_only(sql: str) -> bool:
     for statement in parsed:
         if not statement.tokens or not str(statement).strip():
             continue
-        stmt_type = statement.get_type()
-        if stmt_type != "SELECT":
+        if not _is_select_statement(statement):
             return False
     return True
 
@@ -1223,16 +1272,19 @@ ENGINEERING_TOOLS_DEFINITION: list[ToolDefinition] = [
             "name": "query_database",
             "description": (
                 "Execute a read-only SQL SELECT query against the application database. "
-                "Only SELECT queries are permitted; all other statement types are rejected. "
+                "Only SELECT queries are permitted, plus EXPLAIN of a SELECT "
+                "(e.g. 'EXPLAIN (ANALYZE, BUFFERS) SELECT ...') to get its query plan; "
+                "all other statement types are rejected. EXPLAIN ANALYZE runs the query, "
+                "so it is bound by the database statement timeout (60 seconds by default). "
                 "Results are limited to 1000 rows. Use this to examine application state, "
-                "investigate data issues, or gather diagnostic information."
+                "investigate data issues or slow queries, or gather diagnostic information."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "SQL SELECT query to execute.",
+                        "description": "SQL SELECT query, or EXPLAIN of one, to execute.",
                     },
                 },
                 "required": ["query"],

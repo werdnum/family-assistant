@@ -177,6 +177,37 @@ class TestIsSelectOnly:
     def test_select_then_delete_rejected(self) -> None:
         assert _is_select_only("SELECT 1; DELETE FROM users;") is False
 
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "EXPLAIN SELECT 1",
+            "explain select * from users where id = 1",
+            "EXPLAIN ANALYZE SELECT * FROM users",
+            "EXPLAIN ANALYZE VERBOSE SELECT * FROM users",
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM users",
+            "explain analyze with x as (select 1) select * from x",
+            "EXPLAIN /* plan */ SELECT 1;",
+        ],
+    )
+    def test_explain_of_select_allowed(self, sql: str) -> None:
+        assert _is_select_only(sql) is True
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "EXPLAIN INSERT INTO users (name) VALUES ('test')",
+            "EXPLAIN (ANALYZE) UPDATE users SET name = 'x'",
+            "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1",
+            "EXPLAIN SELECT 1; DELETE FROM users",
+            "EXPLAIN",
+            "EXPLAIN ANALYZE",
+            "EXPLAIN (ANALYZE)",
+        ],
+    )
+    def test_explain_of_non_select_rejected(self, sql: str) -> None:
+        assert _is_select_only(sql) is False
+
 
 class TestQueryDatabase:
     @pytest.mark.asyncio

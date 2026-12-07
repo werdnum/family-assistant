@@ -25,7 +25,9 @@ The engineer profile provides these capabilities in a safe, read-only manner.
 Database queries are protected by two layers:
 
 1. **sqlparse validation**: Only SELECT statements are permitted. The query is parsed using sqlparse
-   and each statement type is checked before execution.
+   and each statement type is checked before execution. `EXPLAIN` (including `EXPLAIN ANALYZE` and
+   the parenthesised option list) is accepted only when the statement it wraps is itself a SELECT,
+   because `EXPLAIN ANALYZE` executes that statement.
 2. **SET TRANSACTION READ ONLY** (PostgreSQL only): As defense-in-depth, the transaction is set to
    read-only mode before executing the query. This provides database-level protection even if
    sqlparse validation has a bug.
@@ -167,7 +169,7 @@ engineer itself.
 | -------------------------- | ------------------------------------------------------------------ | ------------------------------------- |
 | `read_source_file`         | Read project source files with optional line ranges                | None                                  |
 | `search_source_code`       | Search codebase using ripgrep patterns                             | None                                  |
-| `query_database`           | Execute read-only SQL SELECT queries                               | None                                  |
+| `query_database`           | Execute read-only SQL SELECT queries (and EXPLAIN of them)        | None                                  |
 | `read_error_logs`          | Read application error/warning logs                                | None                                  |
 | `resolve_tool_policy`      | Explain the live tool-policy decision for any profile              | None                                  |
 | `read_task_result`         | Read the result of an AI worker task                               | None                                  |

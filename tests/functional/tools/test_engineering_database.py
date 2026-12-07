@@ -79,6 +79,55 @@ async def test_query_database_select_on_fresh_connection(
 
 
 @pytest.mark.asyncio
+async def test_query_database_returns_explain_plan(
+    db_engine: AsyncEngine,
+) -> None:
+    """EXPLAIN of a SELECT reaches the database and returns the plan as rows."""
+    db = Database(engine=db_engine)
+    exec_context = _make_exec_context(db)
+    result = await query_database(exec_context, "EXPLAIN SELECT * FROM error_logs")
+    data = result.get_data()
+    assert isinstance(data, dict)
+    assert "error" not in data, f"query_database failed: {data.get('error')}"
+    assert data["row_count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_query_database_explain_analyze_on_postgres(
+    db_engine: AsyncEngine,
+) -> None:
+    """EXPLAIN (ANALYZE, BUFFERS) runs inside the read-only transaction."""
+    if db_engine.dialect.name != "postgresql":
+        pytest.skip("EXPLAIN option lists are PostgreSQL syntax")
+
+    db = Database(engine=db_engine)
+    exec_context = _make_exec_context(db)
+    result = await query_database(
+        exec_context, "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM error_logs"
+    )
+    data = result.get_data()
+    assert isinstance(data, dict)
+    assert "error" not in data, f"query_database failed: {data.get('error')}"
+    plan = "\n".join(row["QUERY PLAN"] for row in data["rows"])
+    assert "actual time" in plan
+
+
+@pytest.mark.asyncio
+async def test_query_database_rejects_explain_of_mutation(
+    db_engine: AsyncEngine,
+) -> None:
+    """EXPLAIN ANALYZE executes its statement, so EXPLAIN of a write is refused."""
+    db = Database(engine=db_engine)
+    exec_context = _make_exec_context(db)
+    result = await query_database(
+        exec_context, "EXPLAIN ANALYZE DELETE FROM error_logs"
+    )
+    data = result.get_data()
+    assert isinstance(data, dict)
+    assert "Only SELECT queries are allowed" in data["error"]
+
+
+@pytest.mark.asyncio
 async def test_query_database_works_after_prior_queries(
     db_engine: AsyncEngine,
 ) -> None:
