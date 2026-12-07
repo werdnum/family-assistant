@@ -339,9 +339,6 @@ async def test_webhook_persists_duplicate_filenames_as_distinct_parts(
             "email_attachment_base_path": str(tmp_path / "mailbox"),
         },
     )
-    monkeypatch.setattr(
-        fastapi_app.state, "attachment_registry", registry, raising=False
-    )
     _configure_app(monkeypatch, tmp_path)
     monkeypatch.setattr(
         fastapi_app.state, "attachment_registry", registry, raising=False
