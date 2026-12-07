@@ -114,7 +114,26 @@ async def test_query_database_rejects_mutation(
     data = result.get_data()
     assert isinstance(data, dict)
     assert "error" in data
-    assert "Only SELECT queries are allowed" in data["error"]
+    assert "Only SELECT queries" in data["error"]
+
+
+@pytest.mark.asyncio
+async def test_query_database_returns_plan_for_explain(
+    db_engine: AsyncEngine,
+) -> None:
+    """EXPLAIN of a SELECT reaches the database and returns plan rows."""
+    db = Database(engine=db_engine)
+    exec_context = _make_exec_context(db)
+    query = (
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM notes WHERE title = 'x'"
+        if db_engine.dialect.name == "postgresql"
+        else "EXPLAIN QUERY PLAN SELECT * FROM notes WHERE title = 'x'"
+    )
+    result = await query_database(exec_context, query)
+    data = result.get_data()
+    assert isinstance(data, dict)
+    assert "error" not in data, f"query_database failed: {data.get('error')}"
+    assert data["row_count"] >= 1
 
 
 @pytest.mark.asyncio

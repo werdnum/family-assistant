@@ -13,6 +13,7 @@ import difflib
 import logging
 import os
 import platform
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -84,8 +85,47 @@ def _validate_source_path(file_path: str) -> Path:
     return resolved
 
 
+# EXPLAIN's prefix, up to the explained statement: PostgreSQL's parenthesised
+# option list or its legacy ``ANALYZE`` / ``VERBOSE`` keywords, or SQLite's
+# ``QUERY PLAN``. Options are words only, so nothing but the prefix is consumed.
+_EXPLAIN_PREFIX = re.compile(
+    r"""
+    \A\s*EXPLAIN\b\s*
+    (?:
+        \([\w\s,]*\)
+      | QUERY\s+PLAN\b
+      | (?:ANALY[SZ]E\b\s*)?(?:VERBOSE\b)?
+    )
+    \s*
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _is_select_statement(statement: sqlparse.sql.Statement) -> bool:
+    """Whether one parsed statement is a SELECT, or an EXPLAIN of a SELECT.
+
+    ``EXPLAIN ANALYZE`` runs the statement it explains, so EXPLAIN is accepted
+    only when what it explains is itself a single SELECT.
+    """
+    if statement.get_type() == "SELECT":
+        return True
+    match = _EXPLAIN_PREFIX.match(str(statement))
+    if match is None:
+        return False
+    inner = [
+        s
+        for s in sqlparse.parse(str(statement)[match.end() :])
+        if s.tokens and str(s).strip()
+    ]
+    return len(inner) == 1 and inner[0].get_type() == "SELECT"
+
+
 def _is_select_only(sql: str) -> bool:
     """Validate that a SQL string contains only SELECT statements using sqlparse.
+
+    ``EXPLAIN`` (with any options, including ``ANALYZE``) of a SELECT counts as
+    a SELECT.
 
     Args:
         sql: The SQL query string to validate.
@@ -99,8 +139,7 @@ def _is_select_only(sql: str) -> bool:
     for statement in parsed:
         if not statement.tokens or not str(statement).strip():
             continue
-        stmt_type = statement.get_type()
-        if stmt_type != "SELECT":
+        if not _is_select_statement(statement):
             return False
     return True
 
@@ -263,8 +302,8 @@ async def query_database(
 ) -> ToolResult:
     """Execute a read-only SQL query against the application database.
 
-    Uses sqlparse for SELECT-only validation and SET TRANSACTION READ ONLY
-    for PostgreSQL defense-in-depth.
+    Uses sqlparse for SELECT-only validation (EXPLAIN of a SELECT included)
+    and SET TRANSACTION READ ONLY for PostgreSQL defense-in-depth.
 
     Args:
         exec_context: The tool execution context.
@@ -276,7 +315,9 @@ async def query_database(
     logger.info("query_database: query=%s", query[:200])
 
     if not _is_select_only(query):
-        return ToolResult(data={"error": "Only SELECT queries are allowed"})
+        return ToolResult(
+            data={"error": "Only SELECT queries (or EXPLAIN of a SELECT) are allowed"}
+        )
 
     # Goes through the transaction API rather than engine.begin(): on SQLite
     # every scope shares one connection, so a raw block would bypass the
@@ -1223,16 +1264,20 @@ ENGINEERING_TOOLS_DEFINITION: list[ToolDefinition] = [
             "name": "query_database",
             "description": (
                 "Execute a read-only SQL SELECT query against the application database. "
-                "Only SELECT queries are permitted; all other statement types are rejected. "
-                "Results are limited to 1000 rows. Use this to examine application state, "
-                "investigate data issues, or gather diagnostic information."
+                "Only SELECT queries are permitted, plus EXPLAIN of a SELECT (including "
+                "EXPLAIN (ANALYZE, BUFFERS) ... to get a query plan with real timings); "
+                "all other statement types are rejected. EXPLAIN ANALYZE runs the query, "
+                "so it is bound by the database's 60 second statement timeout. "
+                "Results are limited to 1000 rows (a plan comes back one row per line). "
+                "Use this to examine application state, investigate data issues or slow "
+                "queries, or gather diagnostic information."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "SQL SELECT query to execute.",
+                        "description": "SQL SELECT query, or EXPLAIN of one, to execute.",
                     },
                 },
                 "required": ["query"],
