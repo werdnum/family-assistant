@@ -104,7 +104,8 @@ Against #1534's lockfile, these rules accept all 15 upgraded packages and hold o
    because pacing counts that App's merges.
 2. Install an App whose comments Codex answers (kube-config uses its agent App) and store its
    credentials as the repository secrets `AUTOMERGE_REVIEW_APP_ID` / `AUTOMERGE_REVIEW_PRIVATE_KEY`.
-   It needs issues: write.
+   It needs pull-requests: write: the `@codex review` comment goes through the issues API, which
+   refuses an App with only issues: write on a pull request.
 3. If the branch ruleset requires a merge queue, the lane will report `ci-unknown-rule: merge_queue`
    and hold everything, because the merge call it makes bypasses the queue. Merging through the
    queue would be a change to the merge job.

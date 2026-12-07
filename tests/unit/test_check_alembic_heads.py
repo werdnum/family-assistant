@@ -106,3 +106,28 @@ def test_merged_tree_of_parallel_migration_branches_has_two_heads(
     tree = heads.merged_tree("main", "other")
     assert tree is not None
     assert heads.find_heads(heads.migrations_in_tree(tree)) == ["b", "c"]
+
+
+def test_select_pull_requests_filters_by_head_sha() -> None:
+    class _FakeGitHub:
+        def __init__(self) -> None:
+            self.paths: list[str] = []
+
+        def paginate(self, path: str) -> list[dict[str, object]]:
+            self.paths.append(path)
+            if path == "pulls?state=open&base=main":
+                return [
+                    {"number": 10, "head": {"sha": "aaa111"}},
+                    {"number": 11, "head": {"sha": "bbb222"}},
+                    {"number": 12, "head": {"sha": "aaa111"}},
+                ]
+            if path == "pulls/11/files":
+                return [{"filename": "alembic/versions/001_init.py"}]
+            return [{"filename": "README.md"}]
+
+    github = _FakeGitHub()
+    assert heads.select_pull_requests(github, "main", head_sha="aaa111") == [10, 12]
+    assert heads.select_pull_requests(github, "main", head_sha="ccc333") == []
+    assert heads.select_pull_requests(github, "main", pr_numbers=[42]) == [42]
+    assert heads.select_pull_requests(github, "main", check_all=True) == [10, 11, 12]
+    assert heads.select_pull_requests(github, "main") == [11]

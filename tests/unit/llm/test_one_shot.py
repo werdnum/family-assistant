@@ -11,11 +11,17 @@ from family_assistant.llm.factory import LLMClientFactory
 from family_assistant.llm.messages import LLMMessage
 from family_assistant.llm.one_shot import (
     DEFAULT_MODEL,
+    DEFAULT_MODEL_PARAMETERS,
     one_shot,
     one_shot_json,
     one_shot_structured,
 )
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
+
+_EXPECTED_DEFAULT_CONFIG = {
+    "model": DEFAULT_MODEL,
+    "model_parameters": {DEFAULT_MODEL: dict(DEFAULT_MODEL_PARAMETERS)},
+}
 
 
 class SummaryModel(BaseModel):
@@ -69,7 +75,7 @@ async def test_one_shot_simple(monkeypatch: pytest.MonkeyPatch) -> None:
 
     result = await one_shot("Hello, world!")
 
-    assert factory.configs == [{"model": DEFAULT_MODEL}]
+    assert factory.configs == [_EXPECTED_DEFAULT_CONFIG]
     messages = messages_sent(client, "generate_response")
     assert len(messages) == 1
     assert messages[0].role == "user"
@@ -107,6 +113,33 @@ async def test_one_shot_with_custom_model(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.no_db
+async def test_one_shot_deployment_parameters_override_default_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deployment llm_parameters (prefix or exact) win over default medium thinking."""
+    factory = install_client(monkeypatch, text_client())
+
+    await one_shot(
+        "Hello",
+        llm_parameters={"gemini-": {"thinking_config": {"thinking_level": "low"}}},
+    )
+    await one_shot(
+        "Hello",
+        llm_parameters={DEFAULT_MODEL: {"thinking_config": {"thinking_level": "high"}}},
+    )
+
+    prefix_params = factory.configs[0]["model_parameters"]
+    assert isinstance(prefix_params, dict)
+    assert list(prefix_params.keys()) == [DEFAULT_MODEL, "gemini-"]
+    assert prefix_params["gemini-"] == {"thinking_config": {"thinking_level": "low"}}
+
+    exact_params = factory.configs[1]["model_parameters"]
+    assert exact_params == {
+        DEFAULT_MODEL: {"thinking_config": {"thinking_level": "high"}}
+    }
+
+
+@pytest.mark.no_db
 async def test_one_shot_raises_on_empty_content(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -129,7 +162,7 @@ async def test_one_shot_structured(monkeypatch: pytest.MonkeyPatch) -> None:
         response_model=SummaryModel,
     )
 
-    assert factory.configs == [{"model": DEFAULT_MODEL}]
+    assert factory.configs == [_EXPECTED_DEFAULT_CONFIG]
     calls = [c for c in client.get_calls() if c["method_name"] == "generate_structured"]
     assert len(calls) == 1
     messages = calls[0]["kwargs"]["messages"]
@@ -189,7 +222,7 @@ async def test_one_shot_json(monkeypatch: pytest.MonkeyPatch) -> None:
 
     result = await one_shot_json("Extract info from: Alice is 30 years old")
 
-    assert factory.configs == [{"model": DEFAULT_MODEL}]
+    assert factory.configs == [_EXPECTED_DEFAULT_CONFIG]
     messages = messages_sent(client, "generate_json")
     assert len(messages) == 1
     assert messages[0].role == "user"

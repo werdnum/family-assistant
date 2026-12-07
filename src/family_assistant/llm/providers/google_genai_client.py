@@ -125,6 +125,17 @@ def _system_prefixed_content(content: str) -> str:
 tracer = trace.get_tracer(__name__)
 
 
+_ATTACHMENTS_RESPONSE_KEY = "attachments"
+
+
+def _is_inline_media_mime_type(mime_type: str | None) -> bool:
+    """Whether Gemini reads this MIME type natively as an inline media part."""
+    return mime_type is not None and (
+        mime_type.startswith(("image/", "video/", "audio/"))
+        or mime_type == "application/pdf"
+    )
+
+
 def _first_finish_reason(
     response: types.GenerateContentResponse,
 ) -> types.FinishReason | None:
@@ -1092,12 +1103,7 @@ class GoogleGenAIClient(BaseLLMClient):
         ]
 
         # Gemini supports images, videos, audio, and PDFs via types.Part.from_bytes()
-        if attachment.content and (
-            attachment.mime_type.startswith("image/")
-            or attachment.mime_type.startswith("video/")
-            or attachment.mime_type.startswith("audio/")
-            or attachment.mime_type == "application/pdf"
-        ):
+        if attachment.content and _is_inline_media_mime_type(attachment.mime_type):
             # Use the recommended types.Part.from_bytes() method for multimodal content
             media_part = types.Part.from_bytes(
                 data=attachment.content, mime_type=attachment.mime_type
@@ -1128,6 +1134,19 @@ class GoogleGenAIClient(BaseLLMClient):
             content=describe_attachment_for_fallback(attachment),
             parts=parts,
         )
+
+    def _render_attachment_as_text(self, attachment: "ToolAttachment") -> str:
+        """Render a non-media tool attachment as text for the function response.
+
+        Uses the same rendering as an injected attachment message: small
+        text/JSON inline, large text/JSON as a schema the model queries with
+        `jq_query`, anything else as a description. Inlining the raw bytes as
+        a blob would hand Gemini megabytes of JSON as tokens.
+        """
+        injection = self.create_attachment_injection(attachment)
+        if isinstance(injection.content, str):
+            return injection.content
+        return describe_attachment_for_fallback(attachment)
 
     @staticmethod
     def _append_file_path_attachment(
@@ -1160,12 +1179,7 @@ class GoogleGenAIClient(BaseLLMClient):
             if guessed_mime_type:
                 effective_mime_type = guessed_mime_type
 
-        if effective_mime_type and (
-            effective_mime_type.startswith("image/")
-            or effective_mime_type.startswith("video/")
-            or effective_mime_type.startswith("audio/")
-            or effective_mime_type == "application/pdf"
-        ):
+        if _is_inline_media_mime_type(effective_mime_type):
             parts.append(
                 types.Part.from_bytes(data=file_content, mime_type=effective_mime_type)
             )
@@ -1393,24 +1407,11 @@ class GoogleGenAIClient(BaseLLMClient):
                 if not isinstance(response_data, dict):
                     response_data = {"result": response_data}
 
-                # Prepare FunctionResponse arguments
-                function_response_args = {
-                    "id": msg.tool_call_id,
-                    "name": msg.name,
-                    "response": response_data,
-                }
-
-                # Debug logging for Computer Use
-                logger.debug(
-                    f"Building FunctionResponse for '{msg.name}': "
-                    f"response_data={response_data}, "
-                    f"has_attachments={msg.transient_attachments is not None}"
-                )
-
+                fr_parts: list[types.FunctionResponsePart] = []
                 if msg.transient_attachments:
-                    fr_parts = []
+                    attachment_texts: list[str] = []
                     for att in msg.transient_attachments:
-                        if att.content:
+                        if att.content and _is_inline_media_mime_type(att.mime_type):
                             fr_parts.append(
                                 types.FunctionResponsePart(
                                     inline_data=types.FunctionResponseBlob(
@@ -1421,12 +1422,33 @@ class GoogleGenAIClient(BaseLLMClient):
                                     )
                                 )
                             )
-                        # We currently only support inline data (bytes) for simplicity
-                        # file_path would require uploading to File API or reading to bytes
-                        # but ToolAttachment usually populates content for small files.
+                        elif att.content:
+                            attachment_texts.append(
+                                self._render_attachment_as_text(att)
+                            )
+                        # file_path-only attachments would need the File API;
+                        # tools populate content for anything the model reads.
+                    if attachment_texts:
+                        response_data = {
+                            **response_data,
+                            _ATTACHMENTS_RESPONSE_KEY: attachment_texts,
+                        }
 
-                    if fr_parts:
-                        function_response_args["parts"] = fr_parts
+                # Prepare FunctionResponse arguments
+                function_response_args = {
+                    "id": msg.tool_call_id,
+                    "name": msg.name,
+                    "response": response_data,
+                }
+                if fr_parts:
+                    function_response_args["parts"] = fr_parts
+
+                # Debug logging for Computer Use
+                logger.debug(
+                    f"Building FunctionResponse for '{msg.name}': "
+                    f"response_data={response_data}, "
+                    f"has_attachments={msg.transient_attachments is not None}"
+                )
 
                 # Create FunctionResponse using SDK types with snake_case
                 part = types.Part(

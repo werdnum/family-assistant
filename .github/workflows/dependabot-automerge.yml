@@ -106,8 +106,9 @@ jobs:
           private-key: ${{ secrets.AUTOMERGE_REVIEW_PRIVATE_KEY }}
           owner: werdnum
           repositories: family-assistant
-          permission-issues: write
-          permission-pull-requests: read
+          # Commenting on a pull request through the issues API needs
+          # pull-requests: write; issues: write alone gets a 403.
+          permission-pull-requests: write
           permission-contents: read
 
       - name: Request Codex reviews

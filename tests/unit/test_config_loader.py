@@ -1742,7 +1742,7 @@ class TestLoadConfig:
             load_dotenv_file=False,
         )
 
-        assert config.model == "gemini/gemini-3.8-flash"
+        assert config.model == "gemini/gemini-4-hydrogen"
         assert config.database_url == "sqlite+aiosqlite:///family_assistant.db"
 
     def test_user_selectable_survives_partial_operator_override(

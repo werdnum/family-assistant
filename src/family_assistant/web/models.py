@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from family_assistant.llm.messages import MessageAttachmentMetadata
 from family_assistant.tools.display import ToolCallDisplay
@@ -87,6 +87,15 @@ class GeminiLiveThinkingConfig(BaseModel):
     """Thinking configuration for Gemini Live."""
 
     include_thoughts: bool = False
+    thinking_level: Literal["LOW", "MEDIUM", "HIGH"] | None = None
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _normalize_thinking_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped.upper() if stripped else None
+        return value
 
 
 class GeminiLiveGreetingConfig(BaseModel):
@@ -105,7 +114,7 @@ class GeminiLiveToolsConfig(BaseModel):
 class GeminiLiveConfig(BaseModel):
     """Full Gemini Live Voice API configuration."""
 
-    model: str = "gemini-3.8-live"
+    model: str = "gemini-4-live"
     tools: GeminiLiveToolsConfig = GeminiLiveToolsConfig()
     voice: GeminiLiveVoiceConfig = GeminiLiveVoiceConfig()
     session: GeminiLiveSessionConfig = GeminiLiveSessionConfig()

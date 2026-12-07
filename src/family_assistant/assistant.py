@@ -1491,17 +1491,24 @@ class Assistant:
                 review_llm_client = next(iter(self.llm_client_overrides.values()))
             if review_llm_client is None:
                 if review_config.retry_config is not None:
-                    review_retry = review_config.retry_config.model_dump(
-                        exclude_none=True
+                    primary_entry = review_config.retry_config.primary.model_copy(
+                        update={
+                            "provider": review_config.retry_config.primary.provider
+                            or review_config.provider,
+                            "model": review_config.retry_config.primary.model
+                            or review_config.model,
+                        }
                     )
-                    primary = review_retry.setdefault("primary", {})
-                    primary.setdefault("provider", review_config.provider)
-                    primary.setdefault("model", review_config.model)
-                    primary.setdefault("model_parameters", self.config.llm_parameters)
-                    fallback = review_retry.get("fallback")
-                    if isinstance(fallback, dict):
-                        fallback.setdefault(
-                            "model_parameters", self.config.llm_parameters
+                    # ast-grep-ignore: no-dict-any - Factory config is assembled dynamically.
+                    review_retry: dict[str, Any] = {
+                        "primary": resolve_entry_client_config(
+                            primary_entry, self.config.llm_parameters
+                        )
+                    }
+                    if review_config.retry_config.fallback is not None:
+                        review_retry["fallback"] = resolve_entry_client_config(
+                            review_config.retry_config.fallback,
+                            self.config.llm_parameters,
                         )
                     # ast-grep-ignore: no-dict-any - Factory config is assembled dynamically.
                     review_client_config: dict[str, Any] = {

@@ -1312,7 +1312,10 @@ model_routing:
   mode: "shadow" # off | shadow | active
   classifier:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   timeout_seconds: 10
   history_messages: 6
 ```
@@ -1737,7 +1740,7 @@ shows the latest message.
 | Key                      | Default (shipped)  | Meaning                                                                               |
 | ------------------------ | ------------------ | ------------------------------------------------------------------------------------- |
 | `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.                            |
-| `model`                  | `gemini-3.8-flash` | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
+| `model`                  | `gemini-4-hydrogen` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
 | `sweep_interval_minutes` | `2`                | How often the sweep runs.                                                             |
 | `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                                       |
 | `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.                          |
@@ -2545,7 +2548,10 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-3.8-flash"
+      model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
   timeout_seconds: 30.0
   max_reviews_per_turn: 60
   escalation:
@@ -3743,6 +3749,27 @@ The failure is only visible as a close code, so a session that dies this way is 
 
 ______________________________________________________________________
 
+## Voice Background Thinking (`gemini_live_config.thinking`)
+
+```yaml
+gemini_live_config:
+  thinking:
+    include_thoughts: false
+    thinking_level: "LOW" # null (default fast mode) | LOW | MEDIUM | HIGH
+```
+
+- `thinking_level` — Controls background reasoning depth on `gemini-4-live`. Leave `null` (the
+  default) for fast default mode (~0.39s time-to-first-audio, blocking tools). Setting `LOW`,
+  `MEDIUM`, or `HIGH` enables background reasoning and native spoken fillers while tools run:
+  - The backend automatically marks tool declarations `behavior: "NON_BLOCKING"` for clients that
+    support `interactionStatus` lifecycle tracking (Web, Asterisk, and updated iOS builds).
+  - Older installed iOS builds that do not advertise `supports_non_blocking_tools` are automatically
+    kept in fast default blocking mode (`thinking_level: null`) so rollout is zero-downtime.
+- `include_thoughts` — Requests thought summaries in server frames (stripped from speech and
+  transcripts; useful for debugging).
+
+______________________________________________________________________
+
 ## Advanced Configuration
 
 ### DEFAULT_SERVICE_PROFILE_ID
@@ -4717,7 +4744,7 @@ Settings currently shipped in `defaults.yaml`:
 | Key               | Setting                                                       | Why                                                                                                                                                                                                           |
 | ----------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `claude-opus-5`   | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The recipe Opus 5 gets wherever a deployment names it; no shipped tier runs Opus 5 itself. Thinking on for the long tool loops it suits. See the comment in `defaults.yaml`.                                  |
-| `claude-opus-5-5` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` runs on and the assistant and `engineer` reach by request. Restated rather than inherited from `claude-opus-5` because Opus 5.5 defaults to `medium` effort. |
+| `claude-opus-5-5` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` and `engineer` run on and the assistant reaches by request. Restated rather than inherited from `claude-opus-5` because Opus 5.5 defaults to `medium` effort. |
 | `gpt-6.2-sol`     | `reasoning_effort: high`                                      | The `deep` tier's fallback, so it can afford to think longer. The `browser` tier sets `medium` on its own entry.                                                                                              |
 
 `reasoning_effort` accepts `none`, `low`, `medium`, `high`, `xhigh` or `max` on GPT-6 and GPT-5.6

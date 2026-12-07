@@ -47,6 +47,7 @@ import { ShareMessageDialog, sharedReplyId } from './ShareMessageDialog';
 import { type ContinueAnchor, StartThreadDialog, threadProfiles } from './StartThreadDialog';
 import { SubconversationPeekSheet } from './SubconversationPeekSheet';
 import { Thread } from './Thread';
+import { ThreadActionsMenu } from './ThreadActionsMenu';
 import { ThreadBanner } from './ThreadBanner';
 import { ThreadErrorBoundary } from './ThreadErrorBoundary';
 import { ThreadStateDot } from './ThreadStateDot';
@@ -3361,12 +3362,20 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     return null;
   }
 
-  const shareButton = (
+  const hasPersistedMessages = messages.length > 0 && persistedConversationId === conversationId;
+  const conversationActions = currentThread ? (
+    <ThreadActionsMenu
+      threadId={currentThread.conversation_id}
+      canShare={hasPersistedMessages}
+      shareLink={shareLink}
+      triggerTestId="thread-actions-menu"
+    />
+  ) : (
     <ShareConversationButton
       shareLink={shareLink}
       conversationId={conversationId}
-      kind={isHome ? 'home' : currentThread ? 'thread' : 'conversation'}
-      hasPersistedMessages={messages.length > 0 && persistedConversationId === conversationId}
+      kind={isHome ? 'home' : 'conversation'}
+      hasPersistedMessages={hasPersistedMessages}
     />
   );
   const profileSelector = (
@@ -3466,7 +3475,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
                 >
                   <MessagesSquare className="h-4 w-4" />
                 </Button>
-                {shareButton}
+                {conversationActions}
                 {headerEnd}
               </>
             }
@@ -3503,7 +3512,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               </h2>
             )}
             <div className="ml-auto flex shrink-0 items-center gap-1">
-              {shareButton}
+              {conversationActions}
               {headerEnd}
             </div>
           </div>
@@ -3542,7 +3551,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         </div>
 
         <div className="flex items-center gap-2 ml-auto">
-          {shareButton}
+          {conversationActions}
           {headerEnd}
         </div>
       </div>

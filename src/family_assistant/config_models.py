@@ -1333,12 +1333,28 @@ class GeminiProactivityConfig(BaseModel):
     proactive_audio: bool = False
 
 
+LiveThinkingLevel = Literal["LOW", "MEDIUM", "HIGH"]
+
+
 class GeminiThinkingConfig(BaseModel):
     """Gemini thinking/reasoning settings."""
 
     model_config = ConfigDict(extra="forbid")
 
     include_thoughts: bool = False
+    # Background reasoning depth for Gemini 4 Live: "LOW", "MEDIUM", or "HIGH".
+    # None keeps fast default mode (~0.39s TTFA, blocking tools). Setting a level
+    # marks tools NON_BLOCKING for capable clients and unlocks background
+    # reasoning and spoken fillers.
+    thinking_level: LiveThinkingLevel | None = None
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _normalize_thinking_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped.upper() if stripped else None
+        return value
 
 
 class TelephoneVADOverrides(BaseModel):
@@ -1416,7 +1432,7 @@ class GeminiLiveConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "gemini-3.8-live"
+    model: str = "gemini-4-live"
     tools: GeminiLiveToolsConfig = Field(default_factory=GeminiLiveToolsConfig)
     voice: GeminiVoiceConfig = Field(default_factory=GeminiVoiceConfig)
     session: GeminiSessionConfig = Field(default_factory=GeminiSessionConfig)
@@ -2409,7 +2425,7 @@ class AppConfig(BaseSettings):
     )
 
     # Model configuration
-    model: str = "gemini/gemini-3.8-flash"
+    model: str = "gemini/gemini-4-hydrogen"
     embedding_model: str = "gemini/gemini-embedding-001"
     embedding_dimensions: int = 1536
     # Optional explicit embedding provider selection. When None, the provider is

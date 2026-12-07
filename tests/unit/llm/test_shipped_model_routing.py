@@ -199,17 +199,6 @@ def test_complex_tasks_is_not_routed(shipped_config: AppConfig) -> None:
     assert profile.processing_config.model_selection == "explicit"
 
 
-def test_the_engineer_is_routed_like_the_assistant(
-    shipped_config: AppConfig,
-) -> None:
-    profile = shipped_profile(shipped_config, "engineer")
-
-    assert profile.processing_config.model_selection == "auto"
-    assert profile.processing_config.model_tier == "standard"
-    assert profile.auto_model_tiers == ["standard", "deep"]
-    assert profile.auto_routing_guidance
-
-
 def test_no_other_shipped_profile_opts_into_routing_yet(
     shipped_config: AppConfig,
 ) -> None:
@@ -220,7 +209,7 @@ def test_no_other_shipped_profile_opts_into_routing_yet(
         if profile.processing_config.model_selection == "auto"
     ]
 
-    assert routed == ["default_assistant", "engineer"]
+    assert routed == ["default_assistant"]
 
 
 def test_the_shipped_prompt_has_the_placeholders_the_router_fills(

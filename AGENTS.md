@@ -345,10 +345,9 @@ supervision requirements based on input trust level:
    stored-script tools — stays denied, as does the shared workspace; `execute_script` comes from
    `global_tools_policy` and calls only tools the profile already holds. A sandbox run reproduces a
    failure or reads a repository without giving the profile anything that writes back, and the
-   `sandbox_network` taint sink gates it whenever the turn carries untrusted content. Its model
-   tiers work as on `default_assistant` below: it runs on `standard`, all three tiers are selectable
-   per request, and Auto runs in shadow mode; its routing guidance is more eager to pick `deep`,
-   because diagnosis is the work a weaker model loops on without converging.
+   `sandbox_network` taint sink gates it whenever the turn carries untrusted content. It runs only
+   on subscription-billed Claude Code tiers: `deep` by default, `frontier` when a person picks Max,
+   with no Auto routing and no delegation presets.
 5. **Complex Tasks Profile [BC]**: full tool access on the `deep` model tier, with a higher
    iteration limit (100) for deep multi-step reasoning. Used via `/complex` or delegation from the
    default assistant, which runs the `standard` tier with 50 iterations. Which models a tier names
