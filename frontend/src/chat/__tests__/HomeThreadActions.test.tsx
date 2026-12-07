@@ -1178,6 +1178,34 @@ describe('Starting and moving threads from Home', () => {
     await waitFor(() => expect(status).toHaveBeenCalledOnce());
   });
 
+  it('surfaces a manual-copy dialog when copying a thread ID fails', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    serveHome();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError')),
+      },
+    });
+    try {
+      await renderChatApp({ waitForReady: true });
+
+      await user.click(await screen.findByTestId(`thread-item-menu-${QUOTES.conversation_id}`));
+      await user.click(await screen.findByRole('menuitem', { name: 'Copy thread ID' }));
+
+      const dialog = await screen.findByRole('dialog', { name: 'Copy thread ID' });
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        "Couldn't copy the thread ID automatically"
+      );
+      expect(within(dialog).getByRole('textbox', { name: 'Thread ID' })).toHaveValue(
+        QUOTES.conversation_id
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("offers no move for an echo or a message the user didn't start", async () => {
     serveHome();
     await renderChatApp({ waitForReady: true });

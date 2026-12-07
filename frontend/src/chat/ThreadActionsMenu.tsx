@@ -2,11 +2,19 @@ import { CheckIcon, CopyIcon, MoreHorizontalIcon, Share2Icon } from 'lucide-reac
 import React, { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { conversationShareEndpoint, ShareDialog } from './ShareConversationButton';
 import { type ConversationShareLink, useConversationShareLink } from './useConversationShareLink';
@@ -43,11 +51,13 @@ export const ThreadActionsMenu: React.FC<ThreadActionsMenuProps> = ({
 }) => {
   const [shareOpenForId, setShareOpenForId] = useState<string | null>(null);
   const [copiedThreadId, setCopiedThreadId] = useState<string | null>(null);
+  const [copyFailedForId, setCopyFailedForId] = useState<string | null>(null);
   const localShareLink = useConversationShareLink(shareLink ? null : threadId);
   const resolvedShareLink = shareLink ?? localShareLink;
 
   const shareOpen = shareOpenForId === threadId;
   const copied = copiedThreadId === threadId;
+  const copyFailed = copyFailedForId === threadId;
 
   useEffect(() => {
     if (!copied) {
@@ -58,11 +68,14 @@ export const ThreadActionsMenu: React.FC<ThreadActionsMenuProps> = ({
   }, [copied]);
 
   const handleCopyThreadId = async () => {
+    setCopiedThreadId(null);
+    setCopyFailedForId(null);
     try {
       await navigator.clipboard.writeText(threadId);
       setCopiedThreadId(threadId);
     } catch (error) {
       console.error('Failed to copy thread ID:', error);
+      setCopyFailedForId(threadId);
     }
   };
 
@@ -114,6 +127,25 @@ export const ThreadActionsMenu: React.FC<ThreadActionsMenuProps> = ({
           open
           onOpenChange={(open) => setShareOpenForId(open ? threadId : null)}
         />
+      )}
+      {copyFailed && (
+        <Dialog open onOpenChange={(open) => setCopyFailedForId(open ? threadId : null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Copy thread ID</DialogTitle>
+              <DialogDescription role="alert">
+                Couldn&apos;t copy the thread ID automatically. Copy it manually below.
+              </DialogDescription>
+            </DialogHeader>
+            <Input
+              readOnly
+              value={threadId}
+              aria-label="Thread ID"
+              autoFocus
+              onFocus={(event) => event.currentTarget.select()}
+            />
+          </DialogContent>
+        </Dialog>
       )}
     </>
   );
