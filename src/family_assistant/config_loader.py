@@ -902,6 +902,7 @@ def resolve_service_profile(
     """
     resolved = copy.deepcopy(default_settings)
     resolved["id"] = profile_def["id"]
+    resolved["enabled"] = profile_def.get("enabled", True)
     resolved["description"] = profile_def.get("description", "")
     resolved["user_selectable"] = profile_def.get("user_selectable", False)
 
@@ -1084,11 +1085,20 @@ def resolve_all_service_profiles(
     reject_conflicting_model_selection(
         "default_profile_settings", default_settings.get("processing_config") or {}
     )
+    default_profile_id = config_data["default_service_profile_id"]
     resolved_profiles = []
 
     for profile_def in yaml_profiles:
         if not isinstance(profile_def, dict) or "id" not in profile_def:
             logger.warning(f"Invalid profile definition (missing ID): {profile_def}")
+            continue
+
+        if profile_def.get("enabled") is False:
+            if profile_def["id"] == default_profile_id:
+                raise ValueError(
+                    f"Cannot disable the default service profile '{default_profile_id}'."
+                )
+            logger.info(f"Skipping disabled service profile '{profile_def['id']}'.")
             continue
 
         resolved = resolve_service_profile(
@@ -1437,7 +1447,9 @@ def _merge_service_profiles_by_id(
         if isinstance(prof_def, dict) and "id" in prof_def:
             pid = prof_def["id"]
             if pid in operator_by_id:
-                if pid in defaults_by_id:
+                if operator_by_id[pid].get("enabled") is False:
+                    result.append({"id": pid, "enabled": False})
+                elif pid in defaults_by_id:
                     # Override: deep-merge operator's partial definition on
                     # top of the default so unmentioned fields are preserved.
                     merged = deep_merge_dicts(

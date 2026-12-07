@@ -17,6 +17,7 @@ from family_assistant.assistant import Assistant
 from family_assistant.config_models import AppConfig
 from family_assistant.llm.custom_instructions import CustomInstructionsClient
 from family_assistant.llm.factory import LLMClientFactory
+from family_assistant.llm.flex import FlexClient
 from family_assistant.llm.model_selection import ModelTierEligibility
 from family_assistant.llm.model_tiers import (
     resolve_entry_client_config,
@@ -51,10 +52,45 @@ def _tier_config_for(config: AppConfig, profile_id: str) -> dict[str, object]:
 
 
 # ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
+def _standard_primary_parameters(config: AppConfig) -> dict[str, dict[str, object]]:
+    return resolve_entry_model_parameters(
+        config.model_tiers["standard"].chain[0], config.llm_parameters
+    )
+
+
+# ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
 def _standard_fallback_parameters(config: AppConfig) -> dict[str, dict[str, object]]:
     return resolve_entry_model_parameters(
         config.model_tiers["standard"].chain[1], config.llm_parameters
     )
+
+
+def test_standard_tier_primary_runs_hydrogen_at_medium_thinking(
+    shipped_config: AppConfig,
+) -> None:
+    """`standard` runs Hydrogen at medium thinking; `gemini_4_hydrogen` stays default high."""
+    resolved = resolve_tier_client_config(
+        shipped_config.model_tiers["standard"], shipped_config.llm_parameters
+    )["retry_config"]
+    wrapped = LLMClientFactory.create_client({
+        **resolved["primary"],
+        "api_key": "test-key",
+    })
+    assert isinstance(wrapped, FlexClient)
+    primary = wrapped.inner
+    preset_resolved = resolve_tier_client_config(
+        shipped_config.model_tiers["gemini_4_hydrogen"], shipped_config.llm_parameters
+    )
+    preset = LLMClientFactory.create_client({**preset_resolved, "api_key": "test-key"})
+
+    assert isinstance(primary, GoogleGenAIClient)
+    assert primary.model_name == "models/gemini-4-hydrogen"
+    assert primary._get_model_specific_params(primary.model_name) == {
+        "thinking_config": {"thinking_level": "medium"},
+    }
+    assert isinstance(preset, GoogleGenAIClient)
+    assert preset.model_name == "models/gemini-4-hydrogen"
+    assert preset._get_model_specific_params(preset.model_name) == {}
 
 
 def test_standard_tier_falls_back_to_sonnet_at_medium_effort(
@@ -143,23 +179,16 @@ def test_default_assistant_can_run_the_standard_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-@pytest.mark.parametrize(
-    "profile_id",
-    [
-        pytest.param("default_assistant", id="default-assistant"),
-        pytest.param("engineer", id="engineer"),
-    ],
-)
-def test_standard_tier_profiles_keep_the_gemini_sonnet_chain(
-    shipped_config: AppConfig, profile_id: str
+def test_default_assistant_keeps_the_gemini_sonnet_chain(
+    shipped_config: AppConfig,
 ) -> None:
     """Through the assistant, so the tier reaching the client is asserted too."""
-    assert _client_config_for(shipped_config, profile_id) == {
+    assert _client_config_for(shipped_config, "default_assistant") == {
         "retry_config": {
             "primary": {
                 "provider": "google",
-                "model": "gemini-3.8-flash",
-                "model_parameters": shipped_config.llm_parameters,
+                "model": "gemini-4-hydrogen",
+                "model_parameters": _standard_primary_parameters(shipped_config),
                 "flex": True,
             },
             "fallback": {
@@ -199,23 +228,18 @@ def test_complex_tasks_can_run_the_deep_candidate_presets(
     assert preset in {option.id for option in eligibility.runnable}
 
 
-def test_engineer_offers_every_tier_with_standard_as_its_default(
-    shipped_config: AppConfig,
-) -> None:
-    """The engineer has the assistant's tier setup; a person may pick up from there.
-
-    `frontier` is absent from the automatic range for the same reason as on
-    the assistant: it is chosen when somebody decides a request is worth the
-    spend, not inferred.
-    """
+def test_engineer_runs_only_on_claude_code_tiers(shipped_config: AppConfig) -> None:
+    """Every tier the engineer can reach is billed to the Claude subscription."""
     profile = shipped_profile(shipped_config, "engineer")
+    eligibility = ModelTierEligibility.from_profile(profile, shipped_config.model_tiers)
+    runnable = {option.id for option in eligibility.runnable}
 
-    assert profile.processing_config.model_tier == "standard"
-    assert profile.processing_config.llm_model is None
-    assert profile.processing_config.provider is None
-    assert profile.allowed_model_tiers == ["standard", "deep", "frontier"]
-    assert profile.auto_model_tiers == ["standard", "deep"]
-    assert profile.auto_routing_guidance
+    assert profile.processing_config.model_tier == "deep"
+    assert profile.processing_config.model_selection == "explicit"
+    assert runnable == {"deep", "frontier"}
+    assert all(
+        shipped_config.model_tiers[tier].runtime == "claude_code" for tier in runnable
+    )
 
 
 def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
@@ -228,8 +252,8 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
         "retry_config": {
             "primary": {
                 "provider": "google",
-                "model": "gemini-3.8-flash",
-                "model_parameters": shipped_config.llm_parameters,
+                "model": "gemini-4-hydrogen",
+                "model_parameters": _standard_primary_parameters(shipped_config),
                 "flex": True,
             },
             "fallback": {
@@ -239,6 +263,56 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
             },
         }
     }
+
+
+def test_remaining_gemini_workhorse_surfaces_use_hydrogen_medium(
+    shipped_config: AppConfig,
+    provider_api_keys: None,
+) -> None:
+    """Every former Flash surface runs Gemini 4 Hydrogen at medium thinking."""
+    medium = {"thinking_config": {"thinking_level": "medium"}}
+
+    for entry in (
+        shipped_config.model_routing.classifier,
+        shipped_config.conversation_summaries.model,
+    ):
+        assert entry.model == "gemini-4-hydrogen"
+        assert entry.llm_parameters == medium
+
+    assert shipped_config.tool_call_review is not None
+    assert shipped_config.tool_call_review.retry_config is not None
+    review_fallback = shipped_config.tool_call_review.retry_config.fallback
+    assert review_fallback is not None
+    assert review_fallback.model == "gemini-4-hydrogen"
+    assert review_fallback.llm_parameters == medium
+
+    assistant = Assistant(shipped_config, llm_client_overrides={})
+    reviewer = assistant._create_tool_call_reviewer()
+    assert reviewer is not None
+    assert reviewer._llm_client_factory is not None
+    review_client = reviewer._llm_client_factory()
+    fallback_client = getattr(review_client, "fallback_client", None)
+    assert isinstance(fallback_client, GoogleGenAIClient)
+    assert fallback_client.model_name == "models/gemini-4-hydrogen"
+    assert (
+        fallback_client._get_model_specific_params(fallback_client.model_name) == medium
+    )
+
+    for profile_id in ("reminder", "event_handler"):
+        retry_cfg = _client_config_for(shipped_config, profile_id)["retry_config"]
+        assert isinstance(retry_cfg, dict)
+        fallback_cfg = retry_cfg["fallback"]
+        assert isinstance(fallback_cfg, dict)
+        client = LLMClientFactory.create_client({**fallback_cfg, "api_key": "test-key"})
+        assert isinstance(client, GoogleGenAIClient)
+        assert client.model_name == "models/gemini-4-hydrogen"
+        assert client._get_model_specific_params(client.model_name) == medium
+
+    media_cfg = _client_config_for(shipped_config, "media_analyst")
+    media_client = LLMClientFactory.create_client({**media_cfg, "api_key": "test-key"})
+    assert isinstance(media_client, GoogleGenAIClient)
+    assert media_client.model_name == "models/gemini-4-hydrogen"
+    assert media_client._get_model_specific_params(media_client.model_name) == medium
 
 
 def test_deep_tier_reasoning_still_comes_from_the_global_map(

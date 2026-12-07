@@ -6,12 +6,14 @@
  */
 
 import {
+  type AudioTranscriptionConfig,
   EndSensitivity,
   type LiveConnectConfig,
   type RealtimeInputConfig,
   StartSensitivity,
+  ThinkingLevel,
 } from '@google/genai';
-import type { GeminiLiveConfig, GeminiLiveVADConfig } from './types';
+import type { GeminiLiveConfig, GeminiLiveTranscriptionConfig, GeminiLiveVADConfig } from './types';
 
 type ConfiguredLiveOptions = Pick<
   LiveConnectConfig,
@@ -89,6 +91,36 @@ export function realtimeInputConfig(vad: GeminiLiveVADConfig): RealtimeInputConf
   return Object.keys(detection).length > 0 ? { automaticActivityDetection: detection } : undefined;
 }
 
+export function inputAudioTranscriptionConfig(
+  transcription: GeminiLiveTranscriptionConfig
+): AudioTranscriptionConfig {
+  const config: AudioTranscriptionConfig = {};
+  if (transcription.language_codes.length > 0) {
+    config.languageCodes = transcription.language_codes;
+  }
+  if (transcription.custom_vocabulary && transcription.custom_vocabulary.length > 0) {
+    config.customVocabulary = transcription.custom_vocabulary;
+  }
+  return config;
+}
+
+function toThinkingLevel(raw: string | null | undefined): ThinkingLevel | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  switch (raw.toUpperCase()) {
+    case 'LOW':
+      return ThinkingLevel.LOW;
+    case 'MEDIUM':
+      return ThinkingLevel.MEDIUM;
+    case 'HIGH':
+      return ThinkingLevel.HIGH;
+    default:
+      console.warn(`Gemini Live: unknown thinking_level '${raw}'`);
+      return undefined;
+  }
+}
+
 export function configuredLiveOptions(config: GeminiLiveConfig): ConfiguredLiveOptions {
   const options: ConfiguredLiveOptions = {};
   if (config.affective_dialog.enabled) {
@@ -97,8 +129,12 @@ export function configuredLiveOptions(config: GeminiLiveConfig): ConfiguredLiveO
   if (config.proactivity.enabled) {
     options.proactivity = { proactiveAudio: config.proactivity.proactive_audio };
   }
-  if (config.thinking.include_thoughts) {
-    options.thinkingConfig = { includeThoughts: true };
+  const thinkingLevel = toThinkingLevel(config.thinking.thinking_level);
+  if (config.thinking.include_thoughts || thinkingLevel !== undefined) {
+    options.thinkingConfig = {
+      ...(config.thinking.include_thoughts ? { includeThoughts: true } : {}),
+      ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    };
   }
   const realtime = realtimeInputConfig(config.vad);
   if (realtime) {

@@ -10,7 +10,8 @@ pull requests that CI passed against an older base.
 
 Migration files are read from git objects and parsed with `ast`, never imported,
 so a pull request's code is not executed. That is what lets the `statuses` mode
-run from `pull_request_target` with a token that can write statuses.
+run from `workflow_run` on `main` with a token that can write statuses for
+same-repo, Dependabot and fork pull requests alike.
 """
 
 from __future__ import annotations
@@ -211,6 +212,27 @@ def check_pull_request(github: GitHub, base: str, number: int) -> None:
     )
 
 
+def select_pull_requests(
+    github: GitHub,
+    base: str,
+    *,
+    pr_numbers: list[int] | None = None,
+    head_sha: str | None = None,
+    check_all: bool = False,
+) -> list[int]:
+    """Return open pull request numbers to check for the selected mode."""
+    if pr_numbers is not None:
+        return pr_numbers
+    open_pulls = github.paginate(f"pulls?state=open&base={base}")
+    if head_sha is not None:
+        return [p["number"] for p in open_pulls if p["head"]["sha"] == head_sha]
+    return [
+        p["number"]
+        for p in open_pulls
+        if check_all or touches_migrations(github, p["number"])
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Check that alembic migrations have exactly one head."
@@ -221,13 +243,18 @@ def main() -> int:
     statuses = sub.add_parser("statuses", help="report pull requests' merged heads")
     statuses.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     statuses.add_argument("--base", default="main")
-    statuses.add_argument(
+    selector = statuses.add_mutually_exclusive_group()
+    selector.add_argument(
         "--pr",
         type=int,
         action="append",
         help="pull request to check; default: open ones that change migrations",
     )
-    statuses.add_argument(
+    selector.add_argument(
+        "--head-sha",
+        help="check open pull requests targeting --base whose head commit matches this SHA",
+    )
+    selector.add_argument(
         "--all", action="store_true", help="check every open pull request"
     )
     args = parser.parse_args()
@@ -246,14 +273,18 @@ def main() -> int:
 
     token = os.environ["GITHUB_TOKEN"]
     github = GitHub(token, args.repository)
-    numbers = args.pr
-    if numbers is None:
-        open_pulls = github.paginate(f"pulls?state=open&base={args.base}")
-        numbers = [
-            p["number"]
-            for p in open_pulls
-            if args.all or touches_migrations(github, p["number"])
-        ]
+    numbers = select_pull_requests(
+        github,
+        args.base,
+        pr_numbers=args.pr,
+        head_sha=args.head_sha,
+        check_all=args.all,
+    )
+    if args.head_sha is not None and not numbers:
+        print(
+            f"No open PR targeting {args.base} at {args.head_sha[:12]}; "
+            "nothing to report."
+        )
     for number in numbers:
         check_pull_request(github, args.base, number)
     return 0

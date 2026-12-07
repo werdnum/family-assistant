@@ -64,7 +64,9 @@ You can ask about your own conversation history rather than documents:
 - "When did you last add a calendar event for me?"
 
 The assistant can filter on exact fields — dates, roles, tools used, attachments, errors — and can
-also search semantically for fuzzy references. Results are scoped to your own history.
+also search semantically for fuzzy references. Results are scoped to your own history, and cover
+all the ways you talk to it: asking on Telegram finds what you said in web chat or on a voice call,
+and the other way round.
 
 The **History** page in the web interface shows the same conversations across Telegram, web, and
 email, with filtering.

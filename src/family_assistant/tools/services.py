@@ -361,16 +361,10 @@ def delegation_belongs_to_caller(
     """Whether the caller owns this delegated history, including its parent task."""
     return (
         run["conversation_id"] == exec_context.conversation_id
-        and run["interface_type"] == delegation_interface_type(exec_context)
+        and run["interface_type"] == exec_context.stored_interface_type()
         and run["user_id"] == exec_context.user_id
         and run["source_profile_id"] == source_service_id
         and run["source_subconversation_id"] == exec_context.subconversation_id
-    )
-
-
-def delegation_interface_type(exec_context: ToolExecutionContext) -> str:
-    return (
-        "web" if exec_context.interface_type == "voice" else exec_context.interface_type
     )
 
 
@@ -874,7 +868,7 @@ async def _run_synchronous_delegation(
     try:
         result = await target_service.handle_chat_interaction(
             db_context=exec_context.db_context,
-            interface_type=delegation_interface_type(exec_context),
+            interface_type=exec_context.stored_interface_type(),
             conversation_id=exec_context.conversation_id,
             trigger_content_parts=content_parts,
             trigger_interface_message_id=None,
@@ -1072,7 +1066,7 @@ async def _merge_delegated_result_taint(
     metadata = await delegated_result_taint_metadata(
         exec_context.db_context,
         target_service_id=target_service_id,
-        interface_type=delegation_interface_type(exec_context),
+        interface_type=exec_context.stored_interface_type(),
         conversation_id=exec_context.conversation_id,
         subconversation_id=subconversation_id,
         parent_taint_metadata=parent_taint_metadata,
@@ -1711,7 +1705,7 @@ async def _enqueue_delegation(
             "task_id": task_id,
             "source_profile_id": source_service_id,
             "target_service_id": target_service_id,
-            "interface_type": delegation_interface_type(exec_context),
+            "interface_type": exec_context.stored_interface_type(),
             "origin_interface_type": exec_context.interface_type,
             "conversation_id": exec_context.conversation_id,
             "user_id": exec_context.user_id,
@@ -1735,7 +1729,7 @@ async def _enqueue_delegation(
             task_type=DELEGATED_PROFILE_RUN_TASK_TYPE,
             payload={
                 "delegation_id": delegation_id,
-                "interface_type": delegation_interface_type(exec_context),
+                "interface_type": exec_context.stored_interface_type(),
                 "conversation_id": exec_context.conversation_id,
                 "user_name": exec_context.user_name,
             },
@@ -2148,7 +2142,7 @@ async def delegate_to_service_tool(
     model_selection = await target_service.resolve_model_selection_for_run(
         model_selection,
         db_context=exec_context.db_context,
-        interface_type=delegation_interface_type(exec_context),
+        interface_type=exec_context.stored_interface_type(),
         conversation_id=exec_context.conversation_id,
         subconversation_id=subconversation_id,
         trigger_content_parts=content_parts,
@@ -2234,7 +2228,7 @@ async def start_delegation(
     model_selection = await target_service.resolve_model_selection_for_run(
         model_selection,
         db_context=exec_context.db_context,
-        interface_type=delegation_interface_type(exec_context),
+        interface_type=exec_context.stored_interface_type(),
         conversation_id=exec_context.conversation_id,
         subconversation_id=subconversation_id,
         trigger_content_parts=content_parts,
@@ -2371,7 +2365,7 @@ async def get_delegation_status_tool(
     )
     if run is None or (
         run["conversation_id"] != exec_context.conversation_id
-        or run["interface_type"] != delegation_interface_type(exec_context)
+        or run["interface_type"] != exec_context.stored_interface_type()
     ):
         return ToolResult(
             text=f"Error: Delegation '{delegation_id}' not found in this conversation.",
@@ -2411,7 +2405,7 @@ async def list_delegations_tool(
         )
     runs = await exec_context.db_context.delegation_runs.list_for_conversation(
         conversation_id=exec_context.conversation_id,
-        interface_type=delegation_interface_type(exec_context),
+        interface_type=exec_context.stored_interface_type(),
         status=status,
         limit=limit,
     )
@@ -2541,7 +2535,7 @@ async def cancel_delegation_tool(
     run = await db.delegation_runs.get_by_delegation_id(delegation_id)
     if run is None or (
         run["conversation_id"] != exec_context.conversation_id
-        or run["interface_type"] != delegation_interface_type(exec_context)
+        or run["interface_type"] != exec_context.stored_interface_type()
         or run["user_id"] != exec_context.user_id
     ):
         return ToolResult(

@@ -95,13 +95,33 @@ final class GeminiLiveClientTests: XCTestCase {
         let recorder = VoiceDiagnosticRecorder()
         let socket = FakeGeminiLiveSocket()
         let client = GeminiLiveClient(diagnostics: recorder.diagnostics, socketFactory: { _ in socket })
-        try await client.connect(token: makeToken(token: "auth_tokens/private-secret"), activityDetection: VoiceActivityDetectionConfig())
+        try await client.connect(
+            token: makeToken(token: "auth_tokens/private-secret", apiVersion: "v1beta"),
+            activityDetection: VoiceActivityDetectionConfig()
+        )
         XCTAssertEqual(recorder.records.map { $0.0 }, ["socket_start", "setup_sent"])
         let fields = try XCTUnwrap(recorder.records.first?.1)
-        XCTAssertEqual(fields["api_version"], "v1alpha")
+        XCTAssertEqual(fields["api_version"], "v1beta")
         XCTAssertGreaterThan(Int(fields["setup_bytes"] ?? "0") ?? 0, 0)
         XCTAssertFalse(String(describing: recorder.records).contains("private-secret"))
         XCTAssertNil(fields["system_instruction"])
+        client.close()
+    }
+
+    func testConnectFallsBackToV1AlphaWhenServerOmitsAPIVersion() async throws {
+        let recorder = VoiceDiagnosticRecorder()
+        let socket = FakeGeminiLiveSocket()
+        var connectedURL: URL?
+        let client = GeminiLiveClient(diagnostics: recorder.diagnostics, socketFactory: { url in
+            connectedURL = url
+            return socket
+        })
+        try await client.connect(
+            token: makeToken(token: "auth_tokens/legacy", apiVersion: nil),
+            activityDetection: VoiceActivityDetectionConfig()
+        )
+        XCTAssertEqual(recorder.records.first?.1["api_version"], "v1alpha")
+        XCTAssertTrue(connectedURL?.path.contains(".v1alpha.") == true)
         client.close()
     }
 
@@ -135,7 +155,7 @@ final class GeminiLiveClientTests: XCTestCase {
         XCTAssertEqual(VoiceConnectionDiagnostics.closeFields(code: 1008, reason: Data("private transcript".utf8))["close_reason_category"], "unclassified")
     }
 
-    private func makeToken(token: String = "auth_tokens/abc") -> EphemeralToken {
+    private func makeToken(token: String = "auth_tokens/abc", apiVersion: String? = "v1beta") -> EphemeralToken {
         EphemeralToken(
             token: token,
             expiresAt: nil,
@@ -147,7 +167,8 @@ final class GeminiLiveClientTests: XCTestCase {
                 maxSessionMinutes: 15,
                 inputTranscriptionEnabled: true,
                 outputTranscriptionEnabled: true
-            )
+            ),
+            apiVersion: apiVersion
         )
     }
 
@@ -191,6 +212,7 @@ final class GeminiLiveClientTests: XCTestCase {
         let url = try GeminiLiveClient.endpointURL(token: "auth_tokens/abc", host: "example.test")
         XCTAssertEqual(url.scheme, "wss")
         XCTAssertEqual(url.host, "example.test")
+        XCTAssertTrue(url.path.contains(".v1beta."))
         XCTAssertTrue(url.path.hasSuffix("GenerativeService.BidiGenerateContentConstrained"))
         let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         XCTAssertEqual(components.queryItems?.first?.name, "access_token")
@@ -246,8 +268,8 @@ final class GeminiLiveClientTests: XCTestCase {
         socket.push(#"{"setupComplete":{}}"#)
         socket.push(#"{"serverContent":{"outputTranscription":{"text":"hi"},"turnComplete":true}}"#)
 
-        try await waitUntil { collector.events.contains(.turnComplete(reason: nil, waitingForInput: false)) }
-        XCTAssertEqual(collector.events, [.setupComplete, .outputTranscription("hi"), .turnComplete(reason: nil, waitingForInput: false)])
+        try await waitUntil { collector.events.contains(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil)) }
+        XCTAssertEqual(collector.events, [.setupComplete, .outputTranscription("hi"), .turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil)])
 
         client.close()
         collector.stop()

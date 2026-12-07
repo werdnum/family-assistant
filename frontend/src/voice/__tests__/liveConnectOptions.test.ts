@@ -1,6 +1,6 @@
-import { EndSensitivity, StartSensitivity } from '@google/genai';
+import { EndSensitivity, StartSensitivity, ThinkingLevel } from '@google/genai';
 import { describe, expect, it } from 'vitest';
-import { configuredLiveOptions } from '../liveConnectOptions';
+import { configuredLiveOptions, inputAudioTranscriptionConfig } from '../liveConnectOptions';
 import type { GeminiLiveConfig } from '../types';
 
 const defaultVad = {
@@ -13,7 +13,7 @@ const defaultVad = {
 
 function liveConfig(overrides: Partial<GeminiLiveConfig> = {}): GeminiLiveConfig {
   return {
-    model: 'gemini-3.8-live',
+    model: 'gemini-4-live',
     voice: { name: 'Puck', language_code: null },
     session: { max_duration_minutes: 15 },
     transcription: { input_enabled: true, output_enabled: true, language_codes: [] },
@@ -31,19 +31,31 @@ describe('configuredLiveOptions', () => {
     expect(configuredLiveOptions(liveConfig())).toEqual({});
   });
 
-  it('sends affective dialog, proactivity and thought summaries when configured', () => {
+  it('sends affective dialog, proactivity, thinking level and thought summaries when configured', () => {
     const options = configuredLiveOptions(
       liveConfig({
         affective_dialog: { enabled: true },
         proactivity: { enabled: true, proactive_audio: true },
-        thinking: { include_thoughts: true },
+        thinking: { include_thoughts: true, thinking_level: 'LOW' },
       })
     );
 
     expect(options).toEqual({
       enableAffectiveDialog: true,
       proactivity: { proactiveAudio: true },
-      thinkingConfig: { includeThoughts: true },
+      thinkingConfig: { includeThoughts: true, thinkingLevel: ThinkingLevel.LOW },
+    });
+  });
+
+  it('sends thinking level without includeThoughts when only thinking_level is set', () => {
+    const options = configuredLiveOptions(
+      liveConfig({
+        thinking: { include_thoughts: false, thinking_level: 'MEDIUM' },
+      })
+    );
+
+    expect(options).toEqual({
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
     });
   });
 
@@ -67,6 +79,33 @@ describe('configuredLiveOptions', () => {
         prefixPaddingMs: 300,
         silenceDurationMs: 800,
       },
+    });
+  });
+});
+
+describe('inputAudioTranscriptionConfig', () => {
+  it('omits unset language codes and custom vocabulary', () => {
+    expect(
+      inputAudioTranscriptionConfig({
+        input_enabled: true,
+        output_enabled: true,
+        language_codes: [],
+        custom_vocabulary: [],
+      })
+    ).toEqual({});
+  });
+
+  it('forwards configured language codes and custom vocabulary', () => {
+    expect(
+      inputAudioTranscriptionConfig({
+        input_enabled: true,
+        output_enabled: true,
+        language_codes: ['en-AU'],
+        custom_vocabulary: ['Teija', 'Parramatta'],
+      })
+    ).toEqual({
+      languageCodes: ['en-AU'],
+      customVocabulary: ['Teija', 'Parramatta'],
     });
   });
 });

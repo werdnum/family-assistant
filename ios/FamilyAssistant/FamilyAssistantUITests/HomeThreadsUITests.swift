@@ -149,6 +149,49 @@ final class HomeThreadsUITests: XCTestCase {
         attachScreenshot(named: "home-card-marked-done")
     }
 
+    func testCopyThreadIDCopiesConversationIDToPasteboard() {
+        let card = quotesCard
+        XCTAssertTrue(card.waitForExistence(timeout: Self.readyTimeout))
+        XCTAssertTrue(waitForEnabled(card))
+        card.tap()
+
+        let menu = element("thread-actions-menu")
+        XCTAssertTrue(menu.waitForExistence(timeout: 20))
+        menu.tap()
+        let copyID = app.buttons["Copy Thread ID"]
+        XCTAssertTrue(copyID.waitForExistence(timeout: 10))
+        copyID.tap()
+
+        // Paste inside the app itself so iOS does not show a cross-app paste prompt.
+        let composer = app.textViews["chat-composer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        let pasteMenuItem = app.menuItems["Paste"]
+        if !pasteMenuItem.waitForExistence(timeout: 2) {
+            composer.tap()
+        }
+        if !pasteMenuItem.waitForExistence(timeout: 3) {
+            composer.press(forDuration: 1.0)
+        }
+        XCTAssertTrue(
+            pasteMenuItem.waitForExistence(timeout: 5),
+            "System Paste menu item did not appear after copying thread ID."
+        )
+        pasteMenuItem.tap()
+
+        let pasted = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in
+                (composer.value as? String) == "web_conv_thread_quotes"
+            },
+            object: nil
+        )
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [pasted], timeout: 10),
+            .completed,
+            "Expected composer to contain the copied thread ID, got \(String(describing: composer.value))"
+        )
+    }
+
     func testOpeningAThreadClearsItsUnreadBadge() {
         let card = quotesCard
         XCTAssertTrue(card.waitForExistence(timeout: Self.readyTimeout))

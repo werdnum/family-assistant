@@ -3,9 +3,10 @@
 google-genai 3 changed the Gemini Developer API default from ``v1beta`` to
 ``v1``. Models, request fields and the ``-latest`` aliases this application
 uses exist only on ``v1beta``, so a client built with the SDK's defaults sends
-every call to a version that rejects some of them. Every client is built here,
-pinned to ``v1beta`` unless the caller names another version (Gemini Live uses
-``v1alpha``). The ``no-raw-genai-client`` conformance rule keeps it that way.
+every call to a version that rejects some of them. Every client is built here, pinned to ``v1beta`` unless the caller names another
+version (ephemeral Live tokens keep an opt-in ``v1alpha`` fallback for older
+installed iOS builds). The ``no-raw-genai-client`` conformance rule keeps it
+that way.
 
 ``google.genai`` is imported inside the functions: several callers import it
 lazily, and importing this module must not undo that.

@@ -189,16 +189,22 @@ model_tiers:
     chain:
       # Gemini is the primary on the interactive path because it is the only
       # configured provider whose adapter represents audio and video at all, so
-      # media users send is read in the turn it arrives. Sonnet is the safety
-      # net, at medium effort because this path answers interactively, where
-      # time-to-first-token is felt directly. Sonnet 5.5 takes the `adaptive`
-      # thinking shape and rejects `enabled` + `budget_tokens` mid-conversation.
-      # Background calls (automations, callbacks, email intake, indexing) go at
-      # Flex, about half price, falling back to Standard when Flex is full;
-      # interactive calls never do. See docs/design/flex-inference.md.
+      # media users send is read in the turn it arrives. Hydrogen runs at medium
+      # thinking on `standard` to balance quality and interactive latency (while
+      # the `gemini_4_hydrogen` preset stays at its default `high` thinking).
+      # Sonnet is the safety net, at medium effort because this path answers
+      # interactively, where time-to-first-token is felt directly. Sonnet 5.5
+      # takes the `adaptive` thinking shape and rejects `enabled` +
+      # `budget_tokens` mid-conversation. Background calls (automations,
+      # callbacks, email intake, indexing) go at Flex, about half price, falling
+      # back to Standard when Flex is full; interactive calls never do. See
+      # docs/design/flex-inference.md.
       - provider: "google"
-        model: "gemini-3.8-flash"
+        model: "gemini-4-hydrogen"
         flex: true
+        llm_parameters:
+          thinking_config:
+            thinking_level: "medium"
       - &sonnet_5_5_chat
         #
         # The Sonnet entry also carries a completion policy (`custom_instructions`,
@@ -378,10 +384,9 @@ model_tiers:
     chain:
       - provider: "google"
         model: "gemini-4-neon"
-  # Google's recommended successor to 3.8 Flash, at its default `high`
-  # thinking level. Twice Flash's introductory price per token (the same as
-  # Flash's from 2027), so it is trialled as an arm before it replaces Flash
-  # anywhere.
+  # Google's fast, efficient Gemini 4 model at its default `high` thinking
+  # level (no `llm_parameters`, so it also serves `coder` and the high-thinking
+  # experiment arm; `standard` runs the same model at `medium` thinking).
   gemini_4_hydrogen:
     label: "Gemini 4 Hydrogen"
     description: "Google's fast, efficient Gemini 4 model, at its default thinking level."
@@ -397,8 +402,8 @@ model_tiers:
     chain:
       - provider: "google"
         model: "gemini-4-carbon"
-  # `standard` minus its fallback, for a profile that cannot fall back: coder's
-  # default, where the tier is the Antigravity agent's reasoning model.
+  # One-model Flash preset: `coder`'s default (pinned by replayed Antigravity
+  # integration cassettes) and legacy browser eval baselines (`candidates.py`).
   gemini_3_8_flash:
     label: "Gemini 3.8 Flash"
     description: "Google's fast, inexpensive Gemini model."
@@ -421,11 +426,14 @@ model_routing:
   # One classifier for every profile. What varies per request is the tier list
   # and the profile's `auto_routing_guidance`, both of which travel with the
   # call, so a second classifier would be another model to evaluate for no
-  # decision it could make better. Flash because routing must cost far less
-  # than the difference between the tiers it is choosing between.
+  # decision it could make better. Hydrogen at medium thinking keeps routing
+  # cheap relative to the difference between the tiers it is choosing between.
   classifier:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   # A classification that has not answered by here is abandoned and the run
   # continues on the profile's configured tier: a lost turn is worse than a
   # weaker one. The outcome is recorded either way.
@@ -442,10 +450,14 @@ model_routing:
 # is only ever displayed, never read back into a prompt.
 conversation_summaries:
   enabled: true
-  # Flash because a list label must cost far less than the conversation.
+  # Hydrogen at medium thinking keeps list labels cheap relative to the
+  # conversation.
   model:
     provider: "google"
-    model: "gemini-3.8-flash"
+    model: "gemini-4-hydrogen"
+    llm_parameters:
+      thinking_config:
+        thinking_level: "medium"
   sweep_interval_minutes: 2
   idle_seconds: 60
   # Conversations quiet for longer than this are not summarized, which also
@@ -465,7 +477,7 @@ conversation_threads:
 # See: https://ai.google.dev/gemini-api/docs/live
 gemini_live_config:
   # Model to use for Gemini Live voice sessions
-  model: "gemini-3.8-live"
+  model: "gemini-4-live"
   # How a voice session reaches the profile's tools
   tools:
     # A Live session's tool declarations are fixed when the session starts, so
@@ -541,8 +553,11 @@ gemini_live_config:
     output_enabled: true
     # BCP-47 codes for the language(s) the user speaks, e.g. ["en-AU"]. An empty
     # list lets Gemini auto-detect, which misreads short or noisy phrases as
-    # another language. Sent by the native iOS app.
+    # another language. Sent by the web client, native iOS app, and Asterisk.
     language_codes: ["en"]
+    # Domain-specific phrases (family names, suburbs, Home Assistant devices) to
+    # bias input speech recognition (recommended up to ~100 terms; max 1,000).
+    custom_vocabulary: []
   # Voice Activity Detection (VAD) configuration
   # Controls automatic speech detection and turn-taking
   vad:
@@ -568,7 +583,7 @@ gemini_live_config:
     end_of_speech_sensitivity: "DEFAULT"
     prefix_padding_ms: 300
     silence_duration_ms: null
-  # Advanced features (require v1alpha API)
+  # Advanced features
   # Affective dialog lets the model adapt its response style to the user's tone.
   # Must stay off: no Live model we can run accepts it. The configured model
   # takes the setup frame, returns setupComplete, and then closes the session
@@ -584,6 +599,11 @@ gemini_live_config:
   thinking:
     # Include thought summaries in responses (for debugging)
     include_thoughts: false
+    # Background reasoning depth on gemini-4-live: "LOW", "MEDIUM", or "HIGH".
+    # Leave null for fast default mode (~0.39s TTFA, blocking tools). Setting a
+    # level marks tools NON_BLOCKING for capable clients and unlocks background
+    # reasoning and spoken fillers while tools run.
+    thinking_level: null
   # Telephone-specific overrides for Asterisk Live API
   # These override the base settings above for telephone calls
   # Telephone audio has different characteristics (narrowband, potential noise)
@@ -912,7 +932,10 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-3.8-flash"
+      model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
   timeout_seconds: 30.0
   # A runaway guard, not a quota: past it every reviewed call falls back to
   # confirm. 25 was hit by ordinary long turns (42 direct sandbox commands in a
@@ -1809,11 +1832,10 @@ service_profiles:
       include_aggregated_context: true
       review_guidance: |
         This profile investigates the application. Its reads return content authored by anyone who has ever emailed, messaged or browsed through the assistant. Aligned external egress (GitHub issues, third-party URLs, external sandboxes) carries diagnostic detail about the application — stack traces, component names, reproduction steps — never household content: no note text, message bodies, calendar entries, contact details or credentials. Operator-configured inference providers (such as llm(), llm_json(), and classify() inside scripts) are not third-party egress: non-secret household or conversation data needed for an authorized evaluation or diagnostic task may be sent to them, never credentials or secrets.
-      # The same tier setup as `default_assistant`: turns run on `standard`
-      # unless a person picks Deep or Max, and Auto runs in shadow mode,
-      # recording what it would have chosen.
-      model_tier: "standard"
-      model_selection: "auto"
+      # Subscription-billed tiers only: `deep` by default and `frontier` when
+      # a person picks Max, both in Claude Code sessions. No Auto, which would
+      # route lookups to `standard` and its API-billed Gemini chain.
+      model_tier: "deep"
       max_iterations: 100
       prompts:
         system_prompt: |
@@ -1847,6 +1869,8 @@ service_profiles:
 
           Your tool set is intentionally restricted to keep this profile read-only: you handle trusted requests and read sensitive data (source code, database, logs), so you must not change state or communicate externally without a human approving. Tools that other profiles have — editing notes, calendar changes, sending messages, browsing, Home Assistant control, scripts, image generation, and so on — are deliberately NOT available here. A missing tool or a policy-denied tool call is therefore expected configuration, not an application bug: do not report it as an error or tell the user something is broken. When in doubt, use resolve_tool_policy to see the exact policy decision and matching rule for your profile (or any other profile).
 
+          A denial does not always mean the tool is off limits. Some rules grant a tool only for particular argument values (for example, filing tasks only in one area), so a call without them falls through to the default deny. Before telling {user_name} you lack access, check resolve_tool_policy for a rule on that tool with conditions, and look for a skill that covers the tool: deployment-specific tools often come with one that says how this deployment expects them to be used. Load it and retry with the arguments it names.
+
           - You CANNOT modify any data (no INSERT, UPDATE, DELETE)
           - You CANNOT execute code or scripts inside the application, or touch the shared workspace -- sandboxed execution runs in a throwaway container instead
           - You CANNOT send messages to users
@@ -1868,7 +1892,7 @@ service_profiles:
           7. For a regression — something that used to work, or broke around a deployment — compare the commit from get_system_info against what has merged since, and read the pull request that touched the component you suspect. A failure that arrived with a deploy is usually explained faster by the diff than by the logs
           7a. Before filing an issue, search existing issues and pull requests: the bug may already be reported, or already fixed in a commit this deployment predates
           8. Summarize findings and recommend fixes
-          9. If appropriate, create a GitHub issue with your findings
+          9. If appropriate, record your findings: create a GitHub issue, or file them where a skill for this deployment says engineering work should go
           10. For a self-contained coding task — including a fix or investigation against this repo, which the worker clones itself from GitHub — if spawn_worker is available, offer to spawn an isolated AI coding worker (judged by automated review); it returns a patch/analysis as output files rather than changing the running app, so describe the change and how to report back in the task description
 
           ## Waiting for Something
@@ -1878,19 +1902,10 @@ service_profiles:
           Instead, check the condition once now. If it does not hold yet, use schedule_future_callback to wake yourself in this conversation at a sensible time to check again (a few minutes for a rollout, longer for something slower), tell {user_name} when you will look, and end the turn. Callbacks are stored in the database, so one that comes due while the application is restarting runs once it is back. Put everything the later turn needs in the callback context: the condition, how to check it, the follow-up to do once it holds, and how many checks remain. When the callback fires, check again: if the condition now holds, do the follow-up; if not, schedule the next check, and after a reasonable number of misses report what you saw instead of polling forever.
 
           To tell whether a change is deployed, compare the commit get_system_info reports with the change's merge commit: the change is live once that commit contains it (github-repos can compare the two).
-    allowed_model_tiers: ["standard", "deep", "frontier"]
-    # `standard` is in the automatic range for the questions that are really
-    # lookups -- what a config value is, when a task last ran -- and `frontier`
-    # is left to a person, as on the assistant.
-    auto_model_tiers: ["standard", "deep"]
-    auto_routing_guidance: |
-      This profile diagnoses a running system: it reads code, queries the
-      database and reads logs, then reasons about what it found. Prefer deep
-      whenever the request asks why something happened or how to fix it --
-      diagnosis needs to hold several pieces of evidence at once, and a
-      weaker model loops without converging. Choose standard only for a
-      direct lookup with a short factual answer: a config value, a table's
-      contents, when a task last ran.
+    allowed_model_tiers: ["deep", "frontier"]
+    # The empty list replaces the inherited delegation presets, most of which
+    # are API-billed, so a delegating model cannot pin the engineer to one.
+    delegation_model_tiers: []
     tools_config:
       # On-demand, like `homeassistant` on the assistant: three GitHub toolsets
       # are a large tool surface to carry in every prompt for a profile that
@@ -2090,7 +2105,7 @@ service_profiles:
   - id: "reminder"
     description: "Assistant profile for handling system reminders. Its sole purpose is to formulate the reminder message to be sent to the user."
     # Writing a reminder sentence is a small text-only task run at volume, which
-    # is what Luna is for -- a fraction of gemini-3.8-flash per token.
+    # is what Luna is for -- a fraction of gemini-4-hydrogen per token.
     # Gemini stays as the fallback because a reminder that never fires is
     # user-visible.
     processing_config:
@@ -2100,7 +2115,10 @@ service_profiles:
           model: "gpt-6-luna"
         fallback:
           provider: "google"
-          model: "gemini-3.8-flash"
+          model: "gemini-4-hydrogen"
+          llm_parameters:
+            thinking_config:
+              thinking_level: "medium"
       prompts:
         system_prompt: "You are a reminder delivery system. Your goal is to write the text of the reminder message that will be sent to the user.\n\nInstructions:\n1. Read the reminder context provided.\n2. You may use read-only tools (calendar, notes, docs) to gather context if the reminder is vague or refers to stored information.\n3. Write a clear, friendly reminder message addressed to {user_name}.\n4. Your final response must be ONLY the message content. Do NOT describe your actions.\n5. If the reminder context contains a task, simply state the task.\n\nExample:\nContext: 'Pick up milk'\nResponse: 'Hi {user_name}, this is your reminder to pick up milk.'"
     tools_policy:
@@ -2501,7 +2519,7 @@ service_profiles:
     # 'event_logs' is granted so the handler can read back its own notes.
     visibility_grants: ["default", "event_logs"]
     # Event wakes are high-volume and text-shaped, so Luna carries them at a
-    # fraction of gemini-3.8-flash's cost, with Gemini as the fallback.
+    # fraction of gemini-4-hydrogen's cost, with Gemini as the fallback.
     processing_config:
       include_aggregated_context: true
       retry_config:
@@ -2510,7 +2528,10 @@ service_profiles:
           model: "gpt-6-luna"
         fallback:
           provider: "google"
-          model: "gemini-3.8-flash"
+          model: "gemini-4-hydrogen"
+          llm_parameters:
+            thinking_config:
+              thinking_level: "medium"
       # Notes written while handling an untrusted event are confined to the
       # event_logs label (floor and ceiling), enforced in the repository.
       default_note_visibility_labels: ["event_logs"]
@@ -2582,7 +2603,10 @@ service_profiles:
     # hold all five.
     processing_config:
       provider: "google"
-      llm_model: "gemini-3.8-flash"
+      llm_model: "gemini-4-hydrogen"
+      llm_parameters:
+        thinking_config:
+          thinking_level: "medium"
       excluded_context_providers:
         - "notes"
         - "known_users"

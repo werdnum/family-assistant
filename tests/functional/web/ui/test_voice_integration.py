@@ -145,11 +145,11 @@ async def _setup_mock_token_endpoint(
                     }
                 ],
                 "system_instruction": "You are a helpful voice assistant.",
-                "model": "gemini-3.8-live",
+                "model": "gemini-4-live",
                 "voice_reminder_key": VOICE_SILENCE_REMINDER_KEY,
                 "voice_reminder_after_seconds": voice_reminder_after_seconds,
                 "config": {
-                    "model": "gemini-3.8-live",
+                    "model": "gemini-4-live",
                     "voice": {"name": "Puck"},
                     "session": {"max_duration_minutes": 15},
                     "transcription": {"input_enabled": True, "output_enabled": True},

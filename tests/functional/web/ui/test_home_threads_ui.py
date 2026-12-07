@@ -779,7 +779,8 @@ async def test_a_thread_is_shared_from_its_home_card_without_opening_it(
         f'[data-testid="thread-card"][data-conversation-id="{seeded.thread}"]'
     )
     await expect(card).to_be_visible(timeout=15000)
-    await card.locator("xpath=..").get_by_test_id("thread-card-share").click()
+    await card.locator("xpath=..").get_by_test_id("thread-card-menu").click()
+    await page.get_by_test_id("thread-share").click()
 
     dialog = page.get_by_role("dialog", name="Share thread")
     await expect(

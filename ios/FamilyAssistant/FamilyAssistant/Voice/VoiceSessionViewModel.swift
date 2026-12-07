@@ -407,13 +407,25 @@ final class VoiceSessionViewModel {
             // While the user is talking there is no dead air to apologise for.
             silenceBrokenAt = .now
             transcript.appendUser(text)
-        case let .turnComplete(reason, waitingForInput):
+        case let .turnComplete(reason, waitingForInput, interactionStatus):
             // Gemini generates faster than it plays, so this arrives while the
             // reply is still coming out of the speaker. Playback ending clears
             // isAssistantSpeaking.
-            recordTurnEnd("turn_complete", reason: reason, waitingForInput: waitingForInput)
+            recordTurnEnd(
+                "turn_complete",
+                reason: reason,
+                waitingForInput: waitingForInput,
+                interactionStatus: interactionStatus
+            )
+        case let .interactionStatus(status):
+            if Self.isActiveInteractionStatus(status) {
+                isAwaitingModelTurn = true
+                diagnostics.record("interaction_status", fields: ["interaction_status": status])
+            } else if status == "IDLE" {
+                recordTurnEnd("interaction_idle", reason: nil, waitingForInput: false, interactionStatus: status)
+            }
         case .waitingForInput:
-            recordTurnEnd("waiting_for_input", reason: nil, waitingForInput: true)
+            recordTurnEnd("waiting_for_input", reason: nil, waitingForInput: true, interactionStatus: nil)
         case .generationComplete:
             break
         case .interrupted:
@@ -458,11 +470,24 @@ final class VoiceSessionViewModel {
         diagnostics.record("interrupted", fields: fields.merging(audio.routeSnapshot.telemetryFields) { current, _ in current })
     }
 
-    /// The model has stopped and is waiting for the user, so the turn's state is
-    /// retired and recorded. `silent_after_tool_results` is the turn that took
-    /// tool results and ended without a word or another tool call, leaving the
-    /// user waiting on an answer the model has decided not to give.
-    private func recordTurnEnd(_ event: String, reason: String?, waitingForInput: Bool) {
+    private static func isActiveInteractionStatus(_ status: String?) -> Bool {
+        status == "IN_PROGRESS" || status == "REQUIRES_ACTION"
+    }
+
+    /// The model ended a turn. When Gemini 4 Live reports an active
+    /// `interactionStatus` (`IN_PROGRESS` or `REQUIRES_ACTION`, e.g. after
+    /// speaking a filler while background thinking or NON_BLOCKING tools run),
+    /// the interaction stays active (`isAwaitingModelTurn = true`) and
+    /// `toolResultsSentAt` is kept until `IDLE` arrives. Otherwise the turn's
+    /// state is retired and recorded; `silent_after_tool_results` marks a turn
+    /// that took tool results and ended without a word or another tool call.
+    private func recordTurnEnd(
+        _ event: String,
+        reason: String?,
+        waitingForInput: Bool,
+        interactionStatus: String?
+    ) {
+        let stillInProgress = Self.isActiveInteractionStatus(interactionStatus)
         var fields = [
             "produced_audio": String(turnProducedAudio),
             "after_tool_results": String(isAwaitingModelTurn),
@@ -471,15 +496,22 @@ final class VoiceSessionViewModel {
         if let reason {
             fields["turn_complete_reason"] = reason
         }
-        if let toolResultsSentAt {
+        if let interactionStatus {
+            fields["interaction_status"] = interactionStatus
+        }
+        if !stillInProgress, let toolResultsSentAt {
             fields["silent_after_tool_results"] = "true"
             fields["since_tool_results_ms"] = Self.milliseconds(since: toolResultsSentAt)
         }
         diagnostics.record(event, fields: fields)
-        toolResultsSentAt = nil
         turnProducedAudio = false
         turnHasAssistantTranscript = false
-        isAwaitingModelTurn = false
+        if stillInProgress {
+            isAwaitingModelTurn = true
+        } else {
+            toolResultsSentAt = nil
+            isAwaitingModelTurn = false
+        }
     }
 
     private static func milliseconds(since instant: ContinuousClock.Instant) -> String {

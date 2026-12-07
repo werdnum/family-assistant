@@ -216,7 +216,9 @@ dev = [
     "watchdog>=3.0.0",
     "pytest-playwright-asyncio>=0.8.0",
     "playwright==1.52.0", # Pin to match rebrowser-playwright version for shared browser binaries
-    "pixeltable-pgserver>=0.4.0",
+    # 0.7.2's Linux x86_64 wheel compiled pgvector's vector.so with -march=native on an AVX-512 host
+    # (emitting AVX-512 instructions in hnswhandler/ivfflathandler), causing SIGILL on non-AVX-512 CPUs.
+    "pixeltable-pgserver>=0.4.0,!=0.7.2",
     "monkeytype>=23.3.0", # Runtime type inference from tests
     "browser-handoff-service",
     "pyarrow>=25.0.1",
@@ -230,7 +232,9 @@ local-embeddings = [
     # CVE-2025-2999, CVE-2025-3000, CVE-2025-3001 (memory corruption)
 ]
 pgserver = [
-    "pixeltable-pgserver>=0.4.0",  # PostgreSQL test server
+    # 0.7.2's Linux x86_64 wheel compiled pgvector's vector.so with -march=native on an AVX-512 host
+    # (emitting AVX-512 instructions in hnswhandler/ivfflathandler), causing SIGILL on non-AVX-512 CPUs.
+    "pixeltable-pgserver>=0.4.0,!=0.7.2",  # PostgreSQL test server
 ]
 
 [project.scripts]
