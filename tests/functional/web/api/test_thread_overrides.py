@@ -103,6 +103,7 @@ def profiles(
             context_providers=[],
             server_url="http://testserver",
             app_config=api_test_processing_service.app_config,
+            attachment_registry=api_test_processing_service.attachment_registry,
         )
 
     home_service = service(
@@ -428,6 +429,52 @@ async def test_a_marker_is_not_what_a_conversation_last_said(
         if conversation["conversation_id"] == home
     ]
     assert entry["last_message"] == "reply to the weather"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("profiles")
+async def test_a_new_thread_can_start_with_an_attachment_and_no_text(
+    api_test_client: AsyncClient, db_engine: AsyncEngine
+) -> None:
+    upload = await api_test_client.post(
+        "/api/attachments/upload",
+        files={"file": ("receipt.txt", b"total: 42", "text/plain")},
+    )
+    assert upload.status_code == 200, upload.text
+    uploaded = upload.json()
+
+    body = await _start(
+        api_test_client,
+        profile_id=SEALED_PROFILE,
+        prompt="",
+        attachments=[
+            {
+                "type": "document",
+                "name": "receipt.txt",
+                "content": uploaded["url"],
+            }
+        ],
+    )
+
+    thread = body["thread"]
+    turn = body["turn"]
+    assert turn is not None
+    assert thread["title"] == "receipt.txt"
+    conversation_id = thread["conversation_id"]
+    await api_test_client.get(
+        f"/api/v1/chat/conversations/{conversation_id}/stream",
+        params={"from_seq": turn["first_seq"]},
+    )
+    rows = await _rows(Database(engine=db_engine), conversation_id)
+    assert [row["content"] for row in rows if row["role"] == "assistant"] == [
+        f"{SEALED_PROFILE} answered"
+    ]
+    [opening] = [row for row in rows if row["role"] == "user"]
+    assert not opening["content"]
+    attachments = opening["attachments"]
+    assert isinstance(attachments, list)
+    assert len(attachments) == 1
+    assert attachments[0]["attachment_id"] == uploaded["attachment_id"]
 
 
 @pytest.mark.asyncio

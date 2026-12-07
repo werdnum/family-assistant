@@ -19,6 +19,7 @@ class ChatAttachmentRequest(TypedDict, total=False):
     content: str
     mime_type: str
     filename: str
+    name: str
 
 
 class ToolCallFunctionResponse(TypedDict):
