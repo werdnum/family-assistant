@@ -37,14 +37,10 @@ class GoogleGeminiLiveClient:
         """Get or create the genai client (lazy initialization)."""
         if self._client is None:
             from family_assistant.llm.genai_sdk import (  # noqa: PLC0415 - google-genai is an optional dependency
-                gemini_http_options,
                 new_genai_client,
             )
 
-            self._client = new_genai_client(
-                api_key=self.api_key,
-                http_options=gemini_http_options(api_version="v1alpha"),
-            )
+            self._client = new_genai_client(api_key=self.api_key)
         return self._client
 
     def connect(

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private struct HomeThreadsKey: EnvironmentKey {
     static let defaultValue: HomeThreadsStore? = nil
@@ -696,6 +697,39 @@ struct ThreadOriginBanner: View {
     }
 }
 
+/// Shared items for a thread's toolbar menu and context menus.
+private struct ThreadMenuItems: View {
+    let thread: ChatThreadSummary
+    let store: HomeThreadsStore
+    var includeShare = true
+
+    var body: some View {
+        if thread.canMarkDone {
+            Button {
+                Task { await store.markDone(thread.conversationID) }
+            } label: {
+                Label("Mark Done", systemImage: "checkmark.circle")
+            }
+            .disabled(store.markingDone.contains(thread.conversationID))
+            .accessibilityIdentifier("thread-mark-done")
+        }
+        if includeShare {
+            Button {
+                store.presentedSheet = .share(.thread(thread.conversationID))
+            } label: {
+                Label("Share Thread…", systemImage: "square.and.arrow.up")
+            }
+            .accessibilityIdentifier("thread-share")
+        }
+        Button {
+            UIPasteboard.general.string = thread.conversationID
+        } label: {
+            Label("Copy Thread ID", systemImage: "doc.on.doc")
+        }
+        .accessibilityIdentifier("thread-copy-id")
+    }
+}
+
 /// A pushed thread's actions. "Mark done" closes it as the user; it reopens by
 /// itself when anything new arrives in it.
 private struct ThreadActionsMenu: View {
@@ -704,21 +738,7 @@ private struct ThreadActionsMenu: View {
 
     var body: some View {
         Menu {
-            if thread.canMarkDone {
-                Button {
-                    Task { await store.markDone(thread.conversationID) }
-                } label: {
-                    Label("Mark Done", systemImage: "checkmark.circle")
-                }
-                .disabled(store.markingDone.contains(thread.conversationID))
-                .accessibilityIdentifier("thread-mark-done")
-            }
-            Button {
-                store.presentedSheet = .share(.thread(thread.conversationID))
-            } label: {
-                Label("Share Thread…", systemImage: "square.and.arrow.up")
-            }
-            .accessibilityIdentifier("thread-share")
+            ThreadMenuItems(thread: thread, store: store)
         } label: {
             Label("Thread Actions", systemImage: "ellipsis.circle")
         }
@@ -896,18 +916,7 @@ struct ThreadCardView: View {
         .disabled(thread == nil)
         .contextMenu {
             if let thread {
-                if thread.canMarkDone {
-                    Button {
-                        Task { await store.markDone(thread.conversationID) }
-                    } label: {
-                        Label("Mark Done", systemImage: "checkmark.circle")
-                    }
-                }
-                Button {
-                    store.presentedSheet = .share(.thread(thread.conversationID))
-                } label: {
-                    Label("Share Thread…", systemImage: "square.and.arrow.up")
-                }
+                ThreadMenuItems(thread: thread, store: store)
             }
         }
         .accessibilityElement(children: .combine)
@@ -1040,6 +1049,9 @@ struct ThreadSwitcherView: View {
                             }
                             .tint(.green)
                         }
+                    }
+                    .contextMenu {
+                        ThreadMenuItems(thread: thread, store: store, includeShare: false)
                     }
                     .accessibilityIdentifier("thread-row-\(thread.conversationID)")
                 }

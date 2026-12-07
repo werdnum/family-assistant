@@ -109,6 +109,7 @@ export interface GeminiLiveTranscriptionConfig {
   input_enabled: boolean;
   output_enabled: boolean;
   language_codes: string[];
+  custom_vocabulary?: string[];
 }
 
 /**
@@ -137,11 +138,14 @@ export interface GeminiLiveProactivityConfig {
   proactive_audio: boolean;
 }
 
+export type GeminiLiveThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+
 /**
  * Gemini Live thinking configuration from backend.
  */
 export interface GeminiLiveThinkingConfig {
   include_thoughts: boolean;
+  thinking_level?: GeminiLiveThinkingLevel | null;
 }
 
 /**
@@ -171,6 +175,11 @@ export interface EphemeralTokenResponse {
   system_instruction: string;
   model: string;
   config: GeminiLiveConfig;
+  /**
+   * Gemini Live API version the ephemeral token was minted against. Absent
+   * against an older backend, which always minted v1alpha tokens.
+   */
+  api_version?: 'v1alpha' | 'v1beta';
   /**
    * Key to attach to a tool result when the assistant has been silent too long.
    * Served by the backend so it always matches the key the system instruction

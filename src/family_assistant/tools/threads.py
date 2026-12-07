@@ -42,7 +42,6 @@ from family_assistant.tools.services import (
     current_taint_metadata,
     delegated_run_review_record,
     delegation_content_parts,
-    delegation_interface_type,
     delegation_tools_config,
     resolve_delegation_target,
 )
@@ -581,7 +580,7 @@ async def start_thread_tool(
     model_tier: str | None = None,
 ) -> ToolResult:
     """Start a thread of the user's Home on ``target_service_id``."""
-    interface_type = delegation_interface_type(exec_context)
+    interface_type = exec_context.stored_interface_type()
     refusal = await thread_start_refusal(
         exec_context.db_context,
         app_config=_app_config(exec_context),

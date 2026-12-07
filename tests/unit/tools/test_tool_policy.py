@@ -755,3 +755,75 @@ def test_may_gate_falls_back_to_the_default() -> None:
 
     assert _engine(default=ToolPolicyDecision.CONFIRM).may_gate(read)
     assert not _engine().may_gate(read)
+
+
+def _tuit_descriptor() -> ToolDescriptor:
+    return make_descriptor(name="tuit_create_task", tags={ToolTag.STATE_CHANGING})
+
+
+def _tuit_pinned_engine(*extra: PolicyRule) -> PolicyEngine:
+    return _engine(
+        PolicyRule(
+            match=ToolMatcher(
+                names=["tuit_create_task"],
+                argument_equals={"area": "family-assistant-tech"},
+            ),
+            decision=ToolPolicyDecision.REVIEW,
+            description="engineer may file FA tech tasks",
+        ),
+        *extra,
+        default=ToolPolicyDecision.DENY,
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"title": "x"}, {"title": "x", "area": "home"}],
+    ids=["missing", "wrong"],
+)
+def test_default_denial_names_the_pinned_rule_that_would_allow_the_call(
+    arguments: dict[str, object],
+) -> None:
+    evaluation = _tuit_pinned_engine().evaluate_for_execution(
+        _tuit_descriptor(), arguments=arguments
+    )
+
+    assert evaluation.decision is ToolPolicyDecision.DENY
+    assert evaluation.reason == (
+        "no matching rule (default). Allowed (review) when "
+        'area="family-assistant-tech": engineer may file FA tech tasks'
+    )
+
+
+def test_default_denial_does_not_echo_the_callers_arguments() -> None:
+    evaluation = _tuit_pinned_engine().evaluate_for_execution(
+        _tuit_descriptor(), arguments={"area": "secret-area-name"}
+    )
+
+    assert "secret-area-name" not in evaluation.reason
+
+
+def test_default_denial_without_a_pinned_grant_keeps_the_plain_reason() -> None:
+    evaluation = _tuit_pinned_engine().evaluate_for_execution(
+        make_descriptor(name="tuit_find_tasks", tags={ToolTag.READ_ONLY}),
+        arguments={"area": "family-assistant-tech"},
+    )
+
+    assert evaluation.reason == "no matching rule (default)"
+
+
+def test_default_denial_omits_a_pin_that_a_higher_rule_outranks() -> None:
+    """A pin whose own call would be refused is not offered as a way in."""
+    engine = _tuit_pinned_engine(
+        PolicyRule(
+            match=ToolMatcher(
+                names=["tuit_*"], argument_equals={"area": "family-assistant-tech"}
+            ),
+            decision=ToolPolicyDecision.DENY,
+            priority=50,
+        ),
+    )
+
+    evaluation = engine.evaluate_for_execution(_tuit_descriptor(), arguments={})
+
+    assert evaluation.reason == "no matching rule (default)"

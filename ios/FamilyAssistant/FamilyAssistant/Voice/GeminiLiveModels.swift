@@ -17,6 +17,10 @@ struct EphemeralToken: Equatable {
     /// in the setup message.
     let tools: [JSONValue]
     let config: VoiceLiveConfig
+    /// Gemini Live API version the ephemeral token was minted against (e.g.
+    /// `"v1beta"`). Nil against an older server, which always minted `"v1alpha"`
+    /// tokens.
+    let apiVersion: String?
     /// The profile the backend resolved this session onto: the requested profile
     /// when it names a real one, the default profile otherwise — so the token
     /// reports the profile whose prompt and tools it actually carries, not the one
@@ -47,6 +51,7 @@ struct EphemeralToken: Equatable {
         systemInstruction: String,
         tools: [JSONValue],
         config: VoiceLiveConfig,
+        apiVersion: String? = nil,
         profileID: String? = nil,
         voiceReminderKey: String? = nil,
         voiceReminderAfterSeconds: Int? = nil,
@@ -58,6 +63,7 @@ struct EphemeralToken: Equatable {
         self.systemInstruction = systemInstruction
         self.tools = tools
         self.config = config
+        self.apiVersion = apiVersion
         self.profileID = profileID
         self.voiceReminderKey = voiceReminderKey
         self.voiceReminderAfterSeconds = voiceReminderAfterSeconds
@@ -73,6 +79,7 @@ extension EphemeralToken: Decodable {
         case systemInstruction = "system_instruction"
         case tools
         case config
+        case apiVersion = "api_version"
         case profileID = "profile_id"
         case voiceReminderKey = "voice_reminder_key"
         case voiceReminderAfterSeconds = "voice_reminder_after_seconds"
@@ -86,6 +93,7 @@ extension EphemeralToken: Decodable {
         systemInstruction = try container.decode(String.self, forKey: .systemInstruction)
         tools = try container.decodeIfPresent([JSONValue].self, forKey: .tools) ?? []
         config = try container.decode(VoiceLiveConfig.self, forKey: .config)
+        apiVersion = try container.decodeIfPresent(String.self, forKey: .apiVersion)
         profileID = try container.decodeIfPresent(String.self, forKey: .profileID)
         voiceReminderKey = try container.decodeIfPresent(String.self, forKey: .voiceReminderKey)
         voiceReminderAfterSeconds = try container.decodeIfPresent(
@@ -109,6 +117,9 @@ struct VoiceLiveConfig: Equatable, Decodable {
     /// BCP-47 codes for the user's speech. Empty lets Gemini auto-detect, which
     /// misreads short or noisy phrases as another language.
     let inputTranscriptionLanguageCodes: [String]
+    /// Domain-specific phrases (family names, suburbs, Home Assistant devices)
+    /// that bias input speech recognition.
+    let inputTranscriptionCustomVocabulary: [String]
     let activityDetection: VoiceActivityDetectionConfig
     /// Replaces ``activityDetection`` when the audio runs through a car, whose
     /// microphone hears the assistant from the cabin speakers.
@@ -121,6 +132,9 @@ struct VoiceLiveConfig: Equatable, Decodable {
     /// Asks for thought summaries. They arrive as text parts marked `thought`,
     /// which the codec ignores along with every other non-audio part.
     let includeThoughts: Bool
+    /// Background reasoning level for Gemini 4 Live (`"LOW"`, `"MEDIUM"`, or
+    /// `"HIGH"`). Nil keeps fast default mode.
+    let thinkingLevel: String?
 
     init(
         voiceName: String,
@@ -129,11 +143,13 @@ struct VoiceLiveConfig: Equatable, Decodable {
         inputTranscriptionEnabled: Bool,
         outputTranscriptionEnabled: Bool,
         inputTranscriptionLanguageCodes: [String] = [],
+        inputTranscriptionCustomVocabulary: [String] = [],
         activityDetection: VoiceActivityDetectionConfig = VoiceActivityDetectionConfig(),
         carAudioActivityDetection: VoiceActivityDetectionConfig = VoiceActivityDetectionConfig(),
         affectiveDialogEnabled: Bool = false,
         proactiveAudio: Bool? = nil,
-        includeThoughts: Bool = false
+        includeThoughts: Bool = false,
+        thinkingLevel: String? = nil
     ) {
         self.voiceName = voiceName
         self.voiceLanguageCode = voiceLanguageCode
@@ -141,11 +157,13 @@ struct VoiceLiveConfig: Equatable, Decodable {
         self.inputTranscriptionEnabled = inputTranscriptionEnabled
         self.outputTranscriptionEnabled = outputTranscriptionEnabled
         self.inputTranscriptionLanguageCodes = inputTranscriptionLanguageCodes
+        self.inputTranscriptionCustomVocabulary = inputTranscriptionCustomVocabulary
         self.activityDetection = activityDetection
         self.carAudioActivityDetection = carAudioActivityDetection
         self.affectiveDialogEnabled = affectiveDialogEnabled
         self.proactiveAudio = proactiveAudio
         self.includeThoughts = includeThoughts
+        self.thinkingLevel = thinkingLevel
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -161,7 +179,10 @@ struct VoiceLiveConfig: Equatable, Decodable {
         case enabled
         case proactiveAudio = "proactive_audio"
     }
-    private enum ThinkingKeys: String, CodingKey { case includeThoughts = "include_thoughts" }
+    private enum ThinkingKeys: String, CodingKey {
+        case includeThoughts = "include_thoughts"
+        case thinkingLevel = "thinking_level"
+    }
 
     private enum VoiceKeys: String, CodingKey {
         case name
@@ -172,6 +193,7 @@ struct VoiceLiveConfig: Equatable, Decodable {
         case inputEnabled = "input_enabled"
         case outputEnabled = "output_enabled"
         case languageCodes = "language_codes"
+        case customVocabulary = "custom_vocabulary"
     }
 
     init(from decoder: Decoder) throws {
@@ -202,10 +224,15 @@ struct VoiceLiveConfig: Equatable, Decodable {
                 [String].self,
                 forKey: .languageCodes
             ) ?? []
+            inputTranscriptionCustomVocabulary = try transcription.decodeIfPresent(
+                [String].self,
+                forKey: .customVocabulary
+            ) ?? []
         } else {
             inputTranscriptionEnabled = true
             outputTranscriptionEnabled = true
             inputTranscriptionLanguageCodes = []
+            inputTranscriptionCustomVocabulary = []
         }
 
         activityDetection = try container.decodeIfPresent(VoiceActivityDetectionConfig.self, forKey: .vad)
@@ -228,8 +255,10 @@ struct VoiceLiveConfig: Equatable, Decodable {
         }
         if let thinking = try? container.nestedContainer(keyedBy: ThinkingKeys.self, forKey: .thinking) {
             includeThoughts = try thinking.decodeIfPresent(Bool.self, forKey: .includeThoughts) ?? false
+            thinkingLevel = try thinking.decodeIfPresent(String.self, forKey: .thinkingLevel)
         } else {
             includeThoughts = false
+            thinkingLevel = nil
         }
     }
 
@@ -344,11 +373,14 @@ enum GeminiLiveServerEvent: Equatable {
     case inputTranscription(String)
     /// Incremental transcript of the assistant's speech.
     case outputTranscription(String)
-    /// The model is done generating and will only start again in response to
-    /// something the client sends. `reason` is Gemini's `turnCompleteReason`
+    /// The model finished a turn. `reason` is Gemini's `turnCompleteReason`
     /// when it gives one, such as `NEED_MORE_INPUT` or `MALFORMED_FUNCTION_CALL`;
-    /// `waitingForInput` is whether the same message also carried that flag.
-    case turnComplete(reason: String?, waitingForInput: Bool)
+    /// `waitingForInput` is whether the same message also carried that flag;
+    /// `interactionStatus` is Gemini 4 Live's session activity status
+    /// (`IN_PROGRESS`, `REQUIRES_ACTION`, or `IDLE`) when present.
+    case turnComplete(reason: String?, waitingForInput: Bool, interactionStatus: String?)
+    /// A standalone `interactionStatus` update without `turnComplete`.
+    case interactionStatus(String)
     /// The model is not generating because it expects the user to say more,
     /// sent without a turnComplete.
     case waitingForInput

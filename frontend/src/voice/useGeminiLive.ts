@@ -12,7 +12,7 @@
 import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { arrayBufferToBase64, base64ToArrayBuffer, generateTranscriptId } from './audioUtils';
-import { configuredLiveOptions } from './liveConnectOptions';
+import { configuredLiveOptions, inputAudioTranscriptionConfig } from './liveConnectOptions';
 import type {
   EphemeralTokenResponse,
   GeminiLiveState,
@@ -138,6 +138,11 @@ export function useGeminiLive(): GeminiLiveState {
   // and threshold the backend serves alongside the token.
   const silenceBrokenAtRef = useRef<number>(Date.now());
   const voiceReminderRef = useRef<{ key: string; afterMs: number } | null>(null);
+  // Serialize overlapping NON_BLOCKING tool call batches so taint metadata
+  // updates remain ordered, and track cancellations from toolCallCancellation.
+  const toolExecutionTailRef = useRef<Promise<void>>(Promise.resolve());
+  const cancelledToolCallIdsRef = useRef<Set<string>>(new Set());
+  const activeToolCallCountRef = useRef<number>(0);
 
   // Audio hooks
   const audioPlayback = useAudioPlayback();
@@ -337,78 +342,116 @@ export function useGeminiLive(): GeminiLiveState {
       });
       transcriptsRef.current = [...transcriptsRef.current, ...newToolEntries];
       setTranscripts(transcriptsRef.current);
+      activeToolCallCountRef.current += toolCalls.length;
 
-      const responses: GeminiToolResponse[] = [];
-      for (const toolCall of toolCalls) {
-        if (sessionRef.current !== session) {
-          break;
+      const runBatch = async () => {
+        const responses: GeminiToolResponse[] = [];
+        try {
+          for (const toolCall of toolCalls) {
+            if (sessionRef.current !== session) {
+              break;
+            }
+            if (cancelledToolCallIdsRef.current.has(toolCall.id)) {
+              cancelledToolCallIdsRef.current.delete(toolCall.id);
+              transcriptsRef.current = transcriptsRef.current.map((entry) =>
+                entry.id === toolEntryIds[toolCall.id]
+                  ? {
+                      ...entry,
+                      toolStatus: 'error',
+                      toolResult: 'Cancelled',
+                      toolCompletedAt: new Date(),
+                    }
+                  : entry
+              );
+              setTranscripts(transcriptsRef.current);
+              continue;
+            }
+            const response = await executeToolCall(toolCall);
+            const wasCancelled = cancelledToolCallIdsRef.current.delete(toolCall.id);
+            transcriptsRef.current = transcriptsRef.current.map((entry) =>
+              entry.id === toolEntryIds[response.id]
+                ? {
+                    ...entry,
+                    toolStatus: wasCancelled
+                      ? 'error'
+                      : response.response.error
+                        ? 'error'
+                        : 'complete',
+                    toolResult: wasCancelled
+                      ? 'Cancelled'
+                      : response.response.error || response.response.result,
+                    toolCompletedAt: new Date(),
+                  }
+                : entry
+            );
+            setTranscripts(transcriptsRef.current);
+            if (!wasCancelled) {
+              responses.push(response);
+            }
+          }
+        } finally {
+          activeToolCallCountRef.current = Math.max(
+            0,
+            activeToolCallCountRef.current - toolCalls.length
+          );
         }
-        const response = await executeToolCall(toolCall);
-        responses.push(response);
-        transcriptsRef.current = transcriptsRef.current.map((entry) =>
-          entry.id === toolEntryIds[response.id]
-            ? {
-                ...entry,
-                toolStatus: response.response.error ? 'error' : 'complete',
-                toolResult: response.response.error || response.response.result,
-                toolCompletedAt: new Date(),
-              }
-            : entry
-        );
-        setTranscripts(transcriptsRef.current);
-      }
 
-      // Check if session was closed while awaiting tool calls
-      if (sessionRef.current !== session) {
-        return;
-      }
-
-      // Send tool responses back to Gemini
-      try {
-        // A tool result is the only thing that reaches a model waiting on one, so
-        // this is where the silence is reported. A single slow call therefore gets
-        // no update until it returns; the acknowledgement before the lookup starts
-        // is what covers that, and a sequence of calls is reminded between them.
-        const reminder = voiceReminderRef.current;
-        const silentFor = Date.now() - silenceBrokenAtRef.current;
-        const remindNow = reminder !== null && silentFor >= reminder.afterMs;
-        if (remindNow) {
-          // Re-arm from here rather than from the assistant's next word: if it
-          // ignores the reminder, the user is owed another one an interval later.
-          silenceBrokenAtRef.current = Date.now();
+        // Check if session was closed while awaiting tool calls
+        if (sessionRef.current !== session || responses.length === 0) {
+          return;
         }
 
-        const functionResponses = responses.map((r, index) => ({
-          id: r.id,
-          name: r.name,
-          // One reminder per round trip, on the first result, so a batch of tool
-          // calls does not repeat it once per call.
-          response:
-            remindNow && reminder !== null && index === 0
-              ? {
-                  ...r.response,
-                  [reminder.key]:
-                    `You have been silent for about ${Math.round(silentFor / 1000)} ` +
-                    'seconds. Say a few words to the user so they know you are still ' +
-                    'working, then carry on.',
-                }
-              : r.response,
-        }));
+        // Send tool responses back to Gemini
+        try {
+          // A tool result is the only thing that reaches a model waiting on one, so
+          // this is where the silence is reported. A single slow call therefore gets
+          // no update until it returns; the acknowledgement before the lookup starts
+          // is what covers that, and a sequence of calls is reminded between them.
+          const reminder = voiceReminderRef.current;
+          const silentFor = Date.now() - silenceBrokenAtRef.current;
+          const remindNow = reminder !== null && silentFor >= reminder.afterMs;
+          if (remindNow) {
+            // Re-arm from here rather than from the assistant's next word: if it
+            // ignores the reminder, the user is owed another one an interval later.
+            silenceBrokenAtRef.current = Date.now();
+          }
 
-        await session.sendToolResponse({ functionResponses });
-        reportVoiceToolEvent('responses_sent', {
-          attempt_id: attemptIdRef.current,
-          conversation_id: conversationIdRef.current,
-          call_count: responses.length,
-        });
-      } catch (err) {
-        reportVoiceToolEvent('responses_send_failed', {
-          attempt_id: attemptIdRef.current,
-          conversation_id: conversationIdRef.current,
-          call_count: responses.length,
-        });
-        console.error('Error sending tool responses:', err);
-      }
+          const functionResponses = responses.map((r, index) => ({
+            id: r.id,
+            name: r.name,
+            // One reminder per round trip, on the first result, so a batch of tool
+            // calls does not repeat it once per call.
+            response:
+              remindNow && reminder !== null && index === 0
+                ? {
+                    ...r.response,
+                    [reminder.key]:
+                      `You have been silent for about ${Math.round(silentFor / 1000)} ` +
+                      'seconds. Say a few words to the user so they know you are still ' +
+                      'working, then carry on.',
+                  }
+                : r.response,
+          }));
+
+          await session.sendToolResponse({ functionResponses });
+          reportVoiceToolEvent('responses_sent', {
+            attempt_id: attemptIdRef.current,
+            conversation_id: conversationIdRef.current,
+            call_count: responses.length,
+          });
+        } catch (err) {
+          reportVoiceToolEvent('responses_send_failed', {
+            attempt_id: attemptIdRef.current,
+            conversation_id: conversationIdRef.current,
+            call_count: responses.length,
+          });
+          console.error('Error sending tool responses:', err);
+        }
+      };
+
+      const next = toolExecutionTailRef.current.then(runBatch, runBatch);
+      toolExecutionTailRef.current = next;
+      await next;
     },
     [executeToolCall]
   );
@@ -467,9 +510,15 @@ export function useGeminiLive(): GeminiLiveState {
           }
         }
 
-        // Handle turn completion
-        if (content.turnComplete) {
-          setActivityState('listening');
+        // Handle turn completion and interaction status.
+        // With NON_BLOCKING background thinking, turnComplete fires after a
+        // spoken filler with interactionStatus === 'IN_PROGRESS' (or
+        // 'REQUIRES_ACTION'); stay in 'processing' until IDLE arrives.
+        const interactionStatus = content.interactionStatus;
+        if (interactionStatus === 'IN_PROGRESS' || interactionStatus === 'REQUIRES_ACTION') {
+          setActivityState('processing');
+        } else if (interactionStatus === 'IDLE' || content.turnComplete) {
+          setActivityState(activeToolCallCountRef.current > 0 ? 'processing' : 'listening');
         }
 
         // Handle interruption
@@ -499,6 +548,18 @@ export function useGeminiLive(): GeminiLiveState {
         // Handle tool calls asynchronously
         handleToolCalls(toolCalls).catch((err) => {
           console.error('Error handling tool calls:', err);
+        });
+      }
+
+      // Handle tool call cancellations (relevant for NON_BLOCKING tool calls)
+      if (message.toolCallCancellation?.ids) {
+        for (const id of message.toolCallCancellation.ids) {
+          cancelledToolCallIdsRef.current.add(id);
+        }
+        reportVoiceToolEvent('cancelled', {
+          attempt_id: attemptIdRef.current,
+          conversation_id: conversationIdRef.current,
+          call_count: message.toolCallCancellation.ids.length,
         });
       }
 
@@ -564,6 +625,9 @@ export function useGeminiLive(): GeminiLiveState {
           sources: [],
         };
         canSendRealtimeInputRef.current = false;
+        toolExecutionTailRef.current = Promise.resolve();
+        cancelledToolCallIdsRef.current.clear();
+        activeToolCallCountRef.current = 0;
 
         await audioPlayback.preparePlayback();
         await audioCapture.startCapture();
@@ -575,7 +639,11 @@ export function useGeminiLive(): GeminiLiveState {
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ profile_id: profileId }),
+          body: JSON.stringify({
+            profile_id: profileId,
+            api_version: 'v1beta',
+            supports_non_blocking_tools: true,
+          }),
         });
 
         if (!tokenResponse.ok) {
@@ -636,7 +704,7 @@ export function useGeminiLive(): GeminiLiveState {
           const client = new GoogleGenAI({
             apiKey: tokenData.token,
             httpOptions: {
-              apiVersion: 'v1alpha',
+              apiVersion: tokenData.api_version ?? 'v1alpha',
               baseUrl: `https://${GEMINI_API_HOST}`,
             },
           });
@@ -678,7 +746,9 @@ export function useGeminiLive(): GeminiLiveState {
                   : {}),
               },
               // Enable transcription for UI display (always on for frontend)
-              inputAudioTranscription: {},
+              inputAudioTranscription: inputAudioTranscriptionConfig(
+                tokenData.config.transcription
+              ),
               outputAudioTranscription: {},
               ...configuredLiveOptions(tokenData.config),
             },
@@ -725,6 +795,9 @@ export function useGeminiLive(): GeminiLiveState {
         stopCaptureRef.current();
         stopPlaybackRef.current();
         canSendRealtimeInputRef.current = false;
+        toolExecutionTailRef.current = Promise.resolve();
+        cancelledToolCallIdsRef.current.clear();
+        activeToolCallCountRef.current = 0;
         if (sessionRef.current) {
           const session = sessionRef.current;
           sessionRef.current = null;
@@ -827,6 +900,9 @@ export function useGeminiLive(): GeminiLiveState {
 
     // Close session
     canSendRealtimeInputRef.current = false;
+    toolExecutionTailRef.current = Promise.resolve();
+    cancelledToolCallIdsRef.current.clear();
+    activeToolCallCountRef.current = 0;
     if (sessionRef.current) {
       const session = sessionRef.current;
       sessionRef.current = null;
@@ -864,8 +940,10 @@ export function useGeminiLive(): GeminiLiveState {
         duckingTimeoutRef.current = null;
       }
       setDuckingRef.current(true);
-    } else if (activityState === 'listening') {
-      // AI stopped speaking - wait 200ms for room echo to die down before restoring mic
+    } else if (activityState === 'listening' || activityState === 'processing') {
+      // AI stopped speaking (including after a spoken filler while working) -
+      // wait 200ms for room echo to die down before restoring mic so the user
+      // can speak or interrupt.
       duckingTimeoutRef.current = setTimeout(() => {
         setDuckingRef.current(false);
         duckingTimeoutRef.current = null;

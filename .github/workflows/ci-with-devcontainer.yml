@@ -860,9 +860,21 @@ jobs:
       (needs.detect-changes.outputs.backend_source == 'true' ||
        needs.detect-changes.outputs.backend_tests_unit == 'true' ||
        needs.detect-changes.outputs.llm_integration == 'true' ||
+       needs.detect-changes.outputs.dockerfile_changes == 'true' ||
        needs.detect-changes.outputs.ci_workflow == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+        ports:
+          - 5432:5432
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -873,11 +885,23 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Trade PostgreSQL durability for speed
+        # The databases last one test each, so nothing here needs to survive a
+        # crash. Without this every commit, CREATE DATABASE and DROP DATABASE
+        # waits on an fsync of the runner's disk.
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U test -d test \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "SELECT pg_reload_conf()"
       - name: Run LLM integration tests in replay mode
         run: |
           docker run \
             --rm \
+            --network host \
             -v ${{ github.workspace }}:/workspace/main \
+            -e TEST_DATABASE_URL="postgresql://test:test@localhost:5432/test" \
             -e CLAUDE_PROJECT_REPO="" \
             -e UV_CACHE_DIR=/opt/uv-cache \
             -e CI=true \

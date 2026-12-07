@@ -26,6 +26,9 @@ protocol VoiceAudioIO: AnyObject {
     func stop()
     /// Queue a chunk of assistant audio (24 kHz mono Int16 PCM) for playback.
     func enqueue(_ pcm24k: Data)
+    /// Play a short local UI audio cue (24 kHz mono Int16 PCM) through the
+    /// active voice output route without marking it as assistant speech.
+    func playCue(_ pcm24k: Data)
     /// Discard any queued/playing assistant audio (used on barge-in/interrupt).
     func flushPlayback()
     /// Mute or unmute the microphone without tearing down the session.
@@ -42,6 +45,114 @@ protocol VoiceAudioIO: AnyObject {
     /// changes, interruptions) and with failures that do not end the session
     /// but degrade it, which are passed with their error.
     var onDiagnostic: ((String, [String: String], Error?) -> Void)? { get set }
+}
+
+extension VoiceAudioIO {
+    func playCue(_: Data) {}
+}
+
+/// Synthesizes short local UI audio cues at the voice playback format (24 kHz
+/// mono Int16 PCM) so they play through the active `AVAudioEngine` route
+/// (CarPlay, Bluetooth, speaker, Watch) with no bundled sound assets.
+enum VoiceAudioCue {
+    /// A soft two-note ascending chime (~220 ms, E5 → A5) indicating that the
+    /// voice session is connected and listening.
+    static let connectedChimePCM24k: Data = makeConnectedChime()
+
+    static func makeConnectedChime(sampleRate: Double = VoiceAudioFormat.outputSampleRate) -> Data {
+        struct Note {
+            let start: Double
+            let duration: Double
+            let frequency: Double
+            let harmonicGain: Double
+            let amplitude: Double
+        }
+
+        let notes = [
+            Note(start: 0.000, duration: 0.095, frequency: 659.25, harmonicGain: 0.20, amplitude: 0.22),
+            Note(start: 0.070, duration: 0.150, frequency: 880.00, harmonicGain: 0.16, amplitude: 0.24),
+        ]
+        let totalDuration = 0.220
+        let sampleCount = max(1, Int((totalDuration * sampleRate).rounded()))
+        var data = Data(count: sampleCount * MemoryLayout<Int16>.size)
+
+        data.withUnsafeMutableBytes { rawBuffer in
+            let samples = rawBuffer.bindMemory(to: Int16.self)
+            for index in 0 ..< sampleCount {
+                let time = Double(index) / sampleRate
+                var value = 0.0
+                for note in notes {
+                    let local = time - note.start
+                    guard local >= 0, local < note.duration else { continue }
+                    let attack = min(1.0, local / 0.004)
+                    let attackWindow = 0.5 - 0.5 * cos(.pi * attack)
+                    let decay = exp(-local * 14.0)
+                    let remaining = note.duration - local
+                    let releaseWindow = remaining < 0.012
+                        ? 0.5 - 0.5 * cos(.pi * max(0.0, remaining / 0.012))
+                        : 1.0
+                    let envelope = attackWindow * decay * releaseWindow
+                    let phase = 2.0 * .pi * note.frequency * local
+                    let tone = sin(phase) + note.harmonicGain * sin(2.0 * phase)
+                    value += note.amplitude * envelope * tone
+                }
+                let clamped = max(-1.0, min(1.0, value))
+                samples[index] = Int16((clamped * Double(Int16.max)).rounded())
+            }
+        }
+        return data
+    }
+}
+
+/// Tracks in-flight local UI cue buffers (such as the connect chime) so
+/// captured microphone frames are silenced while the cue plays and for a short
+/// cabin echo tail afterwards — without touching ``VoiceMicDucking`` or
+/// ``VoiceEchoConvergence`` (so the chime never flashes "Assistant speaking"
+/// or consumes the first-reply echo-convergence window).
+struct VoiceCueGate {
+    static let tailDelay: Duration = .milliseconds(120)
+
+    private(set) var isSilencingMic = false
+    private var pendingCues = 0
+    private var generation = 0
+    private var releaseToken = 0
+
+    mutating func cueScheduled() -> (generation: Int, token: Int) {
+        pendingCues += 1
+        isSilencingMic = true
+        releaseToken += 1
+        return (generation, releaseToken)
+    }
+
+    mutating func cueFinished(generation: Int) -> Int? {
+        guard generation == self.generation, pendingCues > 0 else { return nil }
+        pendingCues -= 1
+        return pendingCues == 0 ? releaseToken : nil
+    }
+
+    @discardableResult
+    mutating func release(token: Int) -> Bool {
+        guard isSilencingMic, token == releaseToken, pendingCues == 0 else { return false }
+        isSilencingMic = false
+        return true
+    }
+
+    /// Safety backstop so a dropped CoreAudio playback callback can never leave
+    /// the microphone muted indefinitely.
+    @discardableResult
+    mutating func forceRelease(token: Int) -> Bool {
+        guard isSilencingMic, token == releaseToken else { return false }
+        pendingCues = 0
+        isSilencingMic = false
+        return true
+    }
+
+    mutating func reset() {
+        generation += 1
+        releaseToken += 1
+        pendingCues = 0
+        isSilencingMic = false
+    }
 }
 
 /// Software ducking of captured audio, as the web client does: while assistant
@@ -418,6 +529,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
     private struct TapState {
         var muted = false
         var ducking = VoiceMicDucking()
+        var cueGate = VoiceCueGate()
         var echo = VoiceEchoConvergence.forThisPlatform()
         var converter: StreamingPCMConverter?
         var onCaptured: (@Sendable (Data) -> Void)?
@@ -557,7 +669,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
             let (muted, gain, converter, audioCallback, levelCallback) = self.tapState.withLock { state in
                 state.lastCaptureAt = now
                 state.captureCount &+= 1
-                let gain: Float = state.echo.silencesMic(at: now) ? 0
+                let gain: Float = (state.cueGate.isSilencingMic || state.echo.silencesMic(at: now)) ? 0
                     : state.ducking.isDucked ? VoiceMicDucking.duckedGain : 1
                 return (state.muted, gain, state.converter, state.onCaptured, state.onInputLevel)
             }
@@ -602,6 +714,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
             $0.converter = nil
             $0.lastCaptureAt = nil
             $0.ducking.reset()
+            $0.cueGate.reset()
             $0.echo.reset()
         }
         if activation.isSelfManaged {
@@ -650,6 +763,30 @@ final class VoiceAudioEngine: VoiceAudioIO {
         }
     }
 
+    func playCue(_ pcm24k: Data) {
+        guard isRunning,
+              let buffer = PCMConverter.makeBuffer(pcm16: pcm24k, sampleRate: VoiceAudioFormat.outputSampleRate)
+        else {
+            return
+        }
+        let (generation, fallbackToken) = tapState.withLock { $0.cueGate.cueScheduled() }
+        let cueDurationSeconds = Double(buffer.frameLength) / VoiceAudioFormat.outputSampleRate
+        let fallbackDelay = Duration.milliseconds(Int((cueDurationSeconds * 1000).rounded()) + 500)
+
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self else { return }
+            let token = self.tapState.withLock { $0.cueGate.cueFinished(generation: generation) }
+            self.scheduleCueGateRelease(token: token)
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: fallbackDelay)
+            self?.tapState.withLock { _ = $0.cueGate.forceRelease(token: fallbackToken) }
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
     func flushPlayback() {
         guard isRunning else { return }
         // Stopping clears all scheduled buffers; immediately restart so the next
@@ -671,8 +808,19 @@ final class VoiceAudioEngine: VoiceAudioIO {
     /// discarded player) and may never report finishing, so stop waiting on them
     /// and release after the echo tail instead of staying ducked for good.
     private func discardQueuedPlaybackDucking() {
-        let token = tapState.withLock { $0.ducking.flushed() }
+        let token = tapState.withLock { state -> Int? in
+            state.cueGate.reset()
+            return state.ducking.flushed()
+        }
         scheduleDuckingRelease(token: token)
+    }
+
+    private func scheduleCueGateRelease(token: Int?) {
+        guard let token else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: VoiceCueGate.tailDelay)
+            self?.tapState.withLock { _ = $0.cueGate.release(token: token) }
+        }
     }
 
     private func scheduleDuckingRelease(token: Int?) {

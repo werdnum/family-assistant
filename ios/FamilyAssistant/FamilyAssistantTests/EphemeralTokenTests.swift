@@ -31,22 +31,23 @@ final class EphemeralTokenTests: XCTestCase {
     {
       "token": "auth_tokens/xyz",
       "expires_at": "2026-06-20T12:30:00Z",
-      "model": "gemini-3.8-live",
+      "model": "gemini-4-live",
       "system_instruction": "You are a helpful voice assistant.",
       "tools": [
         {"functionDeclarations": [{"name": "get_weather", "description": "Weather"}]}
       ],
       "config": {
-        "model": "gemini-3.8-live",
+        "model": "gemini-4-live",
         "voice": {"name": "Charon", "language_code": "en-AU"},
         "session": {"max_duration_minutes": 10},
-        "transcription": {"input_enabled": true, "output_enabled": false, "language_codes": ["en-AU"]},
+        "transcription": {"input_enabled": true, "output_enabled": false, "language_codes": ["en-AU"], "custom_vocabulary": ["Teija", "Parramatta"]},
         "vad": {"automatic": true, "start_of_speech_sensitivity": "DEFAULT", "silence_duration_ms": 700},
         "car_audio_vad": {"start_of_speech_sensitivity": "START_SENSITIVITY_LOW", "prefix_padding_ms": 300},
         "affective_dialog": {"enabled": true},
         "proactivity": {"enabled": true, "proactive_audio": true},
-        "thinking": {"include_thoughts": true}
+        "thinking": {"include_thoughts": true, "thinking_level": "LOW"}
       },
+      "api_version": "v1beta",
       "profile_id": "default_assistant",
       "voice_reminder_key": "voice_mode_reminder",
       "voice_reminder_after_seconds": 20,
@@ -60,7 +61,7 @@ final class EphemeralTokenTests: XCTestCase {
             from: Data(Self.sampleResponse.utf8)
         )
         XCTAssertEqual(token.token, "auth_tokens/xyz")
-        XCTAssertEqual(token.model, "gemini-3.8-live")
+        XCTAssertEqual(token.model, "gemini-4-live")
         XCTAssertEqual(token.systemInstruction, "You are a helpful voice assistant.")
         XCTAssertEqual(token.tools.count, 1)
         XCTAssertEqual(token.config.voiceName, "Charon")
@@ -69,6 +70,8 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertTrue(token.config.inputTranscriptionEnabled)
         XCTAssertFalse(token.config.outputTranscriptionEnabled)
         XCTAssertEqual(token.config.inputTranscriptionLanguageCodes, ["en-AU"])
+        XCTAssertEqual(token.config.inputTranscriptionCustomVocabulary, ["Teija", "Parramatta"])
+        XCTAssertEqual(token.apiVersion, "v1beta")
         XCTAssertEqual(token.config.activityDetection, VoiceActivityDetectionConfig(silenceDurationMs: 700))
         XCTAssertEqual(
             token.config.carAudioActivityDetection,
@@ -77,6 +80,7 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertTrue(token.config.affectiveDialogEnabled)
         XCTAssertEqual(token.config.proactiveAudio, true)
         XCTAssertTrue(token.config.includeThoughts)
+        XCTAssertEqual(token.config.thinkingLevel, "LOW")
         XCTAssertNotNil(token.expiresAt)
         XCTAssertEqual(token.profileID, "default_assistant")
         XCTAssertEqual(token.voiceReminderKey, "voice_mode_reminder")
@@ -101,11 +105,15 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertEqual(token.config.maxSessionMinutes, VoiceLiveConfig.defaultMaxSessionMinutes)
         XCTAssertTrue(token.config.inputTranscriptionEnabled)
         XCTAssertTrue(token.config.outputTranscriptionEnabled)
+        XCTAssertTrue(token.config.inputTranscriptionLanguageCodes.isEmpty)
+        XCTAssertTrue(token.config.inputTranscriptionCustomVocabulary.isEmpty)
+        XCTAssertNil(token.apiVersion)
         XCTAssertEqual(token.config.activityDetection, VoiceActivityDetectionConfig())
         XCTAssertEqual(token.config.carAudioActivityDetection, VoiceActivityDetectionConfig())
         XCTAssertFalse(token.config.affectiveDialogEnabled)
         XCTAssertNil(token.config.proactiveAudio)
         XCTAssertFalse(token.config.includeThoughts)
+        XCTAssertNil(token.config.thinkingLevel)
         XCTAssertTrue(token.tools.isEmpty)
         // A server that predates the fields sends an instruction that never
         // mentions the reminder either, so the client must not invent one.
@@ -126,6 +134,8 @@ final class EphemeralTokenTests: XCTestCase {
         let token = try await makeClient().fetchEphemeralToken(profileID: "complex_tasks")
 
         XCTAssertEqual(capturedBody["profile_id"] as? String, "complex_tasks")
+        XCTAssertEqual(capturedBody["api_version"] as? String, "v1beta")
+        XCTAssertEqual(capturedBody["supports_non_blocking_tools"] as? Bool, true)
         XCTAssertEqual(token.token, "auth_tokens/xyz")
         XCTAssertEqual(token.config.voiceName, "Charon")
     }

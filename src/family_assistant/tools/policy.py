@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
@@ -14,6 +15,8 @@ from family_assistant.tools.metadata import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from family_assistant.tools.metadata import ToolDescriptor
 
 # Highest priority a rule may declare. Rules compete on priority within a policy
@@ -244,9 +247,15 @@ class PolicyEngine:
                     matched_rule=resolved_rule,
                 )
 
+        reason = "no matching rule (default)"
+        if self._policy.default_decision is ToolPolicyDecision.DENY:
+            reason += "".join(
+                f". {_describe_conditional_grant(rule, evaluation)}"
+                for rule, evaluation in self._conditional_grants(descriptor)
+            )
         return PolicyEvaluation(
             decision=self._policy.default_decision,
-            reason="no matching rule (default)",
+            reason=reason,
         )
 
     def may_gate(self, descriptor: ToolDescriptor) -> bool:
@@ -307,14 +316,33 @@ class PolicyEngine:
     def _conditional_grant(self, descriptor: ToolDescriptor) -> PolicyEvaluation | None:
         """The advertisement outcome for a tool granted only for some arguments.
 
+        The first viable pin is what the tool is advertised as; rules are
+        already ordered by effective priority, so that is the strongest grant
+        available.
+        """
+        for _rule, evaluation in self._conditional_grants(descriptor):
+            return PolicyEvaluation(
+                decision=evaluation.decision,
+                reason=f"{evaluation.reason} (granted for specific arguments)",
+                matched_rule=evaluation.matched_rule,
+            )
+        return None
+
+    def _conditional_grants(
+        self, descriptor: ToolDescriptor
+    ) -> Iterator[tuple[ResolvedPolicyRule, PolicyEvaluation]]:
+        """Argument-pinned rules that would grant this tool, in priority order.
+
         Each argument-pinned granting rule is re-evaluated *as a whole policy
         question*: what would this engine decide for a call carrying exactly
         the arguments the pin names? That is the same decision execution will
         make, so a higher-priority argument-free deny, or a `confirm`/`review`
         sitting above the pin, is honoured here rather than being second-guessed
-        by a parallel decision path. The first pin whose evaluation is not a
-        denial is what the tool is advertised as; rules are already ordered by
-        effective priority, so that is the strongest grant available.
+        by a parallel decision path. Pins whose evaluation is a denial are
+        skipped.
+
+        A pinned call always matches at least its own rule, so the nested
+        evaluation never reaches the default branch that calls back in here.
 
         The synthetic self-delegation rule opts out of conditional advertisement:
         it permits an internal call without adding tools to an otherwise empty
@@ -337,12 +365,7 @@ class PolicyEngine:
             )
             if evaluation.decision is ToolPolicyDecision.DENY:
                 continue
-            return PolicyEvaluation(
-                decision=evaluation.decision,
-                reason=f"{evaluation.reason} (granted for specific arguments)",
-                matched_rule=evaluation.matched_rule,
-            )
-        return None
+            yield resolved_rule, evaluation
 
     def evaluate_for_execution(
         self,
@@ -385,6 +408,21 @@ class PolicyEngine:
             ),
             matched_rule=evaluation.matched_rule,
         )
+
+
+def _describe_conditional_grant(
+    rule: ResolvedPolicyRule, evaluation: PolicyEvaluation
+) -> str:
+    """Name the arguments a pinned rule requires, without echoing the call's own."""
+    conditions = ", ".join(
+        f"{key}={json.dumps(value)}"
+        for key, value in (rule.match.argument_equals or {}).items()
+    )
+    text = f"Allowed ({evaluation.decision.value}) when {conditions}"
+    matched = evaluation.matched_rule
+    if matched is not None and matched.description:
+        return f"{text}: {matched.description}"
+    return text
 
 
 def _resolve_rules(

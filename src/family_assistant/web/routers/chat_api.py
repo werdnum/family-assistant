@@ -251,7 +251,12 @@ async def enrich_persisted_attachments(
             if not attachment.get("mime_type"):
                 attachment["mime_type"] = metadata.mime_type
             if not attachment.get("description"):
-                attachment["description"] = metadata.description
+                fallback_name = metadata.metadata.get("original_filename")
+                attachment["description"] = metadata.description or (
+                    fallback_name
+                    if isinstance(fallback_name, str) and fallback_name
+                    else None
+                )
             if attachment.get("size") is None:
                 attachment["size"] = metadata.size
 

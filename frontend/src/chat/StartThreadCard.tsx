@@ -1,14 +1,12 @@
-import { AlertCircleIcon, CheckCircle2Icon, ChevronRightIcon, Share2Icon } from 'lucide-react';
+import { AlertCircleIcon, CheckCircle2Icon, ChevronRightIcon } from 'lucide-react';
 import React from 'react';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { getProfileDisplayName } from './profileNames';
-import { conversationShareEndpoint, ShareDialog } from './ShareConversationButton';
+import { ThreadActionsMenu } from './ThreadActionsMenu';
 import { ThreadStateDot, ThreadUnreadBadge, threadStatusText } from './ThreadStateDot';
 import { useThreadsContext } from './threadsContext';
 import type { ThreadSummary } from './types';
-import { useConversationShareLink } from './useConversationShareLink';
 
 interface StartThreadCardProps {
   toolCallId?: string;
@@ -118,31 +116,16 @@ export const ThreadCard: React.FC<{ thread: ThreadSummary }> = ({ thread }) => {
           )}
         </span>
       </button>
-      <ThreadCardShareButton thread={thread} />
+      {/* Beside the card's button, not in it: a button cannot hold another. */}
+      <ThreadActionsMenu
+        threadId={thread.conversation_id}
+        canShare
+        triggerClassName="absolute bottom-2 right-2 h-6 w-6 text-muted-foreground"
+        triggerSize="icon"
+        iconSize={14}
+        triggerAriaLabel={`Thread actions: ${thread.title}`}
+        triggerTestId="thread-card-menu"
+      />
     </div>
-  );
-};
-
-/** Beside the card's button, not in it: a button cannot hold another. */
-const ThreadCardShareButton: React.FC<{ thread: ThreadSummary }> = ({ thread }) => {
-  const shareLink = useConversationShareLink(thread.conversation_id);
-  return (
-    <ShareDialog
-      endpoint={conversationShareEndpoint(thread.conversation_id)}
-      kind="thread"
-      shareLink={shareLink}
-      trigger={
-        <Button
-          variant="ghost"
-          size="icon"
-          className="absolute bottom-2 right-2 h-6 w-6 text-muted-foreground"
-          aria-label={`Share thread: ${thread.title}`}
-          title="Share thread"
-          data-testid="thread-card-share"
-        >
-          <Share2Icon size={12} aria-hidden="true" />
-        </Button>
-      }
-    />
   );
 };

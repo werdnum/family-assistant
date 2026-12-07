@@ -28,6 +28,9 @@ updates:
         patterns:
           - "*"
       python-dev-tools:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "pylint*"
           - "ruff*"
@@ -38,9 +41,15 @@ updates:
           - "mypy*"
           - "basedpyright*"
       python-types:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "types-*"
       python-web-framework:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "fastapi*"
           - "starlette*"
@@ -88,6 +97,9 @@ updates:
         patterns:
           - "*"
       react-ecosystem:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "react*"
           - "@types/react*"
@@ -102,17 +114,24 @@ updates:
           - "vite"
           - "@vitejs/*"
           - "vite-plugin-*"
+      # @vitest/ui peers the exact vitest version, so majors must move together.
       vitest:
         patterns:
           - "vitest"
           - "@vitest/*"
+      # @tailwindcss/postcss pins the exact tailwindcss version, so both must
+      # move together (including across majors).
       tailwind:
         patterns:
           - "tailwindcss*"
+          - "@tailwindcss/*"
           - "autoprefixer*"
           - "postcss*"
       frontend-dev-tools:
         dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "@testing-library/*"
           - "@biomejs/*"
@@ -139,12 +158,12 @@ updates:
           - "vitest"
           - "@vitest/*"
           - "tailwindcss*"
+          - "@tailwindcss/*"
           - "autoprefixer*"
           - "postcss*"
           - "@testing-library/*"
           - "@biomejs/*"
           - "*eslint*"
-          - "@vitejs/*"
           - "jsdom*"
           - "@types/*"
           - "msw*"

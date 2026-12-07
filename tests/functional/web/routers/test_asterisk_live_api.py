@@ -180,7 +180,7 @@ async def test_asterisk_connection_flow(
         assert [
             (kwargs["api_key"], getattr(kwargs["http_options"], "api_version", None))
             for kwargs in fake_genai.client_kwargs
-        ] == [("test-api-key-for-testing", "v1alpha")]
+        ] == [("test-api-key-for-testing", "v1beta")]
 
         # Verify that connect was called with a model
         assert fake_genai.live.connect_calls[0]["model"]

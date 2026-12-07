@@ -13,7 +13,7 @@ async def _create(db: Database, session_id: str, created_at: datetime) -> None:
         session_id=session_id,
         user_id="test_user",
         profile_id="default_assistant",
-        model="gemini-3.8-live",
+        model="gemini-4-live",
         live_config={},
         tool_names=[],
         session_time_line=None,

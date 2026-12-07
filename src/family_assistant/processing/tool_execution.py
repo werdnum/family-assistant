@@ -204,10 +204,20 @@ class ToolExecutor:
                 raise ValueError(
                     f"attach_to_response referenced unknown attachment '{attachment_id}'"
                 )
+            fallback_name = attachment_info.metadata.get("original_filename")
+            description = (
+                attachment_info.description
+                or (
+                    fallback_name
+                    if isinstance(fallback_name, str) and fallback_name
+                    else None
+                )
+                or "Attachment"
+            )
             attachment_metadata_list.append({
                 "attachment_id": attachment_id,
                 "type": "tool_result",
-                "description": attachment_info.description or "Attachment",
+                "description": description,
                 "url": attachment_info.content_url,
                 "content_url": attachment_info.content_url,
                 "mime_type": attachment_info.mime_type,
@@ -1285,6 +1295,11 @@ class ToolExecutor:
                 )
                 if explicit_stream_metadata is not None:
                     stream_metadata = explicit_stream_metadata
+                    explicit_attachments = explicit_stream_metadata.get("attachments")
+                    if explicit_attachments:
+                        llm_message = llm_message.model_copy(
+                            update={"attachments": explicit_attachments}
+                        )
 
             span.set_attribute("tool.status", "success")
             span.set_attribute("tool.result_size", len(content_for_stream))
