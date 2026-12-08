@@ -732,9 +732,9 @@ async def download_state_history_tool(
 
         states = tuple(states) if states else None
 
-    # Use library's async_get_entity_histories with State objects
+    # Use library's get_entity_histories with State objects
     try:
-        async for history in ha_client._client.async_get_entity_histories(
+        async for history in ha_client._client.get_entity_histories(
             entities=states,
             start_timestamp=start_timestamp,
             end_timestamp=end_timestamp,

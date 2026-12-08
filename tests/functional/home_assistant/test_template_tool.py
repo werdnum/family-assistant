@@ -65,9 +65,7 @@ async def test_render_home_assistant_template_success(
     expected_result = "Temperature: 22.5°C\nStatus: Comfortable"
 
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_rendered_template.return_value = (
-        rendered_by_home_assistant
-    )
+    home_assistant.api.get_rendered_template.return_value = rendered_by_home_assistant
 
     tool_call_id = f"call_ha_template_{uuid.uuid4()}"
 
@@ -181,7 +179,7 @@ async def test_render_home_assistant_template_success(
     error = result.error_traceback
 
     assert error is None, f"Error during interaction: {error}"
-    home_assistant.api.async_get_rendered_template.assert_awaited_once_with(
+    home_assistant.api.get_rendered_template.assert_awaited_once_with(
         template=template_str
     )
     tool_messages = [
@@ -333,7 +331,7 @@ async def test_render_home_assistant_template_api_error(
 
     # Create mock Home Assistant client that raises an error
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_rendered_template.side_effect = HomeassistantAPIError(
+    home_assistant.api.get_rendered_template.side_effect = HomeassistantAPIError(
         "Connection timeout"
     )
 
