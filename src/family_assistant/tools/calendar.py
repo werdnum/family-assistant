@@ -760,7 +760,7 @@ CALENDAR_TOOLS_DEFINITION: list[ToolDefinition] = [
         "function": {
             "name": "add_calendar_event",
             "description": (
-                "Adds a new event to a calendar: the default calendar unless calendar_id names another one (for example 'google:primary' for the requesting user's own Google calendar). Can create single or recurring events. Use this to schedule appointments, reminders with duration, or block out time. Never invites anyone. IMPORTANT: Always use search_calendar_events first to check for existing similar events and avoid creating duplicates."
+                "Adds a new event to a calendar: the default calendar unless calendar_id names another one (for example 'google:primary' for the requesting user's own Google calendar). Can create single or recurring events. Use this to schedule appointments, reminders with duration, or block out time. Never invites anyone. Check search_calendar_events for a similar existing event first, so you don't create a duplicate."
             ),
             "parameters": {
                 "type": "object",
@@ -772,13 +772,13 @@ CALENDAR_TOOLS_DEFINITION: list[ToolDefinition] = [
                     "start_time": {
                         "type": "string",
                         "description": (
-                            "The start date or datetime of the event in ISO 8601 format. MUST include timezone offset (e.g., '2025-05-20T09:00:00+02:00' for timed event, '2025-05-21' for all-day)."
+                            "The start date or datetime of the event in ISO 8601 format, with a timezone offset on a datetime (e.g., '2025-05-20T09:00:00+02:00' for timed event, '2025-05-21' for all-day)."
                         ),
                     },
                     "end_time": {
                         "type": "string",
                         "description": (
-                            "The end date or datetime of the event in ISO 8601 format. MUST include timezone offset. For all-day events ending on May 21, use '2025-05-22' (one day after the last included day)."
+                            "The end date or datetime of the event in ISO 8601 format, with a timezone offset on a datetime. For all-day events ending on May 21, use '2025-05-22' (one day after the last included day)."
                         ),
                     },
                     "description": {

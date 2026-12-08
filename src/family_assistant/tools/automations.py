@@ -100,8 +100,8 @@ AUTOMATIONS_TOOLS_DEFINITION: list[ToolDefinition] = [
 Event automations trigger when specific events occur (e.g., email received, calendar event).
 Schedule automations run on a recurring schedule using RRULE format.
 
-IMPORTANT: Times in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user's
-configured timezone, NOT UTC. For example, if the user is in Australia/Sydney and asks for
+Times in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user's
+configured timezone, not UTC. For example, if the user is in Australia/Sydney and asks for
 "every day at 9am", use BYHOUR=9 — the system will schedule it at 9am Sydney time.
 
 Examples:
