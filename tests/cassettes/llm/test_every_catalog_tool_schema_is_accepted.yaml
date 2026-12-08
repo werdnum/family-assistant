@@ -1154,12 +1154,16 @@ interactions:
       the buyer to complete payment themselves. This never completes checkout autonomously.","name":"ucp_transfer_checkout_to_human","parameters":{"type":"object","properties":{"business_url":{"type":"string","description":"Merchant
       storefront origin."},"cart_id":{"type":"string","description":"UCP cart ID to
       convert to checkout."}},"required":["business_url","cart_id"]},"type":"function"},{"description":"Report
-      a technical problem, bug, or unexpected behaviour you encounter while helping
-      the user (for example: a tool returned an error, data looks wrong or inconsistent,
-      something you were asked to do is impossible because of a defect, or you hit
-      a limitation that looks like a bug). This records the problem in the application''s
-      error log so the developers can see it in the diagnostics. Use it whenever something
-      seems broken, in addition to telling the user. It does not fix the problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
+      a technical problem, bug, or unexpected behaviour you encounter (for example:
+      a tool returned an error, or came back empty when it should not have; a file,
+      document or setting you were pointed at is missing; a credential or connection
+      was rejected; data looks wrong or inconsistent; or you hit a limitation that
+      looks like a bug). This records the problem in the application''s error log
+      so the developers can see it in the diagnostics. In a background run, such as
+      a scheduled callback or a delegated request, nobody is watching, so this is
+      the only way the problem gets noticed: report it, then carry on with what you
+      can still do. In a conversation, tell the user as well. It does not fix the
+      problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
       clear, specific description of the problem: what went wrong, what you (or the
       user) were trying to do, and any error messages you saw."},"severity":{"type":"string","enum":["info","warning","error","critical"],"description":"How
       serious the problem is. Use ''error'' for a genuine malfunction (default), ''warning''
@@ -2741,12 +2745,16 @@ interactions:
       the buyer to complete payment themselves. This never completes checkout autonomously.","name":"ucp_transfer_checkout_to_human","parameters":{"type":"object","properties":{"business_url":{"type":"string","description":"Merchant
       storefront origin."},"cart_id":{"type":"string","description":"UCP cart ID to
       convert to checkout."}},"required":["business_url","cart_id"]},"type":"function"},{"description":"Report
-      a technical problem, bug, or unexpected behaviour you encounter while helping
-      the user (for example: a tool returned an error, data looks wrong or inconsistent,
-      something you were asked to do is impossible because of a defect, or you hit
-      a limitation that looks like a bug). This records the problem in the application''s
-      error log so the developers can see it in the diagnostics. Use it whenever something
-      seems broken, in addition to telling the user. It does not fix the problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
+      a technical problem, bug, or unexpected behaviour you encounter (for example:
+      a tool returned an error, or came back empty when it should not have; a file,
+      document or setting you were pointed at is missing; a credential or connection
+      was rejected; data looks wrong or inconsistent; or you hit a limitation that
+      looks like a bug). This records the problem in the application''s error log
+      so the developers can see it in the diagnostics. In a background run, such as
+      a scheduled callback or a delegated request, nobody is watching, so this is
+      the only way the problem gets noticed: report it, then carry on with what you
+      can still do. In a conversation, tell the user as well. It does not fix the
+      problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
       clear, specific description of the problem: what went wrong, what you (or the
       user) were trying to do, and any error messages you saw."},"severity":{"type":"string","enum":["info","warning","error","critical"],"description":"How
       serious the problem is. Use ''error'' for a genuine malfunction (default), ''warning''
@@ -4327,12 +4335,16 @@ interactions:
       the buyer to complete payment themselves. This never completes checkout autonomously.","name":"ucp_transfer_checkout_to_human","parameters":{"type":"object","properties":{"business_url":{"type":"string","description":"Merchant
       storefront origin."},"cart_id":{"type":"string","description":"UCP cart ID to
       convert to checkout."}},"required":["business_url","cart_id"]},"type":"function"},{"description":"Report
-      a technical problem, bug, or unexpected behaviour you encounter while helping
-      the user (for example: a tool returned an error, data looks wrong or inconsistent,
-      something you were asked to do is impossible because of a defect, or you hit
-      a limitation that looks like a bug). This records the problem in the application''s
-      error log so the developers can see it in the diagnostics. Use it whenever something
-      seems broken, in addition to telling the user. It does not fix the problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
+      a technical problem, bug, or unexpected behaviour you encounter (for example:
+      a tool returned an error, or came back empty when it should not have; a file,
+      document or setting you were pointed at is missing; a credential or connection
+      was rejected; data looks wrong or inconsistent; or you hit a limitation that
+      looks like a bug). This records the problem in the application''s error log
+      so the developers can see it in the diagnostics. In a background run, such as
+      a scheduled callback or a delegated request, nobody is watching, so this is
+      the only way the problem gets noticed: report it, then carry on with what you
+      can still do. In a conversation, tell the user as well. It does not fix the
+      problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
       clear, specific description of the problem: what went wrong, what you (or the
       user) were trying to do, and any error messages you saw."},"severity":{"type":"string","enum":["info","warning","error","critical"],"description":"How
       serious the problem is. Use ''error'' for a genuine malfunction (default), ''warning''
@@ -5944,12 +5956,16 @@ interactions:
       the buyer to complete payment themselves. This never completes checkout autonomously.","name":"ucp_transfer_checkout_to_human","parameters":{"type":"object","properties":{"business_url":{"type":"string","description":"Merchant
       storefront origin."},"cart_id":{"type":"string","description":"UCP cart ID to
       convert to checkout."}},"required":["business_url","cart_id"]},"type":"function"},{"description":"Report
-      a technical problem, bug, or unexpected behaviour you encounter while helping
-      the user (for example: a tool returned an error, data looks wrong or inconsistent,
-      something you were asked to do is impossible because of a defect, or you hit
-      a limitation that looks like a bug). This records the problem in the application''s
-      error log so the developers can see it in the diagnostics. Use it whenever something
-      seems broken, in addition to telling the user. It does not fix the problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
+      a technical problem, bug, or unexpected behaviour you encounter (for example:
+      a tool returned an error, or came back empty when it should not have; a file,
+      document or setting you were pointed at is missing; a credential or connection
+      was rejected; data looks wrong or inconsistent; or you hit a limitation that
+      looks like a bug). This records the problem in the application''s error log
+      so the developers can see it in the diagnostics. In a background run, such as
+      a scheduled callback or a delegated request, nobody is watching, so this is
+      the only way the problem gets noticed: report it, then carry on with what you
+      can still do. In a conversation, tell the user as well. It does not fix the
+      problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
       clear, specific description of the problem: what went wrong, what you (or the
       user) were trying to do, and any error messages you saw."},"severity":{"type":"string","enum":["info","warning","error","critical"],"description":"How
       serious the problem is. Use ''error'' for a genuine malfunction (default), ''warning''
@@ -7592,12 +7608,16 @@ interactions:
       the buyer to complete payment themselves. This never completes checkout autonomously.","name":"ucp_transfer_checkout_to_human","parameters":{"type":"object","properties":{"business_url":{"type":"string","description":"Merchant
       storefront origin."},"cart_id":{"type":"string","description":"UCP cart ID to
       convert to checkout."}},"required":["business_url","cart_id"]},"type":"function"},{"description":"Report
-      a technical problem, bug, or unexpected behaviour you encounter while helping
-      the user (for example: a tool returned an error, data looks wrong or inconsistent,
-      something you were asked to do is impossible because of a defect, or you hit
-      a limitation that looks like a bug). This records the problem in the application''s
-      error log so the developers can see it in the diagnostics. Use it whenever something
-      seems broken, in addition to telling the user. It does not fix the problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
+      a technical problem, bug, or unexpected behaviour you encounter (for example:
+      a tool returned an error, or came back empty when it should not have; a file,
+      document or setting you were pointed at is missing; a credential or connection
+      was rejected; data looks wrong or inconsistent; or you hit a limitation that
+      looks like a bug). This records the problem in the application''s error log
+      so the developers can see it in the diagnostics. In a background run, such as
+      a scheduled callback or a delegated request, nobody is watching, so this is
+      the only way the problem gets noticed: report it, then carry on with what you
+      can still do. In a conversation, tell the user as well. It does not fix the
+      problem itself.","name":"report_technical_problem","parameters":{"type":"object","properties":{"description":{"type":"string","description":"A
       clear, specific description of the problem: what went wrong, what you (or the
       user) were trying to do, and any error messages you saw."},"severity":{"type":"string","enum":["info","warning","error","critical"],"description":"How
       serious the problem is. Use ''error'' for a genuine malfunction (default), ''warning''

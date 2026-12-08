@@ -1,7 +1,8 @@
 """What a turn is working against, as the model is shown it.
 
 A turn is bounded by its step limit (``max_iterations``) and, when nothing can
-stop it by hand, a wall-clock deadline. Both are enforced elsewhere -- the loop
+stop it by hand, a wall-clock deadline. Only turns with a deadline are shown
+the note. Both are enforced elsewhere -- the loop
 withdraws tools on the last step, ``asyncio.timeout`` cancels the turn at the
 deadline. This module only renders them, so the model can pace itself against
 the limits instead of finding them by running into them.
@@ -56,36 +57,32 @@ def turn_budget_note(
 ) -> str | None:
     """The budget line for a request of the turn, or None when there is no need.
 
-    A turn with a deadline always gets it, from the first request: those are
-    the unattended turns whose work is lost if they are cut off. A turn without
-    one hears about its steps only once it has used half of them, since most
-    finish long before then. ``step`` is None where the runtime does not count
-    steps itself (a Claude Code session), and the limit is stated instead.
+    Only a turn with a deadline gets it, from the first request: those are the
+    unattended turns whose work is lost if they are cut off. A turn anyone can
+    stop by hand already learns of its last step when it reaches it.
+    ``step`` is None where the runtime does not count steps itself (a Claude
+    Code session), and the limit is stated instead.
     """
-    show_steps = step is not None and (deadline is not None or step > max_steps // 2)
-    if deadline is None and not show_steps:
+    if deadline is None:
         return None
-    parts: list[str] = []
     if step is not None:
-        if show_steps:
-            parts.append(
-                f"This is step {step} of {max_steps}. On the last step tools are "
-                "withdrawn and you answer with what you have."
-            )
+        steps = (
+            f"This is step {step} of {max_steps}. On the last step tools are "
+            "withdrawn and you answer with what you have."
+        )
     else:
-        parts.append(
+        steps = (
             f"This turn may take at most {max_steps} steps; after that it stops "
             "and you answer with what you have."
         )
-    if deadline is not None:
-        elapsed = (now - deadline.started_at).total_seconds()
-        remaining = deadline.remaining_seconds(now)
-        total = (deadline.ends_at - deadline.started_at).total_seconds()
-        parts.append(
-            f"{_minutes(max(elapsed, 0.0))} of this turn's {_minutes(total)} have "
-            f"passed and {_minutes(max(remaining, 0.0))} remain. At the limit the "
-            "turn is stopped and whoever asked gets a timeout error instead of "
-            "your answer, so wrap up and report what you have before then; "
-            "if the work cannot fit, say what is left undone."
-        )
-    return "[Turn budget] " + " ".join(parts)
+    elapsed = (now - deadline.started_at).total_seconds()
+    remaining = deadline.remaining_seconds(now)
+    total = (deadline.ends_at - deadline.started_at).total_seconds()
+    time = (
+        f"{_minutes(max(elapsed, 0.0))} of this turn's {_minutes(total)} have "
+        f"passed and {_minutes(max(remaining, 0.0))} remain. At the limit the "
+        "turn is stopped and whoever asked gets a timeout error instead of "
+        "your answer, so wrap up and report what you have before then; "
+        "if the work cannot fit, say what is left undone."
+    )
+    return f"[Turn budget] {steps} {time}"

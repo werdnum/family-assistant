@@ -42,13 +42,8 @@ def test_a_turn_with_a_deadline_is_shown_its_time_and_steps_from_the_start() -> 
     assert "17 minutes remain" in note
 
 
-def test_a_turn_without_a_deadline_hears_of_its_steps_only_past_half() -> None:
-    assert turn_budget_note(now=START, deadline=None, step=25, max_steps=50) is None
-    note = turn_budget_note(now=START, deadline=None, step=26, max_steps=50)
-
-    assert note is not None
-    assert "step 26 of 50" in note
-    assert "remain" not in note
+def test_a_turn_without_a_deadline_gets_no_note() -> None:
+    assert turn_budget_note(now=START, deadline=None, step=40, max_steps=50) is None
 
 
 def test_a_session_that_counts_no_steps_is_told_the_limit() -> None:
