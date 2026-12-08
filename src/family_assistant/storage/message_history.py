@@ -47,6 +47,18 @@ logger = logging.getLogger(__name__)
 # instead, so the index is PostgreSQL-only.
 MESSAGE_CONTENT_SEARCH_CONFIG = literal_column("'simple'::regconfig")
 
+# Text-search config and index names for get_message_history keyword search.
+# Constants (not bound parameters) so queries match the GIN index expressions
+# identically and PostgreSQL can use them.
+MESSAGE_HISTORY_FTS_SEARCH_CONFIG = literal_column("'english'::regconfig")
+MESSAGE_HISTORY_CONTENT_ENGLISH_FTS_INDEX_NAME = (
+    "ix_message_history_content_fts_english_gin"
+)
+MESSAGE_HISTORY_TOOL_CALLS_FTS_INDEX_NAME = (
+    "ix_message_history_tool_calls_fts_english_gin"
+)
+MESSAGE_HISTORY_TOOL_CALLS_TSVECTOR_FILTER = literal_column("'[\"string\"]'::jsonb")
+
 MESSAGE_HISTORY_SOURCE_TYPE = "message_history"
 """The ``documents.source_type`` of a message-history turn's search index record."""
 
@@ -149,6 +161,28 @@ message_history_table = Table(
         sql_func.to_tsvector(MESSAGE_CONTENT_SEARCH_CONFIG, literal_column("content")),
         postgresql_using="gin",
     ).ddl_if(dialect="postgresql"),
+    # Backs get_message_history keyword search with English stemming; see
+    # MESSAGE_CONTENT_ENGLISH_TSVECTOR below.
+    Index(
+        MESSAGE_HISTORY_CONTENT_ENGLISH_FTS_INDEX_NAME,
+        sql_func.to_tsvector(
+            MESSAGE_HISTORY_FTS_SEARCH_CONFIG, literal_column("content")
+        ),
+        postgresql_using="gin",
+    ).ddl_if(dialect="postgresql"),
+    # Backs get_message_history keyword search over assistant tool_calls JSONB
+    # strings; see MESSAGE_TOOL_CALLS_ENGLISH_TSVECTOR below. Partial because
+    # only assistant rows that invoke tools populate tool_calls.
+    Index(
+        MESSAGE_HISTORY_TOOL_CALLS_FTS_INDEX_NAME,
+        sql_func.jsonb_to_tsvector(
+            MESSAGE_HISTORY_FTS_SEARCH_CONFIG,
+            literal_column("tool_calls"),
+            MESSAGE_HISTORY_TOOL_CALLS_TSVECTOR_FILTER,
+        ),
+        postgresql_using="gin",
+        postgresql_where=text("tool_calls IS NOT NULL"),
+    ).ddl_if(dialect="postgresql"),
     sync_cursor_column(),
 )
 
@@ -156,6 +190,18 @@ message_history_table = Table(
 # the GIN index above exactly, or PostgreSQL cannot use the index.
 MESSAGE_CONTENT_TSVECTOR = sql_func.to_tsvector(
     MESSAGE_CONTENT_SEARCH_CONFIG, message_history_table.c.content
+)
+
+# The get_message_history keyword search predicates use these expressions, and
+# they must match the English GIN indexes above exactly, or PostgreSQL cannot
+# use the indexes.
+MESSAGE_CONTENT_ENGLISH_TSVECTOR = sql_func.to_tsvector(
+    MESSAGE_HISTORY_FTS_SEARCH_CONFIG, message_history_table.c.content
+)
+MESSAGE_TOOL_CALLS_ENGLISH_TSVECTOR = sql_func.jsonb_to_tsvector(
+    MESSAGE_HISTORY_FTS_SEARCH_CONFIG,
+    message_history_table.c.tool_calls,
+    MESSAGE_HISTORY_TOOL_CALLS_TSVECTOR_FILTER,
 )
 
 
