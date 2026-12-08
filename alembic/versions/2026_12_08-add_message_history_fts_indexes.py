@@ -54,7 +54,8 @@ def upgrade() -> None:
         "message_history",
         [
             sa.text(
-                "jsonb_to_tsvector('english'::regconfig, tool_calls, '[\"string\"]'::jsonb)"
+                "jsonb_to_tsvector('english'::regconfig, tool_calls, "
+                '\'["string", "numeric"]\'::jsonb)'
             )
         ],
         postgresql_using="gin",

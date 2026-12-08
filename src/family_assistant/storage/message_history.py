@@ -57,7 +57,9 @@ MESSAGE_HISTORY_CONTENT_ENGLISH_FTS_INDEX_NAME = (
 MESSAGE_HISTORY_TOOL_CALLS_FTS_INDEX_NAME = (
     "ix_message_history_tool_calls_fts_english_gin"
 )
-MESSAGE_HISTORY_TOOL_CALLS_TSVECTOR_FILTER = literal_column("'[\"string\"]'::jsonb")
+MESSAGE_HISTORY_TOOL_CALLS_TSVECTOR_FILTER = literal_column(
+    '\'["string", "numeric"]\'::jsonb'
+)
 
 MESSAGE_HISTORY_SOURCE_TYPE = "message_history"
 """The ``documents.source_type`` of a message-history turn's search index record."""
@@ -171,8 +173,8 @@ message_history_table = Table(
         postgresql_using="gin",
     ).ddl_if(dialect="postgresql"),
     # Backs get_message_history keyword search over assistant tool_calls JSONB
-    # strings; see MESSAGE_TOOL_CALLS_ENGLISH_TSVECTOR below. Partial because
-    # only assistant rows that invoke tools populate tool_calls.
+    # strings and numbers; see MESSAGE_TOOL_CALLS_ENGLISH_TSVECTOR below.
+    # Partial because only assistant rows that invoke tools populate tool_calls.
     Index(
         MESSAGE_HISTORY_TOOL_CALLS_FTS_INDEX_NAME,
         sql_func.jsonb_to_tsvector(

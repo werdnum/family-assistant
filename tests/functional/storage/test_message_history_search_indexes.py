@@ -224,6 +224,7 @@ async def test_keyword_history_index_scans_run_once_even_under_a_nested_loop(
         ("passport", ["user"]),
         ("renew", ["user"]),
         ("dentist", ["assistant"]),
+        ("98765", ["assistant"]),
         ("plumbing", ["assistant"]),
         ("ADD_CALENDAR_EVENT", ["tool", "assistant"]),
     ],
@@ -254,7 +255,7 @@ async def test_keyword_history_search_matches_expected_rows(
                     type="function",
                     function=ToolCallFunction(
                         name="add_calendar_event",
-                        arguments={"summary": "Dentist checkup"},
+                        arguments={"summary": "Dentist checkup", "booking_id": 98765},
                     ),
                 )
             ],
