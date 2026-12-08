@@ -1,6 +1,7 @@
 import Combine
 import Observation
 import SwiftUI
+import UIKit
 
 /// A confirmation request surfaced by tapping the body of a confirmation push notification.
 ///
@@ -173,7 +174,9 @@ struct ConfirmationModalView: View {
                         .accessibilityIdentifier("confirmation-modal-prompt")
 
                     if let detail = model.detail, !detail.args.isEmpty {
-                        argumentsView(detail.args)
+                        ConfirmationArgumentsView(args: detail.args)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("confirmation-modal-args")
                     }
 
                     if let statusMessage = model.statusMessage {
@@ -234,27 +237,13 @@ struct ConfirmationModalView: View {
                 if let detail = model.detail, detail.status.isPending, !model.didExpire,
                    detail.timeRemainingSeconds > 0
                 {
-                    Text("Expires in \(Int(detail.timeRemainingSeconds))s")
+                    Text("Expires in \(ConfirmationPresentationPolicy.formatTimeRemaining(detail.timeRemainingSeconds))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
         }
-    }
-
-    private func argumentsView(_ args: [String: JSONValue]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Details")
-                .font(.caption.bold())
-                .foregroundStyle(.secondary)
-            Text(JSONValue.object(args).jsonString)
-                .font(.caption.monospaced())
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-                .textSelection(.enabled)
-        }
-        .accessibilityIdentifier("confirmation-modal-args")
     }
 
     @ViewBuilder
@@ -290,6 +279,83 @@ struct ConfirmationModalView: View {
             .disabled(model.isSubmitting)
             .padding()
             .background(.bar)
+        }
+    }
+}
+
+/// Renders tool confirmation arguments as sorted key/value sections without
+/// line-limiting values, bounded by ``ConfirmationPresentationPolicy/displayCharacterLimit``
+/// so an arbitrarily large payload cannot stall SwiftUI layout.
+struct ConfirmationArgumentsView: View {
+    let args: [String: JSONValue]
+    var showCopyButton = true
+
+    private var sortedEntries: [(key: String, value: JSONValue)] {
+        args.keys.sorted().compactMap { key in
+            guard let value = args[key] else {
+                return nil
+            }
+            return (key: key, value: value)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Arguments")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if showCopyButton {
+                    Button {
+                        UIPasteboard.general.string = JSONValue.object(args).prettyJSONString
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Copy arguments")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(sortedEntries, id: \.key) { entry in
+                    argumentRow(key: entry.key, value: entry.value)
+                    if entry.key != sortedEntries.last?.key {
+                        Divider()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    @ViewBuilder
+    private func argumentRow(key: String, value: JSONValue) -> some View {
+        let formatted = ConfirmationPresentationPolicy.formattedArgumentValue(value)
+        let bounded = ConfirmationPresentationPolicy.displayText(formatted)
+        let isStructured = {
+            switch value {
+            case .object, .array: true
+            default: false
+            }
+        }()
+
+        VStack(alignment: .leading, spacing: 3) {
+            Text(key)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(bounded.text)
+                .font(isStructured ? .caption.monospaced() : .callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            if bounded.wasTruncated {
+                Text("Showing the first \(ConfirmationPresentationPolicy.displayCharacterLimit) characters. Copy takes the full arguments.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
