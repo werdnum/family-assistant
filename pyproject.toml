@@ -51,9 +51,10 @@ dependencies = [
     "python-multipart>=0.0.31",
     # Required by FastAPI for form data. Pinned to >= 0.0.31 for CVE-2026-53539,
     # CVE-2026-42561 and CVE-2026-24486 (parser DoS, arbitrary file write)
-    "mcp>=1.30.0",
+    "mcp>=1.30.0,<2",
     # Model Context Protocol SDK. Pinned to >= 1.30.0 for CVE-2025-66416,
-    # CVE-2026-52869, CVE-2026-59950 and CVE-2026-59951 (HTTP transport hardening)
+    # CVE-2026-52869, CVE-2026-59950 and CVE-2026-59951 (HTTP transport hardening);
+    # capped < 2 until the application and mcp-proxy migrate off the v1 SDK.
     "caldav>=1.2.0",
     # CalDAV client library
     "vobject>=0.9.6",
