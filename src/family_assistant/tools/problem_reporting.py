@@ -41,13 +41,17 @@ REPORT_TECHNICAL_PROBLEM_TOOLS_DEFINITION: list[ToolDefinition] = [
             "name": "report_technical_problem",
             "description": (
                 "Report a technical problem, bug, or unexpected behaviour you "
-                "encounter while helping the user (for example: a tool returned "
-                "an error, data looks wrong or inconsistent, something you were "
-                "asked to do is impossible because of a defect, or you hit a "
+                "encounter (for example: a tool returned an error, or came back "
+                "empty when it should not have; a file, document or setting you "
+                "were pointed at is missing; a credential or connection was "
+                "rejected; data looks wrong or inconsistent; or you hit a "
                 "limitation that looks like a bug). This records the problem in "
                 "the application's error log so the developers can see it in the "
-                "diagnostics. Use it whenever something seems broken, in addition "
-                "to telling the user. It does not fix the problem itself."
+                "diagnostics. In a background run, such as a scheduled callback or "
+                "a delegated request, nobody is watching, so this is the only way "
+                "the problem gets noticed: report it, then carry on with what you "
+                "can still do. In a conversation, tell the user as well. It does "
+                "not fix the problem itself."
             ),
             "parameters": {
                 "type": "object",

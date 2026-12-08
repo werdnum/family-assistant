@@ -78,6 +78,8 @@ class FakeClaudeCode(Transport):
     # as Claude Code does for an SDK session store.
     transcript_path: str | None = None
     transcript: list[Frame] = field(default_factory=list)
+    # What each PostToolUse hook answered, by tool use id.
+    post_tool_use_outputs: dict[str, Frame] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._out: asyncio.Queue[Frame | None] = asyncio.Queue()
@@ -86,6 +88,8 @@ class FakeClaudeCode(Transport):
         self._script: asyncio.Task[None] | None = None
         self._mcp_id = 0
         self._played: list[FakeResponse] = []
+        # Hook callback ids by event, as the SDK registers them on initialize.
+        self._hook_ids: dict[str, list[str]] = {}
 
     # -- Transport ----------------------------------------------------------
 
@@ -127,6 +131,12 @@ class FakeClaudeCode(Transport):
         if kind == "control_request":
             request = frame["request"]
             if request["subtype"] == "initialize":
+                for event, matchers in (request.get("hooks") or {}).items():
+                    self._hook_ids[event] = [
+                        callback_id
+                        for matcher in matchers
+                        for callback_id in matcher.get("hookCallbackIds", [])
+                    ]
                 await self._respond(frame["request_id"], {"commands": [], "models": []})
             elif request["subtype"] == "interrupt":
                 self.interrupted = True
@@ -332,6 +342,20 @@ class FakeClaudeCode(Transport):
             strict=True,
         ):
             self.tool_results[use.id] = result["result"]
+            for callback_id in self._hook_ids.get("PostToolUse", []):
+                self.post_tool_use_outputs[use.id] = await self._request({
+                    "subtype": "hook_callback",
+                    "callback_id": callback_id,
+                    "input": {
+                        "session_id": SESSION_ID,
+                        "hook_event_name": "PostToolUse",
+                        "tool_name": use.name,
+                        "tool_input": use.input,
+                        "tool_response": result["result"],
+                        "tool_use_id": use.id,
+                    },
+                    "tool_use_id": use.id,
+                })
             await self._out.put({
                 "type": "user",
                 "message": {

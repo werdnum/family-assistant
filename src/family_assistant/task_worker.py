@@ -176,6 +176,7 @@ from family_assistant.indexing.tasks import (
 from family_assistant.interfaces import ChatDeliveryError, HistoryBackedChatInterface
 from family_assistant.processing.background_turns import BackgroundTurnRunner
 from family_assistant.processing.quiet_turn import QUIET_END_TRIGGER_HINT
+from family_assistant.processing.turn_budget import TurnDeadline
 from family_assistant.processing.types import ChatInteractionStatus, MidTurnUserInput
 from family_assistant.processing.utils import get_file_extension_from_mime_type
 from family_assistant.services.confirmation_service import ConfirmationService
@@ -2797,9 +2798,12 @@ class TaskWorker:
         A resumed turn carries on against the budget its run started with
         rather than getting a fresh one.
         """
-        started_at = normalize_datetime(run["started_at"])
-        elapsed = (now - started_at).total_seconds() if started_at else 0.0
-        return self._delegated_turn_budget() - elapsed
+        return self._run_turn_deadline(run, now).remaining_seconds(now)
+
+    def _run_turn_deadline(self, run: DelegationRunDict, now: datetime) -> TurnDeadline:
+        """When the run's turn budget runs out; *now* stands in for an unstarted run."""
+        started_at = normalize_datetime(run["started_at"]) or now
+        return TurnDeadline.starting(started_at, self._delegated_turn_budget())
 
     @contextlib.asynccontextmanager
     async def _host_subconversation_turn(
@@ -3235,6 +3239,9 @@ class TaskWorker:
             ),
             model_selection=_frozen_model_selection(run, local_target),
             on_stream_event=on_stream_event,
+            turn_deadline=self._run_turn_deadline(
+                run, (exec_context.clock or self.clock).now()
+            ),
         )
 
     async def _start_thread_first_turn(
@@ -3448,6 +3455,9 @@ class TaskWorker:
             ),
             model_selection=_frozen_model_selection(run, local_target),
             on_stream_event=on_stream_event,
+            turn_deadline=self._run_turn_deadline(
+                run, (exec_context.clock or self.clock).now()
+            ),
         )
 
     async def _record_continuation_results(
@@ -5665,6 +5675,11 @@ class TaskWorker:
 
             # Phase 2: Run the LLM turn untransacted.
             budget_seconds = host.budget_seconds
+            turn_deadline = (
+                TurnDeadline.starting(clock.now(), budget_seconds)
+                if budget_seconds is not None
+                else None
+            )
             deadline = asyncio.timeout(budget_seconds)
             try:
                 async with deadline:
@@ -5712,6 +5727,7 @@ class TaskWorker:
                             active_request_role="system",
                             payload_present=True,
                         ),
+                        turn_deadline=turn_deadline,
                     )
             except TimeoutError as timeout:
                 if not deadline.expired() or budget_seconds is None:

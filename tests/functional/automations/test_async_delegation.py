@@ -37,6 +37,7 @@ from family_assistant.processing.interactions_agent_service import (
     InteractionsAgentProcessingService,
 )
 from family_assistant.processing.service import ProcessingService
+from family_assistant.processing.turn_budget import TurnDeadline
 from family_assistant.processing.types import (
     ChatInteractionResult,
     MidTurnInputProvider,
@@ -67,6 +68,7 @@ from family_assistant.services.tool_call_review import (
 )
 from family_assistant.storage import message_history_table
 from family_assistant.storage.database import Database
+from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.delegation_runs import (
     AuthenticatedSiteTaskStatus,
     delegation_runs_table,
@@ -132,6 +134,7 @@ class FakeDelegationCall(TypedDict):
     model_selection: ResolvedModelSelection | None
     turn_id: str | None
     resume: bool
+    turn_deadline: TurnDeadline | None
 
 
 class FakeConfirmationRequest(TypedDict):
@@ -6358,3 +6361,31 @@ async def test_a_run_is_not_left_parked_when_queueing_its_next_turn_fails(
     parent = await db_context.delegation_runs.get_by_delegation_id(parent_id)
     assert parent is not None
     assert parent["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_turn_is_shown_the_deadline_it_runs_against(
+    db_engine: AsyncEngine,
+) -> None:
+    """The turn hears of the same budget the worker's timeout enforces."""
+    target_service = FakeDelegatableService()
+    processing_service = _source_processing_service(target_service)
+    chat_interface = ScriptedChatInterface()
+    db_context = Database(engine=db_engine)
+    await _create_run(db_context, delegation_id="delegation_deadline")
+
+    worker = _build_worker(db_engine, processing_service, chat_interface)
+    await run_delegated_profile_run(
+        worker,
+        _tool_context(db_context, processing_service, chat_interface),
+        _payload("delegation_deadline"),
+    )
+
+    run = await db_context.delegation_runs.get_by_delegation_id("delegation_deadline")
+    assert run is not None
+    deadline = target_service.calls[0]["turn_deadline"]
+    assert deadline is not None
+    assert deadline.started_at == normalize_datetime(run["started_at"])
+    assert (deadline.ends_at - deadline.started_at).total_seconds() == (
+        DELEGATED_RUN_TURN_BUDGET_SECONDS
+    )

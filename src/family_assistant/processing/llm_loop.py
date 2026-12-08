@@ -49,6 +49,7 @@ from .quiet_turn import (
     quiet_end_reason,
     quiet_end_record,
 )
+from .turn_budget import turn_budget_note
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Sequence
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from .attachments import AttachmentProcessor
     from .service import ProcessingService
     from .tool_execution import ToolExecutor
+    from .turn_budget import TurnDeadline
     from .types import (
         ContextLengthCompactor,
         LLMStreamingLoopConfig,
@@ -418,6 +420,7 @@ class LLMStreamingLoop:
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
         trailing_instruction: str | None = None,
+        turn_deadline: TurnDeadline | None = None,
     ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
         """Run a turn, attributing its telemetry to this profile.
 
@@ -453,6 +456,7 @@ class LLMStreamingLoop:
             completed_iterations=completed_iterations,
             context_length_compactor=context_length_compactor,
             trailing_instruction=trailing_instruction,
+            turn_deadline=turn_deadline,
         )
         try:
             attribution = CallAttribution(
@@ -500,6 +504,7 @@ class LLMStreamingLoop:
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
         trailing_instruction: str | None = None,
+        turn_deadline: TurnDeadline | None = None,
         # AsyncGenerator rather than AsyncIterator: run_stream closes this
         # deterministically, and only the generator protocol offers aclose().
     ) -> AsyncGenerator[tuple[LLMStreamEvent, LLMMessage | None]]:
@@ -516,13 +521,28 @@ class LLMStreamingLoop:
         of this turn and never saved, so it is always the newest thing the model
         reads and no later turn replays it. Providers that cache the prompt
         place their breakpoint before it (see ``is_turn_scaffolding``), so
-        dropping it when the turn ends costs nothing that was cached.
+        dropping it when the turn ends costs nothing that was cached. The turn
+        budget note (see ``turn_budget``) travels with it, rebuilt per request.
         """
-        trailing_messages: list[LLMMessage] = (
-            [UserMessage(content=trailing_instruction, is_turn_scaffolding=True)]
-            if trailing_instruction
-            else []
-        )
+        clock = processing_service.clock if processing_service is not None else None
+
+        def trailing_messages(iteration: int, *, final: bool) -> list[LLMMessage]:
+            # The final iteration carries its own instruction in the history.
+            budget_note = (
+                None
+                if final or clock is None
+                else turn_budget_note(
+                    now=clock.now(),
+                    deadline=turn_deadline,
+                    step=iteration,
+                    max_steps=max_iterations,
+                )
+            )
+            text = "\n\n".join(
+                part for part in (trailing_instruction, budget_note) if part
+            )
+            return [UserMessage(content=text, is_turn_scaffolding=True)] if text else []
+
         final_content: str | None = None
         final_reasoning_info: MessageReasoningInfo | None = None
         max_iterations = self.config.max_iterations
@@ -867,7 +887,10 @@ class LLMStreamingLoop:
                     return False
 
                 stream_iterator = stream_events(
-                    [*messages, *trailing_messages],
+                    [
+                        *messages,
+                        *trailing_messages(current_iteration, final=is_final_iteration),
+                    ],
                     tools_to_offer,
                     tool_choice_mode,
                     accumulated_content,
