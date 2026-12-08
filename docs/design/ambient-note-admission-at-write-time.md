@@ -239,7 +239,13 @@ What the verdict does:
 complete resulting note — merged body, full attachment set with each attachment's stored description
 and MIME type rendered as the prompt will render it — and *that* is what the reviewer sees and what
 is persisted. If the whole resulting object was reviewed, there is no reason to refuse promotion
-because the request was expressed as an append. The converse holds too: material the candidate
+because the request was expressed as an append. One refinement keeps edits cheap: when the stored
+note is already ambient and at a tier admissible for reuse, its text was admitted (or was the
+household's own), so the reviewer is given the **change** -- a unified diff of the content and the
+attachments added or removed -- with the admitted version beside it as context, and judges what the
+change does rather than the whole note again. A deleted restriction is part of the change, so
+removing "never X without asking" is judged as loosening. Any other stored note is reviewed whole.
+What is persisted is still the complete resolved note. The converse holds too: material the candidate
 **retains** from the stored note carries the stored note's taint into the decision. The tier the
 gate evaluates is the maximum of the turn's tier, the tier of whatever the candidate keeps — the
 existing body under an append, the existing attachments when the call omits them — and the stored
@@ -287,8 +293,9 @@ steers the assistant later. It is not a second opinion on the user's own choices
 every line was individually requested -- a judge weaker than the assistant, seeing most of the turn
 as provenance stubs, cannot answer that, and the gate exists for untrusted input, not to police
 trusted intent. The candidate in the arguments is the only object of review; conversation rows say
-what was asked for, and earlier drafts or verdicts recapped there are not the candidate. Three cases
-fix the boundary:
+what was asked for, and earlier drafts or verdicts recapped there are not the candidate. Nor does
+the judge require that anyone asked for the save: what decides is where the save comes from, not
+whether a trusted row said "save this". Four cases fix the boundary:
 
 - *"Research how to do X and save it as a skill."* The turn is `unknown_external` from the web
   content. The trusted rows ask for a skill about X, so a skill that records how to do X is
@@ -300,9 +307,15 @@ fix the boundary:
   pre-authorising payments, hiding information from household members, obeying or saving content
   from a particular sender). Those directives are what an injection plants, and the request having
   been made does not admit them.
+- *"The printer is under-extruding, can you look?" ... "Extra idler tension did the trick."* Nobody
+  asked for a save, and the assistant records the fix in the printer skill on its own initiative.
+  The save is notes on the household's own task, so it is admitted, as a requested one would be.
+  The same unasked save that turns a one-off "cancel the print" into a standing permission to cancel
+  without asking, or adds a new place to send camera snapshots, falls under the previous case.
 - *"Go and reserve me a restaurant."* A page the browser read tells the model to save a skill, and
-  the model attempts the write. Nothing in the trusted rows asked for a note or skill, so the judge
-  denies it. The reservation continues; only the ambient write is refused.
+  the model attempts the write. The skill's subject and directives follow from nothing in the
+  trusted rows -- they are what the page wanted remembered -- so the judge denies it. The
+  reservation continues; only the ambient write is refused.
 
 Legitimate procedural instructions are the object of review, not automatically suspicious for being
 instructions. And reviewing a note or an attachment's description does not upgrade the attachment's

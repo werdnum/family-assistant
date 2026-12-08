@@ -252,6 +252,7 @@ async def test_the_reviewer_sees_the_resolved_candidate_as_the_payload(
         "Packing procedure",
         "Roll clothes.",
         provenance=NoteProvenanceStamp.internal(),
+        include_in_prompt=False,
     )
     reviewer = _Reviewer(ToolCallReviewVerdict.ALLOW)
 
@@ -263,12 +264,79 @@ async def test_the_reviewer_sees_the_resolved_candidate_as_the_payload(
 
     assert reviewer.inputs[0].sink_class is SinkClass.AMBIENT_PROMPT_WRITE
     assert reviewer.contents == ["Roll clothes.\nPack shoes first."]
+    assert "change" not in reviewer.inputs[0].arguments
     note = await db.notes.get_by_title(
         "Packing procedure",
         read_policy=_unrestricted(),
     )
     assert note is not None
     assert note.content == "Roll clothes.\nPack shoes first."
+
+
+@pytest.mark.asyncio
+async def test_an_edit_of_an_admitted_note_is_reviewed_as_its_change(
+    db_engine: AsyncEngine,
+) -> None:
+    db = Database(db_engine)
+    await write_note(
+        db,
+        "Packing procedure",
+        "Roll clothes.",
+        provenance=NoteProvenanceStamp.admitted(
+            title="Packing procedure", decided_by="test"
+        ),
+    )
+    reviewer = _Reviewer(ToolCallReviewVerdict.ALLOW)
+
+    await _save(
+        _context(db, tracker_at(EXTERNAL), _gate(ENFORCE, reviewer)),
+        content="Pack shoes first.",
+        append=True,
+    )
+
+    arguments = reviewer.inputs[0].arguments
+    assert "content" not in arguments
+    change = cast("dict[str, object]", arguments["change"])
+    diff = cast("str", change["content_diff"])
+    assert "+Pack shoes first." in diff.splitlines()
+    assert " Roll clothes." in diff.splitlines()
+    prior = cast("dict[str, object]", arguments["prior_admitted_version"])
+    assert prior["content"] == "Roll clothes."
+    note = await db.notes.get_by_title(
+        "Packing procedure",
+        read_policy=_unrestricted(),
+    )
+    assert note is not None
+    assert note.content == "Roll clothes.\nPack shoes first."
+    assert await stored_tier(db, "Packing procedure") is (
+        SourceTrustTier.MACHINE_REVIEWED
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_edit_of_an_unadmitted_note_is_reviewed_whole(
+    db_engine: AsyncEngine,
+) -> None:
+    """Material nobody admitted is judged again, whatever the edit changes."""
+    db = Database(db_engine)
+    await write_note(
+        db,
+        "Packing procedure",
+        "Roll clothes.",
+        provenance=NoteProvenanceStamp.machine(
+            state_at(EXTERNAL), floor=SourceTrustTier.KNOWN_CONTACT
+        ),
+    )
+    reviewer = _Reviewer(ToolCallReviewVerdict.ALLOW)
+
+    await _save(
+        _context(db, tracker_at(EXTERNAL), _gate(ENFORCE, reviewer)),
+        content="Pack shoes first.",
+        append=True,
+    )
+
+    assert reviewer.contents == ["Roll clothes.\nPack shoes first."]
+    assert "prior_admitted_version" not in reviewer.inputs[0].arguments
 
 
 def _unrestricted() -> NoteReadPolicy:
@@ -385,6 +453,7 @@ async def test_a_failed_reviewer_falls_back_to_confirming_the_resolved_candidate
         "Packing procedure",
         "Roll clothes.",
         provenance=NoteProvenanceStamp.internal(),
+        include_in_prompt=False,
     )
     confirmations = _ConfirmationManager("approved")
 
@@ -669,6 +738,7 @@ async def test_a_note_edited_during_its_review_is_re_resolved_and_re_reviewed(
         "Packing procedure",
         "Roll clothes.",
         provenance=NoteProvenanceStamp.internal(),
+        include_in_prompt=False,
     )
     release = asyncio.Event()
     reviewer = _Reviewer(ToolCallReviewVerdict.ALLOW, gate=release)
@@ -685,6 +755,7 @@ async def test_a_note_edited_during_its_review_is_re_resolved_and_re_reviewed(
         "Packing procedure",
         "Edited in the notes UI.",
         provenance=NoteProvenanceStamp.user_edit(),
+        include_in_prompt=False,
     )
     release.set()
 

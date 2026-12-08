@@ -9,6 +9,7 @@ nothing else can. See docs/design/ambient-note-admission-at-write-time.md.
 
 from __future__ import annotations
 
+import difflib
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -46,7 +47,10 @@ class AmbientCandidate:
 
     An append or a partial edit is resolved into the whole resulting note, so
     what the reviewer (or a confirming human) sees is exactly what is
-    persisted, never the raw call arguments.
+    persisted, never the raw call arguments. When the write edits an ambient
+    note that was already admitted, ``prior_admitted`` is that note as stored,
+    and the review is of the change against it rather than of the whole note
+    again.
     """
 
     title: str
@@ -57,22 +61,69 @@ class AmbientCandidate:
     skill_description: str | None
     attachments: tuple[CandidateAttachment, ...]
     imported_from: str | None = None
+    prior_admitted: AmbientCandidate | None = None
+    """The stored note this write edits, when it is ambient and admitted."""
 
     def review_payload(self) -> dict[str, object]:
-        """The candidate as the reviewer and the confirmation prompt render it."""
+        """The candidate as the reviewer and the confirmation prompt render it.
+
+        An edit of an admitted note renders as the change -- a unified diff of
+        the content and the attachments added or removed -- with the admitted
+        version beside it as context, so material already admitted is not
+        judged again.
+        """
+        if self.prior_admitted is None:
+            return self._whole_payload()
+        prior = self.prior_admitted
+        prior_attachments = {
+            attachment.attachment_id: attachment for attachment in prior.attachments
+        }
+        attachments = {
+            attachment.attachment_id: attachment for attachment in self.attachments
+        }
+        change: dict[str, object] = {
+            "content_diff": "\n".join(
+                difflib.unified_diff(
+                    prior.content.splitlines(),
+                    self.content.splitlines(),
+                    fromfile="admitted",
+                    tofile="candidate",
+                    lineterm="",
+                )
+            ),
+            "attachments_added": [
+                _attachment_payload(attachment)
+                for attachment_id, attachment in attachments.items()
+                if attachment_id not in prior_attachments
+            ],
+            "attachments_removed": [
+                _attachment_payload(attachment)
+                for attachment_id, attachment in prior_attachments.items()
+                if attachment_id not in attachments
+            ],
+        }
+        payload: dict[str, object] = {
+            "title": self.title,
+            "include_in_prompt": self.include_in_prompt,
+            "change": change,
+        }
+        self._add_catalog_and_import(payload)
+        payload["prior_admitted_version"] = prior._whole_payload()
+        return payload
+
+    def _whole_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "title": self.title,
             "content": self.content,
             "include_in_prompt": self.include_in_prompt,
             "attachments": [
-                {
-                    "attachment_id": attachment.attachment_id,
-                    "description": attachment.description,
-                    "mime_type": attachment.mime_type,
-                }
-                for attachment in self.attachments
+                _attachment_payload(attachment) for attachment in self.attachments
             ],
         }
+        self._add_catalog_and_import(payload)
+        return payload
+
+    def _add_catalog_and_import(self, payload: dict[str, object]) -> None:
         if self.is_skill:
             payload["skill_catalog_entry"] = {
                 "name": self.skill_name,
@@ -80,7 +131,14 @@ class AmbientCandidate:
             }
         if self.imported_from is not None:
             payload["imported_from_workspace_file"] = self.imported_from
-        return payload
+
+
+def _attachment_payload(attachment: CandidateAttachment) -> dict[str, object]:
+    return {
+        "attachment_id": attachment.attachment_id,
+        "description": attachment.description,
+        "mime_type": attachment.mime_type,
+    }
 
 
 @dataclass(frozen=True, slots=True)
