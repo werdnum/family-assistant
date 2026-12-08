@@ -5,6 +5,7 @@ ignored by the planner, and nothing else would notice: search stays correct and
 just gets slower. So these tests check the plan, not only the results.
 """
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -32,6 +33,8 @@ MODEL = "gemini/gemini-embedding-001"
 # Past the widest HNSW candidate list a limit-1 search asks for (see
 # _hnsw_ef_search), so an index scan alone would return only hidden rows.
 _HIDDEN_NEIGHBOURS = 220
+# Enough rows that a rescanned candidate step would show as many loops.
+_NESTED_LOOP_ROWS = 50
 
 
 def _unit_vector(axis: int) -> list[float]:
@@ -139,6 +142,61 @@ async def test_document_search_plan_uses_both_indexes(
 
     assert VECTOR_INDEX_NAME in plan, plan
     assert CONTENT_FTS_INDEX_NAME in plan, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_each_index_scan_runs_once_even_under_a_nested_loop(
+    pg_vector_db_engine: AsyncEngine,
+) -> None:
+    """The candidate steps are computed once, whatever join the planner picks.
+
+    In production the planner, estimating one candidate row, put the vector
+    step on the inner side of a nested loop and reran the HNSW scan for every
+    embedding row, past the statement timeout. Forcing that join shape here
+    shows the scans still run once.
+    """
+    db = Database(engine=pg_vector_db_engine)
+    for index in range(_NESTED_LOOP_ROWS):
+        doc_id = await add_document(db, _Doc("note", f"note:{index}", f"Note {index}"))
+        await add_embedding(
+            db,
+            doc_id,
+            0,
+            "content_chunk",
+            [math.cos(index), math.sin(index)] + [0.0] * 1534,
+            MODEL,
+            content=f"Passport note number {index}",
+        )
+    statement = build_search_statement(
+        _query(), _unit_vector(0), is_sqlite=False, approximate=True
+    )
+    assert statement is not None and statement.ef_search is not None
+
+    async with pg_vector_db_engine.connect() as conn:
+        await conn.execute(text("ANALYZE document_embeddings"))
+        for setting in (
+            "enable_seqscan",
+            "enable_hashjoin",
+            "enable_mergejoin",
+            "enable_material",
+        ):
+            await conn.execute(text(f"SET {setting} = off"))
+        await conn.execute(text(f"SET hnsw.ef_search = {statement.ef_search:d}"))
+        plan_rows = await conn.execute(
+            text(f"EXPLAIN ANALYZE {statement.sql}"), statement.params
+        )
+        plan = list(plan_rows.scalars().all())
+
+    index_scans = [
+        line
+        for line in plan
+        if VECTOR_INDEX_NAME in line or CONTENT_FTS_INDEX_NAME in line
+    ]
+    assert len(index_scans) == 2, "\n".join(plan)
+    assert all(line.rstrip().endswith("loops=1)") for line in index_scans), "\n".join(
+        plan
+    )
 
 
 @pytest.mark.asyncio
