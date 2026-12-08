@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from sqlalchemy import String, and_, case, insert, or_, select, update
+from sqlalchemy import Select, String, and_, case, insert, or_, select, union, update
 from sqlalchemy.sql import cast as sa_cast
 from sqlalchemy.sql import func as sql_func
 from sqlalchemy.sql import functions as func
@@ -64,9 +64,12 @@ from family_assistant.storage.delegation_runs import (
     is_delegation_wake_trigger,
 )
 from family_assistant.storage.message_history import (
+    MESSAGE_CONTENT_ENGLISH_TSVECTOR,
     MESSAGE_CONTENT_SEARCH_CONFIG,
     MESSAGE_CONTENT_TSVECTOR,
+    MESSAGE_HISTORY_FTS_SEARCH_CONFIG,
     MESSAGE_HISTORY_SOURCE_TYPE,
+    MESSAGE_TOOL_CALLS_ENGLISH_TSVECTOR,
     message_history_table,
 )
 from family_assistant.storage.repositories.base import BaseRepository
@@ -590,12 +593,15 @@ class MessageHistoryRepository(BaseRepository):
             )
         return diagnostics
 
-    async def query_history(
-        self, query: MessageHistoryQuery
-    ) -> list[MessageHistoryRow]:
-        """Query message history with structured filters and conservative access scope."""
+    def build_history_query_statement(self, query: MessageHistoryQuery) -> Select[Any]:
+        """Build the SELECT statement for ``query_history``."""
         limit = min(max(query.limit, 1), _MAX_MESSAGE_HISTORY_LIMIT)
+        if query.query and self._db.dialect_name == "postgresql":
+            return self._build_postgres_keyword_history_statement(query, limit=limit)
+
         conditions = self._build_history_query_conditions(query)
+        if query.query:
+            conditions.append(self._sqlite_text_query_condition(query.query))
         # A lookup by id reads a turn or a call in the order it was written,
         # which ``after_message_id`` pages through; a search wants the newest
         # matches first.
@@ -607,14 +613,115 @@ class MessageHistoryRepository(BaseRepository):
                 message_history_table.c.internal_id.desc(),
             )
         )
-
-        stmt = (
+        return (
             select(message_history_table)
             .where(*conditions)
             .order_by(*order)
             .limit(limit)
         )
 
+    @staticmethod
+    def _sqlite_text_query_condition(text_query: str) -> ColumnElement[bool]:
+        like_pattern = f"%{text_query.lower()}%"
+        return or_(
+            sql_func.lower(message_history_table.c.content).like(like_pattern),
+            sql_func.lower(message_history_table.c.tool_name).like(like_pattern),
+            sql_func.lower(sa_cast(message_history_table.c.tool_calls, String)).like(
+                like_pattern
+            ),
+        )
+
+    def _build_postgres_keyword_history_statement(
+        self, query: MessageHistoryQuery, *, limit: int
+    ) -> Select[Any]:
+        """Build an index-first PostgreSQL statement for keyword history searches.
+
+        Each candidate branch matches its own index (English GIN on ``content``,
+        partial English GIN on ``tool_calls``, B-tree on ``tool_name``).
+        Materializing the candidate union and the filtered ``(internal_id,
+        timestamp)`` set before ``ORDER BY ... LIMIT`` fences the planner away
+        from walking ``ix_message_history_timestamp`` backwards and detoasting
+        every row in scope when a term is rare or absent, and ensures each
+        index scan runs once.
+        """
+        assert query.query is not None
+        non_text_conditions = self._build_history_query_conditions(query)
+        tsquery = sql_func.plainto_tsquery(
+            MESSAGE_HISTORY_FTS_SEARCH_CONFIG, query.query
+        )
+        tool_name_candidates = tuple(dict.fromkeys((query.query, query.query.lower())))
+
+        keyword_candidates = (
+            union(
+                select(message_history_table.c.internal_id).where(
+                    MESSAGE_CONTENT_ENGLISH_TSVECTOR.bool_op("@@")(tsquery)
+                ),
+                select(message_history_table.c.internal_id).where(
+                    message_history_table.c.tool_calls.is_not(None),
+                    MESSAGE_TOOL_CALLS_ENGLISH_TSVECTOR.bool_op("@@")(tsquery),
+                ),
+                select(message_history_table.c.internal_id).where(
+                    message_history_table.c.tool_name.in_(tool_name_candidates)
+                ),
+            )
+            .cte("keyword_candidates")
+            .prefix_with("MATERIALIZED")
+        )
+
+        filtered_candidates = (
+            select(
+                message_history_table.c.internal_id,
+                message_history_table.c.timestamp,
+            )
+            .select_from(
+                message_history_table.join(
+                    keyword_candidates,
+                    message_history_table.c.internal_id
+                    == keyword_candidates.c.internal_id,
+                )
+            )
+            .where(*non_text_conditions)
+            .cte("filtered_candidates")
+            .prefix_with("MATERIALIZED")
+        )
+
+        if query.is_exact_lookup:
+            filtered_order = (filtered_candidates.c.internal_id.asc(),)
+            outer_order = (message_history_table.c.internal_id.asc(),)
+        else:
+            filtered_order = (
+                filtered_candidates.c.timestamp.desc(),
+                filtered_candidates.c.internal_id.desc(),
+            )
+            outer_order = (
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+
+        top_ids = (
+            select(filtered_candidates.c.internal_id)
+            .order_by(*filtered_order)
+            .limit(limit)
+            .cte("top_ids")
+            .prefix_with("MATERIALIZED")
+        )
+
+        return (
+            select(message_history_table)
+            .select_from(
+                message_history_table.join(
+                    top_ids,
+                    message_history_table.c.internal_id == top_ids.c.internal_id,
+                )
+            )
+            .order_by(*outer_order)
+        )
+
+    async def query_history(
+        self, query: MessageHistoryQuery
+    ) -> list[MessageHistoryRow]:
+        """Query message history with structured filters and conservative access scope."""
+        stmt = self.build_history_query_statement(query)
         rows = await self._db.fetch_all(stmt)
         return [self._process_message_row_as_dict(row) for row in rows]
 
@@ -795,7 +902,6 @@ class MessageHistoryRepository(BaseRepository):
                 limit=access_query.limit,
                 include_internal=access_query.include_internal,
             ),
-            include_text_query=False,
         )
         reference_conditions: list[ColumnElement[bool]] = []
         if turn_ids:
@@ -853,10 +959,7 @@ class MessageHistoryRepository(BaseRepository):
     ) -> list[str]:
         """Return indexed document source IDs allowed by structured history filters."""
         bounded_limit = min(max(limit, 1), 5000)
-        conditions = self._build_history_query_conditions(
-            query,
-            include_text_query=False,
-        )
+        conditions = self._build_history_query_conditions(query)
         stmt = (
             select(
                 message_history_table.c.internal_id,
@@ -961,10 +1064,8 @@ class MessageHistoryRepository(BaseRepository):
     def _build_history_query_conditions(
         self,
         query: MessageHistoryQuery,
-        *,
-        include_text_query: bool = True,
     ) -> list[ColumnElement[bool]]:
-        """Build SQLAlchemy filter conditions for structured message-history queries."""
+        """Build SQLAlchemy structured/ACL filter conditions for message-history queries."""
         conditions: list[ColumnElement[bool]] = []
         if not query.include_internal:
             conditions.append(_visible_message_condition())
@@ -1112,47 +1213,6 @@ class MessageHistoryRepository(BaseRepository):
         subconversation_condition = _subconversation_filter(query.subconversation_id)
         if subconversation_condition is not None:
             conditions.append(subconversation_condition)
-
-        if include_text_query and query.query:
-            if self._db.dialect_name == "postgresql":
-                postgres_text_query = sql_func.plainto_tsquery("english", query.query)
-                like_pattern = f"%{query.query.lower()}%"
-                conditions.append(
-                    or_(
-                        sql_func.to_tsvector(
-                            "english",
-                            sql_func.coalesce(message_history_table.c.content, ""),
-                        ).op("@@")(postgres_text_query),
-                        sql_func.to_tsvector(
-                            "english",
-                            sql_func.coalesce(
-                                sa_cast(message_history_table.c.tool_calls, String),
-                                "",
-                            ),
-                        ).op("@@")(postgres_text_query),
-                        sql_func.lower(message_history_table.c.tool_name).like(
-                            like_pattern
-                        ),
-                        sql_func.lower(
-                            sa_cast(message_history_table.c.tool_calls, String)
-                        ).like(like_pattern),
-                    )
-                )
-            else:
-                like_pattern = f"%{query.query.lower()}%"
-                conditions.append(
-                    or_(
-                        sql_func.lower(message_history_table.c.content).like(
-                            like_pattern
-                        ),
-                        sql_func.lower(message_history_table.c.tool_name).like(
-                            like_pattern
-                        ),
-                        sql_func.lower(
-                            sa_cast(message_history_table.c.tool_calls, String)
-                        ).like(like_pattern),
-                    )
-                )
 
         return conditions
 
