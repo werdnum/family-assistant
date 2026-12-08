@@ -121,6 +121,7 @@ from .quiet_turn import (
     quiet_end_reason,
     quiet_end_record,
 )
+from .turn_budget import turn_budget_note
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -152,6 +153,7 @@ if TYPE_CHECKING:
     from .attachments import AttachmentProcessor
     from .service import ProcessingService
     from .tool_execution import ToolExecutor
+    from .turn_budget import TurnDeadline
     from .types import (
         ContextLengthCompactor,
         LLMStreamingLoopConfig,
@@ -356,6 +358,7 @@ class _TurnContext:
     tool_call_review_trigger: TriggerReviewInput | None
     memory_review: MemoryReviewContext | None
     allow_quiet_end: bool
+    turn_deadline: TurnDeadline | None = None
 
 
 type _Output = tuple[LLMStreamEvent, LLMMessage | None]
@@ -432,6 +435,26 @@ class _TurnSession:
             )
             self.tool_use_ids[key].append(tool_use_id)
         return {}
+
+    async def post_tool_use(
+        self, input_data: HookInput, _tool_use_id: str | None, _context: HookContext
+    ) -> HookJSONOutput:
+        """Show the turn's remaining time after each tool call.
+
+        The session runs its own loop, so a tool result is the one point
+        between requests where the turn can tell the model the time.
+        """
+        if input_data["hook_event_name"] != "PostToolUse":
+            return {}
+        note = self.loop.turn_budget_note_for(self.turn)
+        if note is None:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": note,
+            }
+        }
 
     async def call_tool(
         self, name: str, arguments: dict[str, object]
@@ -813,6 +836,7 @@ class _TurnSession:
             server=server,
             cwd=cwd,
             pre_tool_use=self.pre_tool_use,
+            post_tool_use=self.post_tool_use,
             session_store=self.session_store,
             resume=self.resume,
         )
@@ -1017,6 +1041,7 @@ class ClaudeAgentLoop(LLMStreamingLoop):
         cwd: str,
         pre_tool_use: HookCallback,
         session_store: SessionStore,
+        post_tool_use: HookCallback | None = None,
         resume: str | None,
     ) -> ClaudeAgentOptions:
         """The session's options: our tools, and nothing of Claude Code's own."""
@@ -1041,13 +1066,40 @@ class ClaudeAgentLoop(LLMStreamingLoop):
             effort=model.effort,
             max_turns=self.config.max_iterations,
             env=dict(_SESSION_ENV),
-            hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[pre_tool_use])]},
+            hooks={
+                "PreToolUse": [HookMatcher(matcher=None, hooks=[pre_tool_use])],
+                **(
+                    {"PostToolUse": [HookMatcher(matcher=None, hooks=[post_tool_use])]}
+                    if post_tool_use is not None
+                    else {}
+                ),
+            },
             include_partial_messages=True,
             cli_path=self.agent_config.cli_path,
             client_app="family-assistant",
             session_store=session_store,
             resume=resume,
             max_buffer_size=SESSION_MESSAGE_LIMIT_BYTES,
+        )
+
+    def turn_budget_note_for_deadline(
+        self,
+        processing_service: ProcessingService | None,
+        turn_deadline: TurnDeadline | None,
+    ) -> str | None:
+        """The budget note for a session, which counts no steps of ours."""
+        if processing_service is None:
+            return None
+        return turn_budget_note(
+            now=processing_service.clock.now(),
+            deadline=turn_deadline,
+            step=None,
+            max_steps=self.config.max_iterations,
+        )
+
+    def turn_budget_note_for(self, turn: _TurnContext) -> str | None:
+        return self.turn_budget_note_for_deadline(
+            turn.processing_service, turn.turn_deadline
         )
 
     async def _run_stream(
@@ -1078,6 +1130,7 @@ class ClaudeAgentLoop(LLMStreamingLoop):
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
         trailing_instruction: str | None = None,
+        turn_deadline: TurnDeadline | None = None,
     ) -> AsyncGenerator[_Output]:
         model = self.models.get(model_selection.tier or "")
         if model is None:
@@ -1198,6 +1251,15 @@ class ClaudeAgentLoop(LLMStreamingLoop):
                     ),
                 )
 
+        budget_note = self.turn_budget_note_for_deadline(
+            processing_service, turn_deadline
+        )
+        if budget_note is not None:
+            prompt = SessionPrompt(
+                system_prompt=prompt.system_prompt,
+                content=[*prompt.content, {"type": "text", "text": budget_note}],
+            )
+
         output: asyncio.Queue[_Handoff | _Done | _Failed] = asyncio.Queue()
         session = _TurnSession(
             self,
@@ -1224,6 +1286,7 @@ class ClaudeAgentLoop(LLMStreamingLoop):
                 tool_call_review_trigger=tool_call_review_trigger,
                 memory_review=memory_review,
                 allow_quiet_end=allow_quiet_end,
+                turn_deadline=turn_deadline,
             ),
             model,
             output,

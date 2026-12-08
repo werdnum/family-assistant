@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from family_assistant.processing.delegation_turns import RunningDelegationTurns
     from family_assistant.processing.history_relevance import TurnRelevance
     from family_assistant.processing.protocol import DelegatableService
+    from family_assistant.processing.turn_budget import TurnDeadline
     from family_assistant.processing.types import (
         ContextLengthCompactor,
         MidTurnInputProvider,
@@ -2393,6 +2394,7 @@ class ProcessingService:
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
         trailing_instruction: str | None = None,
+        turn_deadline: TurnDeadline | None = None,
     ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
         """
         Streaming version of process_message that yields LLMStreamEvent objects as they are generated.
@@ -2434,6 +2436,7 @@ class ProcessingService:
                 completed_iterations=completed_iterations,
                 context_length_compactor=context_length_compactor,
                 trailing_instruction=trailing_instruction,
+                turn_deadline=turn_deadline,
             )
 
         async for item in self._run_turn_on_its_runtime(model_selection, start):
@@ -2512,6 +2515,7 @@ class ProcessingService:
         allow_quiet_end: bool = False,
         resume: bool = False,
         on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None,
+        turn_deadline: TurnDeadline | None = None,
     ) -> ChatInteractionResult:
         """
         Handles a complete chat interaction from user input to final response.
@@ -2553,6 +2557,8 @@ class ProcessingService:
                 live while it runs. A ``user_input`` event therefore reaches it
                 only once the steering message is durable, which is what a
                 client's echo of that message promises.
+            turn_deadline: When the caller's timeout cuts this turn off. Only
+                shown to the model (see ``turn_budget``); the caller enforces it.
 
         Returns:
             ChatInteractionResult containing:
@@ -2636,6 +2642,7 @@ class ProcessingService:
             async for event, turn_msg in self.process_message_stream(
                 context_length_compactor=compact_for_context_length,
                 trailing_instruction=trailing_instruction,
+                turn_deadline=turn_deadline,
                 db_context=db_context,
                 messages=typed_messages_for_llm,
                 interface_type=interface_type,

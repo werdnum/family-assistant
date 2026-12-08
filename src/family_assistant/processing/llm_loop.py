@@ -49,6 +49,7 @@ from .quiet_turn import (
     quiet_end_reason,
     quiet_end_record,
 )
+from .turn_budget import turn_budget_note
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Sequence
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from .attachments import AttachmentProcessor
     from .service import ProcessingService
     from .tool_execution import ToolExecutor
+    from .turn_budget import TurnDeadline
     from .types import (
         ContextLengthCompactor,
         LLMStreamingLoopConfig,
@@ -418,6 +420,7 @@ class LLMStreamingLoop:
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
         trailing_instruction: str | None = None,
+        turn_deadline: TurnDeadline | None = None,
     ) -> AsyncIterator[tuple[LLMStreamEvent, LLMMessage | None]]:
         """Run a turn, attributing its telemetry to this profile.
 
@@ -453,6 +456,7 @@ class LLMStreamingLoop:
             completed_iterations=completed_iterations,
             context_length_compactor=context_length_compactor,
             trailing_instruction=trailing_instruction,
+            turn_deadline=turn_deadline,
         )
         try:
             attribution = CallAttribution(
@@ -500,6 +504,7 @@ class LLMStreamingLoop:
         completed_iterations: int = 0,
         context_length_compactor: ContextLengthCompactor | None = None,
         trailing_instruction: str | None = None,
+        turn_deadline: TurnDeadline | None = None,
         # AsyncGenerator rather than AsyncIterator: run_stream closes this
         # deterministically, and only the generator protocol offers aclose().
     ) -> AsyncGenerator[tuple[LLMStreamEvent, LLMMessage | None]]:
@@ -517,12 +522,21 @@ class LLMStreamingLoop:
         reads and no later turn replays it. Providers that cache the prompt
         place their breakpoint before it (see ``is_turn_scaffolding``), so
         dropping it when the turn ends costs nothing that was cached.
+
+        The turn budget note (see ``turn_budget``) is different: it is appended
+        to the turn's messages before each request and stays there for the
+        rest of the turn, so every request extends the one before it. A
+        provider that binds a response's reasoning to the exact prefix it was
+        produced against (Anthropic thinking) keeps that reasoning; a note
+        replaced on the next request would break the binding. It is still
+        never saved.
         """
         trailing_messages: list[LLMMessage] = (
             [UserMessage(content=trailing_instruction, is_turn_scaffolding=True)]
             if trailing_instruction
             else []
         )
+        clock = processing_service.clock if processing_service is not None else None
         final_content: str | None = None
         final_reasoning_info: MessageReasoningInfo | None = None
         max_iterations = self.config.max_iterations
@@ -764,6 +778,21 @@ class LLMStreamingLoop:
                     )
                 )
                 logger.info("Added final iteration instruction as user message")
+
+            budget_note = (
+                turn_budget_note(
+                    now=clock.now(),
+                    deadline=turn_deadline,
+                    step=current_iteration,
+                    max_steps=max_iterations,
+                )
+                if clock is not None and not is_final_iteration
+                else None
+            )
+            if budget_note is not None:
+                messages.append(
+                    UserMessage(content=budget_note, is_turn_scaffolding=True)
+                )
 
             # On final iteration, don't offer any tools to ensure we get a response
             # A quiet end is a way of finishing, not more work, so it stays on

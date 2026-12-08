@@ -66,6 +66,7 @@ from family_assistant.processing.claude_agent_sessions import (
     session_working_directory,
 )
 from family_assistant.processing.quiet_turn import END_TURN_QUIETLY_TOOL_NAME
+from family_assistant.processing.turn_budget import TurnDeadline
 from family_assistant.processing.types import ChatInteractionResult, MidTurnUserInput
 from family_assistant.security.taint import (
     SourceTrustTier,
@@ -1222,3 +1223,45 @@ async def test_session_transport_reads_a_message_carrying_a_full_size_result(
         await transport.close()
 
     assert sizes == [size]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_a_deadline_is_shown_its_time_at_the_start_and_after_calls(
+    db_engine: AsyncEngine,
+) -> None:
+    call = _weather_call()
+    fake = FakeClaudeCode(
+        responses=[FakeResponse([call]), FakeResponse([FakeText("Sunny.")])]
+    )
+    service = _service(fake)
+    deadline = TurnDeadline.starting(service.clock.now(), 1800)
+
+    await service.handle_chat_interaction(
+        db_context=Database(db_engine),
+        interface_type="test",
+        conversation_id="conv-1",
+        trigger_content_parts=[{"type": "text", "text": "Weather in Paris?"}],
+        trigger_interface_message_id="msg-1",
+        user_name="TestUser",
+        turn_deadline=deadline,
+    )
+
+    assert "[Turn budget]" in _opening_texts(fake)[-1]
+    hook_output = fake.post_tool_use_outputs[call.id]["hookSpecificOutput"]
+    assert hook_output["hookEventName"] == "PostToolUse"
+    assert "remain" in hook_output["additionalContext"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_a_deadline_adds_nothing_after_calls(
+    db_engine: AsyncEngine,
+) -> None:
+    call = _weather_call()
+    fake = FakeClaudeCode(
+        responses=[FakeResponse([call]), FakeResponse([FakeText("Sunny.")])]
+    )
+
+    await _turn(_service(fake), db_engine, "Weather in Paris?")
+
+    assert not any("[Turn budget]" in text for text in _opening_texts(fake))
+    assert "hookSpecificOutput" not in fake.post_tool_use_outputs[call.id]

@@ -366,9 +366,13 @@ async def test_the_thread_receives_the_request_and_nothing_else_from_home(
 
     [messages] = world.target_calls
     user_texts = [
-        str(message.content) for message in messages if isinstance(message, UserMessage)
+        str(message.content)
+        for message in messages
+        if isinstance(message, UserMessage) and not message.is_turn_scaffolding
     ]
-    # Each user message carries its send time ahead of its text.
+    # Each user message carries its send time ahead of its text. Scaffolding,
+    # such as the turn budget note, is the harness's own and comes from no
+    # conversation.
     assert [text.endswith(REQUEST) for text in user_texts] == [True]
 
 
