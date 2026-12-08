@@ -110,7 +110,7 @@ HOME_ASSISTANT_TOOLS_DEFINITION: list[ToolDefinition] = [
                 "    }\n"
                 "  ]\n"
                 "}\n\n"
-                "IMPORTANT: For data visualization, it's recommended to retrieve history as an attachment first "
+                "For data visualization, retrieve history as an attachment first "
                 "(using this tool), then pass the attachment to visualization tools. This allows the LLM to see "
                 "the inferred JSON schema, making it much easier to understand the data structure and create "
                 "correct visualizations. Sensor states may contain non-numeric values like 'unavailable' or 'unknown' "

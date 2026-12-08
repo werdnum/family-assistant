@@ -211,10 +211,9 @@ COMMUNICATION_TOOLS_DEFINITION: list[ToolDefinition] = [
         "function": {
             "name": "send_message_to_user",
             "description": (
-                "Sends a textual message to another known user. Use this tool ONLY when explicitly requested to message a specific person (e.g., 'Tell Alice...'). "
-                "Do NOT use this tool for reminders or notifications unless specifically asked to notify another person. "
-                "For normal reminders, simply write the text in your response and it will be delivered to the current user automatically. "
-                "You MUST use the recipient's Chat ID as the target, which is listed in the 'Known users' section of your household context. "
+                "Sends a textual message to another known user, for when you are asked to message a specific person (e.g., 'Tell Alice...'). "
+                "Your final response already reaches the current user, so reminders and replies to them go in that response, not through this tool. "
+                "The target is the recipient's Chat ID, listed in the 'Known users' section of your household context. "
                 "Optionally, you can include attachments with the message.\n\n"
                 "The target must be an existing conversation that an authorized user has already used to talk to the assistant; invented or guessed IDs are rejected.\n\n"
                 "Returns: A string indicating the result. "

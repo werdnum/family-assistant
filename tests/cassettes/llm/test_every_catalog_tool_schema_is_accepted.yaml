@@ -446,9 +446,9 @@ interactions:
       this MCP server. Omit to list every server."}},"required":[]},"type":"function"},{"description":"Create
       a new automation (event-triggered or schedule-based).\n\nEvent automations trigger
       when specific events occur (e.g., email received, calendar event).\nSchedule
-      automations run on a recurring schedule using RRULE format.\n\nIMPORTANT: Times
-      in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
-      timezone, NOT UTC. For example, if the user is in Australia/Sydney and asks
+      automations run on a recurring schedule using RRULE format.\n\nTimes in RRULE
+      strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
+      timezone, not UTC. For example, if the user is in Australia/Sydney and asks
       for\n\"every day at 9am\", use BYHOUR=9 \u2014 the system will schedule it at
       9am Sydney time.\n\nExamples:\n- Event: \"Send me a reminder when I receive
       an email from work\"\n- Schedule: \"Wake me up every weekday at 7am\" (RRULE:
@@ -513,17 +513,17 @@ interactions:
       a new event to a calendar: the default calendar unless calendar_id names another
       one (for example ''google:primary'' for the requesting user''s own Google calendar).
       Can create single or recurring events. Use this to schedule appointments, reminders
-      with duration, or block out time. Never invites anyone. IMPORTANT: Always use
-      search_calendar_events first to check for existing similar events and avoid
-      creating duplicates.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
+      with duration, or block out time. Never invites anyone. Check search_calendar_events
+      for a similar existing event first, so you don''t create a duplicate.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
       title or brief summary of the event."},"start_time":{"type":"string","description":"The
-      start date or datetime of the event in ISO 8601 format. MUST include timezone
-      offset (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
+      start date or datetime of the event in ISO 8601 format, with a timezone offset
+      on a datetime (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
       for all-day)."},"end_time":{"type":"string","description":"The end date or datetime
-      of the event in ISO 8601 format. MUST include timezone offset. For all-day events
-      ending on May 21, use ''2025-05-22'' (one day after the last included day)."},"description":{"type":"string","description":"Optional
-      detailed description of the event."},"all_day":{"type":"boolean","description":"True
-      for all-day events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
+      of the event in ISO 8601 format, with a timezone offset on a datetime. For all-day
+      events ending on May 21, use ''2025-05-22'' (one day after the last included
+      day)."},"description":{"type":"string","description":"Optional detailed description
+      of the event."},"all_day":{"type":"boolean","description":"True for all-day
+      events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
       iCalendar RRULE string for recurring events. Examples: ''FREQ=WEEKLY;BYDAY=MO,WE,FR''
       for every Mon/Wed/Fri, ''FREQ=MONTHLY;BYMONTHDAY=15'' for 15th of each month."},"bypass_duplicate_check":{"type":"boolean","description":"Set
       to true to bypass duplicate detection and create the event anyway. Use this
@@ -621,24 +621,22 @@ interactions:
       maximum characters of content and of each tool call''s arguments per row. Default
       is 4000 for a lookup by turn_id, tool_call_ids or message_ids and 300 for a
       search or listing; maximum is 20000."}},"required":[]},"type":"function"},{"description":"Sends
-      a textual message to another known user. Use this tool ONLY when explicitly
-      requested to message a specific person (e.g., ''Tell Alice...''). Do NOT use
-      this tool for reminders or notifications unless specifically asked to notify
-      another person. For normal reminders, simply write the text in your response
-      and it will be delivered to the current user automatically. You MUST use the
-      recipient''s Chat ID as the target, which is listed in the ''Known users'' section
-      of your household context. Optionally, you can include attachments with the
-      message.\n\nThe target must be an existing conversation that an authorized user
-      has already used to talk to the assistant; invented or guessed IDs are rejected.\n\nReturns:
-      A string indicating the result. On success, returns ''Message sent successfully
-      to user with Chat ID [chat_id].''. If message is sent but history recording
-      fails, returns ''Message sent to user with Chat ID [chat_id], but failed to
-      record in history.''. On error, returns ''Error: Could not send message to Chat
-      ID [chat_id]. Details: [error details]'', ''Error: Chat interface not available.'',
-      ''Error: Chat ID [chat_id] is not a known conversation with an authorized user
-      of this assistant.'', or ''Error: Cannot use send_message_to_user tool to send
-      a message to the user you are already replying to. The user will receive your
-      final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
+      a textual message to another known user, for when you are asked to message a
+      specific person (e.g., ''Tell Alice...''). Your final response already reaches
+      the current user, so reminders and replies to them go in that response, not
+      through this tool. The target is the recipient''s Chat ID, listed in the ''Known
+      users'' section of your household context. Optionally, you can include attachments
+      with the message.\n\nThe target must be an existing conversation that an authorized
+      user has already used to talk to the assistant; invented or guessed IDs are
+      rejected.\n\nReturns: A string indicating the result. On success, returns ''Message
+      sent successfully to user with Chat ID [chat_id].''. If message is sent but
+      history recording fails, returns ''Message sent to user with Chat ID [chat_id],
+      but failed to record in history.''. On error, returns ''Error: Could not send
+      message to Chat ID [chat_id]. Details: [error details]'', ''Error: Chat interface
+      not available.'', ''Error: Chat ID [chat_id] is not a known conversation with
+      an authorized user of this assistant.'', or ''Error: Cannot use send_message_to_user
+      tool to send a message to the user you are already replying to. The user will
+      receive your final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
       conversation ID of the recipient. For Telegram conversations, this is the numeric
       Chat ID. For web conversations, this is a UUID. The ID must be from a known
       conversation provided in the system context, and must belong to an authorized
@@ -1261,13 +1259,12 @@ interactions:
       \"ISO 8601 timestamp\",\n  \"significant_changes_only\": boolean,\n  \"entities\":
       [\n    {\n      \"entity_id\": \"sensor.example\",\n      \"states\": [\n        {\n          \"state\":
       \"value or unavailable/unknown/null\",\n          \"attributes\": {...},\n          \"last_changed\":
-      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nIMPORTANT:
-      For data visualization, it''s recommended to retrieve history as an attachment
-      first (using this tool), then pass the attachment to visualization tools. This
-      allows the LLM to see the inferred JSON schema, making it much easier to understand
-      the data structure and create correct visualizations. Sensor states may contain
-      non-numeric values like ''unavailable'' or ''unknown'' that should be filtered
-      before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
+      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nFor
+      data visualization, retrieve history as an attachment first (using this tool),
+      then pass the attachment to visualization tools. This allows the LLM to see
+      the inferred JSON schema, making it much easier to understand the data structure
+      and create correct visualizations. Sensor states may contain non-numeric values
+      like ''unavailable'' or ''unknown'' that should be filtered before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
       list of entity IDs to retrieve history for (e.g., [''sensor.temperature'', ''light.living_room'']).
       If not provided, retrieves history for all entities. Be cautious with all entities
       as it may return a large dataset."},"start_time":{"type":"string","description":"Optional
@@ -1450,9 +1447,9 @@ interactions:
       close the before and after frames must be (default: 60)."}},"required":["camera_id","start_time","end_time","condition"]},"type":"function"},{"description":"Spawn
       an isolated AI coding agent to handle a standalone task. The worker runs in
       a sandboxed container with access to the shared workspace and can use Claude
-      Code or Gemini CLI to complete coding tasks.\n\nIMPORTANT: Workers have NO access
-      to Family Assistant tools or data (no notes, calendar, documents, Home Assistant,
-      etc.). They are raw coding agents only. For complex tasks that need Family Assistant
+      Code or Gemini CLI to complete coding tasks.\n\nWorkers have no access to Family
+      Assistant tools or data (no notes, calendar, documents, Home Assistant, etc.).
+      They are raw coding agents only. For complex tasks that need Family Assistant
       context, delegate to the complex_tasks profile instead.\n\nUse this for:\n-
       Coding tasks requiring file manipulation in the shared workspace\n- Data processing
       or analysis of files\n- Tasks that need general-purpose computing (scripts,
@@ -1992,9 +1989,9 @@ interactions:
       this MCP server. Omit to list every server."}},"required":[]},"type":"function"},{"description":"Create
       a new automation (event-triggered or schedule-based).\n\nEvent automations trigger
       when specific events occur (e.g., email received, calendar event).\nSchedule
-      automations run on a recurring schedule using RRULE format.\n\nIMPORTANT: Times
-      in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
-      timezone, NOT UTC. For example, if the user is in Australia/Sydney and asks
+      automations run on a recurring schedule using RRULE format.\n\nTimes in RRULE
+      strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
+      timezone, not UTC. For example, if the user is in Australia/Sydney and asks
       for\n\"every day at 9am\", use BYHOUR=9 \u2014 the system will schedule it at
       9am Sydney time.\n\nExamples:\n- Event: \"Send me a reminder when I receive
       an email from work\"\n- Schedule: \"Wake me up every weekday at 7am\" (RRULE:
@@ -2059,17 +2056,17 @@ interactions:
       a new event to a calendar: the default calendar unless calendar_id names another
       one (for example ''google:primary'' for the requesting user''s own Google calendar).
       Can create single or recurring events. Use this to schedule appointments, reminders
-      with duration, or block out time. Never invites anyone. IMPORTANT: Always use
-      search_calendar_events first to check for existing similar events and avoid
-      creating duplicates.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
+      with duration, or block out time. Never invites anyone. Check search_calendar_events
+      for a similar existing event first, so you don''t create a duplicate.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
       title or brief summary of the event."},"start_time":{"type":"string","description":"The
-      start date or datetime of the event in ISO 8601 format. MUST include timezone
-      offset (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
+      start date or datetime of the event in ISO 8601 format, with a timezone offset
+      on a datetime (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
       for all-day)."},"end_time":{"type":"string","description":"The end date or datetime
-      of the event in ISO 8601 format. MUST include timezone offset. For all-day events
-      ending on May 21, use ''2025-05-22'' (one day after the last included day)."},"description":{"type":"string","description":"Optional
-      detailed description of the event."},"all_day":{"type":"boolean","description":"True
-      for all-day events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
+      of the event in ISO 8601 format, with a timezone offset on a datetime. For all-day
+      events ending on May 21, use ''2025-05-22'' (one day after the last included
+      day)."},"description":{"type":"string","description":"Optional detailed description
+      of the event."},"all_day":{"type":"boolean","description":"True for all-day
+      events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
       iCalendar RRULE string for recurring events. Examples: ''FREQ=WEEKLY;BYDAY=MO,WE,FR''
       for every Mon/Wed/Fri, ''FREQ=MONTHLY;BYMONTHDAY=15'' for 15th of each month."},"bypass_duplicate_check":{"type":"boolean","description":"Set
       to true to bypass duplicate detection and create the event anyway. Use this
@@ -2167,24 +2164,22 @@ interactions:
       maximum characters of content and of each tool call''s arguments per row. Default
       is 4000 for a lookup by turn_id, tool_call_ids or message_ids and 300 for a
       search or listing; maximum is 20000."}},"required":[]},"type":"function"},{"description":"Sends
-      a textual message to another known user. Use this tool ONLY when explicitly
-      requested to message a specific person (e.g., ''Tell Alice...''). Do NOT use
-      this tool for reminders or notifications unless specifically asked to notify
-      another person. For normal reminders, simply write the text in your response
-      and it will be delivered to the current user automatically. You MUST use the
-      recipient''s Chat ID as the target, which is listed in the ''Known users'' section
-      of your household context. Optionally, you can include attachments with the
-      message.\n\nThe target must be an existing conversation that an authorized user
-      has already used to talk to the assistant; invented or guessed IDs are rejected.\n\nReturns:
-      A string indicating the result. On success, returns ''Message sent successfully
-      to user with Chat ID [chat_id].''. If message is sent but history recording
-      fails, returns ''Message sent to user with Chat ID [chat_id], but failed to
-      record in history.''. On error, returns ''Error: Could not send message to Chat
-      ID [chat_id]. Details: [error details]'', ''Error: Chat interface not available.'',
-      ''Error: Chat ID [chat_id] is not a known conversation with an authorized user
-      of this assistant.'', or ''Error: Cannot use send_message_to_user tool to send
-      a message to the user you are already replying to. The user will receive your
-      final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
+      a textual message to another known user, for when you are asked to message a
+      specific person (e.g., ''Tell Alice...''). Your final response already reaches
+      the current user, so reminders and replies to them go in that response, not
+      through this tool. The target is the recipient''s Chat ID, listed in the ''Known
+      users'' section of your household context. Optionally, you can include attachments
+      with the message.\n\nThe target must be an existing conversation that an authorized
+      user has already used to talk to the assistant; invented or guessed IDs are
+      rejected.\n\nReturns: A string indicating the result. On success, returns ''Message
+      sent successfully to user with Chat ID [chat_id].''. If message is sent but
+      history recording fails, returns ''Message sent to user with Chat ID [chat_id],
+      but failed to record in history.''. On error, returns ''Error: Could not send
+      message to Chat ID [chat_id]. Details: [error details]'', ''Error: Chat interface
+      not available.'', ''Error: Chat ID [chat_id] is not a known conversation with
+      an authorized user of this assistant.'', or ''Error: Cannot use send_message_to_user
+      tool to send a message to the user you are already replying to. The user will
+      receive your final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
       conversation ID of the recipient. For Telegram conversations, this is the numeric
       Chat ID. For web conversations, this is a UUID. The ID must be from a known
       conversation provided in the system context, and must belong to an authorized
@@ -2852,13 +2847,12 @@ interactions:
       \"ISO 8601 timestamp\",\n  \"significant_changes_only\": boolean,\n  \"entities\":
       [\n    {\n      \"entity_id\": \"sensor.example\",\n      \"states\": [\n        {\n          \"state\":
       \"value or unavailable/unknown/null\",\n          \"attributes\": {...},\n          \"last_changed\":
-      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nIMPORTANT:
-      For data visualization, it''s recommended to retrieve history as an attachment
-      first (using this tool), then pass the attachment to visualization tools. This
-      allows the LLM to see the inferred JSON schema, making it much easier to understand
-      the data structure and create correct visualizations. Sensor states may contain
-      non-numeric values like ''unavailable'' or ''unknown'' that should be filtered
-      before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
+      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nFor
+      data visualization, retrieve history as an attachment first (using this tool),
+      then pass the attachment to visualization tools. This allows the LLM to see
+      the inferred JSON schema, making it much easier to understand the data structure
+      and create correct visualizations. Sensor states may contain non-numeric values
+      like ''unavailable'' or ''unknown'' that should be filtered before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
       list of entity IDs to retrieve history for (e.g., [''sensor.temperature'', ''light.living_room'']).
       If not provided, retrieves history for all entities. Be cautious with all entities
       as it may return a large dataset."},"start_time":{"type":"string","description":"Optional
@@ -3041,9 +3035,9 @@ interactions:
       close the before and after frames must be (default: 60)."}},"required":["camera_id","start_time","end_time","condition"]},"type":"function"},{"description":"Spawn
       an isolated AI coding agent to handle a standalone task. The worker runs in
       a sandboxed container with access to the shared workspace and can use Claude
-      Code or Gemini CLI to complete coding tasks.\n\nIMPORTANT: Workers have NO access
-      to Family Assistant tools or data (no notes, calendar, documents, Home Assistant,
-      etc.). They are raw coding agents only. For complex tasks that need Family Assistant
+      Code or Gemini CLI to complete coding tasks.\n\nWorkers have no access to Family
+      Assistant tools or data (no notes, calendar, documents, Home Assistant, etc.).
+      They are raw coding agents only. For complex tasks that need Family Assistant
       context, delegate to the complex_tasks profile instead.\n\nUse this for:\n-
       Coding tasks requiring file manipulation in the shared workspace\n- Data processing
       or analysis of files\n- Tasks that need general-purpose computing (scripts,
@@ -3582,9 +3576,9 @@ interactions:
       this MCP server. Omit to list every server."}},"required":[]},"type":"function"},{"description":"Create
       a new automation (event-triggered or schedule-based).\n\nEvent automations trigger
       when specific events occur (e.g., email received, calendar event).\nSchedule
-      automations run on a recurring schedule using RRULE format.\n\nIMPORTANT: Times
-      in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
-      timezone, NOT UTC. For example, if the user is in Australia/Sydney and asks
+      automations run on a recurring schedule using RRULE format.\n\nTimes in RRULE
+      strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
+      timezone, not UTC. For example, if the user is in Australia/Sydney and asks
       for\n\"every day at 9am\", use BYHOUR=9 \u2014 the system will schedule it at
       9am Sydney time.\n\nExamples:\n- Event: \"Send me a reminder when I receive
       an email from work\"\n- Schedule: \"Wake me up every weekday at 7am\" (RRULE:
@@ -3649,17 +3643,17 @@ interactions:
       a new event to a calendar: the default calendar unless calendar_id names another
       one (for example ''google:primary'' for the requesting user''s own Google calendar).
       Can create single or recurring events. Use this to schedule appointments, reminders
-      with duration, or block out time. Never invites anyone. IMPORTANT: Always use
-      search_calendar_events first to check for existing similar events and avoid
-      creating duplicates.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
+      with duration, or block out time. Never invites anyone. Check search_calendar_events
+      for a similar existing event first, so you don''t create a duplicate.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
       title or brief summary of the event."},"start_time":{"type":"string","description":"The
-      start date or datetime of the event in ISO 8601 format. MUST include timezone
-      offset (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
+      start date or datetime of the event in ISO 8601 format, with a timezone offset
+      on a datetime (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
       for all-day)."},"end_time":{"type":"string","description":"The end date or datetime
-      of the event in ISO 8601 format. MUST include timezone offset. For all-day events
-      ending on May 21, use ''2025-05-22'' (one day after the last included day)."},"description":{"type":"string","description":"Optional
-      detailed description of the event."},"all_day":{"type":"boolean","description":"True
-      for all-day events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
+      of the event in ISO 8601 format, with a timezone offset on a datetime. For all-day
+      events ending on May 21, use ''2025-05-22'' (one day after the last included
+      day)."},"description":{"type":"string","description":"Optional detailed description
+      of the event."},"all_day":{"type":"boolean","description":"True for all-day
+      events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
       iCalendar RRULE string for recurring events. Examples: ''FREQ=WEEKLY;BYDAY=MO,WE,FR''
       for every Mon/Wed/Fri, ''FREQ=MONTHLY;BYMONTHDAY=15'' for 15th of each month."},"bypass_duplicate_check":{"type":"boolean","description":"Set
       to true to bypass duplicate detection and create the event anyway. Use this
@@ -3757,24 +3751,22 @@ interactions:
       maximum characters of content and of each tool call''s arguments per row. Default
       is 4000 for a lookup by turn_id, tool_call_ids or message_ids and 300 for a
       search or listing; maximum is 20000."}},"required":[]},"type":"function"},{"description":"Sends
-      a textual message to another known user. Use this tool ONLY when explicitly
-      requested to message a specific person (e.g., ''Tell Alice...''). Do NOT use
-      this tool for reminders or notifications unless specifically asked to notify
-      another person. For normal reminders, simply write the text in your response
-      and it will be delivered to the current user automatically. You MUST use the
-      recipient''s Chat ID as the target, which is listed in the ''Known users'' section
-      of your household context. Optionally, you can include attachments with the
-      message.\n\nThe target must be an existing conversation that an authorized user
-      has already used to talk to the assistant; invented or guessed IDs are rejected.\n\nReturns:
-      A string indicating the result. On success, returns ''Message sent successfully
-      to user with Chat ID [chat_id].''. If message is sent but history recording
-      fails, returns ''Message sent to user with Chat ID [chat_id], but failed to
-      record in history.''. On error, returns ''Error: Could not send message to Chat
-      ID [chat_id]. Details: [error details]'', ''Error: Chat interface not available.'',
-      ''Error: Chat ID [chat_id] is not a known conversation with an authorized user
-      of this assistant.'', or ''Error: Cannot use send_message_to_user tool to send
-      a message to the user you are already replying to. The user will receive your
-      final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
+      a textual message to another known user, for when you are asked to message a
+      specific person (e.g., ''Tell Alice...''). Your final response already reaches
+      the current user, so reminders and replies to them go in that response, not
+      through this tool. The target is the recipient''s Chat ID, listed in the ''Known
+      users'' section of your household context. Optionally, you can include attachments
+      with the message.\n\nThe target must be an existing conversation that an authorized
+      user has already used to talk to the assistant; invented or guessed IDs are
+      rejected.\n\nReturns: A string indicating the result. On success, returns ''Message
+      sent successfully to user with Chat ID [chat_id].''. If message is sent but
+      history recording fails, returns ''Message sent to user with Chat ID [chat_id],
+      but failed to record in history.''. On error, returns ''Error: Could not send
+      message to Chat ID [chat_id]. Details: [error details]'', ''Error: Chat interface
+      not available.'', ''Error: Chat ID [chat_id] is not a known conversation with
+      an authorized user of this assistant.'', or ''Error: Cannot use send_message_to_user
+      tool to send a message to the user you are already replying to. The user will
+      receive your final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
       conversation ID of the recipient. For Telegram conversations, this is the numeric
       Chat ID. For web conversations, this is a UUID. The ID must be from a known
       conversation provided in the system context, and must belong to an authorized
@@ -4474,13 +4466,12 @@ interactions:
       \"ISO 8601 timestamp\",\n  \"significant_changes_only\": boolean,\n  \"entities\":
       [\n    {\n      \"entity_id\": \"sensor.example\",\n      \"states\": [\n        {\n          \"state\":
       \"value or unavailable/unknown/null\",\n          \"attributes\": {...},\n          \"last_changed\":
-      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nIMPORTANT:
-      For data visualization, it''s recommended to retrieve history as an attachment
-      first (using this tool), then pass the attachment to visualization tools. This
-      allows the LLM to see the inferred JSON schema, making it much easier to understand
-      the data structure and create correct visualizations. Sensor states may contain
-      non-numeric values like ''unavailable'' or ''unknown'' that should be filtered
-      before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
+      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nFor
+      data visualization, retrieve history as an attachment first (using this tool),
+      then pass the attachment to visualization tools. This allows the LLM to see
+      the inferred JSON schema, making it much easier to understand the data structure
+      and create correct visualizations. Sensor states may contain non-numeric values
+      like ''unavailable'' or ''unknown'' that should be filtered before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
       list of entity IDs to retrieve history for (e.g., [''sensor.temperature'', ''light.living_room'']).
       If not provided, retrieves history for all entities. Be cautious with all entities
       as it may return a large dataset."},"start_time":{"type":"string","description":"Optional
@@ -4663,9 +4654,9 @@ interactions:
       close the before and after frames must be (default: 60)."}},"required":["camera_id","start_time","end_time","condition"]},"type":"function"},{"description":"Spawn
       an isolated AI coding agent to handle a standalone task. The worker runs in
       a sandboxed container with access to the shared workspace and can use Claude
-      Code or Gemini CLI to complete coding tasks.\n\nIMPORTANT: Workers have NO access
-      to Family Assistant tools or data (no notes, calendar, documents, Home Assistant,
-      etc.). They are raw coding agents only. For complex tasks that need Family Assistant
+      Code or Gemini CLI to complete coding tasks.\n\nWorkers have no access to Family
+      Assistant tools or data (no notes, calendar, documents, Home Assistant, etc.).
+      They are raw coding agents only. For complex tasks that need Family Assistant
       context, delegate to the complex_tasks profile instead.\n\nUse this for:\n-
       Coding tasks requiring file manipulation in the shared workspace\n- Data processing
       or analysis of files\n- Tasks that need general-purpose computing (scripts,
@@ -5203,9 +5194,9 @@ interactions:
       this MCP server. Omit to list every server."}},"required":[]},"type":"function"},{"description":"Create
       a new automation (event-triggered or schedule-based).\n\nEvent automations trigger
       when specific events occur (e.g., email received, calendar event).\nSchedule
-      automations run on a recurring schedule using RRULE format.\n\nIMPORTANT: Times
-      in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
-      timezone, NOT UTC. For example, if the user is in Australia/Sydney and asks
+      automations run on a recurring schedule using RRULE format.\n\nTimes in RRULE
+      strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
+      timezone, not UTC. For example, if the user is in Australia/Sydney and asks
       for\n\"every day at 9am\", use BYHOUR=9 \u2014 the system will schedule it at
       9am Sydney time.\n\nExamples:\n- Event: \"Send me a reminder when I receive
       an email from work\"\n- Schedule: \"Wake me up every weekday at 7am\" (RRULE:
@@ -5270,17 +5261,17 @@ interactions:
       a new event to a calendar: the default calendar unless calendar_id names another
       one (for example ''google:primary'' for the requesting user''s own Google calendar).
       Can create single or recurring events. Use this to schedule appointments, reminders
-      with duration, or block out time. Never invites anyone. IMPORTANT: Always use
-      search_calendar_events first to check for existing similar events and avoid
-      creating duplicates.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
+      with duration, or block out time. Never invites anyone. Check search_calendar_events
+      for a similar existing event first, so you don''t create a duplicate.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
       title or brief summary of the event."},"start_time":{"type":"string","description":"The
-      start date or datetime of the event in ISO 8601 format. MUST include timezone
-      offset (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
+      start date or datetime of the event in ISO 8601 format, with a timezone offset
+      on a datetime (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
       for all-day)."},"end_time":{"type":"string","description":"The end date or datetime
-      of the event in ISO 8601 format. MUST include timezone offset. For all-day events
-      ending on May 21, use ''2025-05-22'' (one day after the last included day)."},"description":{"type":"string","description":"Optional
-      detailed description of the event."},"all_day":{"type":"boolean","description":"True
-      for all-day events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
+      of the event in ISO 8601 format, with a timezone offset on a datetime. For all-day
+      events ending on May 21, use ''2025-05-22'' (one day after the last included
+      day)."},"description":{"type":"string","description":"Optional detailed description
+      of the event."},"all_day":{"type":"boolean","description":"True for all-day
+      events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
       iCalendar RRULE string for recurring events. Examples: ''FREQ=WEEKLY;BYDAY=MO,WE,FR''
       for every Mon/Wed/Fri, ''FREQ=MONTHLY;BYMONTHDAY=15'' for 15th of each month."},"bypass_duplicate_check":{"type":"boolean","description":"Set
       to true to bypass duplicate detection and create the event anyway. Use this
@@ -5378,24 +5369,22 @@ interactions:
       maximum characters of content and of each tool call''s arguments per row. Default
       is 4000 for a lookup by turn_id, tool_call_ids or message_ids and 300 for a
       search or listing; maximum is 20000."}},"required":[]},"type":"function"},{"description":"Sends
-      a textual message to another known user. Use this tool ONLY when explicitly
-      requested to message a specific person (e.g., ''Tell Alice...''). Do NOT use
-      this tool for reminders or notifications unless specifically asked to notify
-      another person. For normal reminders, simply write the text in your response
-      and it will be delivered to the current user automatically. You MUST use the
-      recipient''s Chat ID as the target, which is listed in the ''Known users'' section
-      of your household context. Optionally, you can include attachments with the
-      message.\n\nThe target must be an existing conversation that an authorized user
-      has already used to talk to the assistant; invented or guessed IDs are rejected.\n\nReturns:
-      A string indicating the result. On success, returns ''Message sent successfully
-      to user with Chat ID [chat_id].''. If message is sent but history recording
-      fails, returns ''Message sent to user with Chat ID [chat_id], but failed to
-      record in history.''. On error, returns ''Error: Could not send message to Chat
-      ID [chat_id]. Details: [error details]'', ''Error: Chat interface not available.'',
-      ''Error: Chat ID [chat_id] is not a known conversation with an authorized user
-      of this assistant.'', or ''Error: Cannot use send_message_to_user tool to send
-      a message to the user you are already replying to. The user will receive your
-      final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
+      a textual message to another known user, for when you are asked to message a
+      specific person (e.g., ''Tell Alice...''). Your final response already reaches
+      the current user, so reminders and replies to them go in that response, not
+      through this tool. The target is the recipient''s Chat ID, listed in the ''Known
+      users'' section of your household context. Optionally, you can include attachments
+      with the message.\n\nThe target must be an existing conversation that an authorized
+      user has already used to talk to the assistant; invented or guessed IDs are
+      rejected.\n\nReturns: A string indicating the result. On success, returns ''Message
+      sent successfully to user with Chat ID [chat_id].''. If message is sent but
+      history recording fails, returns ''Message sent to user with Chat ID [chat_id],
+      but failed to record in history.''. On error, returns ''Error: Could not send
+      message to Chat ID [chat_id]. Details: [error details]'', ''Error: Chat interface
+      not available.'', ''Error: Chat ID [chat_id] is not a known conversation with
+      an authorized user of this assistant.'', or ''Error: Cannot use send_message_to_user
+      tool to send a message to the user you are already replying to. The user will
+      receive your final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
       conversation ID of the recipient. For Telegram conversations, this is the numeric
       Chat ID. For web conversations, this is a UUID. The ID must be from a known
       conversation provided in the system context, and must belong to an authorized
@@ -6112,13 +6101,12 @@ interactions:
       \"ISO 8601 timestamp\",\n  \"significant_changes_only\": boolean,\n  \"entities\":
       [\n    {\n      \"entity_id\": \"sensor.example\",\n      \"states\": [\n        {\n          \"state\":
       \"value or unavailable/unknown/null\",\n          \"attributes\": {...},\n          \"last_changed\":
-      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nIMPORTANT:
-      For data visualization, it''s recommended to retrieve history as an attachment
-      first (using this tool), then pass the attachment to visualization tools. This
-      allows the LLM to see the inferred JSON schema, making it much easier to understand
-      the data structure and create correct visualizations. Sensor states may contain
-      non-numeric values like ''unavailable'' or ''unknown'' that should be filtered
-      before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
+      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nFor
+      data visualization, retrieve history as an attachment first (using this tool),
+      then pass the attachment to visualization tools. This allows the LLM to see
+      the inferred JSON schema, making it much easier to understand the data structure
+      and create correct visualizations. Sensor states may contain non-numeric values
+      like ''unavailable'' or ''unknown'' that should be filtered before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
       list of entity IDs to retrieve history for (e.g., [''sensor.temperature'', ''light.living_room'']).
       If not provided, retrieves history for all entities. Be cautious with all entities
       as it may return a large dataset."},"start_time":{"type":"string","description":"Optional
@@ -6301,9 +6289,9 @@ interactions:
       close the before and after frames must be (default: 60)."}},"required":["camera_id","start_time","end_time","condition"]},"type":"function"},{"description":"Spawn
       an isolated AI coding agent to handle a standalone task. The worker runs in
       a sandboxed container with access to the shared workspace and can use Claude
-      Code or Gemini CLI to complete coding tasks.\n\nIMPORTANT: Workers have NO access
-      to Family Assistant tools or data (no notes, calendar, documents, Home Assistant,
-      etc.). They are raw coding agents only. For complex tasks that need Family Assistant
+      Code or Gemini CLI to complete coding tasks.\n\nWorkers have no access to Family
+      Assistant tools or data (no notes, calendar, documents, Home Assistant, etc.).
+      They are raw coding agents only. For complex tasks that need Family Assistant
       context, delegate to the complex_tasks profile instead.\n\nUse this for:\n-
       Coding tasks requiring file manipulation in the shared workspace\n- Data processing
       or analysis of files\n- Tasks that need general-purpose computing (scripts,
@@ -6841,9 +6829,9 @@ interactions:
       this MCP server. Omit to list every server."}},"required":[]},"type":"function"},{"description":"Create
       a new automation (event-triggered or schedule-based).\n\nEvent automations trigger
       when specific events occur (e.g., email received, calendar event).\nSchedule
-      automations run on a recurring schedule using RRULE format.\n\nIMPORTANT: Times
-      in RRULE strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
-      timezone, NOT UTC. For example, if the user is in Australia/Sydney and asks
+      automations run on a recurring schedule using RRULE format.\n\nTimes in RRULE
+      strings (BYHOUR, BYMINUTE, etc.) are interpreted in the user''s\nconfigured
+      timezone, not UTC. For example, if the user is in Australia/Sydney and asks
       for\n\"every day at 9am\", use BYHOUR=9 \u2014 the system will schedule it at
       9am Sydney time.\n\nExamples:\n- Event: \"Send me a reminder when I receive
       an email from work\"\n- Schedule: \"Wake me up every weekday at 7am\" (RRULE:
@@ -6908,17 +6896,17 @@ interactions:
       a new event to a calendar: the default calendar unless calendar_id names another
       one (for example ''google:primary'' for the requesting user''s own Google calendar).
       Can create single or recurring events. Use this to schedule appointments, reminders
-      with duration, or block out time. Never invites anyone. IMPORTANT: Always use
-      search_calendar_events first to check for existing similar events and avoid
-      creating duplicates.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
+      with duration, or block out time. Never invites anyone. Check search_calendar_events
+      for a similar existing event first, so you don''t create a duplicate.","name":"add_calendar_event","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"The
       title or brief summary of the event."},"start_time":{"type":"string","description":"The
-      start date or datetime of the event in ISO 8601 format. MUST include timezone
-      offset (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
+      start date or datetime of the event in ISO 8601 format, with a timezone offset
+      on a datetime (e.g., ''2025-05-20T09:00:00+02:00'' for timed event, ''2025-05-21''
       for all-day)."},"end_time":{"type":"string","description":"The end date or datetime
-      of the event in ISO 8601 format. MUST include timezone offset. For all-day events
-      ending on May 21, use ''2025-05-22'' (one day after the last included day)."},"description":{"type":"string","description":"Optional
-      detailed description of the event."},"all_day":{"type":"boolean","description":"True
-      for all-day events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
+      of the event in ISO 8601 format, with a timezone offset on a datetime. For all-day
+      events ending on May 21, use ''2025-05-22'' (one day after the last included
+      day)."},"description":{"type":"string","description":"Optional detailed description
+      of the event."},"all_day":{"type":"boolean","description":"True for all-day
+      events, False for timed events (default: False)"},"recurrence_rule":{"type":"string","description":"Optional
       iCalendar RRULE string for recurring events. Examples: ''FREQ=WEEKLY;BYDAY=MO,WE,FR''
       for every Mon/Wed/Fri, ''FREQ=MONTHLY;BYMONTHDAY=15'' for 15th of each month."},"bypass_duplicate_check":{"type":"boolean","description":"Set
       to true to bypass duplicate detection and create the event anyway. Use this
@@ -7016,24 +7004,22 @@ interactions:
       maximum characters of content and of each tool call''s arguments per row. Default
       is 4000 for a lookup by turn_id, tool_call_ids or message_ids and 300 for a
       search or listing; maximum is 20000."}},"required":[]},"type":"function"},{"description":"Sends
-      a textual message to another known user. Use this tool ONLY when explicitly
-      requested to message a specific person (e.g., ''Tell Alice...''). Do NOT use
-      this tool for reminders or notifications unless specifically asked to notify
-      another person. For normal reminders, simply write the text in your response
-      and it will be delivered to the current user automatically. You MUST use the
-      recipient''s Chat ID as the target, which is listed in the ''Known users'' section
-      of your household context. Optionally, you can include attachments with the
-      message.\n\nThe target must be an existing conversation that an authorized user
-      has already used to talk to the assistant; invented or guessed IDs are rejected.\n\nReturns:
-      A string indicating the result. On success, returns ''Message sent successfully
-      to user with Chat ID [chat_id].''. If message is sent but history recording
-      fails, returns ''Message sent to user with Chat ID [chat_id], but failed to
-      record in history.''. On error, returns ''Error: Could not send message to Chat
-      ID [chat_id]. Details: [error details]'', ''Error: Chat interface not available.'',
-      ''Error: Chat ID [chat_id] is not a known conversation with an authorized user
-      of this assistant.'', or ''Error: Cannot use send_message_to_user tool to send
-      a message to the user you are already replying to. The user will receive your
-      final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
+      a textual message to another known user, for when you are asked to message a
+      specific person (e.g., ''Tell Alice...''). Your final response already reaches
+      the current user, so reminders and replies to them go in that response, not
+      through this tool. The target is the recipient''s Chat ID, listed in the ''Known
+      users'' section of your household context. Optionally, you can include attachments
+      with the message.\n\nThe target must be an existing conversation that an authorized
+      user has already used to talk to the assistant; invented or guessed IDs are
+      rejected.\n\nReturns: A string indicating the result. On success, returns ''Message
+      sent successfully to user with Chat ID [chat_id].''. If message is sent but
+      history recording fails, returns ''Message sent to user with Chat ID [chat_id],
+      but failed to record in history.''. On error, returns ''Error: Could not send
+      message to Chat ID [chat_id]. Details: [error details]'', ''Error: Chat interface
+      not available.'', ''Error: Chat ID [chat_id] is not a known conversation with
+      an authorized user of this assistant.'', or ''Error: Cannot use send_message_to_user
+      tool to send a message to the user you are already replying to. The user will
+      receive your final response directly in this conversation.''.","name":"send_message_to_user","parameters":{"type":"object","properties":{"target_chat_id":{"type":"string","description":"The
       conversation ID of the recipient. For Telegram conversations, this is the numeric
       Chat ID. For web conversations, this is a UUID. The ID must be from a known
       conversation provided in the system context, and must belong to an authorized
@@ -7764,13 +7750,12 @@ interactions:
       \"ISO 8601 timestamp\",\n  \"significant_changes_only\": boolean,\n  \"entities\":
       [\n    {\n      \"entity_id\": \"sensor.example\",\n      \"states\": [\n        {\n          \"state\":
       \"value or unavailable/unknown/null\",\n          \"attributes\": {...},\n          \"last_changed\":
-      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nIMPORTANT:
-      For data visualization, it''s recommended to retrieve history as an attachment
-      first (using this tool), then pass the attachment to visualization tools. This
-      allows the LLM to see the inferred JSON schema, making it much easier to understand
-      the data structure and create correct visualizations. Sensor states may contain
-      non-numeric values like ''unavailable'' or ''unknown'' that should be filtered
-      before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
+      \"ISO 8601 timestamp\",\n          \"last_updated\": \"ISO 8601 timestamp\"\n        }\n      ]\n    }\n  ]\n}\n\nFor
+      data visualization, retrieve history as an attachment first (using this tool),
+      then pass the attachment to visualization tools. This allows the LLM to see
+      the inferred JSON schema, making it much easier to understand the data structure
+      and create correct visualizations. Sensor states may contain non-numeric values
+      like ''unavailable'' or ''unknown'' that should be filtered before visualization.","name":"download_state_history","parameters":{"type":"object","properties":{"entity_ids":{"type":"array","items":{"type":"string"},"description":"Optional
       list of entity IDs to retrieve history for (e.g., [''sensor.temperature'', ''light.living_room'']).
       If not provided, retrieves history for all entities. Be cautious with all entities
       as it may return a large dataset."},"start_time":{"type":"string","description":"Optional
@@ -7953,9 +7938,9 @@ interactions:
       close the before and after frames must be (default: 60)."}},"required":["camera_id","start_time","end_time","condition"]},"type":"function"},{"description":"Spawn
       an isolated AI coding agent to handle a standalone task. The worker runs in
       a sandboxed container with access to the shared workspace and can use Claude
-      Code or Gemini CLI to complete coding tasks.\n\nIMPORTANT: Workers have NO access
-      to Family Assistant tools or data (no notes, calendar, documents, Home Assistant,
-      etc.). They are raw coding agents only. For complex tasks that need Family Assistant
+      Code or Gemini CLI to complete coding tasks.\n\nWorkers have no access to Family
+      Assistant tools or data (no notes, calendar, documents, Home Assistant, etc.).
+      They are raw coding agents only. For complex tasks that need Family Assistant
       context, delegate to the complex_tasks profile instead.\n\nUse this for:\n-
       Coding tasks requiring file manipulation in the shared workspace\n- Data processing
       or analysis of files\n- Tasks that need general-purpose computing (scripts,

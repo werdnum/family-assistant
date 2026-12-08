@@ -51,7 +51,7 @@ WORKER_TOOLS_DEFINITION: list[ToolDefinition] = [
                 "Spawn an isolated AI coding agent to handle a standalone task. "
                 "The worker runs in a sandboxed container with access to the shared workspace "
                 "and can use Claude Code or Gemini CLI to complete coding tasks.\n\n"
-                "IMPORTANT: Workers have NO access to Family Assistant tools or data (no notes, "
+                "Workers have no access to Family Assistant tools or data (no notes, "
                 "calendar, documents, Home Assistant, etc.). They are raw coding agents only. "
                 "For complex tasks that need Family Assistant context, delegate to the "
                 "complex_tasks profile instead.\n\n"

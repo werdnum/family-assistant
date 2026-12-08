@@ -18,7 +18,7 @@ name: My Skill Name
 description: One-line description shown in the skill catalog.
 ---
 
-Detailed step-by-step instructions here...
+What the skill is for, what done looks like, and what the assistant needs to know to get there...
 ```
 
 **Required frontmatter fields:**
@@ -44,9 +44,15 @@ Neither grants anything a profile's tool policy does not already allow.
 
 ## What Makes a Good Skill
 
-- **Procedural, not factual** — Skills contain step-by-step instructions, not just information. Use
-  regular notes for facts.
-- **Self-contained** — Include all the context the assistant needs to follow the instructions
+- **Know-how, not facts** — A skill says how to do something; use regular notes for facts.
+- **Goals and reasons, not scripts** — Say what the task is for, what a good result looks like, and
+  why each rule exists ("we shop on Saturdays, so the list is due Friday night"). The assistant
+  handles cases the skill didn't foresee better when it knows the reason than when it follows a
+  fixed sequence of steps. Number steps only where the order genuinely matters.
+- **Plain emphasis** — Write rules in an ordinary voice. Capitals and "IMPORTANT"/"MUST" make the
+  assistant apply a rule too rigidly, including where it doesn't fit; a stated reason works better.
+- **Self-contained** — Include all the context the assistant needs, such as household specifics it
+  could not look up
 - **Descriptive name and description** — The assistant selects skills based on the catalog entry
   alone, so the name and description must clearly convey when the skill applies
 - **Tool references** — Mention specific tool names and parameters so the assistant knows exactly
@@ -62,21 +68,15 @@ description: Guide for creating a weekly meal plan based on family preferences a
 
 # Weekly Meal Planning
 
-## Steps
+The goal is a week of dinners the family will actually cook, and one shopping list for it.
 
-1. Check the calendar for the upcoming week to identify busy evenings
-2. Search notes for family food preferences and dietary restrictions
-3. For busy evenings, suggest quick meals (30 min or less)
-4. For free evenings, suggest more elaborate recipes
-5. Ask the user to confirm or adjust the plan
-6. Create a shopping list note with all ingredients
-7. Set a reminder for the preferred grocery shopping day
-
-## Tips
-
-- Check for existing meal-related notes before starting
-- Account for leftovers (cook extra on free nights for busy night lunches)
-- Rotate proteins throughout the week for variety
+- Fit meals to the week: the calendar shows which evenings are busy, and those need something
+  quick (30 minutes or less). Free evenings can take a longer recipe, and cooking extra there
+  covers a busy night's lunch.
+- Food preferences, dietary restrictions and past meal plans are in notes. Vary the proteins
+  across the week so it doesn't repeat.
+- The plan is done when the user has confirmed or adjusted it and the ingredients are in a
+  shopping list note. If they have a usual shopping day, offer a reminder for it.
 ```
 
 ## Visibility Labels
