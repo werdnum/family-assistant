@@ -41,20 +41,21 @@ _PLAN_TEST_ROWS = 400
 async def _seed_history(db: Database, *, row_count: int) -> None:
     for index in range(row_count):
         ts = _BASE_TIME + timedelta(seconds=index)
+        extra = " biometric passport renewal" if index < 10 else ""
         await db.message_history.add_message(
             UserMessage.from_trusted_user(
                 content=(
                     f"Message number {index} discussing ordinary household errands "
-                    "and scheduling notes for the week."
+                    f"and scheduling notes for the week.{extra}"
                 )
             ),
             interface_type="web",
             conversation_id=f"conv-{index % 5}",
             timestamp=ts,
             turn_id=f"turn-{index}",
-            processing_profile_id="default_assistant"
-            if index % 2 == 0
-            else "complex_tasks",
+            processing_profile_id=(
+                "default_assistant" if index % 2 == 0 else "complex_tasks"
+            ),
             subconversation_id=None if index % 3 else f"sub-{index}",
             user_id="user-a",
         )
@@ -188,11 +189,11 @@ async def test_keyword_history_index_scans_run_once_even_under_a_nested_loop(
         pytest.skip("Full-text indexes and query plans are PostgreSQL-only")
 
     db = Database(engine=db_engine)
-    await _seed_history(db, row_count=80)
+    await _seed_history(db, row_count=_PLAN_TEST_ROWS)
 
     plan_lines = await _explain(
         db_engine,
-        _wide_keyword_query("ordinary"),
+        _wide_keyword_query("biometric"),
         analyze=True,
         session_settings=(
             "enable_seqscan",
