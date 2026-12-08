@@ -35,7 +35,7 @@ class ScriptedHomeAssistantClient(HomeAssistantClientWrapper):
         super().__init__(
             api_url="http://localhost:8123",
             token="test_token",
-            client=ha_api.Client(
+            client=ha_api.AsyncClient(
                 api_url="http://localhost:8123/api",
                 token="test_token",
             ),

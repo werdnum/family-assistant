@@ -47,10 +47,9 @@ async def test_call_action_turns_on_input_boolean(
     """Calling input_boolean.turn_on against a real HA flips the switch to 'on'."""
     base_url, token = home_assistant_service
 
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
     wrapper = HomeAssistantClientWrapper(
         api_url=base_url,
@@ -105,7 +104,7 @@ async def test_call_action_turns_on_input_boolean(
             action="turn_off",
             service_data={"entity_id": "input_boolean.test_switch"},
         )
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 @pytest.mark.integration
@@ -122,10 +121,9 @@ async def test_list_actions_returns_live_catalog(
     """
     base_url, token = home_assistant_service
 
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
     wrapper = HomeAssistantClientWrapper(
         api_url=base_url,
@@ -155,7 +153,7 @@ async def test_list_actions_returns_live_catalog(
             assert "fields" in entry
             assert "supports_response" in entry
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 @pytest.mark.integration
@@ -167,10 +165,9 @@ async def test_call_action_unknown_action_returns_error(
     """Calling a non-existent action returns a descriptive error."""
     base_url, token = home_assistant_service
 
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
     wrapper = HomeAssistantClientWrapper(
         api_url=base_url,
@@ -192,4 +189,4 @@ async def test_call_action_unknown_action_returns_error(
         assert "Error" in result.text
         assert "input_boolean.bogus_action_does_not_exist" in result.text
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()

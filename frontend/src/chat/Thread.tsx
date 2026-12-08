@@ -490,7 +490,7 @@ const SendAsThreadMenu: React.FC<{
   profiles: SendAsThreadProfile[];
   onSend: (profileId: string, tierId?: string | null) => void;
 }> = ({ profiles, onSend }) => {
-  const canSend = useAuiState((s) => s.composer.canSend && s.composer.text.trim().length > 0);
+  const canSend = useAuiState((s) => s.composer.canSend);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -638,6 +638,19 @@ const ComposerAction: React.FC<ComposerActionProps> = ({ steering, onSteer }) =>
 };
 
 const UserMessage: React.FC = () => {
+  const message = useAuiState((s) => s.message);
+  const hasVisibleContent =
+    Array.isArray(message?.content) &&
+    message.content.some((part) => {
+      if (!part || typeof part !== 'object') {
+        return false;
+      }
+      if (part.type !== 'text') {
+        return true;
+      }
+      return typeof part.text === 'string' && part.text.trim().length > 0;
+    });
+  const hasAttachments = Array.isArray(message?.attachments) && message.attachments.length > 0;
   return (
     <MessagePrimitive.Root
       className="px-4 py-2 md:px-6 animate-in slide-in-from-bottom-2 duration-200 group"
@@ -645,14 +658,16 @@ const UserMessage: React.FC = () => {
     >
       <div className="max-w-3xl mx-auto relative">
         <UserMessageAttachments />
-        <div className="flex items-end gap-2.5 justify-end min-w-0">
-          <div
-            className="max-w-full md:max-w-[75%] min-w-0 px-4 py-2.5 bg-primary text-primary-foreground rounded-2xl rounded-br-md shadow-xs overflow-x-auto"
-            data-testid="user-message-content"
-          >
-            <MessagePrimitive.Parts />
+        {(hasVisibleContent || !hasAttachments) && (
+          <div className="flex items-end gap-2.5 justify-end min-w-0">
+            <div
+              className="max-w-full md:max-w-[75%] min-w-0 px-4 py-2.5 bg-primary text-primary-foreground rounded-2xl rounded-br-md shadow-xs overflow-x-auto"
+              data-testid="user-message-content"
+            >
+              <MessagePrimitive.Parts />
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </MessagePrimitive.Root>
   );

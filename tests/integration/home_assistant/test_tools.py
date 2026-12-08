@@ -29,10 +29,9 @@ async def test_render_template_tool(
     base_url, token = home_assistant_service
 
     # Create library client
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
 
     # Create our wrapper
@@ -71,7 +70,7 @@ async def test_render_template_tool(
         assert result in {"on", "off"}
 
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 @pytest.mark.integration
@@ -84,10 +83,9 @@ async def test_camera_snapshot_tool_list_cameras(
     base_url, token = home_assistant_service
 
     # Create library client
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
 
     # Create our wrapper
@@ -124,7 +122,7 @@ async def test_camera_snapshot_tool_list_cameras(
         assert "camera.demo_camera" in result_text.lower()
 
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 @pytest.mark.integration
@@ -137,10 +135,9 @@ async def test_camera_snapshot_tool_get_snapshot(
     base_url, token = home_assistant_service
 
     # Create library client
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
 
     # Create our wrapper
@@ -193,7 +190,7 @@ async def test_camera_snapshot_tool_get_snapshot(
         )
 
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()
 
 
 @pytest.mark.integration
@@ -206,10 +203,9 @@ async def test_history_tool_with_entities(
     base_url, token = home_assistant_service
 
     # Create library client
-    ha_lib_client = homeassistant_api.Client(
+    ha_lib_client = homeassistant_api.AsyncClient(
         api_url=f"{base_url}/api",
         token=token or "test",
-        use_async=True,
     )
 
     # Create our wrapper
@@ -276,4 +272,4 @@ async def test_history_tool_with_entities(
             }
 
     finally:
-        await ha_lib_client.async_cache_session.close()
+        await wrapper.aclose()

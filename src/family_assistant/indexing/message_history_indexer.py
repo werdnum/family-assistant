@@ -14,6 +14,7 @@ from family_assistant.observability.metrics import record_indexing_documents
 from family_assistant.storage.message_history import MESSAGE_HISTORY_SOURCE_TYPE
 from family_assistant.storage.tasks import TaskPriority
 from family_assistant.storage.vector import (
+    MESSAGE_TURN_EMBEDDING_TYPE,
     add_document,
     add_embedding,
     get_indexed_content_fingerprints,
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MESSAGE_TURN_EMBEDDING_TYPE = "message_turn"
 DEFAULT_MESSAGE_HISTORY_INDEX_BATCH_SIZE = 50
 MAX_INDEXED_FIELD_LENGTH = 4000
 MESSAGE_HISTORY_BACKFILL_TASK_ID = "system_message_history_backfill"

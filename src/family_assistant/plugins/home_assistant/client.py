@@ -9,6 +9,7 @@ import json
 import logging
 import time
 from datetime import UTC, datetime
+from http import HTTPMethod
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import aiohttp
@@ -163,7 +164,7 @@ class CameraSnapshotHTTPError(Exception):
 
 class HomeAssistantClientWrapper:
     """
-    Wrapper around homeassistant_api.Client that provides additional functionality.
+    Wrapper around homeassistant_api.AsyncClient that provides additional functionality.
 
     This wrapper stores the raw API URL and token to make direct HTTP requests
     when needed (e.g., for binary responses that the library can't handle).
@@ -173,7 +174,7 @@ class HomeAssistantClientWrapper:
         self,
         api_url: str,
         token: str,
-        client: homeassistant_api.Client,
+        client: homeassistant_api.AsyncClient,
         verify_ssl: bool = True,
         entity_cache_ttl_seconds: int = 120,
         camera_snapshot_timeout_seconds: float = DEFAULT_CAMERA_SNAPSHOT_TIMEOUT_SECONDS,
@@ -184,7 +185,7 @@ class HomeAssistantClientWrapper:
         Args:
             api_url: Base URL of Home Assistant (e.g., "http://localhost:8123")
             token: Long-lived access token
-            client: The underlying homeassistant_api.Client instance
+            client: The underlying homeassistant_api.AsyncClient instance
             verify_ssl: Whether to verify SSL certificates
             entity_cache_ttl_seconds: TTL for entity list cache in seconds (default: 120)
             camera_snapshot_timeout_seconds: Total time allowed for one camera
@@ -202,6 +203,10 @@ class HomeAssistantClientWrapper:
         self._entity_cache_timestamp: datetime | None = None
         self._entity_cache_lock = asyncio.Lock()
 
+    async def aclose(self) -> None:
+        """Close the underlying Home Assistant client HTTP session."""
+        await self._client.__aexit__(None, None, None)
+
     # Delegate methods to underlying client
     async def async_get_rendered_template(self, template: str) -> str:
         """
@@ -213,7 +218,7 @@ class HomeAssistantClientWrapper:
         Returns:
             The rendered template result
         """
-        return await self._client.async_get_rendered_template(template=template)
+        return await self._client.get_rendered_template(template=template)
 
     async def async_get_states(self) -> tuple[Any, ...]:
         """
@@ -222,7 +227,7 @@ class HomeAssistantClientWrapper:
         Returns:
             List of entity states
         """
-        return await self._client.async_get_states()
+        return await self._client.get_states()
 
     async def async_get_entity_histories(
         self,
@@ -238,9 +243,7 @@ class HomeAssistantClientWrapper:
             start_timestamp=start_timestamp, end_timestamp=end_timestamp
         )
         params["filter_entity_id"] = ",".join(entity_ids)
-        data = await self._client.async_request(
-            url, params=self._client.construct_params(params)
-        )
+        data = await self._client.request(url, params=params)
         return [homeassistant_api.History.model_validate({"states": s}) for s in data]
 
     async def async_request(self, method: str, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
@@ -257,7 +260,9 @@ class HomeAssistantClientWrapper:
         Returns:
             The response from the API
         """
-        return await self._client.async_request(method=method, path=path, **kwargs)
+        return await self._client.request(
+            path=path, method=HTTPMethod(method.upper()), **kwargs
+        )
 
     async def async_get_entity_list_with_metadata(
         self, *, force_refresh: bool = False
@@ -381,13 +386,13 @@ class HomeAssistantClientWrapper:
         """
         Call a Home Assistant action (formerly known as a "service call").
 
-        We bypass ``homeassistant_api``'s ``async_trigger_service`` /
-        ``async_trigger_service_with_response`` because both expand
+        We bypass ``homeassistant_api``'s ``trigger_service`` /
+        ``trigger_service_with_response`` because both expand
         ``service_data`` via ``**kwargs``, which collides with their own
         ``domain=`` / ``service=`` parameters. That collision would silently
         block any HA action whose field schema includes a field literally
         named ``domain`` or ``service``. Posting the payload as a JSON body
-        through ``async_request`` keeps the wire format identical without the
+        through ``request`` keeps the wire format identical without the
         keyword collision.
 
         Args:
@@ -412,9 +417,9 @@ class HomeAssistantClientWrapper:
         if return_response:
             path = f"{path}?return_response"
 
-        raw = await self._client.async_request(
+        raw = await self._client.request(
             path,
-            method="POST",
+            method=HTTPMethod.POST,
             json=payload,
         )
 
@@ -499,7 +504,7 @@ class HomeAssistantClientWrapper:
             ``supports_response`` flag indicating whether ``return_response``
             is meaningful for this action.
         """
-        domains = await self._client.async_get_domains()
+        domains = await self._client.get_domains()
         entries: list[ActionCatalogEntry] = []
         for domain_obj in domains.values():
             if domain is not None and domain_obj.domain_id != domain:
@@ -608,10 +613,9 @@ def create_home_assistant_client(
     camera_snapshot_timeout_seconds: float = DEFAULT_CAMERA_SNAPSHOT_TIMEOUT_SECONDS,
 ) -> HomeAssistantClientWrapper:
     """Create the wrapped client for a Home Assistant base URL (without ``/api``)."""
-    client = homeassistant_api.Client(
+    client = homeassistant_api.AsyncClient(
         api_url=api_url.rstrip("/") + "/api",
         token=token,
-        use_async=True,
         verify_ssl=verify_ssl,
     )
     return HomeAssistantClientWrapper(

@@ -310,7 +310,7 @@ async def test_get_camera_snapshot_list_cameras(
     Test listing available cameras when no entity_id is provided.
     """
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_states.return_value = (
+    home_assistant.api.get_states.return_value = (
         camera_state("camera.front_door", "Front Door Camera"),
         camera_state("camera.backyard", "Backyard Camera"),
         camera_state("camera.driveway", None),

@@ -2091,24 +2091,26 @@ class AnthropicClient(BaseLLMClient):
                                 ):
                                     current_tool["arguments"] += delta.partial_json
 
-                            elif event.type == "content_block_stop":
-                                if current_tool is not None:
-                                    tool_call = ToolCallItem(
-                                        id=current_tool["id"],
-                                        type="function",
-                                        function=ToolCallFunction(
-                                            name=current_tool["name"],
-                                            arguments=current_tool["arguments"] or "{}",
-                                        ),
-                                    )
-                                    tool_call_event = LLMStreamEvent(
-                                        type="tool_call",
-                                        tool_call=tool_call,
-                                        tool_call_id=current_tool["id"],
-                                    )
-                                    telemetry.observe_event(tool_call_event)
-                                    yield tool_call_event  # noqa: ASYNC119
-                                    current_tool = None
+                            elif (
+                                event.type == "content_block_stop"
+                                and current_tool is not None
+                            ):
+                                tool_call = ToolCallItem(
+                                    id=current_tool["id"],
+                                    type="function",
+                                    function=ToolCallFunction(
+                                        name=current_tool["name"],
+                                        arguments=current_tool["arguments"] or "{}",
+                                    ),
+                                )
+                                tool_call_event = LLMStreamEvent(
+                                    type="tool_call",
+                                    tool_call=tool_call,
+                                    tool_call_id=current_tool["id"],
+                                )
+                                telemetry.observe_event(tool_call_event)
+                                yield tool_call_event  # noqa: ASYNC119
+                                current_tool = None
 
                         # Get final message for usage info
                         final_message = await stream.get_final_message()

@@ -38,6 +38,8 @@ from tests.mocks.email_auth import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import httpx
     from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -127,7 +129,7 @@ def _configure_email_intake(
     tmp_path: Path,
     email_intake: EmailIntakeConfig,
     *,
-    dns_resolver: FakeDnsResolver | None = None,
+    dns_resolver: Callable[[str], str | None] | None = None,
 ) -> None:
     config = AppConfig(
         attachment_storage_path=str(tmp_path / "attachments"),
@@ -828,13 +830,7 @@ async def test_mail_webhook_swallows_permissive_auth_errors(
         monkeypatch,
         tmp_path,
         EmailIntakeConfig(mailgun_webhook_signing_key=SecretStr(SIGNING_KEY)),
-        dns_resolver=FakeDnsResolver(),
-    )
-    monkeypatch.setattr(
-        fastapi_app.state,
-        "email_intake_dns_resolver",
-        raising_resolver,
-        raising=False,
+        dns_resolver=raising_resolver,
     )
     form = _mailgun_form()
 

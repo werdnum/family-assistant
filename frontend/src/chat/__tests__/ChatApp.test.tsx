@@ -72,6 +72,81 @@ describe('ChatApp', () => {
     );
   }, 30000);
 
+  it('sends an uploaded file by itself without hanging', async () => {
+    const user = userEvent.setup();
+    let capturedBody: {
+      prompt?: unknown;
+      attachments?: Array<{ name?: string; content?: string }>;
+    } | null = null;
+    let turnId = '';
+    server.use(
+      http.post('/api/v1/chat/turns', async ({ request }) => {
+        const body = (await request.json()) as {
+          conversation_id: string;
+          turn_id: string;
+          prompt?: unknown;
+          attachments?: Array<{ name?: string; content?: string }>;
+        };
+        capturedBody = body;
+        turnId = body.turn_id;
+        return HttpResponse.json({
+          conversation_id: body.conversation_id,
+          turn_id: turnId,
+          first_seq: 0,
+        });
+      }),
+      http.get('/api/v1/chat/conversations/:conversationId/stream', () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: turn_started\ndata: ${JSON.stringify({ turn_id: turnId, seq: 0 })}\n\n`
+              )
+            );
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({ turn_id: turnId, seq: 1, content: 'Received your file.' })}\n\n`
+              )
+            );
+            controller.enqueue(
+              encoder.encode(
+                `event: turn_ended\ndata: ${JSON.stringify({ turn_id: turnId, seq: 2, status: 'complete' })}\n\n`
+              )
+            );
+            controller.close();
+          },
+        });
+        return new HttpResponse(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+      })
+    );
+    await renderChatApp({ waitForReady: true });
+
+    await user.upload(
+      screen.getByTestId('file-input'),
+      new File(['hello'], 'notes.txt', { type: 'text/plain' })
+    );
+    await user.click(screen.getByTestId('send-button'));
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('assistant-message')).toHaveTextContent('Received your file.');
+      },
+      { timeout: 10000 }
+    );
+
+    expect(capturedBody).toMatchObject({
+      prompt: '',
+      attachments: [
+        expect.objectContaining({
+          name: 'notes.txt',
+          content: '/api/attachments/server-uuid-456',
+        }),
+      ],
+    });
+    expect(screen.queryByTestId('user-message-content')).not.toBeInTheDocument();
+  }, 30000);
+
   it('offers sharing a new conversation once it has persisted', async () => {
     const user = userEvent.setup();
     const statusRequest = vi.fn(() => HttpResponse.json({ active: false }));

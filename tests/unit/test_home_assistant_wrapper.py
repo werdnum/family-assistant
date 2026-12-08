@@ -7,7 +7,7 @@ from unittest.mock import patch
 import homeassistant_api
 import pytest
 import pytest_asyncio
-from homeassistant_api.models.domains import Domain
+from homeassistant_api.models.domains import AsyncDomain
 
 from family_assistant.plugins.home_assistant.client import HomeAssistantClientWrapper
 from tests.mocks.home_assistant_client import (
@@ -17,23 +17,22 @@ from tests.mocks.home_assistant_client import (
 
 
 @pytest_asyncio.fixture
-async def client() -> AsyncIterator[homeassistant_api.Client]:
+async def client() -> AsyncIterator[homeassistant_api.AsyncClient]:
     """A real async SDK client; it is never contacted, and its session is closed."""
-    real_client = homeassistant_api.Client(
+    real_client = homeassistant_api.AsyncClient(
         api_url="http://home-assistant.test:8123/api",
         token="test-token",
-        use_async=True,
     )
     yield real_client
-    await real_client.async_cache_session.close()
+    await real_client.__aexit__(None, None, None)
 
 
 @pytest.mark.asyncio
 async def test_action_catalog_supports_media_selector_multiple(
-    client: homeassistant_api.Client,
+    client: homeassistant_api.AsyncClient,
 ) -> None:
     """The upstream service model accepts HA's media selector multiple field."""
-    domain = Domain.from_json(
+    domain = AsyncDomain.from_json_with_client(
         {
             "domain": "media_player",
             "services": {
@@ -52,7 +51,7 @@ async def test_action_catalog_supports_media_selector_multiple(
 
     with patch.object(
         client,
-        "async_get_domains",
+        "get_domains",
         autospec=True,
         return_value={"media_player": domain},
     ):
@@ -65,7 +64,7 @@ async def test_action_catalog_supports_media_selector_multiple(
 
 @pytest.mark.asyncio
 async def test_entity_histories_filters_by_entity_id(
-    client: homeassistant_api.Client,
+    client: homeassistant_api.AsyncClient,
 ) -> None:
     """History is requested for exactly the given entity ids over the window."""
     wrapper = HomeAssistantClientWrapper(
@@ -76,7 +75,7 @@ async def test_entity_histories_filters_by_entity_id(
 
     with patch.object(
         client,
-        "async_request",
+        "request",
         autospec=True,
         return_value=[
             [
@@ -93,8 +92,8 @@ async def test_entity_histories_filters_by_entity_id(
     assert [s.state for s in histories[0].states] == ["home", "away"]
     (url,), kwargs = request.call_args
     assert url == "history/period/2026-09-23T12:00:00+00:00"
-    assert "filter_entity_id=person.test" in kwargs["params"]
-    assert "end_time=2026-09-30T12%3A00%3A01%2B00%3A00" in kwargs["params"]
+    assert kwargs["params"]["filter_entity_id"] == "person.test"
+    assert kwargs["params"]["end_time"] == "2026-09-30T12:00:01+00:00"
 
 
 @pytest.mark.asyncio

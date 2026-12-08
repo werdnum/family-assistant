@@ -207,8 +207,7 @@ class HomeAssistantSource(BaseEventSource, EventSource):
     def _handle_event_sync(
         self,
         event_type: str,
-        # ast-grep-ignore: no-dict-any - HA websocket events are untyped objects or arbitrary dicts from the HA API
-        event: dict[str, Any] | HasDataAttr,
+        event: object,
     ) -> None:
         """Handle an event synchronously from the thread."""
         try:

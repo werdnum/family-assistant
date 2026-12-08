@@ -2529,10 +2529,15 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         };
       });
 
+      const promptText = message.content
+        .map((part) => part.text)
+        .filter((text): text is string => typeof text === 'string')
+        .join('\n');
+
       if (threadProfileId) {
         await sendAsThreadRef.current(
           threadProfileId,
-          message.content.map((part) => part.text).join('\n'),
+          promptText,
           processedAttachments ?? [],
           pickedTier
         );
@@ -2555,7 +2560,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         id: `msg_${Date.now()}`,
         role: 'user',
         turnId,
-        content: message.content.map((c) => ({ type: 'text' as const, text: c.text })),
+        content: message.content
+          .filter((c) => typeof c.text === 'string')
+          .map((c) => ({ type: 'text' as const, text: c.text })),
         createdAt: new Date(),
         attachments: processedAttachments,
       };
@@ -2587,7 +2594,14 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       // bumps to the top) without waiting for the server round-trip. The
       // authoritative fetchConversations on stream completion — and the activity
       // stream — reconcile this row by conversation_id, so there's no duplicate.
-      noteTurnStarted(turnId, targetConversationId, (message.content[0]?.text ?? '').slice(0, 100));
+      const previewText =
+        promptText ||
+        processedAttachments
+          ?.map((att) => att.name)
+          .filter(Boolean)
+          .join(', ') ||
+        '';
+      noteTurnStarted(turnId, targetConversationId, previewText.slice(0, 100));
 
       streamingMessageIdRef.current = assistantMessageId;
       activeStreamConversationIdRef.current = targetConversationId;
@@ -2619,7 +2633,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       }
 
       await sendStreamingMessage({
-        prompt: message.content[0].text,
+        prompt: promptText,
         conversationId: targetConversationId,
         profileId: currentProfileId,
         interfaceType: 'web',

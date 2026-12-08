@@ -85,7 +85,7 @@ async def test_list_actions_tool_filters_and_summarizes(
     applies ``action_filter`` to what remains.
     """
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_domains.return_value = home_assistant.domains([
+    home_assistant.api.get_domains.return_value = home_assistant.domains([
         {
             "domain": "light",
             "services": {
@@ -139,7 +139,7 @@ async def test_a_narrowed_action_lookup_shows_each_field(
 ) -> None:
     """The fields are what calling an action needs; the model only sees text."""
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_domains.return_value = home_assistant.domains([
+    home_assistant.api.get_domains.return_value = home_assistant.domains([
         {
             "domain": "cat_printer",
             "services": {
@@ -183,7 +183,7 @@ async def test_a_broad_action_listing_says_how_to_see_fields(
     db_engine: AsyncEngine,
 ) -> None:
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_domains.return_value = home_assistant.domains([
+    home_assistant.api.get_domains.return_value = home_assistant.domains([
         {
             "domain": "media_player",
             "services": {
@@ -218,7 +218,7 @@ async def test_list_actions_tool_marks_response_supporting_actions(
     summary so the LLM knows to set ``return_response=true`` when calling.
     """
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_get_domains.return_value = home_assistant.domains([
+    home_assistant.api.get_domains.return_value = home_assistant.domains([
         {
             "domain": "calendar",
             "services": {
@@ -267,7 +267,7 @@ async def test_call_action_tool_invokes_wrapper_with_service_data(
 ) -> None:
     """Direct tool call posts domain/action/service_data to Home Assistant."""
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_request.return_value = [
+    home_assistant.api.request.return_value = [
         {
             "entity_id": "light.kitchen",
             "state": "on",
@@ -298,7 +298,7 @@ async def test_call_action_tool_invokes_wrapper_with_service_data(
     assert data["changed_states"][0]["entity_id"] == "light.kitchen"
     assert "response" not in data  # not requested
 
-    home_assistant.api.async_request.assert_awaited_once_with(
+    home_assistant.api.request.assert_awaited_once_with(
         "services/light/turn_on",
         method="POST",
         json={"entity_id": "light.kitchen", "brightness_pct": 75},
@@ -311,7 +311,7 @@ async def test_call_action_tool_returns_response_when_requested(
 ) -> None:
     """When return_response=True, the action response payload is included."""
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_request.return_value = {
+    home_assistant.api.request.return_value = {
         "changed_states": [],
         "service_response": {"events": [{"summary": "Dentist", "start": "10:00"}]},
     }
@@ -334,7 +334,7 @@ async def test_call_action_tool_returns_response_when_requested(
     assert data["response"] == {"events": [{"summary": "Dentist", "start": "10:00"}]}
     assert "no state changes reported" in (result.text or "")
 
-    home_assistant.api.async_request.assert_awaited_once_with(
+    home_assistant.api.request.assert_awaited_once_with(
         "services/calendar/get_events?return_response",
         method="POST",
         json={"entity_id": "calendar.family"},
@@ -366,7 +366,7 @@ async def test_call_action_tool_handles_api_error(
 ) -> None:
     """API errors from Home Assistant are surfaced in the tool result."""
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_request.side_effect = HomeassistantAPIError(
+    home_assistant.api.request.side_effect = HomeassistantAPIError(
         "Bad Request: unknown action"
     )
 
@@ -394,7 +394,7 @@ async def test_call_action_tool_propagates_unexpected_exceptions(
 ) -> None:
     """Unexpected (non-HA) exceptions from the client propagate to the caller."""
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_request.side_effect = RuntimeError("boom — wrapper bug")
+    home_assistant.api.request.side_effect = RuntimeError("boom — wrapper bug")
 
     db_context = Database(engine=db_engine)
     exec_context = _make_exec_context(
@@ -419,7 +419,7 @@ async def test_call_home_assistant_action_via_llm_flow(
     logger.info("\n--- Test: Call Home Assistant Action via LLM Flow ---")
 
     home_assistant = make_home_assistant_client()
-    home_assistant.api.async_request.return_value = [
+    home_assistant.api.request.return_value = [
         {
             "entity_id": "light.kitchen",
             "state": "on",
@@ -546,7 +546,7 @@ async def test_call_home_assistant_action_via_llm_flow(
         f"Expected confirmation in reply: '{final_reply}'"
     )
 
-    home_assistant.api.async_request.assert_awaited_once_with(
+    home_assistant.api.request.assert_awaited_once_with(
         "services/light/turn_on",
         method="POST",
         json={"entity_id": "light.kitchen", "brightness_pct": 75},

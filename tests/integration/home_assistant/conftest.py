@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+import aiohttp
+import niquests
 import pytest
 import requests
 
@@ -29,6 +31,59 @@ class OnboardingResponse(TypedDict, total=False):
     """Fields consumed from the Home Assistant onboarding response."""
 
     auth_code: str
+
+
+@pytest.fixture(autouse=True)
+def _route_niquests_through_aiohttp_for_vcr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route niquests.AsyncSession through aiohttp so vcrpy records and replays it.
+
+    homeassistant-api v6 switched its async transport from aiohttp to niquests
+    (urllib3_future), which vcrpy does not patch. Forwarding prepared requests
+    through aiohttp.ClientSession lets pytest-recording intercept them against
+    the existing aiohttp-recorded cassettes in both replay and record modes.
+    """
+
+    async def _send(
+        _self: niquests.AsyncSession,
+        request: niquests.PreparedRequest,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> niquests.Response:
+        if request.method is None or request.url is None:
+            msg = "PreparedRequest must have method and url"
+            raise ValueError(msg)
+        raw_headers = request.headers or {}
+        headers: dict[str, str] = {
+            k.decode() if isinstance(k, bytes) else str(k): (
+                v.decode() if isinstance(v, bytes) else str(v)
+            )
+            for k, v in raw_headers.items()
+        }
+        body = request.body
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        connector = (
+            aiohttp.TCPConnector(ssl=False) if kwargs.get("verify") is False else None
+        )
+        async with (
+            aiohttp.ClientSession(connector=connector) as session,
+            session.request(
+                method=request.method,
+                url=request.url,
+                headers=headers,
+                data=data if isinstance(data, bytes) else None,
+            ) as aio_resp,
+        ):
+            payload = await aio_resp.read()
+            resp = niquests.Response()
+            resp.status_code = aio_resp.status
+            resp.reason = aio_resp.reason
+            resp.url = str(aio_resp.url)
+            resp.request = request
+            resp.headers.update(aio_resp.headers)
+            resp._content = payload
+            resp._content_consumed = True
+            return resp
+
+    monkeypatch.setattr(niquests.AsyncSession, "send", _send)
 
 
 @pytest.fixture(scope="session")

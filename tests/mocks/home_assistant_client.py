@@ -15,7 +15,7 @@ from unittest.mock import create_autospec
 
 import homeassistant_api
 from homeassistant_api.errors import BadTemplateError
-from homeassistant_api.models.domains import Domain
+from homeassistant_api.models.domains import AsyncDomain
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from family_assistant.plugins.home_assistant.client import (
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from unittest.mock import NonCallableMagicMock
 
-    from homeassistant_api.utils import JSONType
+type JSONType = str | int | float | bool | None | list[JSONType] | dict[str, JSONType]
 
 HA_TEST_URL = "http://home-assistant.test:8123"
 HA_TEST_TOKEN = "test-token"
@@ -41,10 +41,14 @@ class SpeccedHomeAssistant:
     wrapper: HomeAssistantClientWrapper
     api: NonCallableMagicMock
 
-    def domains(self, services_json: list[dict[str, JSONType]]) -> dict[str, Domain]:
-        """Build ``async_get_domains`` output from HA's ``GET /api/services`` JSON."""
+    def domains(
+        self, services_json: list[dict[str, JSONType]]
+    ) -> dict[str, AsyncDomain]:
+        """Build ``get_domains`` output from HA's ``GET /api/services`` JSON."""
         domains = [
-            Domain.from_json(entry, client=cast("homeassistant_api.Client", self.api))
+            AsyncDomain.from_json_with_client(
+                entry, client=cast("homeassistant_api.AsyncClient", self.api)
+            )
             for entry in services_json
         ]
         return {domain.domain_id: domain for domain in domains}
@@ -57,8 +61,8 @@ def make_home_assistant_client(
     verify_ssl: bool = True,
     camera_snapshot_timeout_seconds: float = DEFAULT_CAMERA_SNAPSHOT_TIMEOUT_SECONDS,
 ) -> SpeccedHomeAssistant:
-    """A wrapper whose SDK client is a ``spec_set`` autospec of ``homeassistant_api.Client``."""
-    api = create_autospec(homeassistant_api.Client, instance=True, spec_set=True)
+    """A wrapper whose SDK client is a ``spec_set`` autospec of ``homeassistant_api.AsyncClient``."""
+    api = create_autospec(homeassistant_api.AsyncClient, instance=True, spec_set=True)
     wrapper = HomeAssistantClientWrapper(
         api_url=api_url,
         token=token,
@@ -141,4 +145,4 @@ def serve_entities(
             raise BadTemplateError("Your template is invalid")
         return rendered
 
-    api.async_get_rendered_template.side_effect = render
+    api.get_rendered_template.side_effect = render

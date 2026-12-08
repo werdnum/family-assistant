@@ -4,6 +4,7 @@ See docs/design/one-thread-chat-ux.md.
 """
 
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated
 
@@ -128,8 +129,9 @@ class StartThreadRequest(BaseModel):
         default=None,
         description=(
             "The user's opening message, stored as their own words and run as "
-            "the thread's first turn. Required unless continuing with context, "
-            "where the copied Home turns can stand on their own"
+            "the thread's first turn. Required unless attachments are supplied "
+            "or continuing with context, where the copied Home turns can stand "
+            "on their own"
         ),
     )
     turn_id: str | None = Field(
@@ -446,11 +448,23 @@ def _local_profile(request: Request, profile_id: str) -> ProcessingService:
     return service
 
 
-def _derived_title(prompt: str | None) -> str:
+def _derived_title(
+    prompt: str | None, attachments: Sequence[ChatAttachmentRequest] | None = None
+) -> str:
     """A thread's title from the user's opening message: its first line, shortened."""
-    if prompt is None:
-        return CONTINUED_THREAD_TITLE
-    return title_from_text(prompt)
+    if prompt is not None:
+        return title_from_text(prompt)
+    if attachments:
+        names = [
+            name.strip()
+            for attachment in attachments
+            if (name := attachment.get("filename") or attachment.get("name"))
+            and name.strip()
+        ]
+        if names:
+            return title_from_text(", ".join(names))
+        return "Attachment"
+    return CONTINUED_THREAD_TITLE
 
 
 async def _home_turn_row(
@@ -631,19 +645,15 @@ async def start_home_thread(
     user_id = _user_id(current_user)
     hub = get_stream_hub(request)
     prompt = (payload.prompt or "").strip() or None
-    if prompt is None and (
+    has_opening_message = prompt is not None or bool(payload.attachments)
+    if not has_opening_message and (
         payload.anchor_message_id is None or not payload.include_context
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="A thread needs an opening message.",
         )
-    if prompt is None and payload.attachments:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Attachments are sent with an opening message.",
-        )
-    if prompt is None and payload.model_tier is not None:
+    if not has_opening_message and payload.model_tier is not None:
         # The tier runs the opening turn; with no turn, it would be dropped.
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -691,11 +701,11 @@ async def start_home_thread(
             created = False
 
     turn: ChatTurnResponse | None = None
-    if prompt is not None:
+    if has_opening_message:
         turn_request = ChatTurnRequest(
             turn_id=turn_id,
             conversation_id=conversation_id,
-            prompt=prompt,
+            prompt=prompt or "",
             interface_type="web",
             attachments=payload.attachments,
             model_tier=payload.model_tier,
@@ -762,7 +772,7 @@ async def _create_user_thread(
                     window, anchor["turn_id"], payload.carried_turn_ids
                 ),
             )
-    title = (payload.title or "").strip() or _derived_title(prompt)
+    title = (payload.title or "").strip() or _derived_title(prompt, payload.attachments)
     new_thread = NewThread(
         conversation_id=conversation_id,
         home_conversation_id=home,
