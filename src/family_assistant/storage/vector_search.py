@@ -409,11 +409,13 @@ def _add_vector_search(
           LIMIT {vector_limit}"""
     # The ordered LIMIT is what an index scan can satisfy, so the rank is
     # numbered over its output: a window over the scan itself would need the
-    # distance of every row first.
+    # distance of every row first. MATERIALIZED makes it run once: inlined, the
+    # planner (estimating one row) can put it on the inner side of a nested
+    # loop and rerun the scan for every row of the outer join.
     parts.vector_cte = f"""{pool_cte}
         vector_candidates AS ({candidates_sql}
         ),
-        vector_results AS (
+        vector_results AS MATERIALIZED (
           SELECT
               embedding_id,
               document_id,
@@ -464,7 +466,7 @@ def _add_keyword_search(
           ORDER BY score DESC
           LIMIT {fts_limit}
         ),
-        fts_results AS (
+        fts_results AS MATERIALIZED (
           SELECT
               embedding_id,
               document_id,
