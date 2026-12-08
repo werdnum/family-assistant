@@ -445,10 +445,16 @@ struct ChatThreadView: View {
     var keepsScrollPositionOnReappear = false
 
     @State private var peekedDelegation: ChatPendingDelegation?
+    @State private var expandedConfirmationID: ExpandedConfirmationID?
+    @State private var autoPresentedConfirmationIDs: Set<String> = []
+    @State private var isOnScreen = false
 
     var body: some View {
         VStack(spacing: 0) {
-            PendingConfirmationsBanner(viewModel: viewModel)
+            PendingConfirmationsBanner(viewModel: viewModel) { confirmation in
+                autoPresentedConfirmationIDs.insert(confirmation.requestID)
+                expandedConfirmationID = ExpandedConfirmationID(id: confirmation.requestID)
+            }
             BrowserLiveViewCard(
                 controller: viewModel.browserLiveView,
                 isRunning: viewModel.isBrowserActivityRunning,
@@ -469,10 +475,20 @@ struct ChatThreadView: View {
         }
         // A view pushed over this one, or another tab, takes it off screen,
         // so nothing read underneath is marked read.
-        .onAppear { viewModel.setOnScreen(true) }
-        .onDisappear { viewModel.setOnScreen(false) }
+        .onAppear {
+            isOnScreen = true
+            viewModel.setOnScreen(true)
+            syncPendingConfirmationPresentation()
+        }
+        .onDisappear {
+            isOnScreen = false
+            viewModel.setOnScreen(false)
+        }
         .onChange(of: viewModel.conversationID) { _, _ in
             peekedDelegation = nil
+        }
+        .onChange(of: viewModel.pendingConfirmations) { _, _ in
+            syncPendingConfirmationPresentation()
         }
         .sheet(item: $peekedDelegation) { delegation in
             if let context = viewModel.subconversationPeekContext(),
@@ -486,6 +502,39 @@ struct ChatThreadView: View {
                     onClose: { peekedDelegation = nil }
                 )
             }
+        }
+        .fullScreenCover(item: $expandedConfirmationID) { selection in
+            if let confirmation = viewModel.pendingConfirmations.first(where: { $0.requestID == selection.id }) {
+                ConfirmationFullScreenView(
+                    confirmation: confirmation,
+                    totalPendingCount: viewModel.pendingConfirmations.count,
+                    viewModel: viewModel,
+                    onMinimize: { expandedConfirmationID = nil }
+                )
+            } else {
+                Color.clear
+                    .onAppear { expandedConfirmationID = nil }
+            }
+        }
+    }
+
+    private func syncPendingConfirmationPresentation() {
+        let liveIDs = Set(viewModel.pendingConfirmations.map(\.requestID))
+        autoPresentedConfirmationIDs.formIntersection(liveIDs)
+
+        if let expandedID = expandedConfirmationID?.id, !liveIDs.contains(expandedID) {
+            expandedConfirmationID = nil
+        }
+
+        guard isOnScreen, expandedConfirmationID == nil else {
+            return
+        }
+        if let next = ConfirmationPresentationPolicy.nextAutoFullScreenConfirmation(
+            from: viewModel.pendingConfirmations,
+            alreadyAutoPresented: autoPresentedConfirmationIDs
+        ) {
+            autoPresentedConfirmationIDs.insert(next.requestID)
+            expandedConfirmationID = ExpandedConfirmationID(id: next.requestID)
         }
     }
 
@@ -2340,18 +2389,63 @@ struct IntelligencePickerView: View {
     }
 }
 
+private struct ExpandedConfirmationID: Identifiable, Equatable {
+    let id: String
+}
+
 private struct PendingConfirmationsBanner: View {
+    private static let singleCardBodyMaxHeight: CGFloat = 200
+    private static let multiCardBannerMaxHeight: CGFloat = 300
+
     var viewModel: ChatViewModel
+    let onExpand: (ChatPendingConfirmation) -> Void
+
+    @State private var multiCardContentHeight: CGFloat = 0
 
     var body: some View {
         if !viewModel.pendingConfirmations.isEmpty {
-            VStack(spacing: 8) {
-                ForEach(viewModel.pendingConfirmations) { confirmation in
-                    ConfirmationCard(confirmation: confirmation, viewModel: viewModel)
+            VStack(spacing: 0) {
+                if viewModel.pendingConfirmations.count == 1,
+                   let confirmation = viewModel.pendingConfirmations.first
+                {
+                    ConfirmationCard(
+                        confirmation: confirmation,
+                        viewModel: viewModel,
+                        bodyMaxHeight: Self.singleCardBodyMaxHeight,
+                        onExpand: { onExpand(confirmation) }
+                    )
+                } else {
+                    ScrollView {
+                        VStack(spacing: 8) {
+                            ForEach(viewModel.pendingConfirmations) { confirmation in
+                                ConfirmationCard(
+                                    confirmation: confirmation,
+                                    viewModel: viewModel,
+                                    bodyMaxHeight: nil,
+                                    onExpand: { onExpand(confirmation) }
+                                )
+                            }
+                        }
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { newHeight in
+                            multiCardContentHeight = newHeight
+                        }
+                    }
+                    .scrollIndicators(
+                        multiCardContentHeight > Self.multiCardBannerMaxHeight ? .visible : .automatic
+                    )
+                    .frame(
+                        maxHeight: multiCardContentHeight > 0
+                            ? min(multiCardContentHeight, Self.multiCardBannerMaxHeight)
+                            : Self.multiCardBannerMaxHeight
+                    )
+                    .accessibilityIdentifier("pending-confirmations-scroll")
                 }
             }
             .padding(10)
             .background(Color.yellow.opacity(0.16))
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("pending-confirmations-banner")
         }
     }
@@ -2455,52 +2549,240 @@ private struct ThreadInlineBanner: View {
 private struct ConfirmationCard: View {
     let confirmation: ChatPendingConfirmation
     var viewModel: ChatViewModel
+    /// Non-nil when this card is the sole confirmation in the banner, so its
+    /// header and action buttons stay pinned while its prompt and arguments
+    /// scroll inside a bounded container. Nil when an outer banner ScrollView
+    /// handles scrolling across multiple cards.
+    let bodyMaxHeight: CGFloat?
+    let onExpand: () -> Void
+
+    @State private var bodyContentHeight: CGFloat = 0
+    @State private var submittingDecision: Bool?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Label(confirmation.toolName, systemImage: "hand.raised")
                     .font(.headline)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 if let remaining = confirmation.timeRemainingSeconds {
-                    Text("\(Int(remaining))s")
+                    Text(ConfirmationPresentationPolicy.formatTimeRemaining(remaining))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
+                Button(action: onExpand) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Expand confirmation to full screen")
+                .accessibilityIdentifier("approval-expand-\(confirmation.requestID)")
             }
-            Text(confirmation.confirmationPrompt)
-                .font(.subheadline)
-            if !confirmation.args.isEmpty {
-                Text(JSONValue.object(confirmation.args).jsonString)
-                    .font(.caption.monospaced())
-                    .lineLimit(4)
-                    .foregroundStyle(.secondary)
+
+            if let bodyMaxHeight {
+                ScrollView {
+                    cardDetails
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { newHeight in
+                            bodyContentHeight = newHeight
+                        }
+                }
+                .scrollIndicators(bodyContentHeight > bodyMaxHeight ? .visible : .automatic)
+                .frame(
+                    maxHeight: bodyContentHeight > 0
+                        ? min(bodyContentHeight, bodyMaxHeight)
+                        : bodyMaxHeight
+                )
+                .accessibilityIdentifier("pending-confirmations-scroll")
+            } else {
+                cardDetails
             }
+
             if let error = confirmation.errorMessage {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
             }
+
             HStack {
                 Button(role: .destructive) {
-                    Task { await viewModel.confirm(confirmation, approved: false) }
+                    submit(approved: false)
                 } label: {
                     Label("Reject", systemImage: "xmark")
                 }
                 .buttonStyle(.bordered)
+                .disabled(submittingDecision != nil)
                 .accessibilityIdentifier("approval-reject-\(confirmation.requestID)")
 
                 Button {
-                    Task { await viewModel.confirm(confirmation, approved: true) }
+                    submit(approved: true)
                 } label: {
                     Label("Approve", systemImage: "checkmark")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(submittingDecision != nil)
                 .accessibilityIdentifier("approval-approve-\(confirmation.requestID)")
             }
         }
         .padding(10)
         .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private var cardDetails: some View {
+        let boundedPrompt = ConfirmationPresentationPolicy.displayText(confirmation.confirmationPrompt)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(boundedPrompt.text)
+                .font(.subheadline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            if boundedPrompt.wasTruncated {
+                Text("Open full screen to inspect or copy the full prompt.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if !confirmation.args.isEmpty {
+                ConfirmationArgumentsView(args: confirmation.args, showCopyButton: false)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func submit(approved: Bool) {
+        guard submittingDecision == nil else {
+            return
+        }
+        submittingDecision = approved
+        Task {
+            await viewModel.confirm(confirmation, approved: approved)
+            submittingDecision = nil
+        }
+    }
+}
+
+private struct ConfirmationFullScreenView: View {
+    let confirmation: ChatPendingConfirmation
+    let totalPendingCount: Int
+    var viewModel: ChatViewModel
+    let onMinimize: () -> Void
+
+    @State private var submittingDecision: Bool?
+
+    var body: some View {
+        let boundedPrompt = ConfirmationPresentationPolicy.displayText(confirmation.confirmationPrompt)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.title2)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(confirmation.toolName)
+                                .font(.headline)
+                            if let remaining = confirmation.timeRemainingSeconds, remaining > 0 {
+                                Text("Expires in \(ConfirmationPresentationPolicy.formatTimeRemaining(remaining))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if totalPendingCount > 1 {
+                            Text("\(totalPendingCount) pending")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                        }
+                    }
+
+                    Text(boundedPrompt.text)
+                        .font(.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("confirmation-fullscreen-prompt")
+
+                    if boundedPrompt.wasTruncated {
+                        HStack {
+                            Text("Showing the first \(ConfirmationPresentationPolicy.displayCharacterLimit) characters.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.string = confirmation.confirmationPrompt
+                            } label: {
+                                Label("Copy Prompt", systemImage: "doc.on.doc")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
+                    if !confirmation.args.isEmpty {
+                        ConfirmationArgumentsView(args: confirmation.args)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("confirmation-fullscreen-args")
+                    }
+
+                    if let error = confirmation.errorMessage {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("confirmation-fullscreen-error")
+                    }
+                }
+                .padding()
+            }
+            .accessibilityIdentifier("confirmation-fullscreen-scroll")
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 12) {
+                    Button(role: .destructive) {
+                        submit(approved: false)
+                    } label: {
+                        Label("Reject", systemImage: "xmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("confirmation-fullscreen-reject")
+
+                    Button {
+                        submit(approved: true)
+                    } label: {
+                        Label("Approve", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("confirmation-fullscreen-approve")
+                }
+                .disabled(submittingDecision != nil)
+                .padding()
+                .background(.bar)
+            }
+            .navigationTitle("Approval Needed")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Minimize", action: onMinimize)
+                        .accessibilityIdentifier("confirmation-fullscreen-minimize")
+                }
+            }
+        }
+    }
+
+    private func submit(approved: Bool) {
+        guard submittingDecision == nil else {
+            return
+        }
+        submittingDecision = approved
+        Task {
+            await viewModel.confirm(confirmation, approved: approved)
+            submittingDecision = nil
+        }
     }
 }
 

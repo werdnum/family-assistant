@@ -181,6 +181,7 @@ private final class UITestBackendURLProtocol: URLProtocol {
     private static var readThreadIDs: Set<String> = []
     // Threads the user started this launch, newest first.
     private static var startedThreads: [UITestThreadSummary] = []
+    private static var pendingConfirmations: [ChatPendingConfirmation] = []
 
     private let stopLock = NSLock()
     private var stopped = false
@@ -192,6 +193,7 @@ private final class UITestBackendURLProtocol: URLProtocol {
             followConnectCount = 0
             activityConnectCount = 0
             burst503Count = 0
+            pendingConfirmations = seededPendingConfirmationsFromEnvironment()
             notes = [
                 "Shopping": UITestNote(
                     title: "Shopping",
@@ -637,7 +639,10 @@ private final class UITestBackendURLProtocol: URLProtocol {
                 threads: currentThreads()
             ))
         case ("GET", "/api/v1/chat/confirmations/pending"):
-            return .json(#"{"confirmations":[]}"#)
+            let confirmations = lock.withLock { pendingConfirmations }
+            return encodeChatJSON(UITestPendingConfirmationsResponse(confirmations: confirmations))
+        case ("POST", "/api/v1/chat/confirm_tool"):
+            return handleConfirmTool(from: request)
         case ("GET", "/api/v1/chat/activity/stream"):
             return activityStreamResponse()
         case ("POST", "/api/v1/chat/turns"):
@@ -1147,6 +1152,70 @@ private final class UITestBackendURLProtocol: URLProtocol {
         )
     }
 
+    private static func seededPendingConfirmationsFromEnvironment() -> [ChatPendingConfirmation] {
+        switch ProcessInfo.processInfo.environment["FAMILY_ASSISTANT_UITEST_PENDING_CONFIRMATION"] {
+        case "compact":
+            return [
+                ChatPendingConfirmation(
+                    requestID: "req_compact",
+                    toolName: "toggle_light",
+                    toolCallID: "call_req_compact",
+                    confirmationPrompt: "Turn on the kitchen light?",
+                    args: ["entity_id": .string("light.kitchen")],
+                    createdAt: nil,
+                    expiresAt: nil,
+                    timeoutSeconds: 300,
+                    timeRemainingSeconds: 240
+                ),
+            ]
+        case "long_args":
+            let paragraphs = (1...24).map { index in
+                "Paragraph \(index): Review this detailed argument value line before approving the tool call."
+            }.joined(separator: "\n\n")
+            return [
+                ChatPendingConfirmation(
+                    requestID: "req_long_args",
+                    toolName: "send_email",
+                    toolCallID: "call_req_long_args",
+                    confirmationPrompt: "Send this email with the arguments below?",
+                    args: [
+                        "to": .string("school@example.test"),
+                        "subject": .string("Tomorrow's pickup plan"),
+                        "body": .string(paragraphs),
+                        "z_footer": .string("BOTTOM_OF_ARGUMENT_VALUE_MARKER"),
+                    ],
+                    createdAt: nil,
+                    expiresAt: nil,
+                    timeoutSeconds: 300,
+                    timeRemainingSeconds: 290
+                ),
+            ]
+        default:
+            return []
+        }
+    }
+
+    private static func handleConfirmTool(from request: URLRequest) -> UITestResponse {
+        if let payload = try? JSONDecoder().decode(UITestConfirmToolRequest.self, from: request.bodyData) {
+            lock.withLock {
+                pendingConfirmations.removeAll { $0.requestID == payload.requestID }
+            }
+        }
+        return .json(#"{"success":true}"#)
+    }
+
+    private static func encodeChatJSON<T: Encodable>(_ value: T) -> UITestResponse {
+        do {
+            return UITestResponse(
+                statusCode: 200,
+                data: try JSONEncoder.chatEncoder.encode(value),
+                headers: ["Content-Type": "application/json"]
+            )
+        } catch {
+            return .json(#"{"detail":"Failed to encode response."}"#, statusCode: 500)
+        }
+    }
+
     private static func encode<T: Encodable>(_ value: T) -> UITestResponse {
         do {
             return UITestResponse(
@@ -1157,6 +1226,18 @@ private final class UITestBackendURLProtocol: URLProtocol {
         } catch {
             return .json(#"{"detail":"Failed to encode response."}"#, statusCode: 500)
         }
+    }
+}
+
+private struct UITestPendingConfirmationsResponse: Encodable {
+    let confirmations: [ChatPendingConfirmation]
+}
+
+private struct UITestConfirmToolRequest: Decodable {
+    let requestID: String
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
     }
 }
 

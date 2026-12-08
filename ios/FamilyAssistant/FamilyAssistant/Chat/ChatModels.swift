@@ -1072,6 +1072,100 @@ struct ChatPendingConfirmationsResponse: Decodable {
     let confirmations: [ChatPendingConfirmation]
 }
 
+/// Decides how pending tool confirmations are formatted and when a request
+/// needs full-screen presentation instead of staying in the compact top banner.
+enum ConfirmationPresentationPolicy {
+    static let displayCharacterLimit = 20_000
+    static let compactPromptLineLimit = 4
+    static let compactPromptCharacterLimit = 220
+    static let compactArgumentCountLimit = 2
+    static let compactSingleArgumentCharacterLimit = 80
+    static let compactTotalArgumentsCharacterLimit = 140
+    static let compactArgumentLineLimit = 4
+
+    static func formattedArgumentValue(_ value: JSONValue) -> String {
+        switch value {
+        case .string(let string):
+            string
+        case .number, .bool, .null:
+            value.displayString
+        case .object, .array:
+            value.prettyJSONString
+        }
+    }
+
+    static func displayText(
+        _ text: String,
+        limit: Int = displayCharacterLimit
+    ) -> (text: String, wasTruncated: Bool) {
+        guard text.count > limit else {
+            return (text, false)
+        }
+        return (String(text.prefix(limit)) + "\n…", true)
+    }
+
+    static func needsFullScreen(_ confirmation: ChatPendingConfirmation) -> Bool {
+        let prompt = confirmation.confirmationPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if prompt.count > compactPromptCharacterLimit || lineCount(prompt) > compactPromptLineLimit {
+            return true
+        }
+
+        let args = confirmation.args
+        guard !args.isEmpty else {
+            return false
+        }
+        if args.count > compactArgumentCountLimit {
+            return true
+        }
+
+        var totalCharacters = 0
+        var totalLines = 0
+        for (key, value) in args {
+            let formatted = formattedArgumentValue(value)
+            if formatted.count > compactSingleArgumentCharacterLimit {
+                return true
+            }
+            totalCharacters += key.count + formatted.count
+            totalLines += lineCount(formatted)
+            if totalCharacters > compactTotalArgumentsCharacterLimit || totalLines > compactArgumentLineLimit {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func nextAutoFullScreenConfirmation(
+        from confirmations: [ChatPendingConfirmation],
+        alreadyAutoPresented: Set<String>
+    ) -> ChatPendingConfirmation? {
+        confirmations.first {
+            !alreadyAutoPresented.contains($0.requestID) && needsFullScreen($0)
+        }
+    }
+
+    static func formatTimeRemaining(_ seconds: Double) -> String {
+        let whole = max(0, Int(seconds.rounded(.down)))
+        if whole < 60 {
+            return "\(whole)s"
+        }
+        let minutes = whole / 60
+        let remainder = whole % 60
+        if minutes < 60 {
+            return remainder == 0 ? "\(minutes)m" : "\(minutes)m \(remainder)s"
+        }
+        let hours = minutes / 60
+        let remainingMinutes = minutes % 60
+        return remainingMinutes == 0 ? "\(hours)h" : "\(hours)h \(remainingMinutes)m"
+    }
+
+    private static func lineCount(_ text: String) -> Int {
+        guard !text.isEmpty else {
+            return 0
+        }
+        return text.components(separatedBy: .newlines).count
+    }
+}
+
 /// A background delegation the conversation is still waiting to hear back from.
 /// Mirrors `PendingDelegation` in `web/routers/chat_api.py`.
 struct ChatPendingDelegation: Decodable, Equatable, Hashable, Identifiable {
@@ -1748,6 +1842,17 @@ enum JSONValue: Codable, Equatable, Hashable {
               let string = String(data: data, encoding: .utf8)
         else {
             return String(describing: self)
+        }
+        return string
+    }
+
+    var prettyJSONString: String {
+        let encoder = JSONEncoder.chatEncoder
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(self),
+              let string = String(data: data, encoding: .utf8)
+        else {
+            return jsonString
         }
         return string
     }

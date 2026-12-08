@@ -469,16 +469,116 @@ final class FamilyAssistantUITests: XCTestCase {
         attachScreenshot(named: "deep-link-documents")
     }
 
-    private func launch(initialPath: String) {
+    func testLargeConfirmationAutoOpensFullScreenScrollsAndCanMinimizeToScrollableBanner() {
+        relaunch(
+            initialPath: "/chat?conversation_id=web_conv_seed",
+            extraEnvironment: ["FAMILY_ASSISTANT_UITEST_PENDING_CONFIRMATION": "long_args"]
+        )
+        openSeededConversationIfNeeded()
+
+        // Large arguments automatically open full screen so argument values are readable.
+        XCTAssertTrue(
+            app.navigationBars["Approval Needed"].waitForExistence(timeout: 15),
+            "A confirmation with large argument values should automatically open full screen."
+        )
+        let fullScreenScroll = app.scrollViews["confirmation-fullscreen-scroll"]
+        XCTAssertTrue(fullScreenScroll.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["school@example.test"].exists)
+
+        // Scroll inside the full-screen confirmation to reach the bottom argument value.
+        let fullScreenBottomMarker = fullScreenScroll.staticTexts["BOTTOM_OF_ARGUMENT_VALUE_MARKER"]
+        XCTAssertFalse(
+            fullScreenBottomMarker.isHittable,
+            "The bottom argument value starts below the fold before scrolling."
+        )
+        for _ in 0..<8 where !fullScreenBottomMarker.isHittable {
+            fullScreenScroll.swipeUp()
+        }
+        XCTAssertTrue(
+            fullScreenBottomMarker.isHittable,
+            "The full argument value should be rendered and reachable by scrolling."
+        )
+        attachScreenshot(named: "confirmation-fullscreen-scrolled")
+
+        // Minimizing drops back to the scrollable top banner without immediately re-popping.
+        app.buttons["confirmation-fullscreen-minimize"].tap()
+        XCTAssertFalse(app.navigationBars["Approval Needed"].waitForExistence(timeout: 2))
+
+        let banner = app.descendants(matching: .any)["pending-confirmations-banner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 5))
+        let bannerScroll = app.scrollViews["pending-confirmations-scroll"]
+        XCTAssertTrue(bannerScroll.waitForExistence(timeout: 5))
+        let bannerBottomMarker = bannerScroll.staticTexts["BOTTOM_OF_ARGUMENT_VALUE_MARKER"]
+        XCTAssertFalse(
+            bannerBottomMarker.isHittable,
+            "In the compact top banner, the bottom argument value should start below the fold."
+        )
+        for _ in 0..<20 where !bannerBottomMarker.isHittable {
+            bannerScroll.swipeUp()
+        }
+        XCTAssertTrue(
+            bannerBottomMarker.isHittable,
+            "Even when minimized to the top banner, scrolling should reach the bottom argument value."
+        )
+        attachScreenshot(named: "confirmation-banner-scrolled")
+
+        // Re-expanding returns to full screen and approving resolves the confirmation.
+        let expandButton = app.buttons["approval-expand-req_long_args"]
+        XCTAssertTrue(expandButton.waitForExistence(timeout: 5))
+        expandButton.tap()
+        XCTAssertTrue(app.navigationBars["Approval Needed"].waitForExistence(timeout: 5))
+
+        let approveButton = app.buttons["confirmation-fullscreen-approve"]
+        XCTAssertTrue(approveButton.waitForExistence(timeout: 5))
+        approveButton.tap()
+
+        XCTAssertFalse(app.navigationBars["Approval Needed"].waitForExistence(timeout: 5))
+        XCTAssertFalse(banner.waitForExistence(timeout: 2))
+    }
+
+    func testCompactConfirmationStaysInScrollableBannerAndCanExpandToFullScreen() {
+        relaunch(
+            initialPath: "/chat?conversation_id=web_conv_seed",
+            extraEnvironment: ["FAMILY_ASSISTANT_UITEST_PENDING_CONFIRMATION": "compact"]
+        )
+        openSeededConversationIfNeeded()
+
+        let banner = app.descendants(matching: .any)["pending-confirmations-banner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 15))
+        XCTAssertFalse(
+            app.navigationBars["Approval Needed"].exists,
+            "A compact confirmation should stay in the scrollable top banner."
+        )
+        XCTAssertTrue(app.scrollViews["pending-confirmations-scroll"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["light.kitchen"].waitForExistence(timeout: 5))
+
+        let expandButton = app.buttons["approval-expand-req_compact"]
+        XCTAssertTrue(expandButton.waitForExistence(timeout: 5))
+        expandButton.tap()
+        XCTAssertTrue(app.navigationBars["Approval Needed"].waitForExistence(timeout: 5))
+
+        let rejectButton = app.buttons["confirmation-fullscreen-reject"]
+        XCTAssertTrue(rejectButton.waitForExistence(timeout: 5))
+        rejectButton.tap()
+
+        XCTAssertFalse(app.navigationBars["Approval Needed"].waitForExistence(timeout: 5))
+        XCTAssertFalse(banner.waitForExistence(timeout: 2))
+    }
+
+    private func launch(initialPath: String, extraEnvironment: [String: String] = [:]) {
         app = XCUIApplication()
         app.launchArguments = ["--ui-testing"]
-        app.launchEnvironment = ["FAMILY_ASSISTANT_UITEST_INITIAL_PATH": initialPath]
+        var environment = ["FAMILY_ASSISTANT_UITEST_INITIAL_PATH": initialPath]
+        for (key, value) in extraEnvironment {
+            environment[key] = value
+        }
+        app.launchEnvironment = environment
         app.launch()
     }
 
-    private func relaunch(initialPath: String) {
+    private func relaunch(initialPath: String, extraEnvironment: [String: String] = [:]) {
         app.terminate()
-        launch(initialPath: initialPath)
+        launch(initialPath: initialPath, extraEnvironment: extraEnvironment)
     }
 
     private func acceptMicrophonePermissionIfNeeded() {
