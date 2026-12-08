@@ -7485,10 +7485,13 @@ interactions:
       pattern (regex supported)."},"path":{"type":"string","description":"Optional
       subdirectory to restrict search (relative to project root)."}},"required":["pattern"]},"type":"function"},{"description":"Execute
       a read-only SQL SELECT query against the application database. Only SELECT queries
-      are permitted; all other statement types are rejected. Results are limited to
-      1000 rows. Use this to examine application state, investigate data issues, or
-      gather diagnostic information.","name":"query_database","parameters":{"type":"object","properties":{"query":{"type":"string","description":"SQL
-      SELECT query to execute."}},"required":["query"]},"type":"function"},{"description":"Read
+      are permitted, plus EXPLAIN of a SELECT (including EXPLAIN (ANALYZE, BUFFERS)
+      ... to get a query plan with real timings); all other statement types are rejected.
+      EXPLAIN ANALYZE runs the query, so it is bound by the database''s 60 second
+      statement timeout. Results are limited to 1000 rows (a plan comes back one row
+      per line). Use this to examine application state, investigate data issues or
+      slow queries, or gather diagnostic information.","name":"query_database","parameters":{"type":"object","properties":{"query":{"type":"string","description":"SQL
+      SELECT query, or EXPLAIN of one, to execute."}},"required":["query"]},"type":"function"},{"description":"Read
       application error logs from the database. Useful for diagnosing application
       errors and warnings. Can filter by log level, logger name, and time window.
       Results include the message, exception, and traceback; the freeform extra_data
