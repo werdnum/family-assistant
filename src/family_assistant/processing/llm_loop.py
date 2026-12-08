@@ -521,28 +521,22 @@ class LLMStreamingLoop:
         of this turn and never saved, so it is always the newest thing the model
         reads and no later turn replays it. Providers that cache the prompt
         place their breakpoint before it (see ``is_turn_scaffolding``), so
-        dropping it when the turn ends costs nothing that was cached. The turn
-        budget note (see ``turn_budget``) travels with it, rebuilt per request.
+        dropping it when the turn ends costs nothing that was cached.
+
+        The turn budget note (see ``turn_budget``) is different: it is appended
+        to the turn's messages before each request and stays there for the
+        rest of the turn, so every request extends the one before it. A
+        provider that binds a response's reasoning to the exact prefix it was
+        produced against (Anthropic thinking) keeps that reasoning; a note
+        replaced on the next request would break the binding. It is still
+        never saved.
         """
+        trailing_messages: list[LLMMessage] = (
+            [UserMessage(content=trailing_instruction, is_turn_scaffolding=True)]
+            if trailing_instruction
+            else []
+        )
         clock = processing_service.clock if processing_service is not None else None
-
-        def trailing_messages(iteration: int, *, final: bool) -> list[LLMMessage]:
-            # The final iteration carries its own instruction in the history.
-            budget_note = (
-                None
-                if final or clock is None
-                else turn_budget_note(
-                    now=clock.now(),
-                    deadline=turn_deadline,
-                    step=iteration,
-                    max_steps=max_iterations,
-                )
-            )
-            text = "\n\n".join(
-                part for part in (trailing_instruction, budget_note) if part
-            )
-            return [UserMessage(content=text, is_turn_scaffolding=True)] if text else []
-
         final_content: str | None = None
         final_reasoning_info: MessageReasoningInfo | None = None
         max_iterations = self.config.max_iterations
@@ -785,6 +779,21 @@ class LLMStreamingLoop:
                 )
                 logger.info("Added final iteration instruction as user message")
 
+            budget_note = (
+                turn_budget_note(
+                    now=clock.now(),
+                    deadline=turn_deadline,
+                    step=current_iteration,
+                    max_steps=max_iterations,
+                )
+                if clock is not None and not is_final_iteration
+                else None
+            )
+            if budget_note is not None:
+                messages.append(
+                    UserMessage(content=budget_note, is_turn_scaffolding=True)
+                )
+
             # On final iteration, don't offer any tools to ensure we get a response
             # A quiet end is a way of finishing, not more work, so it stays on
             # offer when the tool budget runs out: the last tool result may be
@@ -887,10 +896,7 @@ class LLMStreamingLoop:
                     return False
 
                 stream_iterator = stream_events(
-                    [
-                        *messages,
-                        *trailing_messages(current_iteration, final=is_final_iteration),
-                    ],
+                    [*messages, *trailing_messages],
                     tools_to_offer,
                     tool_choice_mode,
                     accumulated_content,
