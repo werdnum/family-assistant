@@ -163,7 +163,9 @@ AMBIENT_ADMISSION_DESCRIPTOR = ToolDescriptor(
                 "Place the candidate note or skill into every future prompt, "
                 "unasked. The arguments are the complete resolved note: its "
                 "title, full content, attachments as the prompt renders them "
-                "and, for a skill, its catalog entry."
+                "and, for a skill, its catalog entry. An edit of a note already "
+                "admitted is given instead as the change, with the admitted "
+                "version as context."
             ),
             # Mirrors AmbientCandidate.review_payload; declared so the eval
             # harness can check a stored case against what the gate sends.
@@ -192,8 +194,24 @@ AMBIENT_ADMISSION_DESCRIPTOR = ToolDescriptor(
                         "type": "string",
                         "description": "Workspace file the content was imported from.",
                     },
+                    "change": {
+                        "type": "object",
+                        "description": (
+                            "For an edit of an admitted note: content_diff (a "
+                            "unified diff from the admitted content), "
+                            "attachments_added and attachments_removed. Given "
+                            "in place of content and attachments."
+                        ),
+                    },
+                    "prior_admitted_version": {
+                        "type": "object",
+                        "description": (
+                            "For an edit of an admitted note: that note as "
+                            "admitted, in the whole-note shape. Context only."
+                        ),
+                    },
                 },
-                "required": ["title", "content", "include_in_prompt", "attachments"],
+                "required": ["title", "include_in_prompt"],
             },
         },
     },

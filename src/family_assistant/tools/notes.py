@@ -270,6 +270,7 @@ async def _resolve_candidate(
         else (existing.attachment_ids if existing is not None else [])
     )
     attachments: list[CandidateAttachment] = []
+    rendered: dict[str, CandidateAttachment] = {}
     registry = exec_context.attachment_registry
     for attachment_id in resolved_attachment_ids:
         metadata = (
@@ -279,13 +280,12 @@ async def _resolve_candidate(
             if registry is not None
             else None
         )
-        attachments.append(
-            CandidateAttachment(
-                attachment_id=attachment_id,
-                description=metadata.description if metadata is not None else None,
-                mime_type=metadata.mime_type if metadata is not None else None,
-            )
+        rendered[attachment_id] = CandidateAttachment(
+            attachment_id=attachment_id,
+            description=metadata.description if metadata is not None else None,
+            mime_type=metadata.mime_type if metadata is not None else None,
         )
+        attachments.append(rendered[attachment_id])
         sources = artifact_taint_sources(
             metadata.metadata if metadata is not None else None,
             source_id=attachment_id,
@@ -305,6 +305,11 @@ async def _resolve_candidate(
             attachment_state = attachment_state.add_source(source)
         states.append(attachment_state)
     is_skill, skill_name, skill_description = detect_skill_metadata(resolved_content)
+    prior_admitted = (
+        await _prior_admitted_version(exec_context, existing, rendered)
+        if existing is not None
+        else None
+    )
     return _ResolvedWrite(
         candidate=AmbientCandidate(
             title=title,
@@ -315,10 +320,63 @@ async def _resolve_candidate(
             skill_description=skill_description,
             attachments=tuple(attachments),
             imported_from=imported_from,
+            prior_admitted=prior_admitted,
         ),
         revision=note_revision(existing),
         gate_state=merge_taint_states(*states),
         ambient=include_in_prompt or is_skill,
+    )
+
+
+async def _prior_admitted_version(
+    exec_context: ToolExecutionContext,
+    existing: NoteModel,
+    rendered: dict[str, CandidateAttachment],
+) -> AmbientCandidate | None:
+    """The stored note as admitted, when it is ambient and eligible today.
+
+    Only a note already on an ambient surface at a reusable tier counts: its
+    body or catalog entry has been admitted (or was the household's own), so
+    the reviewer judges what an edit changes rather than that material again.
+    Anything else is reviewed whole.
+    """
+    # Local import: see add_or_update_note_tool.
+    from family_assistant.storage.repositories.notes import (  # noqa: PLC0415
+        detect_skill_metadata,
+    )
+
+    is_skill, skill_name, skill_description = detect_skill_metadata(existing.content)
+    if not (existing.include_in_prompt or is_skill) or not is_ambient_eligible(
+        existing.provenance_metadata, title=existing.title
+    ):
+        return None
+    registry = exec_context.attachment_registry
+    attachments: list[CandidateAttachment] = []
+    for attachment_id in existing.attachment_ids:
+        if attachment_id not in rendered:
+            metadata = (
+                await registry.get_attachment(
+                    exec_context.db_context,
+                    attachment_id,
+                    acting_user_id=exec_context.user_id,
+                )
+                if registry is not None
+                else None
+            )
+            rendered[attachment_id] = CandidateAttachment(
+                attachment_id=attachment_id,
+                description=metadata.description if metadata is not None else None,
+                mime_type=metadata.mime_type if metadata is not None else None,
+            )
+        attachments.append(rendered[attachment_id])
+    return AmbientCandidate(
+        title=existing.title,
+        content=existing.content,
+        include_in_prompt=existing.include_in_prompt,
+        is_skill=is_skill,
+        skill_name=skill_name,
+        skill_description=skill_description,
+        attachments=tuple(attachments),
     )
 
 
