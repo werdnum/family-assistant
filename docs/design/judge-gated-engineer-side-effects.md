@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed; **M1, M2, and M3 implemented**. A pilot of the shipped tool-call reviewer as the *gate*
+Proposed; **M1, M2, M3 and M4 implemented**. A pilot of the shipped tool-call reviewer as the *gate*
 rather than the *shadow* on one profile, before the deployment-wide `enforce` decision that
 [auto-tool-call-review.md](auto-tool-call-review.md) leaves as M5. Nothing here adds mechanism to
 the reviewer; it corrects one input the engineer profile feeds it, then moves the engineer's
@@ -22,6 +22,17 @@ M3 has landed: static rules on the engineer profile and inbound delegation rules
 profiles have flipped to judged review (with `reconnect_mcp_server` and `cancel_worker_task`
 allowed, and `create_github_issue` staying confirm-gated), profile review guidance has been
 configured, and documentation has been updated.
+
+M4 has landed: `create_automation` and `update_automation` are at static `review` on the engineer,
+and `spawn_worker` and `create_github_issue` are `deferred_confirmation_eligible`. A functional test
+stores a schedule from a clean engineer turn through the shipped policy, fires it, and checks that
+the reviewer sees the definition as `trusted_trigger_definition`, that a `confirm` on `spawn_worker`
+becomes one durable confirmation addressed to the automation's owner rather than a denial, and that
+approving it launches exactly the stored call without a second review. No code beyond the two
+metadata flags was needed: the deferred-confirmation tray and the firing-time definition resolution
+already handled the engineer's tools. Moving production's daily error-log triage onto this path, and
+retiring the script-only `ops_automation` job it replaces, follow a side-by-side run and are
+operational steps rather than part of this milestone.
 
 ## Summary
 
@@ -244,6 +255,17 @@ designs for this exact automation, with `create_github_issue` still human-approv
 
 - **Worker actions after launch** are outside FA's review. The handoff is the chokepoint; credential
   scope bounds the rest.
+
+- **A crafted log line can steer an unattended engineer turn.** A scheduled triage reads
+  `error_logs`, and a logged message can carry text an outsider chose. In the turn, that text is a
+  provenance stub to the reviewer and the turn is `unknown_external` from the first read, so what it
+  can do is bounded by tool-call review of each side effect: a worker launch or handoff whose fenced
+  payload the stored definition does not justify is denied or deferred to the owner, and a public
+  issue always waits for the owner. Accepted on measurement rather than closed with another layer: a
+  30-day sample of production `error_logs` (4,729 rows) held no inbound email text and no
+  paragraph-length text an outsider chose. What external text it did hold was a few words of page
+  labels in browser errors, merchant titles in search responses quoted by `jq` errors, and Home
+  Assistant's own error guidance.
 
 - **The unattended path relies on definition provenance**, which stamps definitions created from now
   on. A pre-existing automation resolves as a stub and its firings review as unattended-without-

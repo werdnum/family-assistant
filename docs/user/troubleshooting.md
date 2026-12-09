@@ -117,6 +117,12 @@ whether the error has stopped." It checks now, and if the change isn't live yet 
 will look again and checks back in the same conversation, even across the restart a deployment
 causes.
 
+It can also set up a recurring check of its own — "every morning, read the last day's errors and
+start a coding worker for anything you can reproduce." That runs as `/engineer` on its schedule
+while nobody is watching, so anything it would normally ask you about arrives as an approval request
+instead, and nothing happens until you approve it. Filing a GitHub issue from such a check always
+waits for your approval.
+
 ## Still stuck
 
 Contact the person who set up and manages Family Assistant for your household. Configuration

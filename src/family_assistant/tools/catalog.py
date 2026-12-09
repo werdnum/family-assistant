@@ -1340,6 +1340,10 @@ _CORE_TOOL_METADATA_BY_NAME: dict[str, LocalToolMetadata] = {
         ToolTag.EXTERNAL_COMM,
         ToolTag.STATE_CHANGING,
         ToolTag.OUTPUT_TRUSTED,
+        # Filing is complete without consuming the issue number in the same
+        # turn, so a confirmation asked for in an unattended turn (a scheduled
+        # engineer triage) may become a durable request the owner approves.
+        deferred_confirmation_eligible=True,
     ),
     "get_mcp_server_status": _metadata(
         ToolTag.READ_ONLY,

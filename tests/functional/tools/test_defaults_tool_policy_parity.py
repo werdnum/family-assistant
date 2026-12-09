@@ -542,6 +542,10 @@ ENGINEER_TRUSTED_OUTPUT_ALLOWLIST = {
         "issue number and URL, plus the title the call itself supplied"
     ),
     "cancel_worker_task": "task id and lifecycle status, never task content",
+    "create_automation": (
+        "automation id and next run, plus the name the call itself supplied"
+    ),
+    "update_automation": "automation id and a success flag",
     "schedule_future_callback": "a fixed acknowledgement echoing the requested time",
     "report_technical_problem": "a fixed acknowledgement of the recorded report",
     "execute_script": (

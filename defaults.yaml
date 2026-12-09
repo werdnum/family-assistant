@@ -1963,6 +1963,20 @@ service_profiles:
           decision: "review"
           priority: 20
           description: "The engineer may schedule a callback into its own conversation to check back on something later, when approved by tool-call review."
+        # An automation runs under the profile that created it, so this is how
+        # an unattended triage ("each morning, read the error logs and act on
+        # what you find") runs as the engineer. Storing a definition is itself
+        # the state change, and a firing's review cannot undo what an injected
+        # turn already stored, so the write is judged rather than allowed. A
+        # definition stored from a clean turn fires with that definition shown
+        # to the reviewer as the trusted intent.
+        - match:
+            names:
+              - "create_automation"
+              - "update_automation"
+          decision: "review"
+          priority: 20
+          description: "The engineer may create or change its own scheduled or event automations (e.g. a daily error-log triage), when approved by tool-call review."
         # Granted by server id rather than by tool name: GitHub renames and
         # adds tools on its own schedule, and a name list would decay into
         # silently withdrawing access the profile is meant to have. Read-only
