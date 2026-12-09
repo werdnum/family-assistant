@@ -102,6 +102,44 @@ async def test_query_database_works_after_prior_queries(
 
 
 @pytest.mark.asyncio
+async def test_query_database_passes_literals_verbatim(
+    db_engine: AsyncEngine,
+) -> None:
+    """Colons, ``%`` and ``?`` inside string literals are query text, not
+    parameters: a regex such as ``(?:data-fa-name|...)`` used to fail with
+    "A value is required for bind parameter 'data'"."""
+    literal = "(?:data-fa-name|aria-label)=%s ?"
+    db = Database(engine=db_engine)
+    exec_context = _make_exec_context(db)
+    result = await query_database(exec_context, f"SELECT '{literal}' AS val")
+    data = result.get_data()
+    assert isinstance(data, dict)
+    assert "error" not in data, f"query_database failed: {data.get('error')}"
+    assert data["rows"][0]["val"] == literal
+
+
+@pytest.mark.asyncio
+async def test_query_database_postgres_regex_with_noncapturing_group(
+    db_engine: AsyncEngine,
+) -> None:
+    """The query shape from the production failure: a PostgreSQL regex with
+    a non-capturing group whose first word follows the colon."""
+    if db_engine.dialect.name != "postgresql":
+        pytest.skip("POSIX regex operators are PostgreSQL-only")
+
+    db = Database(engine=db_engine)
+    exec_context = _make_exec_context(db)
+    result = await query_database(
+        exec_context,
+        "SELECT 'data-fa-name=\"x\"' ~ '(?:data-fa-name|aria-label)=' AS matched",
+    )
+    data = result.get_data()
+    assert isinstance(data, dict)
+    assert "error" not in data, f"query_database failed: {data.get('error')}"
+    assert data["rows"][0]["matched"] is True
+
+
+@pytest.mark.asyncio
 async def test_query_database_rejects_mutation(
     db_engine: AsyncEngine,
 ) -> None:
