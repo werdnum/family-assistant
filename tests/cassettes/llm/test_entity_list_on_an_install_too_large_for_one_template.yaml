@@ -6,7 +6,7 @@ interactions:
         | tojson }}{% set v = area_name(s.entity_id) %}{% if v %},"a":{{ v | tojson
         }}{% endif %}{% set v = device_id(s.entity_id) %}{% if v %},"d":{{ v | tojson
         }}{% endif %}{% set v = device_name(s.entity_id) %}{% if v %},"dn":{{ v |
-        tojson }}{% endif %}{% set v = s.attributes.device_class %}{% if v %},"c":{{
+        tojson }}{% endif %}{% set v = s.attributes.get(''device_class'') %}{% if v %},"c":{{
         v | tojson }}{% endif %}}{% endfor %}]'
     headers:
       Content-Type:
@@ -513,7 +513,7 @@ interactions:
         | tojson }}{% set v = area_name(s.entity_id) %}{% if v %},"a":{{ v | tojson
         }}{% endif %}{% set v = device_id(s.entity_id) %}{% if v %},"d":{{ v | tojson
         }}{% endif %}{% set v = device_name(s.entity_id) %}{% if v %},"dn":{{ v |
-        tojson }}{% endif %}{% set v = s.attributes.device_class %}{% if v %},"c":{{
+        tojson }}{% endif %}{% set v = s.attributes.get(''device_class'') %}{% if v %},"c":{{
         v | tojson }}{% endif %}}{% endfor %}]'
     headers:
       Content-Type:
@@ -1048,7 +1048,7 @@ interactions:
         | tojson }}{% set v = area_name(s.entity_id) %}{% if v %},"a":{{ v | tojson
         }}{% endif %}{% set v = device_id(s.entity_id) %}{% if v %},"d":{{ v | tojson
         }}{% endif %}{% set v = device_name(s.entity_id) %}{% if v %},"dn":{{ v |
-        tojson }}{% endif %}{% set v = s.attributes.device_class %}{% if v %},"c":{{
+        tojson }}{% endif %}{% set v = s.attributes.get(''device_class'') %}{% if v %},"c":{{
         v | tojson }}{% endif %}}{% endfor %}]'
     headers:
       Content-Type:
