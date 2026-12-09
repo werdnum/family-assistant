@@ -327,7 +327,11 @@ async def query_database(
     async def _run(txn: DatabaseTransaction) -> list[dict[str, object]]:
         if txn.dialect_name == "postgresql":
             await txn.connection.execute(text("SET TRANSACTION READ ONLY"))
-        result = await txn.connection.execute(text(query))
+        # Sent to the driver verbatim: text() would read ":name" inside a
+        # string literal (e.g. a regex "(?:data|...)") as a bind parameter.
+        result = await txn.connection.exec_driver_sql(
+            query, execution_options={"no_parameters": True}
+        )
         # Bounded fetch: a diagnostic query must not materialize a whole table.
         return [dict(row) for row in result.mappings().fetchmany(_MAX_QUERY_ROWS + 1)]
 
