@@ -2981,6 +2981,33 @@ grant the reports are readable only through the web interface. See
 
 ______________________________________________________________________
 
+## Unattended Engineer Automations
+
+The `engineer` profile can store its own schedule and event automations: `create_automation` and
+`update_automation` are at static `review` in its shipped policy, so the write itself is judged by
+tool-call review. An automation runs under the profile that created it, so a definition such as
+"each morning, read the last day's error logs; for a reproducible defect launch a coding worker" is
+how a triage that *acts* runs, where `ops_automation` can only summarise. Create it from a
+`/engineer` conversation; no configuration key is involved.
+
+When it fires, nobody is present. The tool-call reviewer sees the stored definition as the trusted
+intent (if it was written from a clean turn or the web UI) and the turn's log and database reads as
+provenance stubs. Its verdicts then resolve as follows:
+
+- `allow` — the call runs.
+- `deny` — the call is refused and the turn carries on.
+- `confirm` — on a tool marked deferred-confirmation eligible, a durable confirmation is created and
+  sent to the automation's owner, and the tool runs when they approve it, without a second review.
+  `spawn_worker`, `create_github_issue`, `send_message_to_user` and `update_automation` are
+  eligible. On any other tool a `confirm` cannot be answered and the call is not run.
+
+`create_github_issue` stays at static `confirm` on the engineer, so an unattended triage never files
+an issue without the owner approving the request. Reviewer errors and timeouts fall back to
+`confirm`, and therefore to the same deferred request. See
+[docs/design/judge-gated-engineer-side-effects.md](../design/judge-gated-engineer-side-effects.md).
+
+______________________________________________________________________
+
 ## Profile Note Visibility
 
 A note is visible to a profile when its visibility labels are a **subset** of the profile's
@@ -4730,6 +4757,30 @@ service_profiles:
       poll_interval_seconds: 15
       max_async_seconds: 3600
 ```
+
+A read-only diagnostic agent for the engineer — the cluster's own `k8s-agent`, say — is declared the
+same way, with `allowed_delegation_sources` naming the only profile that may reach it. It belongs in
+the deployment's `config.yaml` rather than `defaults.yaml`, because it is a property of one
+cluster:
+
+```yaml
+service_profiles:
+  - id: "k8s_agent"
+    description: "Read-only diagnostics for the cluster this deployment runs in"
+    remote_a2a:
+      agent_url: "https://k8s-agent.example.internal"
+      auth:
+        type: "bearer"
+        token_env: "K8S_AGENT_A2A_TOKEN"
+      skills_description: "Answers read-only questions about pods, logs and rollouts."
+    processing_config:
+      allowed_delegation_sources: ["engineer"]
+```
+
+The engineer's `delegate_to_service` rule is `review`, so a handoff to it is judged rather than
+confirmed. The request text leaves the deployment (sink `arbitrary_external_message`), and whatever
+the agent returns enters the engineer's turn at `unknown_external`, so cluster log text it quotes is
+stubbed to the reviewer like the engineer's own reads.
 
 ### llm_parameters
 

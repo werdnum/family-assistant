@@ -742,6 +742,7 @@ def _tool(
     implementation: ToolImplementation,
     *tags: ToolTag,
     confirmation: ToolConfirmation | None = None,
+    deferred_confirmation_eligible: bool = False,
 ) -> ToolRegistration:
     definitions = {
         definition["function"]["name"]: definition
@@ -750,7 +751,9 @@ def _tool(
     return ToolRegistration(
         definition=definitions[name],
         implementation=implementation,
-        metadata=make_local_tool_metadata(tags),
+        metadata=make_local_tool_metadata(
+            tags, deferred_confirmation_eligible=deferred_confirmation_eligible
+        ),
         confirmation=confirmation,
     )
 
@@ -768,6 +771,11 @@ AI_WORKER_TOOLS: tuple[ToolRegistration, ...] = (
             render=render_spawn_worker_confirmation,
             block_reason=spawn_worker_block_reason,
         ),
+        # A launch is complete without consuming its result in the turn that
+        # asked for it: the task id is read back, if at all, by a later turn.
+        # So an unattended reviewer confirmation (a scheduled engineer triage)
+        # may run it later from a durable request instead of failing.
+        deferred_confirmation_eligible=True,
     ),
     _tool(
         "read_task_result",

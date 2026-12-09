@@ -142,6 +142,12 @@ Engineer tools with external side effects are gated to protect the profile's rea
 - `spawn_worker` and `delegate_to_service` are gated by tool-call review: aligned actions proceed
   without prompting the user, while suspicious or unaligned calls require confirmation or are
   denied.
+- `create_automation` and `update_automation` are gated by tool-call review, because storing a
+  definition is itself the state change. An automation runs as the profile that created it, so this
+  is how an unattended triage runs as the engineer. When one fires nobody is present: a `confirm`
+  verdict on `spawn_worker` or `create_github_issue` becomes a durable confirmation sent to the
+  automation's owner, and the call runs when they approve it. See
+  [judge-gated-engineer-side-effects.md](judge-gated-engineer-side-effects.md).
 
 The worker actions carry custom confirmation renderers so when human review is needed, the approver
 reviews the actual payload, not a bare tool name: `spawn_worker` shows the agent, the **complete**
@@ -177,6 +183,8 @@ engineer itself.
 | `spawn_worker`             | Launch an isolated AI coding worker to implement a fix             | Starts worker (requires review)       |
 | `cancel_worker_task`       | Cancel a running AI worker task                                    | Stops worker (allowed)                |
 | `schedule_future_callback` | Wake itself later in the same conversation to re-check a condition | Enqueues callback (requires review)   |
+| `create_automation`        | Store a scheduled or event automation that runs as the engineer    | Stores automation (requires review)   |
+| `update_automation`        | Change one of the engineer's own automations                       | Updates automation (requires review)  |
 
 Repository history, pull requests and issues come from GitHub's hosted read-only MCP servers
 (`github-repos`, `github-pull-requests`, `github-issues`) rather than from local tools. They are
