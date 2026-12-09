@@ -83,12 +83,14 @@ MAX_TEMPLATE_OUTPUT_CHARS = 256 * 1024
 ENTITY_LIST_CHUNK_SIZE = 500
 
 # Short wire keys for each EntityMetadata field and the expression that
-# produces it, keyed off the loop variable ``s``.
+# produces it, keyed off the loop variable ``s``. Optional attributes are read
+# with ``.get``: HA logs a "Template variable warning" for every undefined
+# attribute access, which on each listing is one line per entity without it.
 _OPTIONAL_ENTITY_FIELDS: dict[str, tuple[str, str]] = {
     "area_name": ("a", "area_name(s.entity_id)"),
     "device_id": ("d", "device_id(s.entity_id)"),
     "device_name": ("dn", "device_name(s.entity_id)"),
-    "device_class": ("c", "s.attributes.device_class"),
+    "device_class": ("c", "s.attributes.get('device_class')"),
 }
 
 
