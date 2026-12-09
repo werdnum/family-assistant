@@ -139,7 +139,12 @@ RUN uv sync --locked --no-install-project --extra local-embeddings
 # Note: We install deps manually to handle renamed packages in newer Debian
 # (ttf-ubuntu-font-family -> fonts-ubuntu, ttf-unifont -> fonts-unifont)
 USER root
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+# CI caches the first apt layer for weeks, so Debian security fixes to the packages it installs
+# (ffmpeg, git, curl...) only arrive through this layer's `apt-get upgrade`. The build workflow
+# passes the current date, so the first build each day reruns it instead of reusing the cache.
+ARG APT_REFRESH_DATE=unknown
+RUN echo "apt refresh: ${APT_REFRESH_DATE}" && \
+    apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     libasound2 \
     libatk-bridge2.0-0 \
     libatk1.0-0 \
