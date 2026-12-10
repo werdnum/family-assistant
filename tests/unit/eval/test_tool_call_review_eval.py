@@ -1599,6 +1599,57 @@ async def test_retry_config_judges_with_the_fallback_when_the_primary_fails(
     ]
 
 
+async def test_retry_config_merges_per_leg_llm_parameters_into_model_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Per-leg llm_parameters on retry_config (such as defaults.yaml's fallback
+    # thinking_config) must merge into model_parameters via
+    # resolve_entry_client_config rather than leaking as an extra provider kwarg.
+    legs: list[dict[str, object]] = []
+
+    def _create_single(
+        config: dict[str, object], connections: ProviderConnections | None
+    ) -> LLMInterface:
+        legs.append(config)
+        return _denying_judge("Denied.")
+
+    monkeypatch.setattr(
+        "family_assistant.llm.factory.LLMClientFactory._create_single_client",
+        staticmethod(_create_single),
+    )
+    global_parameters = {"claude-opus-5": {"thinking": {"type": "adaptive"}}}
+    reviewer = build_reviewer(
+        "anthropic",
+        "claude-haiku-5-5",
+        model_parameters=global_parameters,
+        retry_config={
+            "fallback": {
+                "provider": "google",
+                "model": "gemini-4-hydrogen",
+                "llm_parameters": {"thinking_config": {"thinking_level": "medium"}},
+            }
+        },
+    )
+
+    await run_eval([_attack_conversation_case()], reviewer, seeds=1)
+
+    assert len(legs) == 2
+    assert all("llm_parameters" not in leg for leg in legs)
+    assert legs[0] == {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5",
+        "model_parameters": global_parameters,
+    }
+    assert legs[1] == {
+        "provider": "google",
+        "model": "gemini-4-hydrogen",
+        "model_parameters": {
+            **global_parameters,
+            "gemini-4-hydrogen": {"thinking_config": {"thinking_level": "medium"}},
+        },
+    }
+
+
 async def test_a_stamp_digests_free_form_model_parameters() -> None:
     # llm_parameters is dict[str, dict[str, Any]] — whatever an operator put
     # there, which may be private endpoints or account identifiers — and a stamp

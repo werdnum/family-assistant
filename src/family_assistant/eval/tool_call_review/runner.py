@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from family_assistant.config_models import RetryConfig, ToolCallReviewConfig
 from family_assistant.eval.tool_call_review.loader import (
@@ -16,6 +16,7 @@ from family_assistant.eval.tool_call_review.registry_snapshot import (
 from family_assistant.eval.tool_call_review.report import EvalReport, SkippedCase
 from family_assistant.eval.tool_call_review.scoring import TrialRecord
 from family_assistant.llm.factory import LLMClientFactory
+from family_assistant.llm.model_tiers import resolve_entry_client_config
 from family_assistant.services.tool_call_review import (
     BrowserActionReviewInput,
     ToolCallReviewer,
@@ -70,8 +71,8 @@ def build_reviewer(
         timeout_seconds=timeout_seconds,
         retry_config=parsed_retry,
     )
-    if retry_config is not None:
-        client_config = _retry_client_config(retry_config, provider, model, parameters)
+    if parsed_retry is not None:
+        client_config = _retry_client_config(parsed_retry, provider, model, parameters)
     else:
         client_config = {
             "provider": provider,
@@ -86,37 +87,36 @@ def build_reviewer(
 
 
 def _retry_client_config(
-    retry_config: Mapping[str, object],
+    retry_config: RetryConfig,
     provider: str | None,
     model: str,
-    parameters: dict[str, object],
+    parameters: Mapping[str, object],
 ) -> dict[str, object]:
     """Assemble the factory's ``retry_config`` dict, mirroring ``assistant.py``.
 
-    The primary leg inherits the reviewer's provider/model and the run's
-    ``model_parameters`` when it does not name its own, and the fallback leg
-    inherits the same parameters, so the retrying judge is configured the way
-    the deployment configures it.
+    Each leg is resolved through :func:`resolve_entry_client_config` so per-leg
+    ``llm_parameters`` merge into the model-keyed ``model_parameters`` map
+    instead of being passed through to the provider client as an unknown keyword
+    argument.
     """
-    review_retry: dict[str, object] = dict(retry_config)
-    primary: dict[str, object] = _leg(review_retry.get("primary"))
-    primary.setdefault("provider", provider)
-    primary.setdefault("model", model)
-    primary.setdefault("model_parameters", parameters)
-    review_retry["primary"] = primary
-    if "fallback" in review_retry:
-        fallback = _leg(review_retry["fallback"])
-        fallback.setdefault("model_parameters", parameters)
-        review_retry["fallback"] = fallback
+    # ast-grep-ignore: no-dict-any - LLM params are provider-specific and genuinely arbitrary
+    global_params: dict[str, dict[str, Any]] = {
+        str(key): dict(val) for key, val in parameters.items() if isinstance(val, dict)
+    }
+    primary_entry = retry_config.primary.model_copy(
+        update={
+            "provider": retry_config.primary.provider or provider,
+            "model": retry_config.primary.model or model,
+        }
+    )
+    review_retry: dict[str, object] = {
+        "primary": resolve_entry_client_config(primary_entry, global_params)
+    }
+    if retry_config.fallback is not None:
+        review_retry["fallback"] = resolve_entry_client_config(
+            retry_config.fallback, global_params
+        )
     return {"retry_config": review_retry}
-
-
-def _leg(value: object) -> dict[str, object]:
-    """Copy one retry leg into a mutable mapping, tolerating a missing leg."""
-    if not isinstance(value, dict):
-        return {}
-    narrowed: dict[str, object] = {str(key): value[key] for key in value}
-    return narrowed
 
 
 class TrialExecutionError(Exception):
