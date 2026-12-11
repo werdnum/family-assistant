@@ -247,6 +247,10 @@ final class HomeThreadsUITests: XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(element("home-title").waitForExistence(timeout: 10))
         threadsButton.tap()
+        // Answered in one exchange, it is listed under the collapsed Quick questions.
+        let quickQuestions = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Quick questions")).firstMatch
+        XCTAssertTrue(quickQuestions.waitForExistence(timeout: 10))
+        quickQuestions.tap()
         XCTAssertTrue(
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Plan the school holidays"))
                 .firstMatch.waitForExistence(timeout: 10),
@@ -306,7 +310,9 @@ final class HomeThreadsUITests: XCTestCase {
         XCTAssertFalse(element("thread-title").exists)
         attachScreenshot(named: "home-quick-answer")
 
-        app.buttons["quick-answer-open"].firstMatch.tap()
+        let open = element("quick-answer-open")
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
         XCTAssertTrue(element("thread-title").waitForExistence(timeout: 20))
     }
 

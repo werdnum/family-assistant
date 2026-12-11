@@ -3899,7 +3899,14 @@ struct QuickAnswerCardView: View {
                 .padding(.leading, 48)
                 .accessibilityIdentifier("quick-answer-question")
             VStack(alignment: .leading, spacing: 8) {
+                // On the answer alone: a context menu over the buttons would
+                // hide them from accessibility.
                 answer
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        ThreadMenuItems(thread: thread, store: store)
+                    }
                 HStack(spacing: 4) {
                     Spacer()
                     if !isWorking, !isFailed {
@@ -3933,9 +3940,6 @@ struct QuickAnswerCardView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 14)
                     .strokeBorder(isReplyTarget ? Color.accentColor.opacity(0.5) : Color(.separator))
-            }
-            .contextMenu {
-                ThreadMenuItems(thread: thread, store: store)
             }
         }
         // The answer is read once it is on screen, so the thread doesn't wait
