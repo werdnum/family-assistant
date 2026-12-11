@@ -11,8 +11,7 @@ clones.
 
 Use inexpensive models where they are good enough, and selectively spend more on inference when
 stronger reasoning materially improves the result. Make stronger models (`claude-fable-5` as a
-first-class option, a future `gpt-6-astra`) available without creating a new service profile per
-model.
+first-class option, `gpt-6.3-astra`) available without creating a new service profile per model.
 
 This is a value-optimization problem, not a budgeting problem. The intended mental model fits in
 three sentences:

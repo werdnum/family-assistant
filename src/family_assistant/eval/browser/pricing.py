@@ -43,7 +43,7 @@ class ModelPrice:
     cache_write_1h_per_m: float | None = None
 
 
-# Standard list API prices (USD / 1M tokens) as of Nov 2026. Used for eval cost
+# Standard list API prices (USD / 1M tokens) for short-context requests. Used for eval cost
 # comparisons and spend-cap guards, not billing reconciliation.
 MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
     "gemini-3.8-flash": ModelPrice(
@@ -76,6 +76,12 @@ MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
         cached_input_per_m=0.10,
         output_per_m=10.00,
         cache_write_per_m=2.50,
+    ),
+    "gpt-6.3-astra": ModelPrice(
+        input_per_m=8.00,
+        cached_input_per_m=0.40,
+        output_per_m=40.00,
+        cache_write_per_m=10.00,
     ),
     "gpt-6.2-astra": ModelPrice(
         input_per_m=5.00,
