@@ -218,3 +218,65 @@ export function moveTurnToThread(
     "Couldn't move the exchange"
   );
 }
+
+/** A reply sent from Home into a one-shot thread, as a new turn of that thread. */
+export interface ThreadReply {
+  prompt: string;
+  /** Identifies this send, so a retry finds the turn it already started. */
+  turnId: string;
+  attachments?: ThreadAttachment[];
+  /** A tier picked in Home for this one send, where the thread's profile offers it. */
+  modelTier?: string;
+}
+
+/**
+ * Start a turn of `thread` without opening it: Home's Reply on an answered
+ * question. Resolves with the turn, for following until it ends.
+ */
+export async function sendThreadReply(
+  thread: ThreadSummary,
+  reply: ThreadReply
+): Promise<{ turnId: string; firstSeq: number; alreadyComplete: boolean; incomplete: boolean }> {
+  const fallback = "Couldn't send the reply";
+  let response: Response;
+  try {
+    response = await fetch('/api/v1/chat/turns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        turn_id: reply.turnId,
+        prompt: reply.prompt,
+        conversation_id: thread.conversation_id,
+        profile_id: thread.profile_id,
+        interface_type: 'web',
+        ...(reply.attachments && reply.attachments.length > 0
+          ? { attachments: reply.attachments }
+          : {}),
+        ...(reply.modelTier ? { model_tier: reply.modelTier } : {}),
+      }),
+    });
+  } catch {
+    throw new ThreadActionError(`${fallback}: the server couldn't be reached. Try again.`, null);
+  }
+  if (response.status === 409) {
+    throw new ThreadActionError(
+      'That question is still being answered. Open it to add to it, or wait for the answer.',
+      409
+    );
+  }
+  if (!response.ok) {
+    throw new ThreadActionError(await refusalMessage(response, fallback), response.status);
+  }
+  const turn = (await response.json()) as {
+    turn_id: string;
+    first_seq: number;
+    already_complete?: boolean;
+    incomplete?: boolean;
+  };
+  return {
+    turnId: turn.turn_id,
+    firstSeq: turn.first_seq,
+    alreadyComplete: turn.already_complete === true,
+    incomplete: turn.incomplete === true,
+  };
+}

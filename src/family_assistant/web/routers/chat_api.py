@@ -719,6 +719,30 @@ class ThreadSummaryResponse(BaseModel):
     preview: str | None = Field(
         default=None, description="The thread's latest visible message"
     )
+    preview_role: str | None = Field(
+        default=None,
+        description=(
+            "Who wrote the preview: 'assistant' for a reply, 'user', or 'error' "
+            "for a turn that failed"
+        ),
+    )
+    one_shot: bool = Field(
+        default=False,
+        description=(
+            "The thread is still the single exchange the user started it with: "
+            "one message from them, and no delegation, worker or approval since. "
+            "Clients show it in Home as the question and its answer, with the "
+            "preview as the answer, and as a thread card once this turns false. "
+            "It never turns back"
+        ),
+    )
+    question: str | None = Field(
+        default=None,
+        description=(
+            "The message the user opened a one_shot thread with; None for any "
+            "other thread"
+        ),
+    )
     created_at: datetime
     updated_at: datetime
 
@@ -742,6 +766,9 @@ def thread_summary_response(
         anchor_message_id=summary.anchor_message_id,
         seed_request=summary.seed_request,
         preview=summary.preview,
+        preview_role=summary.preview_role,
+        one_shot=summary.one_shot,
+        question=summary.question,
         created_at=summary.created_at,
         updated_at=summary.updated_at,
     )

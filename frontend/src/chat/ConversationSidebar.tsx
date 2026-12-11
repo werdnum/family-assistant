@@ -1,4 +1,11 @@
-import { GitBranchPlusIcon, HomeIcon, MessageSquarePlusIcon, SearchIcon } from 'lucide-react';
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  GitBranchPlusIcon,
+  HomeIcon,
+  MessageSquarePlusIcon,
+  SearchIcon,
+} from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -16,17 +23,31 @@ const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_PAGE_SIZE = 50;
 
 // Threads that need the user come first.
-type ThreadGroup = ThreadState | 'quiet';
+type ThreadGroup = ThreadState | 'quiet' | 'quick';
 
 /** What is moving comes first, and what has settled last. */
-const THREAD_GROUPS: ThreadGroup[] = ['working', 'waiting', 'failed', 'quiet', 'done'];
+const THREAD_GROUPS: ThreadGroup[] = ['working', 'waiting', 'failed', 'quiet', 'done', 'quick'];
 const THREAD_GROUP_LABELS: Record<ThreadGroup, string> = {
   ...THREAD_STATE_LABELS,
   quiet: 'Quiet',
+  quick: 'Quick questions',
 };
 
-const threadGroup = (thread: ThreadSummary): ThreadGroup =>
-  thread.state === 'waiting' && thread.quiet ? 'quiet' : thread.state;
+/**
+ * A question answered in Home in one exchange has nothing more to ask of the
+ * user, so once it settles it is kept out of the way under Quick questions,
+ * collapsed, and found again by search. The one open now stays where it is.
+ */
+const threadGroup = (thread: ThreadSummary, openConversationId?: string | null): ThreadGroup => {
+  if (
+    thread.one_shot &&
+    (thread.state === 'waiting' || thread.state === 'done') &&
+    thread.conversation_id !== openConversationId
+  ) {
+    return 'quick';
+  }
+  return thread.state === 'waiting' && thread.quiet ? 'quiet' : thread.state;
+};
 
 interface SearchResults {
   query: string;
@@ -47,6 +68,7 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResults | null>(null);
   const [searchFailed, setSearchFailed] = useState(false);
+  const [quickExpanded, setQuickExpanded] = useState(false);
   const trimmedQuery = searchQuery.trim();
 
   // Search runs on the server, so it covers everything said in every
@@ -186,7 +208,8 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
   };
 
   const waitingCount = home
-    ? home.threads.filter((thread) => threadGroup(thread) === 'waiting').length
+    ? home.threads.filter((thread) => threadGroup(thread, currentConversationId) === 'waiting')
+        .length
     : 0;
   const homeContent = home && (
     <div className="space-y-3" data-testid="home-sidebar">
@@ -233,17 +256,40 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
         </div>
       )}
       {THREAD_GROUPS.map((group) => {
-        const threads = home.threads.filter((thread) => threadGroup(thread) === group);
+        const threads = home.threads.filter(
+          (thread) => threadGroup(thread, currentConversationId) === group
+        );
         if (threads.length === 0) {
           return null;
         }
+        const collapsed = group === 'quick' && !quickExpanded;
         return (
           <section key={group} data-testid={`thread-group-${group}`}>
-            <h3 className="flex items-center justify-between px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              <span>{THREAD_GROUP_LABELS[group]}</span>
-              <span>{threads.length}</span>
-            </h3>
-            <div className="space-y-0.5">
+            {group === 'quick' ? (
+              <button
+                type="button"
+                onClick={() => setQuickExpanded((expanded) => !expanded)}
+                aria-expanded={quickExpanded}
+                className="flex w-full items-center justify-between px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground"
+                data-testid="thread-group-quick-toggle"
+              >
+                <span className="flex items-center gap-1">
+                  {quickExpanded ? (
+                    <ChevronDownIcon size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronRightIcon size={12} aria-hidden="true" />
+                  )}
+                  {THREAD_GROUP_LABELS[group]}
+                </span>
+                <span>{threads.length}</span>
+              </button>
+            ) : (
+              <h3 className="flex items-center justify-between px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                <span>{THREAD_GROUP_LABELS[group]}</span>
+                <span>{threads.length}</span>
+              </h3>
+            )}
+            <div className="space-y-0.5" hidden={collapsed}>
               {threads.map((thread) => (
                 <div key={thread.conversation_id} className="group relative">
                   <button

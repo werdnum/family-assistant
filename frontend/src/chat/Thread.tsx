@@ -29,6 +29,8 @@ import {
   SquareIcon,
   ThumbsDownIcon,
   ThumbsUpIcon,
+  ReplyIcon,
+  XIcon,
 } from 'lucide-react';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -64,6 +66,7 @@ import { useHomeTurnActions } from './homeTurnActions';
 import { MarkdownText } from './MarkdownText';
 import { PendingDelegationsChip } from './PendingDelegationsChip';
 import { ThreadEchoHeader } from './ThreadEchoHeader';
+import { QuickAnswerCard } from './QuickAnswerCard';
 import { ThreadCard } from './StartThreadCard';
 import { useThreadsContext } from './threadsContext';
 import { offersIntelligenceChoice, useProfiles } from './profilesContext';
@@ -396,6 +399,7 @@ const Composer: React.FC = () => {
   const aui = useAui();
   const isRunning = useAuiState((s) => s.thread.isRunning);
   const controls = useChatControls();
+  const replyTarget = controls?.sendAsThread?.replyTarget ?? null;
   const [steering, setSteering] = useState(false);
 
   // While a turn is running the main composer doubles as the steer input: the
@@ -446,6 +450,26 @@ const Composer: React.FC = () => {
           {controls.sendAsThread.error}
         </p>
       )}
+      {replyTarget && (
+        <div
+          className="flex items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-1.5 text-xs"
+          data-testid="reply-target"
+        >
+          <ReplyIcon size={12} className="shrink-0 text-primary" aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate">
+            Replying to <span className="font-medium">{replyTarget.title}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => controls?.sendAsThread?.cancelReply()}
+            className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="Stop replying and ask something new"
+            data-testid="reply-target-cancel"
+          >
+            <XIcon size={12} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       {/* Steering sends text only, so attachments can't ride along on a steer.
           Hide the attachment UI while a turn runs to avoid a picked file being
           silently ignored by the steer and then sent with the next message. */}
@@ -457,7 +481,11 @@ const Composer: React.FC = () => {
             rows={1}
             autoFocus
             placeholder={
-              isRunning ? 'Steer the assistant while it works…' : 'Message Family Assistant...'
+              isRunning
+                ? 'Steer the assistant while it works…'
+                : replyTarget
+                  ? 'Reply…'
+                  : 'Message Family Assistant...'
             }
             onKeyDown={handleKeyDown}
             className="w-full min-h-11 max-h-48 pl-4 pr-4 py-2.5 text-sm border rounded-2xl bg-muted/40 border-border/60 resize-none focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary/40 transition-all duration-200 placeholder:text-muted-foreground/60"
@@ -465,7 +493,7 @@ const Composer: React.FC = () => {
           />
         </div>
         <ComposerAction steering={steering} onSteer={submitSteer} />
-        {controls?.sendAsThread && controls.sendAsThread.profiles.length > 0 && (
+        {controls?.sendAsThread && !replyTarget && controls.sendAsThread.profiles.length > 0 && (
           <ThreadPrimitive.If running={false}>
             <SendAsThreadMenu
               profiles={controls.sendAsThread.profiles}
@@ -998,7 +1026,7 @@ const StartedThreadMarker: React.FC<{ threadConversationId: string }> = ({
   return (
     <MessagePrimitive.Root className="px-4 py-1 md:px-6" data-testid="started-thread-marker">
       <div className="max-w-3xl mx-auto">
-        <ThreadCard thread={thread} />
+        {thread.one_shot ? <QuickAnswerCard thread={thread} /> : <ThreadCard thread={thread} />}
       </div>
     </MessagePrimitive.Root>
   );

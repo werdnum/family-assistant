@@ -23,7 +23,14 @@ import { PendingConfirmationsTray } from './PendingConfirmationsTray';
 import { ProfilesProvider, useProfiles } from './profilesContext';
 import { PushNotificationButton } from './PushNotificationButton';
 import { StartThreadDialog } from './StartThreadDialog';
-import { fetchHome, type StartThreadRequest, startHomeThread } from './threadsApi';
+import {
+  fetchHome,
+  type StartThreadRequest,
+  sendThreadReply,
+  startHomeThread,
+  type ThreadReply,
+} from './threadsApi';
+import { watchTurnEnd } from './watchTurnEnd';
 import type { PendingToolConfirmation } from './ToolConfirmationContext';
 import { ChatAppProps, Conversation, type ThreadSummary } from './types';
 import { useActivityStream } from './useActivityStream';
@@ -593,16 +600,59 @@ const ChatAppContent: React.FC<ChatAppProps> = ({ profileId = 'default_assistant
     return turn;
   }, []);
 
+  // A question asked from Home is answered in its own thread while the user
+  // stays in Home. Nobody has that thread open, so its turn is watched here
+  // until it ends, when the thread's card is read again to show the answer.
+  const turnWatchesRef = useRef(new Map<string, () => void>());
+  useEffect(() => {
+    const watches = turnWatchesRef.current;
+    return () => {
+      for (const stop of watches.values()) {
+        stop();
+      }
+      watches.clear();
+    };
+  }, []);
+  const watchQuietTurn = useCallback(
+    (conversationId: string, turn: TurnToFollow) => {
+      if (turn.alreadyComplete) {
+        return;
+      }
+      turnWatchesRef.current.get(conversationId)?.();
+      const stop = watchTurnEnd(
+        conversationId,
+        turn,
+        () => {
+          turnWatchesRef.current.delete(conversationId);
+          refreshHomeThreads();
+        },
+        // Home, where the answer shows, is in front of the user.
+        () =>
+          document.visibilityState === 'visible' &&
+          centerConversationIdRef.current === homeConversationIdRef.current &&
+          !panelCoversCenterRef.current
+      );
+      turnWatchesRef.current.set(conversationId, stop);
+    },
+    [refreshHomeThreads]
+  );
+
   const startThread = useCallback(
-    async (request: StartThreadRequest): Promise<ThreadSummary> => {
+    async (
+      request: StartThreadRequest,
+      options?: { stayInHome?: boolean }
+    ): Promise<ThreadSummary> => {
       const { thread, turn } = await startHomeThread(request);
-      if (turn) {
-        turnsToFollowRef.current.set(thread.conversation_id, {
-          turnId: turn.turn_id,
-          firstSeq: turn.first_seq,
-          alreadyComplete: turn.already_complete === true,
-          incomplete: turn.incomplete === true,
-        });
+      const toFollow = turn
+        ? {
+            turnId: turn.turn_id,
+            firstSeq: turn.first_seq,
+            alreadyComplete: turn.already_complete === true,
+            incomplete: turn.incomplete === true,
+          }
+        : null;
+      if (toFollow) {
+        turnsToFollowRef.current.set(thread.conversation_id, toFollow);
       }
       addHomeThread(thread);
       // Known as a thread before the list re-renders, so it opens in the panel.
@@ -612,11 +662,27 @@ const ChatAppContent: React.FC<ChatAppProps> = ({ profileId = 'default_assistant
           (entry) => entry.conversation_id !== thread.conversation_id
         ),
       ];
-      openConversation(thread.conversation_id);
+      if (options?.stayInHome) {
+        if (toFollow) {
+          watchQuietTurn(thread.conversation_id, toFollow);
+        }
+      } else {
+        openConversation(thread.conversation_id);
+      }
       refreshHomeThreads();
       return thread;
     },
-    [addHomeThread, openConversation, refreshHomeThreads]
+    [addHomeThread, openConversation, refreshHomeThreads, watchQuietTurn]
+  );
+
+  const replyInThread = useCallback(
+    async (thread: ThreadSummary, reply: ThreadReply): Promise<void> => {
+      const turn = await sendThreadReply(thread, reply);
+      turnsToFollowRef.current.set(thread.conversation_id, turn);
+      watchQuietTurn(thread.conversation_id, turn);
+      refreshHomeThreads();
+    },
+    [refreshHomeThreads, watchQuietTurn]
   );
 
   const [newThreadOpen, setNewThreadOpen] = useState(false);
@@ -1006,6 +1072,7 @@ const ChatAppContent: React.FC<ChatAppProps> = ({ profileId = 'default_assistant
       showNotification,
       drafts,
       startThread,
+      replyInThread,
       takeTurnToFollow,
       openNewThread,
       homeQuotes,
@@ -1026,6 +1093,7 @@ const ChatAppContent: React.FC<ChatAppProps> = ({ profileId = 'default_assistant
       showNotification,
       drafts,
       startThread,
+      replyInThread,
       takeTurnToFollow,
       openNewThread,
       homeQuotes,

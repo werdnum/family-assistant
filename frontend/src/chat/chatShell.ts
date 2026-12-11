@@ -1,6 +1,6 @@
 import type { Attachment } from '@assistant-ui/react';
 import { createContext, useContext } from 'react';
-import type { StartThreadRequest } from './threadsApi';
+import type { StartThreadRequest, ThreadReply } from './threadsApi';
 import type { PendingToolConfirmation } from './ToolConfirmationContext';
 import type { ThreadSummary } from './types';
 
@@ -50,10 +50,19 @@ export interface ChatShellValue {
    */
   drafts: Map<string, ConversationDraft>;
   /**
-   * Start a thread of Home and open it. Resolves with the thread once it is
-   * open; rejects with a `ThreadActionError` saying why it wasn't started.
+   * Start a thread of Home and open it, or with `stayInHome` leave Home where it
+   * is and let the thread's card show the answer. Resolves with the thread once
+   * it is started; rejects with a `ThreadActionError` saying why it wasn't.
    */
-  startThread: (request: StartThreadRequest) => Promise<ThreadSummary>;
+  startThread: (
+    request: StartThreadRequest,
+    options?: { stayInHome?: boolean }
+  ) => Promise<ThreadSummary>;
+  /**
+   * Send a message into a thread without opening it: Home's Reply on an
+   * answered question. Rejects with a `ThreadActionError` saying why it wasn't sent.
+   */
+  replyInThread: (thread: ThreadSummary, reply: ThreadReply) => Promise<void>;
   /**
    * The first turn of a thread the user just started, for the pane that opens
    * the thread to follow live. Each is handed out once.

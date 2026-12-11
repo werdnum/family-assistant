@@ -159,6 +159,9 @@ class ThreadSummary:
     ``closed_by``, ``closed_at`` and ``echo_message_id`` describe the explicit
     close the state comes from, and are None while no close is in effect.
     ``unread_count`` is None when the summary was made for no viewer.
+    ``one_shot`` is true while the thread is still a single exchange the user
+    started: see :func:`_is_one_shot`. ``question`` is the message the user
+    opened it with, and is None unless it is one.
     """
 
     conversation_id: str
@@ -173,8 +176,38 @@ class ThreadSummary:
     anchor_message_id: int | None
     seed_request: str | None
     preview: str | None
+    preview_role: str | None
+    one_shot: bool
+    question: str | None
     created_at: datetime
     updated_at: datetime
+
+
+# A worker's own record is deleted some days after it finishes, so its launch
+# is read from the tool's result, which stays in the thread.
+_BACKGROUND_WORK_TOOLS = ("spawn_worker",)
+
+
+def _is_one_shot(
+    thread: ConversationThread, *, user_messages: int, grown: bool
+) -> bool:
+    """Whether a thread is still one question and its answer.
+
+    Sending in Home starts a thread per message, and most are answered in one
+    step, so clients show such a thread in Home as the question and its answer
+    rather than as a thread card. It stops being one, for good, once it grows:
+    a second message from the user, a delegation or other run, a worker, or a
+    request for the user's approval. A thread the assistant started, or one
+    continued from a Home message, was never one. These are stored facts, read
+    after the fact; nothing asks a model.
+    """
+    return (
+        thread.source_tool_call_id is None
+        and thread.anchor_message_id is None
+        and thread.delegation_id is None
+        and user_messages <= 1
+        and not grown
+    )
 
 
 async def list_home_threads(
@@ -219,6 +252,14 @@ async def summarize_threads(
     seeds = await db.message_history.get_contents_by_internal_ids([
         thread.seed_message_id for thread in threads if thread.seed_message_id
     ])
+    user_messages = await db.message_history.user_message_tallies(conversation_ids)
+    grown = (
+        await db.delegation_runs.conversations_with_runs(conversation_ids)
+        | await db.message_history.conversations_that_called(
+            conversation_ids, _BACKGROUND_WORK_TOOLS
+        )
+        | await db.confirmation_requests.conversations_with_requests(conversation_ids)
+    )
     unread = (
         await db.conversation_threads.unread_counts(
             conversation_ids, viewer_user_id=viewer.user_id, viewer_keys=viewer.keys
@@ -230,6 +271,12 @@ async def summarize_threads(
     for thread in threads:
         run = runs.get(thread.delegation_id) if thread.delegation_id else None
         message = latest.get(thread.conversation_id)
+        tally = user_messages.get(thread.conversation_id)
+        one_shot = _is_one_shot(
+            thread,
+            user_messages=tally.count if tally else 0,
+            grown=thread.conversation_id in grown,
+        )
         derived = derive_state(
             run_status=run["status"] if run else None,
             run_completed_at=run["completed_at"] if run else None,
@@ -264,6 +311,9 @@ async def summarize_threads(
                     else None
                 ),
                 preview=message.content if message else None,
+                preview_role=message.role if message else None,
+                one_shot=one_shot,
+                question=tally.first_content if one_shot and tally else None,
                 created_at=_as_utc(thread.created_at),
                 updated_at=max(
                     _as_utc(thread.updated_at),

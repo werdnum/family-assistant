@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from family_assistant.config_models import AppConfig, ConversationThreadsConfig
-from family_assistant.llm.messages import AssistantMessage, UserMessage
+from family_assistant.llm.messages import AssistantMessage, ToolMessage, UserMessage
+from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.processing import ProcessingService
 from family_assistant.services.user_identity import UserIdentityResolver
 from family_assistant.storage import conversation_threads_table, message_history_table
@@ -20,6 +21,8 @@ from family_assistant.web.dependencies import get_current_user
 from tests.mocks.mock_llm import LLMOutput, MatcherArgs, RuleBasedMockLLMClient
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from fastapi import FastAPI
     from httpx import AsyncClient
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -771,3 +774,167 @@ async def test_an_echo_is_attributed_to_its_thread(
     assert [(m["content"], m["echoed_from_thread"]) for m in messages] == [
         ("Gas or heat pump?", thread)
     ]
+
+
+async def _add_question(db: Database, home: str) -> str:
+    """A thread the user started from Home with one question, answered."""
+    thread = "web_conv_question"
+    await db.conversation_threads.create_thread(
+        conversation_id=thread,
+        home_conversation_id=home,
+        interface_type="web",
+        owner_user_id=CALLER,
+        profile_id="browser_profile",
+        title="When is bin night?",
+        title_taint=None,
+        anchor_message_id=None,
+        delegation_id=None,
+        now=NOW,
+    )
+    await db.message_history.add_message(
+        UserMessage.from_trusted_user(content="When is bin night?"),
+        interface_type="web",
+        conversation_id=thread,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
+        user_id=CALLER,
+    )
+    await db.message_history.add_message(
+        AssistantMessage(content="Tuesday."),
+        interface_type="web",
+        conversation_id=thread,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
+    )
+    return thread
+
+
+async def _one_shot_fields(api_test_client: AsyncClient) -> list[dict[str, object]]:
+    body = (await api_test_client.get("/api/v1/chat/home/threads")).json()
+    return [
+        {key: entry[key] for key in ("one_shot", "question", "preview", "preview_role")}
+        for entry in body["threads"]
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("threads_enabled")
+async def test_a_question_sent_from_home_is_a_one_shot(
+    api_test_client: AsyncClient, db_engine: AsyncEngine
+) -> None:
+    home = (await api_test_client.get("/api/v1/chat/home")).json()["conversation_id"]
+    await _add_question(Database(engine=db_engine), home)
+
+    assert await _one_shot_fields(api_test_client) == [
+        {
+            "one_shot": True,
+            "question": "When is bin night?",
+            "preview": "Tuesday.",
+            "preview_role": "assistant",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("threads_enabled")
+async def test_a_thread_the_assistant_started_is_never_a_one_shot(
+    api_test_client: AsyncClient, db_engine: AsyncEngine
+) -> None:
+    home = (await api_test_client.get("/api/v1/chat/home")).json()["conversation_id"]
+    await _add_thread(Database(engine=db_engine), home)
+
+    assert [entry["one_shot"] for entry in await _one_shot_fields(api_test_client)] == [
+        False
+    ]
+
+
+async def _second_message(db: Database, thread: str) -> None:
+    await _say(db, thread)
+
+
+async def _delegation(db: Database, thread: str) -> None:
+    await db.delegation_runs.create_run({
+        "delegation_id": "delegation_grown",
+        "task_id": "task_grown",
+        "source_profile_id": "browser_profile",
+        "target_service_id": "research",
+        "interface_type": "web",
+        "conversation_id": thread,
+        "subconversation_id": "sub-grown",
+        "request_text": "Check the council site.",
+        "content_parts_json": [{"type": "text", "text": "Check the council site."}],
+    })
+    await db.delegation_runs.mark_completed(
+        delegation_id="delegation_grown",
+        result_text="Tuesday.",
+        result_attachment_ids=[],
+        completed_at=NOW,
+    )
+
+
+async def _approval(db: Database, thread: str) -> None:
+    await db.confirmation_requests.create(
+        request_id="confirm_grown",
+        target_user_id=CALLER,
+        tool_name="add_calendar_event",
+        tool_args={},
+        tool_call_id="call_grown",
+        source_message_internal_id=None,
+        confirmation_prompt="Add bin night to the calendar?",
+        expires_at=NOW + timedelta(hours=1),
+        origin_conversation_id=thread,
+    )
+
+
+async def _worker(db: Database, thread: str) -> None:
+    await db.message_history.add_message(
+        AssistantMessage(
+            content=None,
+            tool_calls=[
+                ToolCallItem(
+                    id="call_worker",
+                    type="function",
+                    function=ToolCallFunction(name="spawn_worker", arguments="{}"),
+                )
+            ],
+        ),
+        interface_type="web",
+        conversation_id=thread,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
+    )
+    await db.message_history.add_message(
+        ToolMessage(
+            tool_call_id="call_worker",
+            name="spawn_worker",
+            content="Worker started.",
+        ),
+        interface_type="web",
+        conversation_id=thread,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("threads_enabled")
+@pytest.mark.parametrize(
+    "grow",
+    [_second_message, _delegation, _approval, _worker],
+    ids=["second_message", "delegation", "approval", "worker"],
+)
+async def test_a_one_shot_that_grows_becomes_a_thread(
+    api_test_client: AsyncClient,
+    db_engine: AsyncEngine,
+    grow: Callable[[Database, str], Awaitable[None]],
+) -> None:
+    db = Database(engine=db_engine)
+    home = (await api_test_client.get("/api/v1/chat/home")).json()["conversation_id"]
+    thread = await _add_question(db, home)
+
+    await grow(db, thread)
+
+    assert [
+        (entry["one_shot"], entry["question"])
+        for entry in await _one_shot_fields(api_test_client)
+    ] == [(False, None)]

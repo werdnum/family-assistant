@@ -570,6 +570,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     showNotification,
     drafts,
     startThread,
+    replyInThread,
     takeTurnToFollow,
     homeQuotes,
     reportHomeQuotes,
@@ -753,6 +754,11 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     ) => Promise<void>
   >(async () => {});
   const abandonSendAsThreadRef = useRef<() => void>(() => {});
+  // The answered question in Home that the composer's next send replies to,
+  // as a turn of its thread, instead of starting a new one.
+  const [replyTarget, setReplyTarget] = useState<ThreadSummary | null>(null);
+  const replyTargetRef = useRef<ThreadSummary | null>(null);
+  replyTargetRef.current = isHome ? replyTarget : null;
   const toolCallMessageIdRef = useRef<string | null>(null);
   const lastStreamingErrorRef = useRef<string | null>(null);
   // Whether that error was written for the user (shown verbatim) rather than
@@ -2534,6 +2540,11 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
         .filter((text): text is string => typeof text === 'string')
         .join('\n');
 
+      const replyTo = replyTargetRef.current;
+      if (replyTo) {
+        await replyToThreadRef.current(replyTo, promptText, processedAttachments ?? []);
+        throw new SentToAnotherThreadError();
+      }
       if (threadProfileId) {
         await sendAsThreadRef.current(
           threadProfileId,
@@ -2741,13 +2752,17 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     pendingThreadStartRef.current = { key, turnId };
     setSendAsThreadError(null);
     try {
-      await startThread({
-        profile_id: threadProfileId,
-        prompt: text,
-        turn_id: turnId,
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(modelTier ? { model_tier: modelTier } : {}),
-      });
+      // The user stays in Home, where the thread's card shows the answer.
+      await startThread(
+        {
+          profile_id: threadProfileId,
+          prompt: text,
+          turn_id: turnId,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(modelTier ? { model_tier: modelTier } : {}),
+        },
+        { stayInHome: true }
+      );
     } catch (error) {
       const reason =
         error instanceof Error ? error.message : "Couldn't start the thread. Try again.";
@@ -2758,9 +2773,56 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     // A tier chosen in Home is for one send, which this was.
     setModelTierState(null);
   };
+  // Reply on an answered question in Home: the message goes to its thread as
+  // the thread's next turn. A retry of the same message reuses its turn id.
+  const pendingReplyRef = useRef<{ key: string; turnId: string } | null>(null);
+  const replyToThreadRef = useRef(
+    async (_thread: ThreadSummary, _text: string, _attachments: ThreadAttachment[]) => {}
+  );
+  replyToThreadRef.current = async (
+    thread: ThreadSummary,
+    text: string,
+    attachments: ThreadAttachment[]
+  ) => {
+    // A tier picked in Home goes with the reply where the thread's profile
+    // offers it, as it does with a new question.
+    const chosenTier =
+      modelTierFor(modelTierStateRef.current, conversationId, currentProfileId)?.selected ?? null;
+    const modelTier =
+      chosenTier !== null &&
+      [
+        ...(profilesById[thread.profile_id]?.model_tiers ?? []),
+        ...(profilesById[thread.profile_id]?.model_presets ?? []),
+      ].some((tier) => tier.id === chosenTier)
+        ? chosenTier
+        : undefined;
+    const key = JSON.stringify([
+      thread.conversation_id,
+      text,
+      attachments.map((attachment) => attachment.id),
+      modelTier,
+    ]);
+    const pending = pendingReplyRef.current;
+    const turnId = pending?.key === key ? pending.turnId : generateUUID();
+    pendingReplyRef.current = { key, turnId };
+    setSendAsThreadError(null);
+    try {
+      await replyInThread(thread, { prompt: text, turnId, attachments, modelTier });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Couldn't send the reply. Try again.";
+      setSendAsThreadError(reason);
+      throw new MessageNotSentError(reason);
+    }
+    pendingReplyRef.current = null;
+    setReplyTarget(null);
+    // A tier chosen in Home is for one send, which this was.
+    setModelTierState(null);
+  };
   abandonSendAsThreadRef.current = () => {
     setSendAsThreadError(null);
     pendingThreadStartRef.current = null;
+    pendingReplyRef.current = null;
+    setReplyTarget(null);
   };
   useEffect(() => {
     abandonSendAsThreadRef.current();
@@ -3267,6 +3329,16 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               sendAsThreadTierRef.current = tierId;
             },
             error: sendAsThreadError,
+            replyTarget,
+            startReply: (thread: ThreadSummary) => {
+              setSendAsThreadError(null);
+              setReplyTarget(thread);
+            },
+            cancelReply: () => {
+              setSendAsThreadError(null);
+              pendingReplyRef.current = null;
+              setReplyTarget(null);
+            },
           }
         : null,
     }),
@@ -3276,6 +3348,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       isHome,
       sendAsThreadProfiles,
       sendAsThreadError,
+      replyTarget,
       steerError,
       submitSteer,
       olderHistory,

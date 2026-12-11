@@ -683,7 +683,9 @@ async def test_a_send_to_another_assistant_can_pick_its_model(
     await page.get_by_test_id(f"send-as-thread-{THREAD_PROFILE}").hover()
     await page.get_by_test_id(f"send-as-thread-{THREAD_PROFILE}-kimi_k3").click()
 
-    await expect(chat.side_pane()).to_be_visible(timeout=20000)
+    await expect(chat.pane(home).get_by_test_id("quick-answer")).to_be_visible(
+        timeout=20000
+    )
     assert started_tiers == ["kimi_k3"]
 
 
@@ -863,3 +865,51 @@ async def test_a_move_is_not_offered_when_no_thread_receives_household_context(
     await expect(chat.move_option(browsing)).to_be_disabled()
     await expect(dialog.get_by_test_id("move-to-thread-unavailable")).to_be_visible()
     await expect(dialog.get_by_test_id("move-to-thread-submit")).to_be_disabled()
+
+
+@pytest.mark.playwright
+@pytest.mark.asyncio
+async def test_a_question_sent_from_home_is_answered_in_home(
+    web_test_fixture: WebTestFixture,
+    mock_llm_client: RuleBasedMockLLMClient,
+) -> None:
+    """A Home send stays in Home, shows its answer there, and grows into a thread on Reply."""
+    mock_llm_client.rules = [
+        (
+            lambda args: "And green waste?" in str(args.get("messages", [])),
+            LLMOutput(content="Green waste goes out every second Tuesday."),
+        ),
+        (
+            lambda args: "When is bin night?" in str(args.get("messages", [])),
+            LLMOutput(content="Tuesday night, recycling this week."),
+        ),
+    ]
+    home = await _home_conversation_id(web_test_fixture.base_url)
+    await web_test_fixture.page.set_viewport_size(WIDE_VIEWPORT)
+    chat = await _open_home(web_test_fixture, home)
+    home_pane = chat.pane(home)
+
+    await home_pane.get_by_test_id("chat-input").fill("When is bin night?")
+    await home_pane.get_by_test_id("send-button").click()
+
+    answer = home_pane.get_by_test_id("quick-answer")
+    await expect(answer.get_by_test_id("quick-answer-question")).to_have_text(
+        "When is bin night?", timeout=20000
+    )
+    await expect(answer.get_by_test_id("quick-answer-text")).to_contain_text(
+        "Tuesday night, recycling this week.", timeout=20000
+    )
+    await expect(chat.side_pane()).to_have_count(0)
+    [started] = await _home_threads(web_test_fixture.base_url)
+    assert (started["one_shot"], started["unread_count"]) == (True, 0)
+
+    await answer.get_by_test_id("quick-answer-reply").click()
+    await home_pane.get_by_test_id("chat-input").fill("And green waste?")
+    await home_pane.get_by_test_id("send-button").click()
+
+    card = home_pane.get_by_test_id("thread-card")
+    await expect(card.get_by_test_id("thread-card-preview")).to_contain_text(
+        "Green waste goes out every second Tuesday.", timeout=20000
+    )
+    await expect(home_pane.get_by_test_id("quick-answer")).to_have_count(0)
+    await expect(chat.side_pane()).to_have_count(0)

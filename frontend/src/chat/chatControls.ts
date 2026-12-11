@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { PendingDelegation } from './usePendingDelegations';
 import type { ModelTier } from './profilesContext';
+import type { ThreadSummary } from './types';
 
 /** Outcome of submitting a steer, so the composer knows whether to clear. */
 export type SteerResult = 'accepted' | 'finished' | 'error';
@@ -68,6 +69,12 @@ export interface SendAsThreadControls {
   prepare: (profileId: string, tierId?: string | null) => void;
   /** Why the last send-as-thread didn't start one; its message is back in the composer. */
   error: string | null;
+  /** The answered question the composer's next send replies to, if any. */
+  replyTarget: ThreadSummary | null;
+  /** Make the composer's next send a reply to this answered question. */
+  startReply: (thread: ThreadSummary) => void;
+  /** Go back to starting a new question with the next send. */
+  cancelReply: () => void;
 }
 
 export type OlderMessagesStatus = 'idle' | 'loading' | 'failed';
