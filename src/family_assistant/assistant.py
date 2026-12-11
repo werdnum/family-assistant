@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
 import logging
 import os
 import signal
@@ -3188,7 +3189,12 @@ class Assistant:
                 workload=Workload.BACKGROUND,
             )
         worker.register_task_handler(
-            "llm_callback", handle_llm_callback, workload=Workload.BACKGROUND
+            "llm_callback",
+            functools.partial(
+                handle_llm_callback,
+                stream_hub=self.fastapi_app.state.conversation_stream_hub,
+            ),
+            workload=Workload.BACKGROUND,
         )
         worker.register_task_handler(
             TURN_RESUME_TASK_TYPE,

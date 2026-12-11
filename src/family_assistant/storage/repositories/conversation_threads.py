@@ -253,6 +253,21 @@ class ConversationThreadsRepository(BaseRepository):
 
         await self._db.atomic(_discard)
 
+    async def holds_other_turns(self, conversation_id: str, turn_id: str) -> bool:
+        """Whether the conversation has any row not written by ``turn_id``."""
+        row = await self._db.fetch_one(
+            select(message_history_table.c.internal_id)
+            .where(
+                message_history_table.c.conversation_id == conversation_id,
+                or_(
+                    message_history_table.c.turn_id.is_(None),
+                    message_history_table.c.turn_id != turn_id,
+                ),
+            )
+            .limit(1)
+        )
+        return row is not None
+
     async def discard_thread_of_turn(self, conversation_id: str, turn_id: str) -> bool:
         """Remove a thread that holds nothing but ``turn_id``'s rows. Returns whether it did.
 

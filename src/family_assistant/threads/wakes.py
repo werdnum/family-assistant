@@ -22,6 +22,10 @@ from sqlalchemy.exc import IntegrityError
 from family_assistant.threads.creation import NewThread, create_thread, title_from_text
 from family_assistant.threads.echo import announce_home_change
 from family_assistant.threads.home import ensure_web_home, home_owner_id
+from family_assistant.threads.wake_routing import (
+    WakeThreadTarget,
+    keyed_wake_conversation_id,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -36,6 +40,60 @@ logger = logging.getLogger(__name__)
 
 WAKE_THREAD_FALLBACK_TITLE = "Automation"
 """The title of a wake thread whose automation has no name and no message."""
+
+
+async def resolve_wake_thread(
+    db: Database,
+    app_config: AppConfig,
+    *,
+    target: WakeThreadTarget,
+    owner_user_id: str,
+    profile_id: str,
+    fallback_conversation_id: str,
+) -> str:
+    """The conversation a new-conversation wake with ``target`` runs in.
+
+    An explicit thread is used only when it is a web thread of the wake's
+    owner pinned to the profile the wake runs on: the thread's history was
+    written on that profile, and a wake must not carry its trigger into a
+    thread of another user or of a more trusted profile. A keyed thread is
+    held to the same test once it exists. Anything else -- a thread that was
+    deleted, belongs elsewhere, or a target that names nothing -- falls back,
+    and the wake opens its own fresh thread.
+    """
+    owner = home_owner_id(app_config, owner_user_id)
+
+    async def usable(conversation_id: str) -> bool | None:
+        thread = await db.conversation_threads.get_thread(conversation_id)
+        if thread is None:
+            return None
+        if (
+            thread.interface_type == "web"
+            and thread.owner_user_id == owner
+            and thread.profile_id == profile_id
+        ):
+            return True
+        logger.warning(
+            "Wake for %s on profile %s cannot use thread %s (interface %s, "
+            "profile %s, owner matches: %s); trying the next target.",
+            owner_user_id,
+            profile_id,
+            conversation_id,
+            thread.interface_type,
+            thread.profile_id,
+            thread.owner_user_id == owner,
+        )
+        return False
+
+    explicit = target.get("conversation_id")
+    if explicit and await usable(explicit):
+        return explicit
+    key = target.get("key")
+    if key:
+        keyed = keyed_wake_conversation_id(owner, key)
+        if await usable(keyed) is not False:
+            return keyed
+    return fallback_conversation_id
 
 
 def wake_thread_title(

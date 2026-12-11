@@ -228,9 +228,12 @@ from family_assistant.storage.tasks import (
     tasks_table,
     unregister_worker_wake_event,
 )
+from family_assistant.threads.creation import title_from_text
+from family_assistant.threads.wake_routing import WakeThreadTarget
 from family_assistant.threads.wakes import (
     discard_wake_thread,
     ensure_wake_thread,
+    resolve_wake_thread,
     wake_thread_title,
 )
 from family_assistant.tools.authenticated_site_results import authenticated_site_result
@@ -690,6 +693,11 @@ class LlmCallbackPayload(TypedDict, total=False):
     # which then only records where the wake was defined. The id is derived
     # from the task id, so retries reuse it and each recurrence gets its own.
     new_conversation: bool
+    # For a new-conversation wake: the thread it would rather continue, the key
+    # of a thread it shares with other wakes, and the title of a thread it
+    # opens. Resolved when the wake fires (threads.wakes.resolve_wake_thread);
+    # a target that cannot be used leaves the task-derived fresh thread.
+    wake_thread: WakeThreadTarget
     # Run the wake in this user's Home, resolved when it fires, rather than
     # conversation_id, which then only records where the wake was defined.
     # Kept apart from created_by_user_id because a deliberately ownerless wake
@@ -1754,13 +1762,121 @@ async def _deliver_llm_callback_reply(
     return sent_message_id
 
 
+async def _start_hub_turn_when_idle(
+    hub: ConversationStreamHub,
+    *,
+    conversation_id: str,
+    turn_id: str,
+    user_id: str,
+    started_at: datetime,
+    controller: WebMidTurnController,
+    waiter: str,
+) -> None:
+    """Register a turn the worker drives in the hub, once no other turn runs.
+
+    A web conversation takes one turn at a time: the hub refuses a second,
+    which is what keeps two turns from interleaving their rows in history. So
+    a turn the worker starts there waits, like one the user sent, for a
+    running turn to finish.
+    """
+    while True:
+        generation = hub.changes.generation
+        try:
+            await hub.start_turn(
+                conversation_id,
+                turn_id=turn_id,
+                user_id=user_id,
+                started_at=started_at,
+                mid_turn_controller=controller,
+                reject_if_running=True,
+            )
+            return
+        except TurnAlreadyExistsError as exc:
+            if exc.turn.status != "running":
+                # This turn's record from an earlier attempt, which ended.
+                await hub.discard_turn(conversation_id, turn_id)
+                continue
+        except ConversationTurnRunningError:
+            pass
+        logger.info(
+            "%s is waiting for the turn running in conversation %s.",
+            waiter,
+            conversation_id,
+        )
+        await hub.changes.wait_beyond(
+            generation, timeout=_WAKE_TURN_BUSY_RECHECK_SECONDS
+        )
+
+
+@dataclass
+class CallbackTurnHost:
+    """How a callback turn runs: hosted in a web conversation's stream, or not."""
+
+    controller: WebMidTurnController | None = None
+    on_stream_event: Callable[[LLMStreamEvent], Awaitable[None]] | None = None
+
+
+@contextlib.asynccontextmanager
+async def host_callback_turn(
+    hub: ConversationStreamHub | None,
+    exec_context: ToolExecutionContext,
+    *,
+    conversation_id: str,
+    turn_id: str,
+    user_id: str | None,
+) -> AsyncGenerator[CallbackTurnHost]:
+    """Run a callback turn in the web conversation's stream when there is a hub.
+
+    Used for a wake routed into a thread that may already hold, or be running,
+    other turns -- the user's, or another wake's for the same thing. The turn
+    waits for those, streams live, and takes Stop and steering like a user
+    turn. Without a hub it runs directly, as every other callback does.
+    """
+    if hub is None:
+        yield CallbackTurnHost()
+        return
+    controller = WebMidTurnController()
+    clock = exec_context.clock
+    assert clock is not None
+    await _start_hub_turn_when_idle(
+        hub,
+        conversation_id=conversation_id,
+        turn_id=turn_id,
+        user_id=user_id or "",
+        started_at=clock.now(),
+        controller=controller,
+        waiter=f"Callback turn {turn_id}",
+    )
+    publisher = HubTurnEventPublisher(
+        hub=hub,
+        conversation_id=conversation_id,
+        turn_id=turn_id,
+        db_context=exec_context.db_context,
+        attachment_registry=exec_context.attachment_registry,
+        acting_user_id=user_id,
+    )
+    status: TurnStatus = "failed"
+    try:
+        yield CallbackTurnHost(controller=controller, on_stream_event=publisher.publish)
+        status = "complete"
+    finally:
+        await publisher.flush()
+        await hub.end_turn(conversation_id, turn_id=turn_id, status=status)
+
+
 async def handle_llm_callback(
     exec_context: ToolExecutionContext,
     payload: LlmCallbackPayload,
+    *,
+    stream_hub: ConversationStreamHub | None = None,
 ) -> None:
     """
     Task handler for LLM scheduled callbacks and reminders.
     Dependencies are accessed via the ToolExecutionContext.
+
+    ``stream_hub`` is where a wake routed into an existing web thread takes its
+    turn, so it waits for a turn already running there rather than
+    interleaving with it. Without one (tests, no web app) it runs directly.
     """
     # Access dependencies from the execution context
     processing_service: ProcessingService | None = (
@@ -1872,6 +1988,34 @@ async def handle_llm_callback(
             timezone=processing_service.service_config.timezone,
         )
 
+    wake_thread_target = payload.get("wake_thread")
+    routes_to_chosen_thread = bool(
+        wake_thread_target
+        and payload.get("new_conversation")
+        and threads_enabled(processing_service)
+        and payload.get("created_by_user_id")
+    )
+    if routes_to_chosen_thread:
+        assert wake_thread_target is not None
+        owner_for_routing = payload.get("created_by_user_id")
+        assert owner_for_routing is not None
+        routed_conversation_id = await resolve_wake_thread(
+            db_context,
+            processing_service.app_config,
+            target=wake_thread_target,
+            owner_user_id=owner_for_routing,
+            profile_id=processing_service.service_config.id,
+            fallback_conversation_id=conversation_id,
+        )
+        if routed_conversation_id != conversation_id:
+            logger.info(
+                "Wake routed from fresh thread %s to thread %s",
+                conversation_id,
+                routed_conversation_id,
+            )
+            conversation_id = routed_conversation_id
+            exec_context = replace(exec_context, conversation_id=conversation_id)
+
     # Validate payload content
     if not callback_context:
         logger.error(
@@ -1946,6 +2090,14 @@ async def handle_llm_callback(
         clock.now().astimezone(exec_context.timezone).strftime("%Y-%m-%d %H:%M:%S %Z")
     )  # Use timezone from context
 
+    # A routed wake can land in a thread that earlier turns wrote, and must say
+    # so; the wake's own rows from an earlier attempt do not count.
+    continues_thread = routes_to_chosen_thread and (
+        await db_context.conversation_threads.holds_other_turns(
+            conversation_id, callback_turn_id
+        )
+    )
+
     async def process_callback() -> None:
         # Construct the trigger message content for the LLM
         if is_reminder:
@@ -1955,7 +2107,14 @@ async def handle_llm_callback(
                 trigger_text = f"System: Follow-up reminder triggered (attempt {current_attempt} of {max_follow_ups + 1})\n\nThe time is now {current_time_str}.\nOriginal reminder: {callback_context}\nNote: User has not responded to previous reminder sent at {scheduling_timestamp_str}"
         else:
             trigger_text = f"System Callback Trigger:\n\nThe time is now {current_time_str}.\nYour scheduled context was:\n---\n{callback_context}\n---"
-            if payload.get("new_conversation"):
+            if continues_thread:
+                trigger_text = (
+                    f"{trigger_text}\n\nThis wake continues the conversation "
+                    "above, which earlier turns about the same thing wrote: read "
+                    "it before acting, so you pick up where it left off rather "
+                    "than starting over."
+                )
+            elif payload.get("new_conversation"):
                 trigger_text = (
                     f"{trigger_text}\n\nThis wake opened a new conversation, so "
                     "there is no earlier history here: everything you need is in "
@@ -2064,7 +2223,8 @@ async def handle_llm_callback(
                 conversation_id=conversation_id,
                 owner_user_id=callback_owner_user_id,
                 profile=processing_service.service_config,
-                title=wake_thread_title(
+                title=title_from_text((wake_thread_target or {}).get("title", ""))
+                or wake_thread_title(
                     automation_name=await _wake_automation_name(
                         db_context, payload, callback_context
                     ),
@@ -2108,49 +2268,58 @@ async def handle_llm_callback(
         # --- Generation Phase (committed, durable) ---
         # Call the ProcessingService.
         # NOTE: `handle_chat_interaction` now handles saving of all messages in the turn.
-        result = await processing_service.handle_chat_interaction(
-            db_context=db_context,
-            chat_interface=chat_interface,
-            chat_interfaces=exec_context.chat_interfaces,
-            confirmation_ui_managers=exec_context.confirmation_ui_managers,
-            interface_type=interface_type,
+        async with host_callback_turn(
+            stream_hub if routes_to_chosen_thread and interface_type == "web" else None,
+            exec_context,
             conversation_id=conversation_id,
-            # Shared with the trigger row above so the delivery checkpoint can
-            # find this turn's reply on a retry.
             turn_id=callback_turn_id,
-            trigger_content_parts=[{"type": "text", "text": trigger_text}],
-            trigger_interface_message_id=None,  # Internal callback trigger
-            # External event/script wake content remains user-role input with
-            # explicit unknown-external taint. The taint keeps it out of the
-            # reviewer's trusted-conversation channel without granting the
-            # attacker-controlled content system-role instruction priority.
-            trigger_role="user",
-            # Application-generated turn input, matching the row persisted
-            # above: it stays out of user-facing history, and it is what tells
-            # the processing service nobody wrote this request -- so the turn
-            # runs at the profile's configured tier rather than being routed.
-            trigger_is_internal=True,
-            # The callback handler persists this row before generation so a
-            # retry after an interrupted generation can reuse the same durable
-            # trigger instead of creating another visible callback message.
-            reuse_existing_user_row=True,
-            initial_taint_sources=callback_trigger_taint_sources,
-            user_name=exec_context.user_name,  # Use preserved user name from context
             user_id=callback_owner_user_id,
-            replied_to_interface_id=None,  # Not a reply
-            request_confirmation_callback=build_deferred_confirmation_callback(
-                target_user_id=callback_owner_user_id,
-                source_prefix="From a scheduled action — approve to run:",
-                missing_owner_message=lambda tool_name: (
-                    "This scheduled action has no recorded owner, so the "
-                    f"confirm-gated tool '{tool_name}' cannot be approved and "
-                    "was not run."
+        ) as turn_host:
+            result = await processing_service.handle_chat_interaction(
+                db_context=db_context,
+                chat_interface=chat_interface,
+                chat_interfaces=exec_context.chat_interfaces,
+                confirmation_ui_managers=exec_context.confirmation_ui_managers,
+                interface_type=interface_type,
+                conversation_id=conversation_id,
+                # Shared with the trigger row above so the delivery checkpoint can
+                # find this turn's reply on a retry.
+                turn_id=callback_turn_id,
+                trigger_content_parts=[{"type": "text", "text": trigger_text}],
+                trigger_interface_message_id=None,  # Internal callback trigger
+                # External event/script wake content remains user-role input with
+                # explicit unknown-external taint. The taint keeps it out of the
+                # reviewer's trusted-conversation channel without granting the
+                # attacker-controlled content system-role instruction priority.
+                trigger_role="user",
+                # Application-generated turn input, matching the row persisted
+                # above: it stays out of user-facing history, and it is what tells
+                # the processing service nobody wrote this request -- so the turn
+                # runs at the profile's configured tier rather than being routed.
+                trigger_is_internal=True,
+                # The callback handler persists this row before generation so a
+                # retry after an interrupted generation can reuse the same durable
+                # trigger instead of creating another visible callback message.
+                reuse_existing_user_row=True,
+                initial_taint_sources=callback_trigger_taint_sources,
+                user_name=exec_context.user_name,  # Use preserved user name from context
+                user_id=callback_owner_user_id,
+                replied_to_interface_id=None,  # Not a reply
+                request_confirmation_callback=build_deferred_confirmation_callback(
+                    target_user_id=callback_owner_user_id,
+                    source_prefix="From a scheduled action — approve to run:",
+                    missing_owner_message=lambda tool_name: (
+                        "This scheduled action has no recorded owner, so the "
+                        f"confirm-gated tool '{tool_name}' cannot be approved and "
+                        "was not run."
+                    ),
                 ),
-            ),
-            trigger_attachments=trigger_attachments,  # Pass attachments from script wake_llm
-            tool_call_review_trigger=review_trigger,
-            allow_quiet_end=allow_quiet_end,
-        )
+                trigger_attachments=trigger_attachments,  # Pass attachments from script wake_llm
+                tool_call_review_trigger=review_trigger,
+                allow_quiet_end=allow_quiet_end,
+                mid_turn_input_provider=turn_host.controller,
+                on_stream_event=turn_host.on_stream_event,
+            )
 
         if result.ended_quietly:
             logger.info(
@@ -5585,36 +5754,15 @@ class TaskWorker:
         controller: WebMidTurnController,
     ) -> None:
         """Register the wake turn in the hub, once no other turn is running."""
-        conversation_id = run["conversation_id"]
-        while True:
-            generation = hub.changes.generation
-            try:
-                await hub.start_turn(
-                    conversation_id,
-                    turn_id=wake_turn_id,
-                    user_id=run["user_id"] or "",
-                    started_at=self.clock.now(),
-                    mid_turn_controller=controller,
-                    reject_if_running=True,
-                )
-                return
-            except TurnAlreadyExistsError as exc:
-                if exc.turn.status != "running":
-                    # This turn's record from an earlier attempt, which ended.
-                    await hub.discard_turn(conversation_id, wake_turn_id)
-                    continue
-            except ConversationTurnRunningError:
-                pass
-            logger.info(
-                "Wake turn %s for delegation %s is waiting for the turn running "
-                "in conversation %s.",
-                wake_turn_id,
-                run["delegation_id"],
-                conversation_id,
-            )
-            await hub.changes.wait_beyond(
-                generation, timeout=_WAKE_TURN_BUSY_RECHECK_SECONDS
-            )
+        await _start_hub_turn_when_idle(
+            hub,
+            conversation_id=run["conversation_id"],
+            turn_id=wake_turn_id,
+            user_id=run["user_id"] or "",
+            started_at=self.clock.now(),
+            controller=controller,
+            waiter=f"Wake turn {wake_turn_id} for delegation {run['delegation_id']}",
+        )
 
     async def _run_wake_turn(
         self,
@@ -7796,7 +7944,8 @@ async def _process_script_wake_llm(
     """Process wake_llm calls accumulated during script execution.
 
     Calls are batched into one wake per destination: those that asked for a new
-    conversation share one fresh conversation, the rest wake the script's own
+    conversation share one per thread they name (one fresh conversation for
+    those naming none), the rest wake the script's own
     destination -- its owner's Home when its action config names Home, else
     the conversation it was created in.
 
@@ -7851,10 +8000,16 @@ async def _process_script_wake_llm(
             new_conversation=False,
             home_owner_user_id=home_owner_user_id,
         )
-    if to_new:
+    # New-conversation wakes that name different threads go to different
+    # threads, so each distinct target is its own wake.
+    by_thread: dict[str, list[WakeRequest]] = {}
+    for ctx in to_new:
+        target_key = json.dumps(ctx.get("thread") or {}, sort_keys=True)
+        by_thread.setdefault(target_key, []).append(ctx)
+    for batch in by_thread.values():
         await _enqueue_script_wake(
             exec_context,
-            to_new,
+            batch,
             event_data,
             listener_id,
             wake_profile_id=wake_profile_id,
@@ -8026,6 +8181,10 @@ async def _enqueue_script_wake(
         payload["processing_profile_id"] = wake_profile_id
     if new_conversation:
         payload["new_conversation"] = True
+        # The caller batches by target, so every context here names the same.
+        wake_thread = wake_contexts[0].get("thread")
+        if wake_thread:
+            payload["wake_thread"] = wake_thread
     elif home_owner_user_id is not None:
         payload["home_owner_user_id"] = home_owner_user_id
 

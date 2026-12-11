@@ -162,6 +162,12 @@ fresh web conversation. Only do this when they ask for it: the reply then lands 
 where they are talking to you. It works only in the web app, not from Telegram, and the new
 conversation has no history, so the context must be self-contained.
 
+To keep each *thing* in its own thread instead of each *run* — "one thread per Tuit task" — use a
+script action and pass `thread_key` to its `wake_llm(..., new_conversation=True)`, built from the
+event (e.g. `f"tuit:task:{event['data']['task']['id']}"`). `thread_id` continues a thread whose id
+was stored earlier, and `thread_title` names the thread. A wake landing in an existing thread sees
+its history.
+
 ### 4. Test the action before you attach it
 
 For scripts, test the code in isolation first: `test_script_with_simulated_tools` when you want tool

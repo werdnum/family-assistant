@@ -381,6 +381,10 @@ async def execute_script_tool(
                 )
                 if wake_context.get("new_conversation"):
                     response_parts.append("New conversation: True")
+                if wake_context.get("thread"):
+                    response_parts.append(
+                        f"Thread: {json.dumps(wake_context['thread'])}"
+                    )
                 response_parts.append(
                     f"Context: {json.dumps(wake_context.get('context', {}), indent=2)}"
                 )

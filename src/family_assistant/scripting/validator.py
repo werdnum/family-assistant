@@ -335,7 +335,8 @@ def generate_prefix_code(
     parts.append("from typing import Any")
     parts.append(
         "def wake_llm(context: dict[str, Any] | str, include_event: bool = True, "
-        "new_conversation: bool = False) -> None: ..."
+        "new_conversation: bool = False, thread_id: str | None = None, "
+        "thread_key: str | None = None, thread_title: str | None = None) -> None: ..."
     )
     parts.append("def print(*args: Any) -> None: ...")
     parts.append("")

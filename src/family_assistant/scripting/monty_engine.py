@@ -23,6 +23,10 @@ import pydantic_monty
 
 from family_assistant.json_schema import JsonSchemaObject
 from family_assistant.security.taint import TurnTaintState
+from family_assistant.threads.wake_routing import (
+    MAX_ROUTING_VALUE_CHARS,
+    WakeThreadTarget,
+)
 from family_assistant.tools.attachment_utils import (
     fetch_attachment_object,
     process_attachment_arguments,
@@ -60,6 +64,9 @@ class WakeRequest(TypedDict):
     context: dict[str, str | list[str]]
     include_event: bool
     new_conversation: bool
+    # Where a new-conversation wake would rather run; see
+    # threads.wake_routing. Empty for a wake into a fresh thread.
+    thread: WakeThreadTarget
 
 
 class ScriptToolError(TypedDict):
@@ -1086,7 +1093,28 @@ class MontyEngine:
             context: dict[str, Any] | str,
             include_event: bool = True,
             new_conversation: bool = False,
+            thread_id: str | None = None,
+            thread_key: str | None = None,
+            thread_title: str | None = None,
         ) -> None:
+            thread = WakeThreadTarget()
+            for name, value, target_key in (
+                ("thread_id", thread_id, "conversation_id"),
+                ("thread_key", thread_key, "key"),
+                ("thread_title", thread_title, "title"),
+            ):
+                if value is None:
+                    continue
+                if not isinstance(value, str):
+                    raise TypeError(
+                        f"wake_llm {name}: expected str, got {type(value).__name__}"
+                    )
+                if not new_conversation:
+                    raise ValueError(
+                        f"wake_llm {name} only applies with new_conversation=True"
+                    )
+                if value.strip():
+                    thread[target_key] = value.strip()[:MAX_ROUTING_VALUE_CHARS]
             if isinstance(context, str):
                 context_dict: dict[str, str | list[str]] = {"message": context}
             elif isinstance(context, dict):
@@ -1119,6 +1147,7 @@ class MontyEngine:
                 context=context_dict,
                 include_event=include_event,
                 new_conversation=bool(new_conversation),
+                thread=thread,
             )
             self._wake_llm_contexts.append(wake_request)
             logger.debug(f"Script requested LLM wake with context: {context_dict}")
