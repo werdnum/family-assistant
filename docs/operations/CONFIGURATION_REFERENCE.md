@@ -1249,7 +1249,7 @@ request *is* the authorization. A model choosing it is not, which is why the shi
 `default_assistant` allows `standard`, `deep` and `frontier` but admits only `standard` and `deep`
 automatically.
 
-The shipped presets — `gpt_6_2_astra`, `gpt_6_2_sol`, `gpt_6_1_terra`, `claude_opus_5_5`,
+The shipped presets — `gpt_6_3_astra`, `gpt_6_2_sol`, `gpt_6_1_terra`, `claude_opus_5_5`,
 `claude_sonnet_5_5`, `claude_haiku_5_5`, `claude_fable_5_2`, `kimi_k3`, `gemini_4_argon`,
 `gemini_4_carbon`, `gemini_4_hydrogen` and `gemini_4_neon` — are listed once, in
 `default_profile_settings.delegation_model_tiers`, so a delegating model may pin any profile that
@@ -1266,7 +1266,7 @@ exact-model preset per seat (see [the user guide](../user/council.md) and
 [the design doc](../design/council.md)). Two settings have to agree:
 
 - **The roster** is in the `council` profile's system prompt: which preset sits in seats A, B, C and
-  D, and which preset is the alternative Anthropic seat. The shipped roster is `gpt_6_2_astra`,
+  D, and which preset is the alternative Anthropic seat. The shipped roster is `gpt_6_3_astra`,
   `claude_fable_5_2`, `kimi_k3` and `gemini_4_carbon`, with `claude_opus_5_5` as the alternative.
   `council_member` also admits `gemini_4_argon`, so the Gemini seat can be moved back to it by
   editing the roster alone.

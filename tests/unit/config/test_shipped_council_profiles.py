@@ -113,7 +113,7 @@ def test_every_seat_is_a_single_model_preset_the_member_admits(
     roster = _roster(shipped_config, council)
 
     assert roster == [
-        "gpt_6_2_astra",
+        "gpt_6_3_astra",
         "claude_fable_5_2",
         "kimi_k3",
         "gemini_4_carbon",
