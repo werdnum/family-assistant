@@ -44,7 +44,6 @@ from family_assistant.task_worker import (
     LlmCallbackPayload,
     ScriptExecutionPayload,
 )
-from family_assistant.threads.wake_routing import render_wake_thread_target
 
 # Sentinel to distinguish "not provided" from "explicitly None"
 _UNSET = object()
@@ -129,11 +128,6 @@ def _build_wake_payload(
         payload["processing_profile_id"] = processing_profile_id
     if wants_new_conversation(action_config):
         payload["new_conversation"] = True
-        # A schedule has no event to fill fields from, so only a fixed
-        # thread_key or thread_title applies: every firing shares one thread.
-        wake_thread = render_wake_thread_target(action_config, {})
-        if wake_thread:
-            payload["wake_thread"] = wake_thread
     home_owner = home_owner_for(action_config, created_by_user_id)
     if home_owner is not None:
         payload["home_owner_user_id"] = home_owner

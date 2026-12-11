@@ -23,7 +23,10 @@ import pydantic_monty
 
 from family_assistant.json_schema import JsonSchemaObject
 from family_assistant.security.taint import TurnTaintState
-from family_assistant.threads.wake_routing import WakeThreadTarget
+from family_assistant.threads.wake_routing import (
+    MAX_ROUTING_VALUE_CHARS,
+    WakeThreadTarget,
+)
 from family_assistant.tools.attachment_utils import (
     fetch_attachment_object,
     process_attachment_arguments,
@@ -1111,7 +1114,7 @@ class MontyEngine:
                         f"wake_llm {name} only applies with new_conversation=True"
                     )
                 if value.strip():
-                    thread[target_key] = value.strip()[:500]
+                    thread[target_key] = value.strip()[:MAX_ROUTING_VALUE_CHARS]
             if isinstance(context, str):
                 context_dict: dict[str, str | list[str]] = {"message": context}
             elif isinstance(context, dict):

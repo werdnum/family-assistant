@@ -469,7 +469,6 @@ class EventProcessor:
             ),
             tool_call_review_trigger_payload_present="event_data" in context,
             tool_call_review_trigger_payload_trusted=payload_trusted,
-            routing_data=event_data,
         )
 
         logger.info(

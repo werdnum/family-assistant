@@ -193,8 +193,10 @@ Condition scripts receive `event` and must return a `bool` (screen out Home Assi
   `new_conversation=True` calls in one run share that new thread. With `new_conversation=True` you
   can also pick the thread: `thread_id` continues an existing thread of yours, `thread_key` (any
   string, e.g. `"tuit:task:abc123"`) sends every wake with the same key to one shared thread, and
-  `thread_title` names a thread the wake opens. See
-  [automations.md](automations.md#keeping-one-thread-per-thing).
+  `thread_title` names a thread the wake opens. A named thread is only continued if it is yours, in
+  the web app, and on the same assistant profile the wake runs on; otherwise the wake falls back to
+  the key, then to a fresh thread. A wake landing in a thread you are using waits for the turn in
+  progress to finish, and sees the thread's earlier conversation.
 - **Failure notifications**: When an automation script fails after exhausting retries, the assistant
   is woken with the script code, error, and event unless `notify_on_failure: false` is set in
   `action_config`.

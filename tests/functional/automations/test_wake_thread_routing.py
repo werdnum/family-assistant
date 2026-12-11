@@ -1,9 +1,9 @@
-"""A new-conversation wake can pick its thread instead of opening a fresh one.
+"""A script's new-conversation wake can pick its thread instead of a fresh one.
 
-An action's ``thread_key`` sends every firing with the same key to one thread,
-``thread_id`` continues a named thread, and ``thread_title`` names the thread a
-firing opens -- each filled from the triggering event. A named thread is used
-only when it is the owner's web thread on the wake's own profile.
+``wake_llm(..., thread_key=...)`` sends every wake with the same key to one
+thread, ``thread_id`` continues a named thread, and ``thread_title`` names the
+thread a wake opens. A named thread is used only when it is the owner's web
+thread on the wake's own profile.
 """
 
 from __future__ import annotations
@@ -16,12 +16,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import select
 
-from family_assistant.actions import (
-    ActionType,
-    WakeDestinationError,
-    execute_action,
-    validate_wake_destination,
-)
+from family_assistant.actions import ActionType, execute_action
 from family_assistant.config_models import (
     AppConfig,
     ConversationThreadsConfig,
@@ -66,13 +61,6 @@ if TYPE_CHECKING:
 SOURCE_CONVERSATION_ID = "web_conv_source"
 OWNER = "alice@example.com"
 REPLY = "On it."
-ROUTED_CONFIG = {
-    "context": "A Tuit task changed",
-    "conversation": "new",
-    "thread_id": "{data.task.external_keys.fa_thread_alice}",
-    "thread_key": "tuit:task:{data.task.id}",
-    "thread_title": "{data.task.title}",
-}
 
 
 def _processing_service(profile_id: str = "default_assistant") -> ProcessingService:
@@ -118,34 +106,35 @@ async def _start_worker(
     return chat_interface, new_task_event
 
 
-def _task_event(task_id: str, title: str, **external_keys: str) -> dict[str, object]:
-    task: dict[str, object] = {"id": task_id, "title": title, "state": "open"}
-    if external_keys:
-        task["external_keys"] = external_keys
-    return {"data": {"task": task}}
-
-
 async def _fire(
     db: Database,
     db_engine: AsyncEngine,
     new_task_event: asyncio.Event,
-    event: dict[str, object],
-    *,
-    action_config: dict[str, object] | None = None,
+    script_code: str,
 ) -> None:
+    """Run a script action the way an automation fires one."""
     await execute_action(
         db_ctx=db,
-        action_type=ActionType.WAKE_LLM,
-        action_config=dict(action_config or ROUTED_CONFIG),
+        action_type=ActionType.SCRIPT,
+        action_config={"script_code": script_code},
         conversation_id=SOURCE_CONVERSATION_ID,
         interface_type="web",
-        context={"trigger": "Event listener 'Tuit' matched", "event_data": event},
         processing_profile_id="default_assistant",
         created_by_user_id=OWNER,
-        routing_data=event,
     )
     new_task_event.set()
-    await wait_for_tasks_to_complete(db_engine, task_types={"llm_callback"})
+    await wait_for_tasks_to_complete(
+        db_engine, task_types={"script_execution", "llm_callback"}
+    )
+
+
+def _task_wake(task_id: str, title: str, thread_id: str | None = None) -> str:
+    """The script a Tuit automation runs for one task's event."""
+    return (
+        f"wake_llm({'A Tuit task changed'!r}, new_conversation=True, "
+        f"thread_id={thread_id!r}, thread_key={f'tuit:task:{task_id}'!r}, "
+        f"thread_title={title!r})"
+    )
 
 
 async def _prompts(db: Database, conversation_id: str) -> list[str]:
@@ -191,9 +180,9 @@ async def test_events_for_one_task_share_a_keyed_thread(
     service = _processing_service()
     chat_interface, new_task_event = await _start_worker(task_worker_manager, service)
 
-    await _fire(db, db_engine, new_task_event, _task_event("t1", "Book the plumber"))
-    await _fire(db, db_engine, new_task_event, _task_event("t1", "Book the plumber"))
-    await _fire(db, db_engine, new_task_event, _task_event("t2", "Water the ferns"))
+    await _fire(db, db_engine, new_task_event, _task_wake("t1", "Book the plumber"))
+    await _fire(db, db_engine, new_task_event, _task_wake("t1", "Book the plumber"))
+    await _fire(db, db_engine, new_task_event, _task_wake("t2", "Water the ferns"))
 
     first, second, other = [sent.conversation_id for sent in chat_interface.sent]
     assert first == second == keyed_wake_conversation_id(OWNER, "tuit:task:t1")
@@ -235,7 +224,7 @@ async def test_a_stored_thread_id_continues_that_thread(
         db,
         db_engine,
         new_task_event,
-        _task_event("t1", "Book the plumber", fa_thread_alice="web_conv_earlier"),
+        _task_wake("t1", "Book the plumber", thread_id="web_conv_earlier"),
     )
 
     [sent] = chat_interface.sent
@@ -274,7 +263,7 @@ async def test_a_thread_id_outside_the_wakes_reach_falls_back_to_the_key(
         db,
         db_engine,
         new_task_event,
-        _task_event("t1", "Book the plumber", fa_thread_alice="web_conv_elsewhere"),
+        _task_wake("t1", "Book the plumber", thread_id="web_conv_elsewhere"),
     )
 
     [sent] = chat_interface.sent
@@ -290,7 +279,7 @@ async def test_a_wake_naming_a_home_does_not_land_in_it(
     db = Database(engine=db_engine)
     service = _processing_service()
     chat_interface, new_task_event = await _start_worker(task_worker_manager, service)
-    await _fire(db, db_engine, new_task_event, _task_event("t1", "Book the plumber"))
+    await _fire(db, db_engine, new_task_event, _task_wake("t1", "Book the plumber"))
     home = await find_home(db, service.app_config, user_id=OWNER, interface_type="web")
     assert home is not None
 
@@ -298,7 +287,7 @@ async def test_a_wake_naming_a_home_does_not_land_in_it(
         db,
         db_engine,
         new_task_event,
-        _task_event("t2", "Water the ferns", fa_thread_alice=home),
+        _task_wake("t2", "Water the ferns", thread_id=home),
     )
 
     assert chat_interface.sent[-1].conversation_id == keyed_wake_conversation_id(
@@ -307,22 +296,20 @@ async def test_a_wake_naming_a_home_does_not_land_in_it(
 
 
 @pytest.mark.asyncio
-async def test_unfilled_routing_fields_leave_a_fresh_thread_per_firing(
+async def test_a_wake_naming_no_thread_opens_a_fresh_one_each_time(
     db_engine: AsyncEngine,
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
 ) -> None:
     db = Database(engine=db_engine)
     service = _processing_service()
     chat_interface, new_task_event = await _start_worker(task_worker_manager, service)
+    script = 'wake_llm("A Tuit task changed", new_conversation=True)'
 
-    await _fire(db, db_engine, new_task_event, {"data": {}})
-    await _fire(db, db_engine, new_task_event, {"data": {}})
+    await _fire(db, db_engine, new_task_event, script)
+    await _fire(db, db_engine, new_task_event, script)
 
     first, second = [sent.conversation_id for sent in chat_interface.sent]
     assert first != second
-    thread = await db.conversation_threads.get_thread(first)
-    assert thread is not None
-    assert thread.title.startswith("A Tuit task changed")
 
 
 @pytest.mark.asyncio
@@ -361,29 +348,6 @@ async def test_script_wakes_naming_different_threads_are_separate_wakes(
         keyed_wake_conversation_id(OWNER, "k:a"),
         keyed_wake_conversation_id(OWNER, "k:b"),
     }
-
-
-@pytest.mark.parametrize("destination", ["source", "home"])
-def test_routing_settings_need_a_new_conversation(destination: str) -> None:
-    with pytest.raises(WakeDestinationError, match="only apply"):
-        validate_wake_destination(
-            ActionType.WAKE_LLM,
-            {"conversation": destination, "thread_key": "x"},
-            interface_type="web",
-            owner_user_id=OWNER,
-            threads_enabled=True,
-        )
-
-
-def test_a_routing_setting_must_be_text() -> None:
-    with pytest.raises(WakeDestinationError, match="string template"):
-        validate_wake_destination(
-            ActionType.WAKE_LLM,
-            {"conversation": "new", "thread_key": 7},
-            interface_type="web",
-            owner_user_id=OWNER,
-            threads_enabled=True,
-        )
 
 
 @pytest.mark.asyncio
