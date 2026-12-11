@@ -183,6 +183,11 @@ class ThreadSummary:
     updated_at: datetime
 
 
+# A worker's own record is deleted some days after it finishes, so its launch
+# is read from the tool's result, which stays in the thread.
+_BACKGROUND_WORK_TOOLS = ("spawn_worker",)
+
+
 def _is_one_shot(
     thread: ConversationThread, *, user_messages: int, grown: bool
 ) -> bool:
@@ -250,7 +255,9 @@ async def summarize_threads(
     user_messages = await db.message_history.user_message_tallies(conversation_ids)
     grown = (
         await db.delegation_runs.conversations_with_runs(conversation_ids)
-        | await db.worker_tasks.conversations_with_tasks(conversation_ids)
+        | await db.message_history.conversations_that_called(
+            conversation_ids, _BACKGROUND_WORK_TOOLS
+        )
         | await db.confirmation_requests.conversations_with_requests(conversation_ids)
     )
     unread = (

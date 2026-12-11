@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from family_assistant.config_models import AppConfig, ConversationThreadsConfig
-from family_assistant.llm.messages import AssistantMessage, UserMessage
+from family_assistant.llm.messages import AssistantMessage, ToolMessage, UserMessage
+from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.processing import ProcessingService
 from family_assistant.services.user_identity import UserIdentityResolver
 from family_assistant.storage import conversation_threads_table, message_history_table
@@ -886,11 +887,32 @@ async def _approval(db: Database, thread: str) -> None:
 
 
 async def _worker(db: Database, thread: str) -> None:
-    await db.worker_tasks.create_task(
-        task_id="worker_grown",
-        conversation_id=thread,
+    await db.message_history.add_message(
+        AssistantMessage(
+            content=None,
+            tool_calls=[
+                ToolCallItem(
+                    id="call_worker",
+                    type="function",
+                    function=ToolCallFunction(name="spawn_worker", arguments="{}"),
+                )
+            ],
+        ),
         interface_type="web",
-        task_description="Scrape the council site.",
+        conversation_id=thread,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
+    )
+    await db.message_history.add_message(
+        ToolMessage(
+            tool_call_id="call_worker",
+            name="spawn_worker",
+            content="Worker started.",
+        ),
+        interface_type="web",
+        conversation_id=thread,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
     )
 
 

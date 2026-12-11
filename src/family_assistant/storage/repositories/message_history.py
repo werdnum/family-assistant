@@ -3191,6 +3191,24 @@ class MessageHistoryRepository(BaseRepository):
             for row in rows
         }
 
+    async def conversations_that_called(
+        self, conversation_ids: Collection[str], tool_names: Collection[str]
+    ) -> set[str]:
+        """Which of ``conversation_ids`` hold a result of one of ``tool_names``
+        at their top level."""
+        if not conversation_ids or not tool_names:
+            return set()
+        rows = await self._db.fetch_all(
+            select(message_history_table.c.conversation_id)
+            .where(
+                message_history_table.c.conversation_id.in_(list(conversation_ids)),
+                message_history_table.c.tool_name.in_(list(tool_names)),
+                message_history_table.c.subconversation_id.is_(None),
+            )
+            .distinct()
+        )
+        return {row["conversation_id"] for row in rows}
+
     async def user_message_tallies(
         self, conversation_ids: Collection[str]
     ) -> dict[str, UserMessageTally]:

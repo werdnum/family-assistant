@@ -28,7 +28,7 @@ from family_assistant.storage.base import metadata
 from family_assistant.storage.repositories.base import BaseRepository
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -269,19 +269,6 @@ class WorkerTasksRepository(BaseRepository):
                     is_live=False,
                 )
         return quiet_times
-
-    async def conversations_with_tasks(
-        self, conversation_ids: Collection[str]
-    ) -> set[str]:
-        """Which of ``conversation_ids`` have ever spawned a worker."""
-        if not conversation_ids:
-            return set()
-        rows = await self._db.fetch_all(
-            select(worker_tasks_table.c.conversation_id)
-            .where(worker_tasks_table.c.conversation_id.in_(list(conversation_ids)))
-            .distinct()
-        )
-        return {row["conversation_id"] for row in rows}
 
     async def get_tasks_for_conversation(
         self,
