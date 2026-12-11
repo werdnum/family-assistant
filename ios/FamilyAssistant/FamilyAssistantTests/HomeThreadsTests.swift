@@ -1625,10 +1625,11 @@ final class HomeThreadsTests: XCTestCase {
                 return .json("{}")
             }
             let state = answered.isSet ? "waiting" : "working"
-            let preview = answered.isSet ? #","preview":"Yes, it went out last night.","preview_role":"assistant""# : ""
+            let preview: String? = answered.isSet ? "Yes, it went out last night." : nil
+            let role = answered.isSet ? #","preview_role":"assistant""# : ""
             return .json("""
             {"home_conversation_id":"home","threads":[
-              \(self.threadJSON(id: "t-q", state: state, extra: #","one_shot":true,"question":"Is the bin out?""# + preview))
+              \(self.threadJSON(id: "t-q", state: state, preview: preview, extra: #","one_shot":true,"question":"Is the bin out?""# + role))
             ]}
             """)
         }
@@ -1795,8 +1796,8 @@ final class HomeThreadsTests: XCTestCase {
     func testOneShotFieldsDecodeAndDefaultOff() throws {
         let json = """
         {"home_conversation_id":"home","threads":[
-          \(threadJSON(id: "t1", state: "waiting", extra: #","one_shot":true,"question":"Q?","preview":"A.","preview_role":"assistant""#)),
-          \(threadJSON(id: "t2", state: "waiting", extra: #","one_shot":true,"preview":"Still here?","preview_role":"user""#)),
+          \(threadJSON(id: "t1", state: "waiting", preview: "A.", extra: #","one_shot":true,"question":"Q?","preview_role":"assistant""#)),
+          \(threadJSON(id: "t2", state: "waiting", preview: "Still here?", extra: #","one_shot":true,"preview_role":"user""#)),
           \(threadJSON(id: "t3", state: "waiting"))
         ]}
         """
@@ -1833,7 +1834,7 @@ final class HomeThreadsTests: XCTestCase {
             sections.groups.map { $0.threads.map(\.conversationID) },
             [["running"], ["open", "waiting"]]
         )
-        XCTAssertEqual(ThreadSwitcherSections.waitingCount(in: threads), 2, "An answered question is not waiting.")
+        XCTAssertEqual(ThreadSwitcherSections.waitingCount(in: threads), 1, "An answered question is not waiting.")
     }
 
     func testReplyingInHomeSendsToTheQuestionsThreadAndThenAsksSomethingNew() async throws {
@@ -2651,13 +2652,15 @@ final class HomeThreadsTests: XCTestCase {
         state: String,
         sourceToolCallID: String? = nil,
         profileID: String = "research",
+        preview: String? = nil,
         extra: String = ""
     ) -> String {
         let source = sourceToolCallID.map { "\"\($0)\"" } ?? "null"
+        let previewJSON = preview.map { "\"\($0)\"" } ?? "null"
         return """
         {"conversation_id":"\(id)","home_conversation_id":"web_conv_home","title":"Thread \(id)",
          "profile_id":"\(profileID)","state":"\(state)","source_tool_call_id":\(source),
-         "seed_request":"Do \(id)","preview":null,
+         "seed_request":"Do \(id)","preview":\(previewJSON),
          "created_at":"2026-06-08T12:00:00Z","updated_at":"2026-06-08T12:05:00.123456+00:00"\(extra)}
         """
     }
