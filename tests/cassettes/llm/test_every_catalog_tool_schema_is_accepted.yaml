@@ -413,8 +413,9 @@ interactions:
       (parsed JSON), triggered_listeners (array of IDs). If no events found, returns
       {''events'': [], ''message'': ''No events found in the last [hours] hours''}.
       On error, returns ''Error: Failed to query recent events. [error details]''
-      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","description":"Optional.
-      Filter by event source (e.g., ''home_assistant'', ''indexing'', ''webhook'')"},"hours":{"type":"integer","description":"Number
+      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Optional.
+      Filter by event source. Events from MCP servers (such as Tuit) all have source
+      ''mcp''; their event_data names the server in ''server_id''."},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 1, max: 48)","default":1},"limit":{"type":"integer","description":"Maximum
       number of events to return (default: 10, max: 20)","default":10}},"required":[]},"type":"function"},{"description":"Test
       what events would match given listener conditions. Use this before creating
@@ -429,10 +430,11 @@ interactions:
       cannot be empty'', ''message'': ''Please provide at least one condition to test''}.
       When no events match and validation is available, analysis will include validation
       errors and suggestions. On other errors, returns {''error'': ''Failed to test
-      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","description":"Event
-      source to test against (e.g., ''home_assistant'', ''indexing'')"},"match_conditions":{"type":"object","description":"Match
-      conditions to test. Use dot notation for nested fields (e.g., {''entity_id'':
-      ''person.alex'', ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
+      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Event
+      source to test against. Events from MCP servers (such as Tuit) all have source
+      ''mcp''."},"match_conditions":{"type":"object","description":"Match conditions
+      to test. Use dot notation for nested fields (e.g., {''entity_id'': ''person.alex'',
+      ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 24, max: 48)","default":24},"limit":{"type":"integer","description":"Maximum
       number of matching events to return (default: 10, max: 20)","default":10}},"required":["source","match_conditions"]},"type":"function"},{"description":"List
       the event types connected MCP servers (for example the Tuit task tracker) offer
@@ -1956,8 +1958,9 @@ interactions:
       (parsed JSON), triggered_listeners (array of IDs). If no events found, returns
       {''events'': [], ''message'': ''No events found in the last [hours] hours''}.
       On error, returns ''Error: Failed to query recent events. [error details]''
-      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","description":"Optional.
-      Filter by event source (e.g., ''home_assistant'', ''indexing'', ''webhook'')"},"hours":{"type":"integer","description":"Number
+      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Optional.
+      Filter by event source. Events from MCP servers (such as Tuit) all have source
+      ''mcp''; their event_data names the server in ''server_id''."},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 1, max: 48)","default":1},"limit":{"type":"integer","description":"Maximum
       number of events to return (default: 10, max: 20)","default":10}},"required":[]},"type":"function"},{"description":"Test
       what events would match given listener conditions. Use this before creating
@@ -1972,10 +1975,11 @@ interactions:
       cannot be empty'', ''message'': ''Please provide at least one condition to test''}.
       When no events match and validation is available, analysis will include validation
       errors and suggestions. On other errors, returns {''error'': ''Failed to test
-      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","description":"Event
-      source to test against (e.g., ''home_assistant'', ''indexing'')"},"match_conditions":{"type":"object","description":"Match
-      conditions to test. Use dot notation for nested fields (e.g., {''entity_id'':
-      ''person.alex'', ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
+      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Event
+      source to test against. Events from MCP servers (such as Tuit) all have source
+      ''mcp''."},"match_conditions":{"type":"object","description":"Match conditions
+      to test. Use dot notation for nested fields (e.g., {''entity_id'': ''person.alex'',
+      ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 24, max: 48)","default":24},"limit":{"type":"integer","description":"Maximum
       number of matching events to return (default: 10, max: 20)","default":10}},"required":["source","match_conditions"]},"type":"function"},{"description":"List
       the event types connected MCP servers (for example the Tuit task tracker) offer
@@ -3543,8 +3547,9 @@ interactions:
       (parsed JSON), triggered_listeners (array of IDs). If no events found, returns
       {''events'': [], ''message'': ''No events found in the last [hours] hours''}.
       On error, returns ''Error: Failed to query recent events. [error details]''
-      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","description":"Optional.
-      Filter by event source (e.g., ''home_assistant'', ''indexing'', ''webhook'')"},"hours":{"type":"integer","description":"Number
+      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Optional.
+      Filter by event source. Events from MCP servers (such as Tuit) all have source
+      ''mcp''; their event_data names the server in ''server_id''."},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 1, max: 48)","default":1},"limit":{"type":"integer","description":"Maximum
       number of events to return (default: 10, max: 20)","default":10}},"required":[]},"type":"function"},{"description":"Test
       what events would match given listener conditions. Use this before creating
@@ -3559,10 +3564,11 @@ interactions:
       cannot be empty'', ''message'': ''Please provide at least one condition to test''}.
       When no events match and validation is available, analysis will include validation
       errors and suggestions. On other errors, returns {''error'': ''Failed to test
-      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","description":"Event
-      source to test against (e.g., ''home_assistant'', ''indexing'')"},"match_conditions":{"type":"object","description":"Match
-      conditions to test. Use dot notation for nested fields (e.g., {''entity_id'':
-      ''person.alex'', ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
+      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Event
+      source to test against. Events from MCP servers (such as Tuit) all have source
+      ''mcp''."},"match_conditions":{"type":"object","description":"Match conditions
+      to test. Use dot notation for nested fields (e.g., {''entity_id'': ''person.alex'',
+      ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 24, max: 48)","default":24},"limit":{"type":"integer","description":"Maximum
       number of matching events to return (default: 10, max: 20)","default":10}},"required":["source","match_conditions"]},"type":"function"},{"description":"List
       the event types connected MCP servers (for example the Tuit task tracker) offer
@@ -5161,8 +5167,9 @@ interactions:
       (parsed JSON), triggered_listeners (array of IDs). If no events found, returns
       {''events'': [], ''message'': ''No events found in the last [hours] hours''}.
       On error, returns ''Error: Failed to query recent events. [error details]''
-      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","description":"Optional.
-      Filter by event source (e.g., ''home_assistant'', ''indexing'', ''webhook'')"},"hours":{"type":"integer","description":"Number
+      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Optional.
+      Filter by event source. Events from MCP servers (such as Tuit) all have source
+      ''mcp''; their event_data names the server in ''server_id''."},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 1, max: 48)","default":1},"limit":{"type":"integer","description":"Maximum
       number of events to return (default: 10, max: 20)","default":10}},"required":[]},"type":"function"},{"description":"Test
       what events would match given listener conditions. Use this before creating
@@ -5177,10 +5184,11 @@ interactions:
       cannot be empty'', ''message'': ''Please provide at least one condition to test''}.
       When no events match and validation is available, analysis will include validation
       errors and suggestions. On other errors, returns {''error'': ''Failed to test
-      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","description":"Event
-      source to test against (e.g., ''home_assistant'', ''indexing'')"},"match_conditions":{"type":"object","description":"Match
-      conditions to test. Use dot notation for nested fields (e.g., {''entity_id'':
-      ''person.alex'', ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
+      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Event
+      source to test against. Events from MCP servers (such as Tuit) all have source
+      ''mcp''."},"match_conditions":{"type":"object","description":"Match conditions
+      to test. Use dot notation for nested fields (e.g., {''entity_id'': ''person.alex'',
+      ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 24, max: 48)","default":24},"limit":{"type":"integer","description":"Maximum
       number of matching events to return (default: 10, max: 20)","default":10}},"required":["source","match_conditions"]},"type":"function"},{"description":"List
       the event types connected MCP servers (for example the Tuit task tracker) offer
@@ -6796,8 +6804,9 @@ interactions:
       (parsed JSON), triggered_listeners (array of IDs). If no events found, returns
       {''events'': [], ''message'': ''No events found in the last [hours] hours''}.
       On error, returns ''Error: Failed to query recent events. [error details]''
-      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","description":"Optional.
-      Filter by event source (e.g., ''home_assistant'', ''indexing'', ''webhook'')"},"hours":{"type":"integer","description":"Number
+      as a string.","name":"query_recent_events","parameters":{"type":"object","properties":{"source_id":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Optional.
+      Filter by event source. Events from MCP servers (such as Tuit) all have source
+      ''mcp''; their event_data names the server in ''server_id''."},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 1, max: 48)","default":1},"limit":{"type":"integer","description":"Maximum
       number of events to return (default: 10, max: 20)","default":10}},"required":[]},"type":"function"},{"description":"Test
       what events would match given listener conditions. Use this before creating
@@ -6812,10 +6821,11 @@ interactions:
       cannot be empty'', ''message'': ''Please provide at least one condition to test''}.
       When no events match and validation is available, analysis will include validation
       errors and suggestions. On other errors, returns {''error'': ''Failed to test
-      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","description":"Event
-      source to test against (e.g., ''home_assistant'', ''indexing'')"},"match_conditions":{"type":"object","description":"Match
-      conditions to test. Use dot notation for nested fields (e.g., {''entity_id'':
-      ''person.alex'', ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
+      event listener: [error details]'', ''match_conditions'': [conditions used]}.","name":"test_event_listener","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["home_assistant","indexing","mcp","webhook"],"description":"Event
+      source to test against. Events from MCP servers (such as Tuit) all have source
+      ''mcp''."},"match_conditions":{"type":"object","description":"Match conditions
+      to test. Use dot notation for nested fields (e.g., {''entity_id'': ''person.alex'',
+      ''new_state.state'': ''Home''})"},"hours":{"type":"integer","description":"Number
       of hours to look back (default: 24, max: 48)","default":24},"limit":{"type":"integer","description":"Maximum
       number of matching events to return (default: 10, max: 20)","default":10}},"required":["source","match_conditions"]},"type":"function"},{"description":"List
       the event types connected MCP servers (for example the Tuit task tracker) offer
