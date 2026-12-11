@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
+import { vi } from 'vitest';
 import { resetLocalStorageMock } from '../../test/mocks/localStorageMock';
 import { server } from '../../test/setup.js';
 import { renderChatApp } from '../../test/utils/renderChatApp';
@@ -139,8 +140,29 @@ function setWindowWidth(width: number): void {
   });
 }
 
+// Radix menus ask the DOM for pointer capture and scrolling, which jsdom lacks.
+const POINTER_METHODS = ['hasPointerCapture', 'releasePointerCapture', 'scrollIntoView'];
+const stubbedPointerMethods: string[] = [];
+
 describe('Quick questions answered in Home', () => {
   let originalWidth: number;
+
+  beforeAll(() => {
+    const proto = window.HTMLElement.prototype as unknown as Record<string, unknown>;
+    for (const method of POINTER_METHODS) {
+      if (!(method in proto)) {
+        proto[method] = vi.fn();
+        stubbedPointerMethods.push(method);
+      }
+    }
+  });
+
+  afterAll(() => {
+    const proto = window.HTMLElement.prototype as unknown as Record<string, unknown>;
+    for (const method of stubbedPointerMethods) {
+      delete proto[method];
+    }
+  });
 
   beforeEach(() => {
     resetLocalStorageMock();
@@ -170,6 +192,31 @@ describe('Quick questions answered in Home', () => {
     expect(within(card).getByTestId('quick-answer-open')).toBeInTheDocument();
     expect(within(homePane).queryByTestId('thread-card')).toBeNull();
     await waitFor(() => expect(home.reads).toContain(BINS));
+  });
+
+  it('leaves an answer scrolled out of view unread', async () => {
+    class OffScreenObserver {
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        this.callback(
+          [{ isIntersecting: false, target } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver
+        );
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal('IntersectionObserver', OffScreenObserver);
+    try {
+      const home = serveHome([thread({ conversation_id: BINS })]);
+      await renderChatApp({ waitForReady: true });
+      const homePane = await findPane(HOME);
+
+      expect(await within(homePane).findByTestId('quick-answer-text')).toBeInTheDocument();
+      expect(home.reads).not.toContain(BINS);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('shows a question still being answered as running, with no Reply yet', async () => {
@@ -236,6 +283,22 @@ describe('Quick questions answered in Home', () => {
     expect(within(homePane).getByTestId('chat-input')).toHaveValue('');
     // Grown by the reply, it shows as a thread card now.
     expect(await within(homePane).findByTestId('thread-card')).toBeInTheDocument();
+  });
+
+  it('sends a Reply at the intelligence picked for it', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const home = serveHome([thread({ conversation_id: BINS })]);
+    await renderChatApp({ waitForReady: true });
+    const homePane = await findPane(HOME);
+
+    await user.click(await within(homePane).findByTestId('quick-answer-reply'));
+    await user.click(within(homePane).getByRole('button', { name: 'Intelligence' }));
+    await user.click(await screen.findByRole('menuitemradio', { name: /Deep/ }));
+    await user.type(within(homePane).getByTestId('chat-input'), 'And green waste?');
+    await user.click(within(homePane).getByTestId('send-button'));
+
+    await waitFor(() => expect(home.turns).toHaveLength(1));
+    expect(home.turns[0]).toMatchObject({ conversation_id: BINS, model_tier: 'deep' });
   });
 
   it('goes back to asking something new when a reply is cancelled', async () => {

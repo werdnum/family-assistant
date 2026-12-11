@@ -1,5 +1,5 @@
 import { AlertCircleIcon, ChevronRightIcon, ReplyIcon } from 'lucide-react';
-import React, { useContext, useEffect } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useChatControls } from './chatControls';
@@ -28,11 +28,26 @@ export const QuickAnswerCard: React.FC<{ thread: ThreadSummary }> = ({ thread })
     controls?.sendAsThread?.replyTarget?.conversation_id === thread.conversation_id;
   const unread = thread.unread_count ?? 0;
 
-  // The answer is read where it is shown, so the thread doesn't wait on the
-  // user for something they have seen.
+  // The answer is read once it is on screen, so the thread doesn't wait on the
+  // user for something they have seen, and an answer scrolled out of view
+  // keeps its unread count.
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [onScreen, setOnScreen] = useState(false);
+  useEffect(() => {
+    const element = cardRef.current;
+    if (!element || typeof IntersectionObserver === 'undefined') {
+      setOnScreen(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      setOnScreen(entries.some((entry) => entry.isIntersecting));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   const updateHomeThread = shell?.updateHomeThread;
   useEffect(() => {
-    if (isWorking || unread === 0 || !updateHomeThread) {
+    if (isWorking || unread === 0 || !onScreen || !updateHomeThread) {
       return;
     }
     let cancelled = false;
@@ -46,7 +61,7 @@ export const QuickAnswerCard: React.FC<{ thread: ThreadSummary }> = ({ thread })
     return () => {
       cancelled = true;
     };
-  }, [isWorking, unread, thread.conversation_id, updateHomeThread]);
+  }, [isWorking, unread, onScreen, thread.conversation_id, updateHomeThread]);
 
   const reply = () => {
     controls?.sendAsThread?.startReply(thread);
@@ -55,6 +70,7 @@ export const QuickAnswerCard: React.FC<{ thread: ThreadSummary }> = ({ thread })
 
   return (
     <div
+      ref={cardRef}
       className="my-1 flex flex-col gap-2"
       data-testid="quick-answer"
       data-thread-state={thread.state}

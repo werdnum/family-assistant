@@ -225,6 +225,8 @@ export interface ThreadReply {
   /** Identifies this send, so a retry finds the turn it already started. */
   turnId: string;
   attachments?: ThreadAttachment[];
+  /** A tier picked in Home for this one send, where the thread's profile offers it. */
+  modelTier?: string;
 }
 
 /**
@@ -250,6 +252,7 @@ export async function sendThreadReply(
         ...(reply.attachments && reply.attachments.length > 0
           ? { attachments: reply.attachments }
           : {}),
+        ...(reply.modelTier ? { model_tier: reply.modelTier } : {}),
       }),
     });
   } catch {

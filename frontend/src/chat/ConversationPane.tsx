@@ -2784,17 +2784,30 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     text: string,
     attachments: ThreadAttachment[]
   ) => {
+    // A tier picked in Home goes with the reply where the thread's profile
+    // offers it, as it does with a new question.
+    const chosenTier =
+      modelTierFor(modelTierStateRef.current, conversationId, currentProfileId)?.selected ?? null;
+    const modelTier =
+      chosenTier !== null &&
+      [
+        ...(profilesById[thread.profile_id]?.model_tiers ?? []),
+        ...(profilesById[thread.profile_id]?.model_presets ?? []),
+      ].some((tier) => tier.id === chosenTier)
+        ? chosenTier
+        : undefined;
     const key = JSON.stringify([
       thread.conversation_id,
       text,
       attachments.map((attachment) => attachment.id),
+      modelTier,
     ]);
     const pending = pendingReplyRef.current;
     const turnId = pending?.key === key ? pending.turnId : generateUUID();
     pendingReplyRef.current = { key, turnId };
     setSendAsThreadError(null);
     try {
-      await replyInThread(thread, { prompt: text, turnId, attachments });
+      await replyInThread(thread, { prompt: text, turnId, attachments, modelTier });
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Couldn't send the reply. Try again.";
       setSendAsThreadError(reason);
@@ -2802,6 +2815,8 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     }
     pendingReplyRef.current = null;
     setReplyTarget(null);
+    // A tier chosen in Home is for one send, which this was.
+    setModelTierState(null);
   };
   abandonSendAsThreadRef.current = () => {
     setSendAsThreadError(null);
