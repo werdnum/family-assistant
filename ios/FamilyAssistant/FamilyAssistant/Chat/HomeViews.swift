@@ -358,7 +358,13 @@ struct HomeRootView: View {
                 await store?.refreshForActivity()
             }
             viewModel.startHomeThread = { [weak store] start in
-                await store?.startThreadAndOpen(start) ?? false
+                await store?.startThreadInHome(start) ?? false
+            }
+            viewModel.replyInHomeThread = { [weak store] reply in
+                await store?.reply(reply) ?? false
+            }
+            store.homeIsInFront = { [weak viewModel] in
+                viewModel?.isInFrontOfUser ?? false
             }
             await HomeStartup.run(
                 bootstrap: { await viewModel.bootstrap() },
@@ -698,7 +704,7 @@ struct ThreadOriginBanner: View {
 }
 
 /// Shared items for a thread's toolbar menu and context menus.
-private struct ThreadMenuItems: View {
+struct ThreadMenuItems: View {
     let thread: ChatThreadSummary
     let store: HomeThreadsStore
     var includeShare = true
@@ -941,6 +947,7 @@ struct ThreadSwitcherView: View {
     @State private var searchText = ""
     @State private var searchResults: ChatConversationSearchResults?
     @State private var searchFailed = false
+    @State private var showsQuickQuestions = false
 
     private static let searchDebounce: Duration = .milliseconds(300)
 
@@ -1036,24 +1043,24 @@ struct ThreadSwitcherView: View {
         ForEach(sections.groups) { group in
             Section(group.title) {
                 ForEach(group.threads) { thread in
-                    Button {
-                        onSelect(thread.conversationID)
-                    } label: {
-                        ThreadSwitcherRow(thread: thread)
+                    threadRow(thread)
+                }
+            }
+        }
+        if !sections.quickQuestions.isEmpty {
+            // Answered in Home already, so kept out of the way until asked for.
+            Section {
+                DisclosureGroup(isExpanded: $showsQuickQuestions) {
+                    ForEach(sections.quickQuestions) { thread in
+                        threadRow(thread)
                     }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing) {
-                        if thread.canMarkDone {
-                            Button("Mark Done") {
-                                Task { await store.markDone(thread.conversationID) }
-                            }
-                            .tint(.green)
-                        }
+                } label: {
+                    HStack {
+                        Text("Quick questions")
+                        Spacer()
+                        Text("\(sections.quickQuestions.count)")
+                            .foregroundStyle(.secondary)
                     }
-                    .contextMenu {
-                        ThreadMenuItems(thread: thread, store: store, includeShare: false)
-                    }
-                    .accessibilityIdentifier("thread-row-\(thread.conversationID)")
                 }
             }
         }
@@ -1090,6 +1097,27 @@ struct ThreadSwitcherView: View {
         } else {
             ProgressView()
         }
+    }
+
+    private func threadRow(_ thread: ChatThreadSummary) -> some View {
+        Button {
+            onSelect(thread.conversationID)
+        } label: {
+            ThreadSwitcherRow(thread: thread)
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing) {
+            if thread.canMarkDone {
+                Button("Mark Done") {
+                    Task { await store.markDone(thread.conversationID) }
+                }
+                .tint(.green)
+            }
+        }
+        .contextMenu {
+            ThreadMenuItems(thread: thread, store: store, includeShare: false)
+        }
+        .accessibilityIdentifier("thread-row-\(thread.conversationID)")
     }
 
     private func conversationButton(_ conversation: ChatConversationSummary) -> some View {

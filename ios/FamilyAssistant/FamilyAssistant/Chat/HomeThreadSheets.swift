@@ -297,7 +297,7 @@ struct StartThreadSheet: View {
             let modelTier = modelTier
             dismiss()
             await homeModel.sendDraftAsThread(profileID: profileID, modelTier: modelTier) { start in
-                await store.startThreadAndOpen(start)
+                await store.startThreadInHome(start)
             }
             return
         }

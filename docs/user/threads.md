@@ -12,15 +12,16 @@ iOS app (otherwise Chat works as a simple list of separate conversations; see
 
 **Home** shows what's going on: reminders, your morning brief, automation results, and a card for
 each thread. Type in Home's message box and press Send to start a **thread** with the main
-assistant. In the iOS app the thread opens and the assistant answers there. In the web app you stay
-in Home: your question appears there with a working indicator, then the answer, with **Reply** and
-**Open** buttons. **Reply** sends your next message as a follow-up to that question; typing in the
-empty message box asks something new. **Open** goes to the question's thread. Once a question grows
-(a follow-up, a hand-off to another assistant or a background job, or a request for your approval),
-it shows as a normal thread card instead. Answered one-step questions are kept out of the way in the
-sidebar under a collapsed **Quick questions** group, and search still finds them. Files you attach in Home go with the message (a file needs a message with it), and so does
-the intelligence level you picked if that assistant offers it (in Home on iOS, a picked intelligence
-level applies to that one message).
+assistant. You stay in Home, in both the web app and the iOS app: your question appears there with a
+working indicator, then the answer, with **Reply** and **Open** buttons. **Reply** sends your next
+message as a follow-up to that question (tap the **×** beside "Replying to" to ask something new
+instead); typing in the empty message box asks something new. **Open** goes to the question's
+thread. Once a question grows (a follow-up, a hand-off to another assistant or a background job, or
+a request for your approval), it shows as a normal thread card instead. Answered one-step questions
+are kept out of the way under a collapsed **Quick questions** group, in the web sidebar and the iOS
+chat list, and search still finds them. Files you attach in Home go with the message (a file needs a
+message with it), and so does the intelligence level you picked if that assistant offers it (in Home
+on iOS, a picked intelligence level applies to that one message).
 
 A thread starts without seeing the rest of Home, but the assistant can look back at Home's latest
 messages when you mention something it can't see, so *"snooze that"* after a reminder works. A

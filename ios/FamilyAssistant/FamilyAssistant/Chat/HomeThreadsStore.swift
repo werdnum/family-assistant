@@ -47,9 +47,14 @@ final class HomeThreadsStore {
         ThreadSwitcherSections(
             threads: threads,
             conversations: conversations,
-            homeConversationID: homeConversationID
+            homeConversationID: homeConversationID,
+            openConversationID: pushedModel?.conversationID
         )
     }
+
+    /// Whether Home, where a quick question's answer shows, is in front of
+    /// the user: on screen, uncovered, with the app active. Home sets it.
+    @ObservationIgnored var homeIsInFront: @MainActor () -> Bool = { false }
 
     func thread(forSourceToolCallID toolCallID: String) -> ChatThreadSummary? {
         threads.first { $0.sourceToolCallID == toolCallID }
@@ -131,18 +136,137 @@ final class HomeThreadsStore {
         return .success(started.thread)
     }
 
-    /// Send-as-thread's start: on success the new thread is opened, and a
-    /// failure goes to Home's alert, since no sheet is showing by then.
-    func startThreadAndOpen(_ start: HomeThreadStart) async -> Bool {
-        switch await startThread(start) {
-        case let .success(thread):
-            open(thread.conversationID)
-            return true
-        case let .failure(failure):
-            actionFailure = failure
+    /// A Home send's start: the user stays in Home, where the thread's card
+    /// shows the question and then its answer. The opening turn is watched to
+    /// its end, so the card is read again then. A failure goes to Home's
+    /// alert, since no sheet is showing by then.
+    func startThreadInHome(_ start: HomeThreadStart) async -> Bool {
+        let started: ChatStartThreadResult
+        do {
+            started = try await apiClient.startHomeThread(start)
+        } catch {
+            guard !Self.isCancellation(error) else {
+                return false
+            }
+            errorReporter.report(error, component: "Chat.startThread")
+            actionFailure = ThreadActionFailure(title: "Couldn’t Start Thread", message: error.localizedDescription)
             return false
-        case nil:
+        }
+        insertOrReplace(started.thread)
+        if let turn = started.turn, !turn.alreadyComplete {
+            watchTurnEnd(conversationID: started.thread.conversationID, turnID: turn.turnID, firstSeq: turn.firstSeq)
+        }
+        await homeModel?.mergeNewHistory()
+        await refreshThreads()
+        return true
+    }
+
+    /// Home's Reply on an answered quick question: the message goes to its
+    /// thread as the thread's next turn, and the user stays in Home. A failure
+    /// goes to Home's alert.
+    func reply(_ reply: HomeThreadReply) async -> Bool {
+        let turn: ChatTurnStart
+        do {
+            turn = try await apiClient.startTurn(
+                turnID: reply.turnID,
+                prompt: reply.prompt,
+                conversationID: reply.conversationID,
+                profileID: reply.profileID,
+                attachments: reply.attachments,
+                modelTier: reply.modelTier
+            )
+        } catch ChatAPIError.turnAlreadyRunning(_) {
+            actionFailure = ThreadActionFailure(
+                title: "Couldn’t Send Reply",
+                message: "That question is still being answered. Open it to add to it, or wait for the answer."
+            )
             return false
+        } catch {
+            guard !Self.isCancellation(error) else {
+                return false
+            }
+            errorReporter.report(error, component: "Chat.replyInThread")
+            actionFailure = ThreadActionFailure(title: "Couldn’t Send Reply", message: error.localizedDescription)
+            return false
+        }
+        if !turn.alreadyComplete {
+            watchTurnEnd(conversationID: reply.conversationID, turnID: reply.turnID, firstSeq: turn.firstSeq)
+        }
+        await refreshThreads()
+        return true
+    }
+
+    /// Turns started from Home in threads nobody has open, by thread.
+    @ObservationIgnored private var turnWatches: [String: Task<Void, Never>] = [:]
+
+    /// Wait, without showing it, for a turn of a thread nobody has open to
+    /// end, then read the thread list again so its card shows the outcome.
+    /// The turn is acknowledged only if Home is in front of the user, so the
+    /// server doesn't push an answer that is on screen, and pushes it
+    /// otherwise. A stream that fails also ends the wait: the stored record
+    /// is then the only way to learn the outcome.
+    func watchTurnEnd(conversationID: String, turnID: String, firstSeq: Int) {
+        turnWatches[conversationID]?.cancel()
+        let apiClient = apiClient
+        turnWatches[conversationID] = Task { [weak self] in
+            do {
+                let events = try await apiClient.subscribeToTurn(
+                    conversationID: conversationID,
+                    fromSeq: firstSeq,
+                    eventTypes: ["turn_ended"]
+                )
+                for try await event in events where event.type == .turnEnded {
+                    if let endedTurnID = event.turnID, endedTurnID != turnID {
+                        continue
+                    }
+                    if let seq = event.seq, self?.homeIsInFront() == true {
+                        try? await apiClient.acknowledge(conversationID: conversationID, ackSeq: seq)
+                    }
+                    break
+                }
+            } catch {
+                if Self.isCancellation(error) {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            self.turnWatches[conversationID] = nil
+            await self.refreshThreads()
+        }
+    }
+
+    /// Whether a turn of `conversationID` is being watched from Home.
+    func isWatchingTurn(in conversationID: String) -> Bool {
+        turnWatches[conversationID] != nil
+    }
+
+    /// Mark-read requests out for quick answers, so one is not sent twice.
+    @ObservationIgnored private var markingAnswersRead: Set<String> = []
+
+    /// A quick question's answer is on screen: mark its thread read, so it
+    /// doesn't wait on the user for something they have seen. Only while
+    /// Home is in front of the user, and only once the answer is there.
+    func answerShown(_ thread: ChatThreadSummary) async {
+        guard thread.presentationState != .working, thread.unreadCount > 0, homeIsInFront(),
+              !markingAnswersRead.contains(thread.conversationID)
+        else {
+            return
+        }
+        markingAnswersRead.insert(thread.conversationID)
+        defer { markingAnswersRead.remove(thread.conversationID) }
+        do {
+            let read = try await apiClient.markConversationRead(
+                conversationID: thread.conversationID,
+                throughMessageID: nil
+            )
+            applyUnreadCount(read.unreadCount, for: thread.conversationID)
+        } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
+            errorReporter.report(error, component: "Chat.markAnswerRead")
         }
     }
 

@@ -301,8 +301,13 @@ final class HomeThreadsUITests: XCTestCase {
         XCTAssertTrue(waitForEnabled(confirm), "The sheet fetches the list the launch missed.")
         confirm.tap()
 
-        XCTAssertTrue(element("thread-title").waitForExistence(timeout: 20))
+        // The user stays in Home, where the question is answered in place.
         XCTAssertTrue(app.staticTexts["Native reply to Compare heat pumps"].waitForExistence(timeout: 20))
+        XCTAssertFalse(element("thread-title").exists)
+        attachScreenshot(named: "home-quick-answer")
+
+        app.buttons["quick-answer-open"].firstMatch.tap()
+        XCTAssertTrue(element("thread-title").waitForExistence(timeout: 20))
     }
 
     func testContinueInAThreadShowsWhereItStartedFrom() {

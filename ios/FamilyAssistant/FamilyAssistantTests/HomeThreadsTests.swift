@@ -1585,7 +1585,7 @@ final class HomeThreadsTests: XCTestCase {
         try await waitUntil { Self.spooledComponents(in: spool).contains("Chat.startThread") }
     }
 
-    func testSendAsThreadFailureReachesHomesAlert() async {
+    func testHomeStartFailureReachesHomesAlert() async {
         ChatMockBackendURLProtocol.respond { request in
             if request.httpMethod == "POST" {
                 return .json(#"{"detail":"A thread needs an opening message."}"#, statusCode: 422)
@@ -1596,17 +1596,112 @@ final class HomeThreadsTests: XCTestCase {
         var opened: [String] = []
         store.openConversation = { opened.append($0) }
 
-        let started = await store.startThreadAndOpen(HomeThreadStart(turnID: "turn-5", profileID: "research", prompt: nil))
+        let started = await store.startThreadInHome(HomeThreadStart(turnID: "turn-5", profileID: "research", prompt: nil))
 
         XCTAssertFalse(started)
         XCTAssertEqual(store.actionFailure?.message, "A thread needs an opening message.")
         XCTAssertTrue(opened.isEmpty)
     }
 
-    func testStartedSendAsThreadOpensTheThread() async {
+    func testAQuestionAskedInHomeStaysInHomeAndShowsItsAnswerWhenTheTurnEnds() async throws {
+        let paths = LockedStrings()
+        let acks = LockedPayloads()
+        let answered = LockedFlag()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            paths.append("\(request.httpMethod ?? "") \(path)")
+            if request.httpMethod == "POST", path == "/api/v1/chat/home/threads" {
+                return .json("""
+                {"thread":\(self.threadJSON(id: "t-q", state: "working", extra: #","one_shot":true,"question":"Is the bin out?""#)),
+                 "turn":{"turn_id":"turn-q","conversation_id":"t-q","first_seq":3},"copied_message_ids":[]}
+                """)
+            }
+            if path == "/api/v1/chat/conversations/t-q/stream" {
+                answered.set()
+                return .text("event: turn_ended\ndata: {\"turn_id\":\"turn-q\",\"seq\":7}\n\n")
+            }
+            if path == "/api/v1/chat/ack" {
+                acks.append(Self.jsonObject(of: request))
+                return .json("{}")
+            }
+            let state = answered.isSet ? "waiting" : "working"
+            let preview = answered.isSet ? #","preview":"Yes, it went out last night.","preview_role":"assistant""# : ""
+            return .json("""
+            {"home_conversation_id":"home","threads":[
+              \(self.threadJSON(id: "t-q", state: state, extra: #","one_shot":true,"question":"Is the bin out?""# + preview))
+            ]}
+            """)
+        }
+        let store = makeStore()
+        store.homeIsInFront = { true }
+        var opened: [String] = []
+        store.openConversation = { opened.append($0) }
+
+        let started = await store.startThreadInHome(HomeThreadStart(turnID: "turn-q", profileID: "research", prompt: "Is the bin out?"))
+
+        XCTAssertTrue(started)
+        XCTAssertTrue(opened.isEmpty, "A Home send stays in Home.")
+        try await waitUntil { store.thread(conversationID: "t-q")?.quickAnswer != nil }
+        let thread = try XCTUnwrap(store.thread(conversationID: "t-q"))
+        XCTAssertTrue(thread.isOneShot)
+        XCTAssertEqual(thread.question, "Is the bin out?")
+        XCTAssertEqual(thread.quickAnswer, "Yes, it went out last night.")
+        try await waitUntil { !acks.values.isEmpty }
+        XCTAssertEqual(acks.values.first?["conversation_id"] as? String, "t-q")
+        XCTAssertEqual(acks.values.first?["ack_seq"] as? Int, 7)
+        let stream = try XCTUnwrap(paths.values.first { $0.hasSuffix("/t-q/stream") })
+        XCTAssertTrue(stream.hasPrefix("GET"))
+    }
+
+    func testAnAnswerIsNotAcknowledgedWhileHomeIsOutOfSight() async throws {
+        let paths = LockedStrings()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            paths.append(path)
+            if request.httpMethod == "POST", path == "/api/v1/chat/home/threads" {
+                return .json("""
+                {"thread":\(self.threadJSON(id: "t-q", state: "working")),
+                 "turn":{"turn_id":"turn-q","conversation_id":"t-q","first_seq":3}}
+                """)
+            }
+            if path.hasSuffix("/stream") {
+                return .text("event: turn_ended\ndata: {\"turn_id\":\"turn-q\",\"seq\":7}\n\n")
+            }
+            return .json(#"{"home_conversation_id":"home","threads":[]}"#)
+        }
+        let store = makeStore()
+        store.homeIsInFront = { false }
+
+        _ = await store.startThreadInHome(HomeThreadStart(turnID: "turn-q", profileID: "research", prompt: "Hi"))
+        try await waitUntil { !store.isWatchingTurn(in: "t-q") }
+
+        XCTAssertFalse(paths.values.contains("/api/v1/chat/ack"), "The push goes out for an answer nobody sees.")
+    }
+
+    func testAnAlreadyFinishedStartIsNotWatched() async {
         ChatMockBackendURLProtocol.respond { request in
             if request.httpMethod == "POST" {
-                return .json(#"{"thread":\#(self.threadJSON(id: "t-new", state: "working")),"turn":null}"#)
+                return .json("""
+                {"thread":\(self.threadJSON(id: "t-q", state: "waiting")),
+                 "turn":{"turn_id":"turn-q","conversation_id":"t-q","first_seq":3,"already_complete":true}}
+                """)
+            }
+            return .json(#"{"home_conversation_id":"home","threads":[]}"#)
+        }
+        let store = makeStore()
+
+        _ = await store.startThreadInHome(HomeThreadStart(turnID: "turn-q", profileID: "research", prompt: "Hi"))
+
+        XCTAssertFalse(store.isWatchingTurn(in: "t-q"))
+    }
+
+    func testAReplySendsTheNextTurnOfTheThreadAndStaysInHome() async throws {
+        let bodies = LockedPayloads()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "POST", path == "/api/v1/chat/turns" {
+                bodies.append(Self.jsonObject(of: request))
+                return .json(#"{"turn_id":"turn-r","conversation_id":"t-q","first_seq":9,"already_complete":true}"#)
             }
             return .json(#"{"home_conversation_id":"home","threads":[]}"#)
         }
@@ -1614,11 +1709,193 @@ final class HomeThreadsTests: XCTestCase {
         var opened: [String] = []
         store.openConversation = { opened.append($0) }
 
-        let started = await store.startThreadAndOpen(HomeThreadStart(turnID: "turn-6", profileID: "research", prompt: "Hi"))
+        let sent = await store.reply(HomeThreadReply(
+            turnID: "turn-r",
+            conversationID: "t-q",
+            profileID: "research",
+            prompt: "And the recycling?",
+            modelTier: "deep"
+        ))
 
-        XCTAssertTrue(started)
-        XCTAssertEqual(opened, ["t-new"])
-        XCTAssertNil(store.actionFailure)
+        XCTAssertTrue(sent)
+        XCTAssertTrue(opened.isEmpty)
+        let body = try XCTUnwrap(bodies.values.first)
+        XCTAssertEqual(body["conversation_id"] as? String, "t-q")
+        XCTAssertEqual(body["profile_id"] as? String, "research")
+        XCTAssertEqual(body["prompt"] as? String, "And the recycling?")
+        XCTAssertEqual(body["turn_id"] as? String, "turn-r")
+        XCTAssertEqual(body["model_tier"] as? String, "deep")
+    }
+
+    func testAReplyToAQuestionStillBeingAnsweredSaysSo() async {
+        ChatMockBackendURLProtocol.respond { request in
+            if request.httpMethod == "POST" {
+                return .json(#"{"detail":{"active_turn_id":"turn-q"}}"#, statusCode: 409)
+            }
+            return .json(#"{"home_conversation_id":"home","threads":[]}"#)
+        }
+        let store = makeStore()
+
+        let sent = await store.reply(HomeThreadReply(turnID: "turn-r", conversationID: "t-q", profileID: "research", prompt: "And?"))
+
+        XCTAssertFalse(sent)
+        XCTAssertEqual(
+            store.actionFailure?.message,
+            "That question is still being answered. Open it to add to it, or wait for the answer."
+        )
+    }
+
+    func testAShownAnswerIsMarkedReadOnlyWhileHomeIsInFront() async throws {
+        let reads = LockedPayloads()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/conversations/t-q/read" {
+                reads.append(Self.jsonObject(of: request))
+                return .json(#"{"conversation_id":"t-q","unread_count":0}"#)
+            }
+            return .json("""
+            {"home_conversation_id":"home","threads":[
+              \(self.threadJSON(id: "t-q", state: "waiting", extra: #","one_shot":true,"unread_count":1"#))
+            ]}
+            """)
+        }
+        let store = makeStore()
+        await store.refreshThreads()
+        let thread = try XCTUnwrap(store.thread(conversationID: "t-q"))
+        var inFront = false
+        store.homeIsInFront = { inFront }
+
+        await store.answerShown(thread)
+        XCTAssertTrue(reads.values.isEmpty)
+
+        let working = ChatThreadSummary(
+            conversationID: thread.conversationID,
+            homeConversationID: thread.homeConversationID,
+            title: thread.title,
+            profileID: thread.profileID,
+            state: .working,
+            sourceToolCallID: nil,
+            seedRequest: nil,
+            preview: nil,
+            createdAt: thread.createdAt,
+            updatedAt: thread.updatedAt,
+            unreadCount: 1,
+            isOneShot: true
+        )
+        inFront = true
+        await store.answerShown(working)
+        XCTAssertTrue(reads.values.isEmpty, "Nothing is read before the answer is there.")
+
+        await store.answerShown(thread)
+        XCTAssertEqual(reads.values.count, 1)
+        XCTAssertNil(reads.values.first?["through_message_id"], "Read through the newest message.")
+        XCTAssertEqual(store.thread(conversationID: "t-q")?.unreadCount, 0)
+    }
+
+    func testOneShotFieldsDecodeAndDefaultOff() throws {
+        let json = """
+        {"home_conversation_id":"home","threads":[
+          \(threadJSON(id: "t1", state: "waiting", extra: #","one_shot":true,"question":"Q?","preview":"A.","preview_role":"assistant""#)),
+          \(threadJSON(id: "t2", state: "waiting", extra: #","one_shot":true,"preview":"Still here?","preview_role":"user""#)),
+          \(threadJSON(id: "t3", state: "waiting"))
+        ]}
+        """
+        let threads = try JSONDecoder.chatDecoder.decode(ChatHomeThreadsResponse.self, from: Data(json.utf8)).threads
+
+        XCTAssertEqual(threads.map(\.isOneShot), [true, true, false])
+        XCTAssertEqual(threads[0].question, "Q?")
+        XCTAssertEqual(threads[0].quickAnswer, "A.")
+        XCTAssertNil(threads[1].quickAnswer, "Only the assistant's message is an answer.")
+        XCTAssertNil(threads[2].previewRole)
+    }
+
+    func testSettledQuickQuestionsAreGroupedApartExceptTheOneOpen() {
+        var answered = thread("answered", .waiting, unread: 1)
+        answered.isOneShot = true
+        var closed = thread("closed", .done)
+        closed.isOneShot = true
+        var running = thread("running", .working)
+        running.isOneShot = true
+        var open = thread("open", .waiting)
+        open.isOneShot = true
+        let waiting = thread("waiting", .waiting)
+        let threads = [answered, closed, running, open, waiting]
+
+        let sections = ThreadSwitcherSections(
+            threads: threads,
+            conversations: [],
+            homeConversationID: "home",
+            openConversationID: "open"
+        )
+
+        XCTAssertEqual(sections.quickQuestions.map(\.conversationID), ["answered", "closed"])
+        XCTAssertEqual(
+            sections.groups.map { $0.threads.map(\.conversationID) },
+            [["running"], ["open", "waiting"]]
+        )
+        XCTAssertEqual(ThreadSwitcherSections.waitingCount(in: threads), 2, "An answered question is not waiting.")
+    }
+
+    func testReplyingInHomeSendsToTheQuestionsThreadAndThenAsksSomethingNew() async throws {
+        let model = try await makeHomeModelWithProfiles()
+        var replies: [HomeThreadReply] = []
+        var starts: [HomeThreadStart] = []
+        model.startHomeThread = { starts.append($0); return true }
+        model.replyInHomeThread = { replies.append($0); return true }
+        var target = thread("t-q", .waiting)
+        target.isOneShot = true
+        model.startHomeReply(to: target)
+        model.selectModelTier("deep")
+        model.draftText = "And the recycling?"
+
+        await model.sendDraft()
+
+        XCTAssertTrue(starts.isEmpty)
+        XCTAssertEqual(replies.map(\.conversationID), ["t-q"])
+        XCTAssertEqual(replies.first?.profileID, "research")
+        XCTAssertEqual(replies.first?.prompt, "And the recycling?")
+        XCTAssertEqual(replies.first?.modelTier, "deep")
+        XCTAssertNil(model.homeReplyTarget)
+        XCTAssertEqual(model.draftText, "")
+
+        model.draftText = "Something new"
+        await model.sendDraft()
+        XCTAssertEqual(starts.map(\.prompt), ["Something new"])
+    }
+
+    func testAFailedReplyKeepsItsTargetAndRetriesUnderTheSameTurnID() async throws {
+        let model = try await makeHomeModelWithProfiles()
+        var replies: [HomeThreadReply] = []
+        var accepts = false
+        model.replyInHomeThread = { replies.append($0); return accepts }
+        model.startHomeThread = { _ in XCTFail("A reply is not a new thread"); return false }
+        model.startHomeReply(to: thread("t-q", .waiting))
+        model.draftText = "And?"
+
+        await model.sendDraft()
+        XCTAssertEqual(model.homeReplyTarget?.conversationID, "t-q")
+        XCTAssertEqual(model.draftText, "And?")
+
+        accepts = true
+        await model.sendDraft()
+
+        XCTAssertEqual(replies.count, 2)
+        XCTAssertEqual(replies[0].turnID, replies[1].turnID)
+        XCTAssertNil(model.homeReplyTarget)
+    }
+
+    func testCancellingAReplyAsksSomethingNew() async throws {
+        let model = try await makeHomeModelWithProfiles()
+        var starts: [HomeThreadStart] = []
+        model.startHomeThread = { starts.append($0); return true }
+        model.replyInHomeThread = { _ in XCTFail("The reply was cancelled"); return false }
+        model.startHomeReply(to: thread("t-q", .waiting))
+
+        model.cancelHomeReply()
+        model.draftText = "Something new"
+        await model.sendDraft()
+
+        XCTAssertEqual(starts.count, 1)
     }
 
     func testContextIsOfferedOnlyWhereTheProfileTakesHomeConversations() {
@@ -2450,6 +2727,19 @@ private final class LockedPayloads: @unchecked Sendable {
 
     func append(_ value: [String: Any]) {
         lock.withLock { stored.append(value) }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.withLock { value }
+    }
+
+    func set() {
+        lock.withLock { value = true }
     }
 }
 

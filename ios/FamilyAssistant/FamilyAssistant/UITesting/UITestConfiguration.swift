@@ -419,7 +419,12 @@ private final class UITestBackendURLProtocol: URLProtocol {
             preview: reply,
             createdAt: "2026-06-08T10:00:00Z",
             updatedAt: "2026-06-08T10:00:01Z",
-            anchorMessageID: body.anchorMessageID
+            anchorMessageID: body.anchorMessageID,
+            // As the server reports it: a question asked without an anchor is
+            // one exchange, which Home shows answered in place.
+            oneShot: body.anchorMessageID == nil && prompt != nil,
+            question: body.anchorMessageID == nil ? prompt : nil,
+            previewRole: reply == nil ? nil : "assistant"
         )
         lock.withLock {
             var messages: [UITestChatMessage] = []
@@ -455,6 +460,21 @@ private final class UITestBackendURLProtocol: URLProtocol {
                 ))
             }
             chatMessages[conversationID] = messages
+            if thread.oneShot {
+                // Home keeps a marker where the question was asked.
+                var home = chatMessages[UITestThreadsFixture.homeID] ?? []
+                home.append(UITestChatMessage(
+                    internalID: (home.map(\.internalID).max() ?? 0) + 1,
+                    role: "assistant",
+                    content: "(The user started a thread.)",
+                    timestamp: "2026-06-08T10:00:00Z",
+                    toolCalls: nil,
+                    toolCallID: nil,
+                    attachments: nil,
+                    startedThread: conversationID
+                ))
+                chatMessages[UITestThreadsFixture.homeID] = home
+            }
             startedThreads.insert(thread, at: 0)
         }
         return encode(UITestStartThreadResponse(
@@ -1340,6 +1360,9 @@ private struct UITestThreadSummary: Codable {
     var echoMessageID: Int? = nil
     var unreadCount = 0
     var anchorMessageID: Int? = nil
+    var oneShot = false
+    var question: String? = nil
+    var previewRole: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case conversationID = "conversation_id"
@@ -1357,6 +1380,9 @@ private struct UITestThreadSummary: Codable {
         case echoMessageID = "echo_message_id"
         case unreadCount = "unread_count"
         case anchorMessageID = "anchor_message_id"
+        case oneShot = "one_shot"
+        case question
+        case previewRole = "preview_role"
     }
 }
 
@@ -1613,6 +1639,7 @@ private struct UITestChatMessage: Codable {
     var turnID: String? = nil
     var movedToThread: String? = nil
     var feedback: String? = nil
+    var startedThread: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case internalID = "internal_id"
@@ -1626,6 +1653,7 @@ private struct UITestChatMessage: Codable {
         case turnID = "turn_id"
         case movedToThread = "moved_to_thread"
         case feedback
+        case startedThread = "started_thread"
     }
 
     /// This row as copied into another conversation.
