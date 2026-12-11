@@ -22,6 +22,7 @@ from family_assistant.plugins.registry import plugin_tool_registrations
 from family_assistant.services.api_backend import ApiBackendError
 from family_assistant.services.google_api import GoogleApiError
 from family_assistant.services.oauth_credentials import OAuthCredentialError
+from family_assistant.tools.automation_change import describe_automation_update
 from family_assistant.tools.calendar import resolve_target_caldav_url
 from family_assistant.tools.computer_use_names import COMPUTER_USE_FUNCTION_NAMES
 from family_assistant.tools.confirmation_format import (
@@ -545,6 +546,26 @@ async def render_delegate_to_service_confirmation(
     return "Do you want to delegate this task to another profile?\n" + "\n".join(fields)
 
 
+async def render_update_automation_confirmation(
+    args: ToolArgumentsView,
+    context: ToolExecutionContext,
+) -> str:
+    """Render an automation update as the change it makes to the stored one.
+
+    The call restates each section it changes in full, so its arguments hide a
+    one-token edit inside a whole script. Every field the update would change
+    is in the diff, and nothing else changes, so the diff is the whole payload.
+    """
+    change = await describe_automation_update(context.db_context, args)
+    if change is None:
+        return render_generic_tool_confirmation("update_automation", args)
+    return (
+        f"Please confirm you want to *update* {change.subject}. "
+        "Only the changes below are made; everything else stays as it is:\n"
+        + markdown_code_block(change.diff_text)
+    )
+
+
 def _generic_arguments_json(arguments: Mapping[str, object]) -> str:
     """Serialize arbitrary tool arguments for a confirmation prompt."""
     return json.dumps(dict(arguments), indent=2, sort_keys=True, default=str)
@@ -648,6 +669,7 @@ _base_renderers: dict[str, ConfirmationRenderer] = {
     "drive_write_file": render_drive_write_file_confirmation,
     "ingest_document_from_url": render_ingest_document_from_url_confirmation,
     "delegate_to_service": render_delegate_to_service_confirmation,
+    "update_automation": render_update_automation_confirmation,
 }
 
 # Plugin tools carry their confirmation on their registration.

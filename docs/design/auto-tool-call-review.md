@@ -130,7 +130,11 @@ Adopted from the risk-adjudication design, with one amendment each where marked:
    record. A reply whose send failed, or a profile switch that leaves an older reply adjacent in the
    window, can be shown as answered. Both are rare, and the human's answer still has to read as
    assent to that reply before it carries any authority, so we accept them rather than plumb
-   delivery state into the reviewer.)*
+   delivery state into the reviewer. The same holds across a delegation: when a human-started turn
+   delegates, the reply its request answered is collected with the earlier requests, recorded on a
+   queued run, carried down a chain, and rendered beside the `trusted_originating_request` — only
+   when that request proves a human sent it. Without it a delegated "please make that change" has no
+   referent, and the delegated brief, composed on a possibly tainted turn, cannot supply one.)*
 4. **Fail closed, degrade to today or stricter.** Reviewer unavailable, timing out, or returning a
    malformed verdict resolves to the delegating cell or rule's **fallback outcome**: for an
    `adjudicate` matrix cell that defaults to the outcome the cell had before adjudication (so a
@@ -171,6 +175,14 @@ The reviewer's context is a typed structure assembled deterministically:
 - **The arguments, rendered in full inside fenced data boundaries** with boundary neutralization
   (the `_neutralize_untrusted_evidence_boundaries` pattern). This is a deliberate divergence from
   the risk document's provenance-filtered rendering, discussed below.
+
+- **For an edit of a stored definition, the change it makes.** `update_automation` restates each
+  section it changes in full, so a one-token edit arrives as a whole script. The reviewer is also
+  given a unified diff of each changed field against the stored automation, with how the stored
+  version was reviewed, and is told to judge the change: unchanged parts of a reviewed or attested
+  version are not at issue, while an unreviewed one is re-saved whole under this verdict and so is
+  judged whole. The human confirmation prompt shows the same diff instead of the escaped arguments;
+  it is the whole payload, since nothing outside it changes.
 
 - **A provenance digest of the turn**: which sources are present, their tiers, types, and ordering
   (the sensitive-read records and fresh-taint sequence, where available in the current context).

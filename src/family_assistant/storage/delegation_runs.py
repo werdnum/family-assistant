@@ -226,6 +226,10 @@ delegation_runs_table = Table(
     Column(
         "earlier_requests_json", JSON().with_variant(JSONB, "postgresql"), nullable=True
     ),
+    # The assistant reply the originating request answered, when a person's
+    # short answer ("please make that change") needs it to mean anything.
+    # Context for the run's review, never authority; null when there was none.
+    Column("answered_reply", Text, nullable=True),
     Column("handed_off_at", DateTime(timezone=True), nullable=True),
     Column("started_at", DateTime(timezone=True), nullable=True),
     Column("completed_at", DateTime(timezone=True), nullable=True),

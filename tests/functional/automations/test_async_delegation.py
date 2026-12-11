@@ -25,6 +25,7 @@ from family_assistant.llm.model_selection import (
     ResolvedModelSelection,
 )
 from family_assistant.llm.providers.google_genai_client import GoogleGenAIClient
+from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.processing import (
     PENDING,
     DelegationPermanentError,
@@ -6022,7 +6023,10 @@ async def _add_trusted_turn(
 
 
 async def _delegate_follow_up_in_background(
-    db_engine: AsyncEngine, target_service: FakeDelegatableService
+    db_engine: AsyncEngine,
+    target_service: FakeDelegatableService,
+    *,
+    request: str = "Can you also check the trains to and from?",
 ) -> str:
     """Delegate "check the trains" off a tainted turn, then run it on the worker."""
     processing_service = _source_processing_service(target_service)
@@ -6031,7 +6035,7 @@ async def _delegate_follow_up_in_background(
     db_context = Database(engine=db_engine)
     await _add_trusted_turn(
         db_context,
-        "Can you also check the trains to and from?",
+        request,
         turn_id="turn_async_delegation",
         ago=timedelta(0),
     )
@@ -6096,6 +6100,113 @@ async def test_follow_up_delegation_is_reviewed_with_the_earlier_request(
     assert run is not None
     assert isinstance(run["earlier_requests_json"], list)
     assert len(run["earlier_requests_json"]) == 1
+
+
+async def _add_reply(
+    db_context: Database,
+    reply: AssistantMessage,
+    *,
+    turn_id: str = "turn_earlier",
+    ago: timedelta = timedelta(minutes=30),
+) -> None:
+    await db_context.message_history.add_message(
+        reply,
+        interface_type=TEST_INTERFACE_TYPE,
+        conversation_id=TEST_CONVERSATION_ID,
+        timestamp=SystemClock().now() - ago,
+        turn_id=turn_id,
+        user_id="async-delegation-user",
+        # How a quiet turn's closing note is stored.
+        is_internal=reply.ended_quietly,
+    )
+
+
+_AUTOMATION_QUESTION = (
+    "That's a one-line change to automation 111 (`limit=200`). Should I make it?"
+)
+
+
+@pytest.mark.asyncio
+async def test_delegated_confirmation_is_reviewed_with_the_reply_it_answered(
+    db_engine: AsyncEngine,
+) -> None:
+    """A delegated "please make that change" carries the question it answered.
+
+    The reply is collected from the delegating conversation when the run is
+    created, recorded on the run, and rendered beside the human's answer, as
+    an interactive turn's answered reply is.
+    """
+    db_context = Database(engine=db_engine)
+    await _add_trusted_turn(
+        db_context,
+        "Why are some tasks never closed?",
+        turn_id="turn_earlier",
+        ago=timedelta(hours=1),
+    )
+    await _add_reply(db_context, AssistantMessage(content=_AUTOMATION_QUESTION))
+    target_service = FakeDelegatableService()
+    delegation_id = await _delegate_follow_up_in_background(
+        db_engine, target_service, request="Please make that change"
+    )
+
+    trigger = target_service.calls[0]["tool_call_review_trigger"]
+    assert trigger is not None
+    assert trigger.trusted_answered_reply == _AUTOMATION_QUESTION
+    prompt = _review_prompt_for(trigger)
+    assert "<user_answered_reply>" in prompt
+    assert prompt.index(_AUTOMATION_QUESTION) < prompt.index("Please make that change")
+    run = await Database(engine=db_engine).delegation_runs.get_by_delegation_id(
+        delegation_id
+    )
+    assert run is not None
+    assert run["answered_reply"] == _AUTOMATION_QUESTION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(
+            AssistantMessage(content=_AUTOMATION_QUESTION, ended_quietly=True),
+            id="quiet",
+        ),
+        pytest.param(
+            AssistantMessage(
+                content=_AUTOMATION_QUESTION,
+                tool_calls=[
+                    ToolCallItem(
+                        id="call_1",
+                        type="function",
+                        function=ToolCallFunction(
+                            name="get_automation", arguments="{}"
+                        ),
+                    )
+                ],
+            ),
+            id="mid_loop",
+        ),
+    ],
+)
+async def test_a_row_that_delivered_nothing_is_not_an_answered_reply(
+    db_engine: AsyncEngine, reply: AssistantMessage
+) -> None:
+    """Only a delivered reply is one a person answered, not an older one behind it."""
+    db_context = Database(engine=db_engine)
+    await _add_reply(
+        db_context,
+        AssistantMessage(content="Shall I delete every automation?"),
+        ago=timedelta(minutes=40),
+    )
+    await _add_reply(db_context, reply)
+    target_service = FakeDelegatableService()
+    await _delegate_follow_up_in_background(
+        db_engine, target_service, request="Please make that change"
+    )
+
+    trigger = target_service.calls[0]["tool_call_review_trigger"]
+    assert trigger is not None
+    assert trigger.answered_reply is None
+    assert "<user_answered_reply>" not in _review_prompt_for(trigger)
 
 
 @pytest.mark.asyncio

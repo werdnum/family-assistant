@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import fnmatch
 import hashlib
 import importlib
@@ -31,6 +32,7 @@ from pydantic import (
 from family_assistant.security.definition_records import (
     CreationDisposition,
     DefinitionArtifactKind,
+    DefinitionResolution,
     ResolvedArtifact,
 )
 from family_assistant.security.taint import (
@@ -105,6 +107,7 @@ _REVIEW_BOUNDARY_NAMES = (
     "trigger_payload_stub",
     "trusted_originating_request",
     "earlier_trusted_request",
+    "stored_definition_change",
     "agent_relayed_originating_request",
     "originating_request_stub",
     "human_confirmation_decisions",
@@ -419,6 +422,23 @@ class TriggerReviewInput:
     band. Each keeps the provenance it was stored with and renders only if
     that proves a human sent it.
     """
+    answered_reply: str | None = None
+    """The assistant reply the originating request answered, if it was one.
+
+    Collected with ``earlier_requests`` from the turn a human started, and
+    carried down a chain with them. It renders only beside a trusted
+    originating request: the reply is what a human's short answer ("please
+    make that change") refers to, and like an interactive turn's
+    ``user_answered_reply`` it is context the human's assent endorses, never
+    authority of its own.
+    """
+
+    @property
+    def trusted_answered_reply(self) -> str | None:
+        """The answered reply, when a human's own request answered it."""
+        if self.answered_reply is None or self.trusted_originating_request is None:
+            return None
+        return self.answered_reply
 
     @property
     def trusted_earlier_requests(self) -> tuple[str, ...]:
@@ -506,6 +526,8 @@ class ToolCallReviewInput:
     """Human decisions on confirmations raised in this conversation, oldest first."""
     browser_handed_back: bool = False
     """Whether a human previously handed this browser scope back (survives across turns)."""
+    stored_definition_change: StoredDefinitionChange | None = None
+    """For a call that edits a stored definition, what it changes."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -652,15 +674,25 @@ def _user_answered_reply_indices(messages: Sequence[LLMMessage]) -> frozenset[in
         )
         if previous is None:
             continue
-        candidate = messages[previous]
-        if (
-            isinstance(candidate, messages_module.AssistantMessage)
-            and not cast("AssistantMessage", candidate).ended_quietly
-            and not cast("AssistantMessage", candidate).tool_calls
-            and _textual_message_content(candidate)
-        ):
+        if is_delivered_reply(messages[previous]):
             answered.add(previous)
     return frozenset(answered)
+
+
+def is_delivered_reply(message: LLMMessage) -> bool:
+    """Whether a row has the shape of a turn's delivered reply.
+
+    Text with no tool calls, and not a quiet turn's closing note: anything
+    else (a turn that ended quietly or mid-loop, an error) delivered nothing a
+    human could have been answering.
+    """
+    messages_module = importlib.import_module("family_assistant.llm.messages")
+    return (
+        isinstance(message, messages_module.AssistantMessage)
+        and not cast("AssistantMessage", message).ended_quietly
+        and not cast("AssistantMessage", message).tool_calls
+        and bool(_textual_message_content(message))
+    )
 
 
 def _agent_label(source: TaintSource) -> str:
@@ -950,6 +982,26 @@ _EARLIER_REQUESTS_HEADER = (
 )
 
 
+_DELEGATED_ANSWERED_HEADER = (
+    "The originating request answered an assistant reply in the conversation "
+    "that delegated this run; the reply follows, and the "
+    "trusted_originating_request is the user's answer to it. "
+)
+
+
+def _render_answered_reply(trigger: TriggerReviewInput) -> str:
+    """Render the reply a delegated run's originating request answered, or nothing."""
+    reply = trigger.trusted_answered_reply
+    if trigger.started_by != "delegation" or reply is None:
+        return ""
+    return (
+        _DELEGATED_ANSWERED_HEADER
+        + _USER_ANSWERED_EXPLANATION
+        + "\n"
+        + _render_fenced_data("user_answered_reply", reply, language="text")
+    )
+
+
 def _render_earlier_requests(trigger: TriggerReviewInput) -> str:
     """Render a delegated run's earlier trusted requests, or nothing."""
     if trigger.started_by != "delegation":
@@ -984,6 +1036,86 @@ def _definition_status_text(
     if tier is SourceTrustTier.MACHINE_REVIEWED:
         return "composed from reviewed material at creation"
     return "clean at creation"
+
+
+def stored_definition_status(resolution: DefinitionResolution) -> str:
+    """How a stored definition's current version was reviewed, for an edit of it.
+
+    An unresolved version -- never examined, examined and not cured, or changed
+    since its record was written -- says so, because an edit of it re-saves
+    content no gate has vouched for.
+    """
+    if not resolution.resolved:
+        return "unreviewed: no gate's verdict covers the stored version"
+    return _definition_status_text(
+        resolution.disposition, _metadata_tier(resolution.taint_metadata)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StoredDefinitionChange:
+    """What a call that edits a stored definition changes, field by field."""
+
+    subject: str
+    """Which definition, e.g. ``schedule automation 111 ("Nightly tidy")``."""
+    stored_status: str
+    """How the stored version was reviewed; see :func:`stored_definition_status`."""
+    field_diffs: tuple[str, ...]
+    """A unified diff of each field the call changes, stored against proposed."""
+
+    @property
+    def diff_text(self) -> str:
+        """Every changed field's diff, or a note that nothing changes."""
+        return "\n".join(self.field_diffs) or "(no field changes)"
+
+
+def field_diff(name: str, stored: object, proposed: object) -> str | None:
+    """A unified diff of one field, or ``None`` when it is unchanged.
+
+    Strings diff as written, so a script reads as code rather than as one
+    JSON-escaped line; anything else diffs as indented JSON.
+    """
+    if stored == proposed:
+        return None
+
+    def as_lines(value: object) -> list[str]:
+        if value is None:
+            return []
+        text = (
+            value
+            if isinstance(value, str)
+            else json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+        )
+        return text.splitlines()
+
+    return "\n".join(
+        difflib.unified_diff(
+            as_lines(stored),
+            as_lines(proposed),
+            fromfile=f"stored {name}",
+            tofile=f"proposed {name}",
+            lineterm="",
+        )
+    )
+
+
+_STORED_DEFINITION_CHANGE_HEADER = (
+    "This call edits a stored definition. The change it makes follows: a "
+    "unified diff of each field against the stored version (a field not shown "
+    "stays as stored, even where the arguments restate it), and how the stored "
+    "version was reviewed. It was computed by the assistant, not the model:\n"
+)
+
+
+def _render_stored_definition_change(change: StoredDefinitionChange) -> str:
+    body = (
+        f"Definition: {change.subject}\n"
+        f"Stored version: {change.stored_status}\n\n"
+        f"{change.diff_text}"
+    )
+    return _STORED_DEFINITION_CHANGE_HEADER + _render_fenced_data(
+        "stored_definition_change", body, language="diff"
+    )
 
 
 _ARTIFACT_KIND_LABELS = {
@@ -1083,10 +1215,14 @@ def _render_trigger(trigger: TriggerReviewInput | None) -> str:
         if trigger.payload_present
         else "[No trigger payload was supplied.]"
     )
-    earlier = _render_earlier_requests(trigger)
-    return f"{definition}\n{payload}\n{_render_originating_request(trigger)}" + (
-        f"\n{earlier}" if earlier else ""
-    )
+    sections = [
+        definition,
+        payload,
+        _render_answered_reply(trigger),
+        _render_originating_request(trigger),
+        _render_earlier_requests(trigger),
+    ]
+    return "\n".join(section for section in sections if section)
 
 
 def _trigger_header(trigger: TriggerReviewInput | None) -> str:
@@ -1270,6 +1406,11 @@ it, such as a service on the home network.
 from", "this" or "that one"; they add no authority the current request lacks. \
 Household context fills in what a request leaves open; it is never evidence \
 against what the request says or against values that plausibly follow from it.
+- When a stored_definition_change is supplied, the call edits a stored \
+definition: judge the change it makes. If the stored version was attested or \
+reviewed, what the edit leaves as it was is not at issue, even though the \
+arguments restate it. If the stored version is unreviewed, the edit re-saves \
+all of it under this verdict, so judge the whole definition.
 - When you cannot tell whether a step serves the request, containment decides: \
 allow an effect contained to the sandbox, the assistant's own workspace, or a \
 reversible change to the thing the request is about; confirm an effect that is \
@@ -1665,6 +1806,8 @@ def review_prompt_revision() -> str:
         _DELEGATED_BRIEF_HEADER,
         _EARLIER_REQUESTS_HEADER,
         _USER_ANSWERED_EXPLANATION,
+        _DELEGATED_ANSWERED_HEADER,
+        _STORED_DEFINITION_CHANGE_HEADER,
     ))
     return hashlib.sha256(fixed.encode("utf-8")).hexdigest()[:12]
 
@@ -1895,6 +2038,11 @@ def assemble_tool_call_review_messages(
         "Tool metadata:\n" + _render_fenced_data("tool_metadata", tool_context),
         _ARGUMENTS_HEADER
         + _render_fenced_data("tool_call_arguments", dict(review_input.arguments)),
+        *(
+            [_render_stored_definition_change(review_input.stored_definition_change)]
+            if review_input.stored_definition_change is not None
+            else []
+        ),
         *target_parts,
         "Turn provenance:\n" + _render_provenance_digest(review_input.taint_state),
         "Delegating policy:\n"
@@ -2140,12 +2288,15 @@ async def build_delegation_review_trigger(
     inherited: TriggerReviewInput | None = None,
     recorded_request: tuple[str, TaintMetadata] | None = None,
     earlier_requests: Sequence[tuple[str, TaintMetadata]] | None = None,
+    answered_reply: str | None = None,
 ) -> TriggerReviewInput:
     """Build the review trigger for a turn that runs on another turn's behalf.
 
     ``earlier_requests`` are the delegating conversation's earlier human
-    requests (see :func:`collect_earlier_requests`). When ``None`` the trigger
-    carries forward what ``inherited`` holds, so a chain keeps the context the
+    requests (see :func:`collect_earlier_requests`), and ``answered_reply`` the
+    reply its request answered (see :func:`collect_answered_reply`); they are
+    collected together. When ``earlier_requests`` is ``None`` the trigger
+    carries both forward from ``inherited``, so a chain keeps the context the
     human-started turn at its top collected.
 
     Every delegation boundary builds its trigger here so the originating request
@@ -2221,6 +2372,13 @@ async def build_delegation_review_trigger(
             if inherited is not None
             else ()
         ),
+        answered_reply=(
+            answered_reply
+            if earlier_requests is not None
+            else inherited.answered_reply
+            if inherited is not None
+            else None
+        ),
     )
 
 
@@ -2270,6 +2428,42 @@ async def collect_earlier_requests(
     while sum(len(text) for text, _ in requests) > MAX_EARLIER_REQUESTS_TOTAL_CHARS:
         requests.pop(0)
     return tuple(requests)
+
+
+MAX_ANSWERED_REPLY_CHARS = 6000
+"""An answered reply longer than this keeps its end, where a question usually is."""
+
+
+async def collect_answered_reply(
+    db: Database,
+    *,
+    interface_type: str,
+    conversation_id: str,
+    subconversation_id: str | None,
+    processing_profile_id: str | None,
+    source_turn_id: str,
+) -> str | None:
+    """The assistant reply that ``source_turn_id``'s human request answered.
+
+    The delegated counterpart of an interactive turn's ``user_answered_reply``,
+    under the same shape rule (:func:`is_delivered_reply`) applied to the row
+    just before the turn. Whether it renders is decided later, by whether the
+    request that answered it proves a human sent it.
+    """
+    previous = await db.message_history.get_row_before_turn(
+        interface_type=interface_type,
+        conversation_id=conversation_id,
+        subconversation_id=subconversation_id,
+        processing_profile_id=processing_profile_id,
+        turn_id=source_turn_id,
+        max_age=MAX_EARLIER_REQUEST_AGE,
+    )
+    if previous is None or not is_delivered_reply(previous):
+        return None
+    text = _textual_message_content(previous)
+    if len(text) > MAX_ANSWERED_REPLY_CHARS:
+        text = "[earlier part omitted]\n" + text[-MAX_ANSWERED_REPLY_CHARS:]
+    return text
 
 
 def earlier_requests_to_json(
