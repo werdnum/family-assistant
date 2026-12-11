@@ -41,6 +41,7 @@ from family_assistant.services.tool_call_review import (
     ToolCallReviewStatus,
     TriggerReviewInput,
     build_delegation_review_trigger,
+    collect_answered_reply,
     collect_earlier_requests,
     earlier_requests_to_json,
 )
@@ -205,8 +206,10 @@ async def _delegation_review_trigger(
     request must not arrive labelled as the one that authorized this delegation.
     """
     started_by_human = exec_context.tool_call_review_trigger is None
-    earlier = (
-        await collect_earlier_requests(
+    earlier: tuple[tuple[str, TaintMetadata], ...] | None = None
+    answered_reply: str | None = None
+    if started_by_human and exec_context.turn_id is not None:
+        earlier = await collect_earlier_requests(
             exec_context.db_context,
             interface_type=exec_context.interface_type,
             conversation_id=exec_context.conversation_id,
@@ -214,9 +217,14 @@ async def _delegation_review_trigger(
             processing_profile_id=exec_context.processing_profile_id,
             source_turn_id=exec_context.turn_id,
         )
-        if started_by_human and exec_context.turn_id is not None
-        else None
-    )
+        answered_reply = await collect_answered_reply(
+            exec_context.db_context,
+            interface_type=exec_context.interface_type,
+            conversation_id=exec_context.conversation_id,
+            subconversation_id=exec_context.subconversation_id,
+            processing_profile_id=exec_context.processing_profile_id,
+            source_turn_id=exec_context.turn_id,
+        )
     return await build_delegation_review_trigger(
         exec_context.db_context,
         trigger_type="delegation_request",
@@ -232,6 +240,7 @@ async def _delegation_review_trigger(
         source_started_by_human=started_by_human,
         inherited=exec_context.tool_call_review_trigger,
         earlier_requests=earlier,
+        answered_reply=answered_reply,
     )
 
 
@@ -240,18 +249,19 @@ async def _run_review_context(
     *,
     user_request: str,
     resume_delegation_id: str | None,
-) -> tuple[tuple[str, TaintMetadata] | None, tuple[tuple[str, TaintMetadata], ...]]:
+) -> tuple[tuple[str, TaintMetadata] | None, TriggerReviewInput]:
     """What a queued run's review answers to, resolved while its turn runs.
 
-    The originating request (see :func:`_run_originating_request`) and the
-    conversation's earlier requests, both recorded on the run so the worker
-    reviews against what this turn could see.
+    The originating request (see :func:`_run_originating_request`), and the
+    trigger carrying the conversation's earlier requests and the reply the
+    request answered, all recorded on the run so the worker reviews against
+    what this turn could see.
     """
     trigger = await _delegation_review_trigger(exec_context, definition=user_request)
     originating = await _run_originating_request(
         exec_context, trigger=trigger, resume_delegation_id=resume_delegation_id
     )
-    return originating, trigger.earlier_requests
+    return originating, trigger
 
 
 class DelegatedRunReviewRecord(TypedDict):
@@ -260,6 +270,7 @@ class DelegatedRunReviewRecord(TypedDict):
     originating_request: str | None
     originating_request_taint_json: TaintMetadata | None
     earlier_requests_json: list[EarlierRequestRecord] | None
+    answered_reply: str | None
 
 
 async def delegated_run_review_record(
@@ -274,7 +285,7 @@ async def delegated_run_review_record(
     run queued by ``start_thread`` or ``post_to_conversation`` is reviewed
     against the same requests as one queued by ``delegate_to_service``.
     """
-    originating, earlier_requests = await _run_review_context(
+    originating, trigger = await _run_review_context(
         exec_context,
         user_request=request,
         resume_delegation_id=resume_delegation_id,
@@ -282,7 +293,8 @@ async def delegated_run_review_record(
     return {
         "originating_request": originating[0] if originating else None,
         "originating_request_taint_json": originating[1] if originating else None,
-        "earlier_requests_json": earlier_requests_to_json(earlier_requests),
+        "earlier_requests_json": earlier_requests_to_json(trigger.earlier_requests),
+        "answered_reply": trigger.answered_reply,
     }
 
 

@@ -3095,6 +3095,53 @@ class MessageHistoryRepository(BaseRepository):
             turns.setdefault(turn_id, []).append(self._process_message_row(row))
         return [list(reversed(rows)) for rows in reversed(list(turns.values()))]
 
+    async def get_row_before_turn(
+        self,
+        *,
+        interface_type: str,
+        conversation_id: str,
+        subconversation_id: str | None,
+        processing_profile_id: str | None,
+        turn_id: str,
+        max_age: timedelta,
+    ) -> LLMMessage | None:
+        """The newest row before a turn began, in the turn's partition.
+
+        The same partition and age bound as :meth:`get_earlier_user_turns`, so
+        the row is one the turn's model could have had in its history window.
+        For a turn a person started, it is what that person was answering, if
+        it has the shape of a delivered reply. Internal rows are included, as
+        the history window includes them: a quiet turn's closing note is the
+        row before, and the caller rejects it, rather than an older reply
+        behind it being taken for what the person answered.
+        """
+        first = await self.get_first_row_by_turn_id(turn_id, role="user")
+        if first is None:
+            return None
+        stmt = (
+            select(message_history_table)
+            .where(
+                message_history_table.c.interface_type == interface_type,
+                message_history_table.c.conversation_id == conversation_id,
+                _exact_subconversation_condition(subconversation_id),
+                (
+                    message_history_table.c.processing_profile_id.is_(None)
+                    if processing_profile_id is None
+                    else message_history_table.c.processing_profile_id
+                    == processing_profile_id
+                ),
+                message_history_table.c.timestamp < first["timestamp"],
+                message_history_table.c.timestamp >= first["timestamp"] - max_age,
+            )
+            .order_by(
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+            .limit(1)
+        )
+        row = await self._db.fetch_one(stmt)
+        return self._process_message_row(row) if row is not None else None
+
     async def get_rows_by_turn_id(self, turn_id: str) -> list[MessageHistoryRow]:
         """A turn's rows with every stored field, oldest first.
 

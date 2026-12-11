@@ -295,6 +295,7 @@ async def _delegation_run_review_trigger(
         # Recorded with the run; a run created before they were recorded has
         # none, rather than re-reading a conversation that has moved on.
         earlier_requests=earlier_requests_from_json(run["earlier_requests_json"]),
+        answered_reply=run["answered_reply"],
         # A subconversation turn holds a composed goal rather than a human
         # message. The delegating turn's other unattended shapes are excluded by
         # the visible-rows read: a completion wake's result data is an internal

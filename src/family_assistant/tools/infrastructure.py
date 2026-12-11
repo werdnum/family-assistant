@@ -101,6 +101,7 @@ from family_assistant.tools.attachment_utils import (
     is_attachment_id,
     process_attachment_arguments,
 )
+from family_assistant.tools.automation_change import describe_stored_definition_change
 from family_assistant.tools.confirmation import confirmation_arguments_block_reason
 from family_assistant.tools.metadata import (
     ToolDescriptor,
@@ -3849,6 +3850,9 @@ class TaintTrackingToolsProvider(ToolsProvider):
             watched_call=watched,
             human_decisions=human_decisions,
             browser_handed_back=browser_handed_back,
+            stored_definition_change=await describe_stored_definition_change(
+                descriptor, context.db_context, arguments
+            ),
         )
         constraints = program_review_constraints(review_input, constraints)
         if enforce_constraints is not None:
