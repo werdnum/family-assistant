@@ -437,6 +437,55 @@ async def test_test_event_listener_tool_empty_conditions_error(
     assert "condition" in data["message"].lower()
 
 
+def _bare_exec_context(db_engine: AsyncEngine) -> ToolExecutionContext:
+    return ToolExecutionContext(
+        interface_type="test",
+        conversation_id="test_conversation",
+        user_name="test_user",
+        turn_id="test_turn",
+        db_context=Database(db_engine),
+        processing_service=None,
+        clock=None,
+        plugins=None,
+        event_sources=None,
+        attachment_registry=None,
+        timezone=ZoneInfo("UTC"),
+        credential_resolvers=None,
+        api_backend=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_query_recent_events_unknown_source_names_valid_sources(
+    db_engine: AsyncEngine,
+) -> None:
+    """An unknown source is answered with the valid ones, not a database error."""
+    result = await query_recent_events_tool(
+        exec_context=_bare_exec_context(db_engine), source_id="tuit", hours=1
+    )
+
+    assert result.startswith("Error: Unknown event source 'tuit'")
+    assert "mcp" in result
+    assert "home_assistant" in result
+
+
+@pytest.mark.asyncio
+async def test_test_event_listener_tool_unknown_source_names_valid_sources(
+    db_engine: AsyncEngine,
+) -> None:
+    """An unknown source is answered with the valid ones, not a database error."""
+    result = await event_listener_test_tool(
+        _bare_exec_context(db_engine),
+        source="tuit",
+        match_conditions={"server_id": "tuit"},
+        hours=1,
+    )
+
+    data = json.loads(result)
+    assert "Unknown event source 'tuit'" in data["error"]
+    assert "mcp" in data["error"]
+
+
 @pytest.mark.asyncio
 async def test_cleanup_old_events(db_engine: AsyncEngine) -> None:
     """Test that old events are cleaned up correctly."""

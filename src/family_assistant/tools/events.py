@@ -74,6 +74,19 @@ def _record_event_taint(
     )
 
 
+_EVENT_SOURCE_IDS = tuple(source.value for source in EventSourceType)
+
+
+def _unknown_source_error(source_id: str) -> str | None:
+    if source_id in _EVENT_SOURCE_IDS:
+        return None
+    return (
+        f"Unknown event source '{source_id}'. Valid sources: "
+        f"{', '.join(_EVENT_SOURCE_IDS)}. Events from MCP servers (such as Tuit) "
+        "have source 'mcp'."
+    )
+
+
 # Tool definitions
 EVENT_TOOLS_DEFINITION: list[ToolDefinition] = [
     {
@@ -94,9 +107,11 @@ EVENT_TOOLS_DEFINITION: list[ToolDefinition] = [
                 "properties": {
                     "source_id": {
                         "type": "string",
+                        "enum": [*_EVENT_SOURCE_IDS],
                         "description": (
-                            "Optional. Filter by event source "
-                            "(e.g., 'home_assistant', 'indexing', 'webhook')"
+                            "Optional. Filter by event source. Events from MCP "
+                            "servers (such as Tuit) all have source 'mcp'; their "
+                            "event_data names the server in 'server_id'."
                         ),
                     },
                     "hours": {
@@ -135,7 +150,11 @@ EVENT_TOOLS_DEFINITION: list[ToolDefinition] = [
                 "properties": {
                     "source": {
                         "type": "string",
-                        "description": "Event source to test against (e.g., 'home_assistant', 'indexing')",
+                        "enum": [*_EVENT_SOURCE_IDS],
+                        "description": (
+                            "Event source to test against. Events from MCP servers "
+                            "(such as Tuit) all have source 'mcp'."
+                        ),
                     },
                     "match_conditions": {
                         "type": "object",
@@ -188,6 +207,9 @@ async def query_recent_events_tool(
 
     # Use the database context from the execution context
     db_ctx = exec_context.db_context
+
+    if source_id and (error := _unknown_source_error(source_id)):
+        return f"Error: {error}"
 
     # Build query
     if source_id:
@@ -297,6 +319,9 @@ async def test_event_listener_tool(
     # Validate parameters
     hours = min(max(hours, 1), 48)  # Clamp between 1 and 48
     limit = min(max(limit, 1), 20)  # Clamp between 1 and 20
+
+    if error := _unknown_source_error(source):
+        return json.dumps({"error": error, "match_conditions": match_conditions})
 
     if not match_conditions:
         return json.dumps({
