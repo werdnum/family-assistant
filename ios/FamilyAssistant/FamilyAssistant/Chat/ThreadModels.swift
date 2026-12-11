@@ -107,8 +107,34 @@ struct ChatThreadSummary: Equatable, Identifiable {
     /// The Home message the user continued the thread from, for its "Started
     /// from" quote. Display only: the message may since have left Home.
     var anchorMessageID: Int? = nil
+    /// Still the one question the user opened it with and its answer, so Home
+    /// shows it as that rather than as a thread card. The server turns it
+    /// false for good once the thread grows.
+    var isOneShot = false
+    /// The question a one-shot thread was opened with.
+    var question: String? = nil
+    /// Who wrote `preview`.
+    var previewRole: ChatThreadPreviewRole? = nil
 
     var id: String { conversationID }
+
+    /// The answer a one-shot shows: its latest message, once the assistant
+    /// wrote it.
+    var quickAnswer: String? {
+        guard previewRole == .assistant, let preview,
+              !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return nil
+        }
+        return preview
+    }
+
+    /// A one-shot with nothing more to ask of the user: answered, or closed.
+    /// The switcher keeps these out of the way, and they don't count as
+    /// waiting, since the answer is on Home itself.
+    var isSettledQuickQuestion: Bool {
+        isOneShot && (state == .waiting || state == .done)
+    }
 
     var presentationState: ThreadPresentationState {
         ThreadPresentationState(state, isQuiet: isQuiet)
@@ -179,6 +205,9 @@ extension ChatThreadSummary: Decodable {
         case unreadCount = "unread_count"
         case isQuiet = "quiet"
         case anchorMessageID = "anchor_message_id"
+        case isOneShot = "one_shot"
+        case question
+        case previewRole = "preview_role"
     }
 
     // In an extension so the memberwise initializer stays available.
@@ -200,6 +229,27 @@ extension ChatThreadSummary: Decodable {
         unreadCount = try container.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
         isQuiet = try container.decodeIfPresent(Bool.self, forKey: .isQuiet) ?? false
         anchorMessageID = try container.decodeIfPresent(Int.self, forKey: .anchorMessageID)
+        isOneShot = try container.decodeIfPresent(Bool.self, forKey: .isOneShot) ?? false
+        question = try container.decodeIfPresent(String.self, forKey: .question)
+        previewRole = try container.decodeIfPresent(String.self, forKey: .previewRole).map { ChatThreadPreviewRole(rawValue: $0) }
+    }
+}
+
+/// Who wrote a thread's preview. A role this client does not know is kept,
+/// and shown as nothing in particular.
+enum ChatThreadPreviewRole: Equatable {
+    case assistant
+    case user
+    case error
+    case unknown(String)
+
+    init(rawValue: String) {
+        switch rawValue {
+        case "assistant": self = .assistant
+        case "user": self = .user
+        case "error": self = .error
+        default: self = .unknown(rawValue)
+        }
     }
 }
 
@@ -221,7 +271,8 @@ struct ChatTurnFeedbackRequest: Encodable {
 }
 
 struct ChatMarkReadRequest: Encodable {
-    let throughMessageID: Int
+    /// Nil marks the conversation read through its newest message.
+    let throughMessageID: Int?
 
     enum CodingKeys: String, CodingKey {
         case throughMessageID = "through_message_id"
@@ -371,6 +422,9 @@ struct ThreadSwitcherSections: Equatable {
     }
 
     let groups: [Group]
+    /// Questions answered in Home in one exchange, listed collapsed after
+    /// everything else and found again by search.
+    let quickQuestions: [ChatThreadSummary]
     let earlier: [ChatConversationSummary]
 
     static let waitingTitle = ThreadPresentationState.label(for: .waiting)
@@ -382,18 +436,26 @@ struct ThreadSwitcherSections: Equatable {
     /// Threads keep the server's order (newest first) within their group,
     /// grouped by `ThreadPresentationState`, with what is moving first and
     /// what has settled last. Earlier holds only conversations
-    /// that are neither Home nor one of its threads.
+    /// that are neither Home nor one of its threads. A settled one-shot goes
+    /// under Quick questions, except `openConversationID`, the one open now,
+    /// which stays where it is.
     init(
         threads: [ChatThreadSummary],
         conversations: [ChatConversationSummary],
-        homeConversationID: String?
+        homeConversationID: String?,
+        openConversationID: String? = nil
     ) {
         var waiting: [ChatThreadSummary] = []
         var working: [ChatThreadSummary] = []
         var failed: [ChatThreadSummary] = []
         var done: [ChatThreadSummary] = []
         var quiet: [ChatThreadSummary] = []
+        var quick: [ChatThreadSummary] = []
         for thread in threads {
+            if thread.isSettledQuickQuestion, thread.conversationID != openConversationID {
+                quick.append(thread)
+                continue
+            }
             switch thread.presentationState {
             case .working: working.append(thread)
             case .failed: failed.append(thread)
@@ -409,6 +471,7 @@ struct ThreadSwitcherSections: Equatable {
             Group(title: Self.quietTitle, threads: quiet),
             Group(title: Self.doneTitle, threads: done),
         ].filter { !$0.threads.isEmpty }
+        quickQuestions = quick
         let excluded = Set(threads.map(\.conversationID)).union([homeConversationID].compactMap { $0 })
         earlier = conversations.filter { conversation in
             !excluded.contains(conversation.conversationID)
@@ -417,8 +480,9 @@ struct ThreadSwitcherSections: Equatable {
     }
 
     /// Threads waiting on the user, which the threads button badges.
+    /// An answered quick question is not counted: its answer is on Home.
     static func waitingCount(in threads: [ChatThreadSummary]) -> Int {
-        threads.filter { $0.presentationState == .waiting }.count
+        threads.filter { $0.presentationState == .waiting && !$0.isSettledQuickQuestion }.count
     }
 }
 
@@ -556,6 +620,18 @@ struct ThreadStartOptions: Equatable {
 /// What a thread is started with. Whoever offers the start keeps one for the
 /// attempt, so a retry sends the same `turnID`: the server then returns the
 /// thread a timed-out attempt already started instead of starting a second.
+/// A reply sent from Home to an answered quick question, as the next turn of
+/// its thread. Retried under the same turn id, so the server finds the turn
+/// an earlier attempt already started.
+struct HomeThreadReply: Equatable {
+    let turnID: String
+    let conversationID: String
+    let profileID: String
+    let prompt: String
+    var modelTier: String? = nil
+    var attachments: [ChatAttachment] = []
+}
+
 struct HomeThreadStart: Equatable {
     let turnID: String
     var profileID: String

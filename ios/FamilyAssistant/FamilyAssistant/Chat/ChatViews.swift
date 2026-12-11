@@ -822,8 +822,13 @@ struct MessageBubble: View {
             // The turn itself is in the thread now; Home shows where it went.
             MovedTurnMarker(threadID: threadID, store: homeThreads)
         } else if let threadID = message.startedThread, let homeThreads {
-            ThreadCardView(threadID: threadID, store: homeThreads)
-                .padding(.vertical, 4)
+            if let thread = homeThreads.thread(conversationID: threadID), thread.isOneShot {
+                QuickAnswerCardView(thread: thread, store: homeThreads)
+                    .padding(.vertical, 4)
+            } else {
+                ThreadCardView(threadID: threadID, store: homeThreads)
+                    .padding(.vertical, 4)
+            }
         } else if let rejection = message.reviewRejection {
             ReviewRejectionCardView(rejection: rejection)
                 .padding(.vertical, 4)
@@ -1347,6 +1352,11 @@ struct ChatComposerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("chat-steer-error")
             }
+            if let replyTarget = viewModel.homeReplyTarget, !viewModel.isStreaming {
+                HomeReplyTargetBar(thread: replyTarget) {
+                    viewModel.cancelHomeReply()
+                }
+            }
             if let stopWarning = viewModel.stopWarningMessage {
                 Text(stopWarning)
                     .font(.caption)
@@ -1412,7 +1422,9 @@ struct ChatComposerView: View {
                 }
 
                 ChatComposerTextInput(
-                    placeholder: viewModel.isStreaming ? "Steer the assistant" : "Message",
+                    placeholder: viewModel.isStreaming
+                        ? "Steer the assistant"
+                        : viewModel.homeReplyTarget != nil ? "Reply" : "Message",
                     text: Binding(
                         get: { viewModel.draftText },
                         set: { viewModel.draftText = $0 }
@@ -1475,7 +1487,7 @@ struct ChatComposerView: View {
                 .disabled(viewModel.isSubmittingDraft || (!viewModel.isStreaming && !viewModel.canSendDraft))
                 // In Home, a long press picks another assistant for the message.
                 .contextMenu {
-                    if let homeThreads, viewModel.canSendDraftAsThread {
+                    if let homeThreads, viewModel.canSendDraftAsThread, viewModel.homeReplyTarget == nil {
                         Button {
                             homeThreads.presentedSheet = .sendAsThread
                         } label: {
@@ -3823,5 +3835,167 @@ struct ReviewRejectionCardView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("review-rejection-card")
+    }
+}
+
+/// "Replying to …" above Home's composer while its next send goes to an
+/// answered question's thread, with a way back to asking something new.
+private struct HomeReplyTargetBar: View {
+    let thread: ChatThreadSummary
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrowshape.turn.up.left")
+                .font(.caption)
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text("Replying to \(Text(thread.question ?? thread.title).fontWeight(.medium))")
+                .font(.caption)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onCancel) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Stop replying and ask something new")
+            .accessibilityIdentifier("home-reply-cancel")
+        }
+        .padding(.leading, 10)
+        .padding(.vertical, 2)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+/// A question asked from Home that is still one exchange: the question, then
+/// a working indicator, then the answer, with Reply to follow it up from Home
+/// and Open to go to its thread. Home draws the thread's card instead once the
+/// server says it has grown.
+struct QuickAnswerCardView: View {
+    let thread: ChatThreadSummary
+    let store: HomeThreadsStore
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var isWorking: Bool { thread.presentationState == .working }
+    private var isFailed: Bool { thread.presentationState == .failed }
+    private var isReplyTarget: Bool {
+        store.homeModel?.homeReplyTarget?.conversationID == thread.conversationID
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            Text(thread.question ?? thread.title)
+                .font(.body)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 18))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 48)
+                .accessibilityIdentifier("quick-answer-question")
+            VStack(alignment: .leading, spacing: 8) {
+                // On the answer alone: a context menu over the buttons would
+                // hide them from accessibility.
+                answer
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        ThreadMenuItems(thread: thread, store: store)
+                    }
+                HStack(spacing: 4) {
+                    Spacer()
+                    if !isWorking, !isFailed {
+                        Button {
+                            store.homeModel?.startHomeReply(to: thread)
+                        } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("quick-answer-reply")
+                    }
+                    Button {
+                        store.open(thread.conversationID)
+                    } label: {
+                        Label("Open", systemImage: "chevron.right")
+                            .labelStyle(TrailingIconLabelStyle())
+                            .font(.footnote)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Open thread: \(thread.title)")
+                    .accessibilityIdentifier("quick-answer-open")
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isReplyTarget ? Color.accentColor.opacity(0.06) : Color(.systemBackground),
+                in: RoundedRectangle(cornerRadius: 14)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(isReplyTarget ? Color.accentColor.opacity(0.5) : Color(.separator))
+            }
+        }
+        // The answer is read once it is on screen, so the thread doesn't wait
+        // on the user for something they have seen.
+        .task(id: AnswerVisibility(
+            unread: thread.unreadCount,
+            isWorking: isWorking,
+            sceneActive: scenePhase == .active,
+            covered: store.isHomeCoveredBySheet
+        )) {
+            await store.answerShown(thread)
+        }
+    }
+
+    @ViewBuilder
+    private var answer: some View {
+        if isWorking {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Working on it…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("quick-answer-working")
+        } else if isFailed {
+            Label("This couldn’t be answered. Open it to see what happened.", systemImage: "exclamationmark.circle")
+                .font(.subheadline)
+                .foregroundStyle(.red)
+                .accessibilityIdentifier("quick-answer-failed")
+        } else if let text = thread.quickAnswer {
+            NativeMarkdownView(markdown: text)
+        } else {
+            Text("No answer was written. Open it to see what was done.")
+                .font(.subheadline)
+                .italic()
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("quick-answer-empty")
+        }
+    }
+
+    private struct AnswerVisibility: Equatable {
+        let unread: Int
+        let isWorking: Bool
+        let sceneActive: Bool
+        let covered: Bool
+    }
+}
+
+private struct TrailingIconLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 3) {
+            configuration.title
+            configuration.icon
+                .imageScale(.small)
+        }
     }
 }

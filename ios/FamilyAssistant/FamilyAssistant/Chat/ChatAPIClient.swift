@@ -198,8 +198,9 @@ struct ChatAPIClient {
     }
 
     /// Move the caller's read marker in Home or a thread forward to
-    /// `throughMessageID`. The server never moves it back.
-    func markConversationRead(conversationID: String, throughMessageID: Int) async throws -> ChatMarkReadResponse {
+    /// `throughMessageID`, or with nil to the newest message. The server never
+    /// moves it back.
+    func markConversationRead(conversationID: String, throughMessageID: Int?) async throws -> ChatMarkReadResponse {
         let encodedID = Self.encodedPathComponent(conversationID)
         var request = try await authManager.authorizedRequest(
             url: apiURL("/api/v1/chat/conversations/\(encodedID)/read"),
@@ -700,16 +701,21 @@ struct ChatAPIClient {
     ///
     /// `ackSeq` marks everything through that seq delivered on (re)subscribe so
     /// the server suppresses the disconnect push for events already applied.
+    ///
+    /// `eventTypes` narrows the stream to those events (lifecycle frames such
+    /// as `turn_ended` always come), for a caller that only waits for the end.
     func subscribeToTurn(
         conversationID: String,
         fromSeq: Int,
-        ackSeq: Int? = nil
+        ackSeq: Int? = nil,
+        eventTypes: [String]? = nil
     ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
         try await streamConversation(
             conversationID: conversationID,
             fromSeq: fromSeq,
             follow: false,
-            ackSeq: ackSeq
+            ackSeq: ackSeq,
+            eventTypes: eventTypes
         )
     }
 
@@ -1565,10 +1571,26 @@ struct ChatStartThreadResult: Decodable, Equatable {
     struct Turn: Decodable, Equatable {
         let turnID: String
         let firstSeq: Int
+        /// A retried start whose turn had already finished: nothing to follow.
+        var alreadyComplete = false
 
         enum CodingKeys: String, CodingKey {
             case turnID = "turn_id"
             case firstSeq = "first_seq"
+            case alreadyComplete = "already_complete"
+        }
+
+        init(turnID: String, firstSeq: Int, alreadyComplete: Bool = false) {
+            self.turnID = turnID
+            self.firstSeq = firstSeq
+            self.alreadyComplete = alreadyComplete
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            turnID = try container.decode(String.self, forKey: .turnID)
+            firstSeq = try container.decode(Int.self, forKey: .firstSeq)
+            alreadyComplete = try container.decodeIfPresent(Bool.self, forKey: .alreadyComplete) ?? false
         }
     }
 

@@ -15,11 +15,14 @@ the marker draws the ordinary card. Nobody has the thread open, so the web clien
 stream to its end, acknowledges it (so no push goes out for an answer on screen), and re-reads the
 thread list; the card marks the thread read when it shows the answer. Settled one-shots are grouped
 under a collapsed "Quick questions" in the sidebar, except the one open now, and search still finds
-them. This replaces the "Quick questions cost a navigation" simplification below for the web. iOS
-follows separately. Deliberate simplifications: the answer shown is the thread's latest visible
-message as stored (no live token streaming in Home); a thread started from the New thread dialog
-with one message is a one-shot too; a slow turn shows the working indicator rather than becoming a
-card.
+them. This replaces the "Quick questions cost a navigation" simplification below. iOS does the same:
+the store watches the turn with a `turn_ended`-only subscription and acknowledges it only while
+Home's model is on screen, uncovered and active; the card marks the thread read when it appears with
+the app active; and the chat list groups settled one-shots under a collapsed "Quick questions",
+except the thread pushed over Home. Deliberate simplifications: the answer shown is the thread's
+latest visible message as stored (no live token streaming in Home); a thread started from the New
+thread dialog with one message is a one-shot too; a slow turn shows the working indicator rather
+than becoming a card.
 
 ## Problem
 

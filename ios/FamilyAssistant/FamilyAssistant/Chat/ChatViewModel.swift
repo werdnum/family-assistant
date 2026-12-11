@@ -2237,6 +2237,10 @@ final class ChatViewModel {
         guard !isSubmittingDraft else {
             return
         }
+        if let target = homeReplyTarget, let replyInHomeThread, !isStreaming {
+            await sendDraftAsReply(to: target, using: replyInHomeThread)
+            return
+        }
         if let startHomeThread, !isStreaming {
             guard canSendDraftAsThread else {
                 // Only text is missing from a draft that could otherwise go.
@@ -2384,6 +2388,95 @@ final class ChatViewModel {
     /// Home, which holds the thread store; nil in any other conversation.
     @ObservationIgnored var startHomeThread: (@MainActor (HomeThreadStart) async -> Bool)?
 
+    /// How Home's Reply on an answered quick question sends: to that
+    /// question's thread, as its next turn. Set by Home; nil elsewhere.
+    @ObservationIgnored var replyInHomeThread: (@MainActor (HomeThreadReply) async -> Bool)?
+
+    /// The answered quick question the composer's next send in Home replies
+    /// to, instead of starting a new thread. Nil asks something new.
+    private(set) var homeReplyTarget: ChatThreadSummary?
+
+    /// The reply a retry of the same draft to the same question is sent as,
+    /// so it reuses its turn id.
+    @ObservationIgnored private var pendingReply: (draft: ChatDraft, reply: HomeThreadReply)?
+
+    /// Reply to an answered question in Home: make the composer's next send
+    /// go to its thread, and bring the keyboard up for it.
+    func startHomeReply(to thread: ChatThreadSummary) {
+        guard role == .home else {
+            return
+        }
+        homeReplyTarget = thread
+        requestComposerFocus()
+    }
+
+    /// Go back to asking something new with the next send.
+    func cancelHomeReply() {
+        homeReplyTarget = nil
+    }
+
+    /// Send the composer's message to `target`'s thread as its next turn. On
+    /// success the composer is cleared, unless it was edited meanwhile, and
+    /// the next send asks something new; on failure it is kept, and
+    /// `sendReply` reports why.
+    func sendDraftAsReply(
+        to target: ChatThreadSummary,
+        using sendReply: @MainActor (HomeThreadReply) async -> Bool
+    ) async {
+        guard role == .home, !isStreaming, canSendDraft, let id = conversationID else {
+            return
+        }
+        let draft = currentDraft
+        let submittedTierChoice = modelTierChoice
+        let reply = homeReply(for: draft, to: target)
+        pendingReply = (draft, reply)
+        submittingDraftConversationID = id
+        defer {
+            if submittingDraftConversationID == id {
+                submittingDraftConversationID = nil
+            }
+        }
+        guard await sendReply(reply) else {
+            return
+        }
+        pendingReply = nil
+        if homeReplyTarget?.conversationID == target.conversationID {
+            homeReplyTarget = nil
+        }
+        // Home's choice was for the message just sent.
+        if modelTierChoice == submittedTierChoice {
+            modelTierChoice = nil
+        }
+        guard currentDraft == draft else {
+            return
+        }
+        draftText = ""
+        cleanupTemporaryImports(for: draftAttachments)
+        draftAttachments = []
+    }
+
+    private func homeReply(for draft: ChatDraft, to target: ChatThreadSummary) -> HomeThreadReply {
+        // Home's tier goes with the reply where the thread's profile offers it.
+        let targetTiers = profiles.first { $0.id == target.profileID }?.selectableModelTiers ?? []
+        let tier = modelTierChoice.flatMap { choice in
+            targetTiers.contains { $0.id == choice } ? choice : nil
+        }
+        let reply = HomeThreadReply(
+            turnID: UUID().uuidString,
+            conversationID: target.conversationID,
+            profileID: target.profileID,
+            prompt: draft.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            modelTier: tier,
+            attachments: draft.attachments.filter { $0.uploadState == .uploaded }
+        )
+        // A retry is the same reply only while nothing about it changed.
+        if let pending = pendingReply, pending.draft == draft,
+           pending.reply.conversationID == reply.conversationID, pending.reply.modelTier == reply.modelTier {
+            return pending.reply
+        }
+        return reply
+    }
+
     /// The turn id each routed prompt's thread start is retried under.
     @ObservationIgnored private var routedThreadTurnIDs: [String: String] = [:]
 
@@ -2476,6 +2569,16 @@ final class ChatViewModel {
             modelTier: tier,
             attachments: draft.attachments.filter { $0.uploadState == .uploaded }
         )
+    }
+
+    /// Fetch what arrived since the newest message held, as after a thread
+    /// was started from here, so its marker shows without waiting on the live
+    /// stream.
+    func mergeNewHistory() async {
+        guard let conversationID, !isSendActivelyStreaming else {
+            return
+        }
+        await mergeNewMessages(conversationID: conversationID, userInitiated: false)
     }
 
     /// Reload the transcript in full, as after a turn was moved out of it:
@@ -4671,6 +4774,12 @@ final class ChatViewModel {
     func setOnScreen(_ onScreen: Bool) {
         isOnScreen = onScreen
         readPositionMayHaveChanged()
+    }
+
+    /// Whether this conversation is in front of the user: on screen, not
+    /// covered by a sheet, with the app active.
+    var isInFrontOfUser: Bool {
+        isOnScreen && !isCoveredBySheet && isSceneActive
     }
 
     /// Whether a sheet over this conversation's view (the chat switcher)

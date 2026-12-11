@@ -247,6 +247,10 @@ final class HomeThreadsUITests: XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(element("home-title").waitForExistence(timeout: 10))
         threadsButton.tap()
+        // Answered in one exchange, it is listed under the collapsed Quick questions.
+        let quickQuestions = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Quick questions")).firstMatch
+        XCTAssertTrue(quickQuestions.waitForExistence(timeout: 10))
+        quickQuestions.tap()
         XCTAssertTrue(
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Plan the school holidays"))
                 .firstMatch.waitForExistence(timeout: 10),
@@ -301,8 +305,17 @@ final class HomeThreadsUITests: XCTestCase {
         XCTAssertTrue(waitForEnabled(confirm), "The sheet fetches the list the launch missed.")
         confirm.tap()
 
-        XCTAssertTrue(element("thread-title").waitForExistence(timeout: 20))
+        // The user stays in Home, where the question is answered in place.
         XCTAssertTrue(app.staticTexts["Native reply to Compare heat pumps"].waitForExistence(timeout: 20))
+        XCTAssertFalse(element("thread-title").exists)
+        attachScreenshot(named: "home-quick-answer")
+
+        // Found by label: the transcript row's own identifier covers the
+        // identifiers of what is inside it.
+        let open = app.buttons["Open thread: Compare heat pumps"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
+        XCTAssertTrue(element("thread-title").waitForExistence(timeout: 20))
     }
 
     func testContinueInAThreadShowsWhereItStartedFrom() {
