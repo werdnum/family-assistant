@@ -453,6 +453,14 @@ reader's unread count, so they cannot disagree about what is visible.
 
 
 @dataclass(frozen=True, slots=True)
+class UserMessageTally:
+    """The messages a user wrote in one conversation: how many, and the first."""
+
+    count: int
+    first_content: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class LatestVisibleMessage:
     """A conversation's newest visible message."""
 
@@ -3179,6 +3187,40 @@ class MessageHistoryRepository(BaseRepository):
                 content=row["content"],
                 timestamp=row["timestamp"],
                 turn_id=row["turn_id"],
+            )
+            for row in rows
+        }
+
+    async def user_message_tallies(
+        self, conversation_ids: Collection[str]
+    ) -> dict[str, UserMessageTally]:
+        """How many visible messages the user wrote at the top level of each
+        conversation, and the first of them.
+
+        A conversation with none is left out.
+        """
+        if not conversation_ids:
+            return {}
+        rows = await self._db.fetch_all(
+            select(
+                message_history_table.c.conversation_id,
+                func.count(message_history_table.c.internal_id).label("count"),
+                func.min(message_history_table.c.internal_id).label("first_id"),
+            )
+            .where(
+                message_history_table.c.conversation_id.in_(list(conversation_ids)),
+                message_history_table.c.is_internal.is_(False),
+                message_history_table.c.role == "user",
+                message_history_table.c.subconversation_id.is_(None),
+            )
+            .group_by(message_history_table.c.conversation_id)
+        )
+        contents = await self.get_contents_by_internal_ids([
+            row["first_id"] for row in rows
+        ])
+        return {
+            row["conversation_id"]: UserMessageTally(
+                count=row["count"], first_content=contents.get(row["first_id"])
             )
             for row in rows
         }

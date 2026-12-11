@@ -42,6 +42,16 @@ export interface ThreadSummary {
   seed_request?: string | null;
   /** The thread's latest visible message. */
   preview?: string | null;
+  /** Who wrote the preview: 'assistant', 'user' or 'error'. */
+  preview_role?: string | null;
+  /**
+   * Still the one question the user opened it with and its answer: Home shows
+   * it as that, with the preview as the answer, rather than as a thread card.
+   * The server turns it false for good once the thread grows.
+   */
+  one_shot?: boolean;
+  /** The question a one-shot thread was opened with. */
+  question?: string | null;
   created_at: string;
   updated_at: string;
 }

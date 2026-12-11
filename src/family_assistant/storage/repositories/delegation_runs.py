@@ -261,6 +261,19 @@ class DelegationRunsRepository(BaseRepository):
         )
         return {row["conversation_id"] for row in rows}
 
+    async def conversations_with_runs(
+        self, conversation_ids: Collection[str]
+    ) -> set[str]:
+        """Which of ``conversation_ids`` have ever started a run, of any kind."""
+        if not conversation_ids:
+            return set()
+        rows = await self._db.fetch_all(
+            select(delegation_runs_table.c.conversation_id)
+            .where(delegation_runs_table.c.conversation_id.in_(list(conversation_ids)))
+            .distinct()
+        )
+        return {row["conversation_id"] for row in rows}
+
     async def get_by_subconversation_id(
         self, subconversation_id: str
     ) -> DelegationRunDict | None:

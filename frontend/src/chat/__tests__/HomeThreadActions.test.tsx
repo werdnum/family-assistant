@@ -601,8 +601,7 @@ describe('Starting and moving threads from Home', () => {
     await pickTier(/Standard/);
     await send();
 
-    await findPane(NEW_THREAD);
-    expect(home.starts).toHaveLength(2);
+    await waitFor(() => expect(home.starts).toHaveLength(2));
     expect(home.starts[0].model_tier).toBe('deep');
     // Back on the default, which a start names by leaving the tier out.
     expect(home.starts[1]).not.toHaveProperty('model_tier');
@@ -628,9 +627,9 @@ describe('Starting and moving threads from Home', () => {
     );
     await user.click(within(homePane).getByTestId('send-button'));
 
-    const panel = await findPane(NEW_THREAD);
-    expect(await within(panel).findByText(`Reply in ${NEW_THREAD}`)).toBeInTheDocument();
-    expect(home.starts).toHaveLength(1);
+    await waitFor(() => expect(home.starts).toHaveLength(1));
+    // The user stays in Home, where the thread's card shows the answer.
+    expect(paneFor(NEW_THREAD)).toBeNull();
     const [start] = home.starts;
     expect(start).toMatchObject({
       profile_id: 'default_assistant',
@@ -665,9 +664,8 @@ describe('Starting and moving threads from Home', () => {
     expect(within(homePane).getByTestId('send-as-thread-button')).toBeEnabled();
     await user.click(within(homePane).getByTestId('send-button'));
 
-    const panel = await findPane(NEW_THREAD);
-    expect(await within(panel).findByText(`Reply in ${NEW_THREAD}`)).toBeInTheDocument();
-    expect(home.starts).toHaveLength(1);
+    await waitFor(() => expect(home.starts).toHaveLength(1));
+    expect(paneFor(NEW_THREAD)).toBeNull();
     expect(home.starts[0]).toMatchObject({
       profile_id: 'default_assistant',
       prompt: '',
@@ -688,6 +686,7 @@ describe('Starting and moving threads from Home', () => {
     await homeReply(GUTTER_REPLY);
     await user.type(within(homePane).getByTestId('chat-input'), 'Compare solar quotes');
     await user.click(within(homePane).getByTestId('send-button'));
+    await user.click(await screen.findByTestId(`thread-item-${NEW_THREAD}`));
     const panel = await findPane(NEW_THREAD);
     await within(panel).findByText(`Reply in ${NEW_THREAD}`);
 
@@ -750,7 +749,7 @@ describe('Starting and moving threads from Home', () => {
     await user.click(within(homePane).getByTestId('send-as-thread-button'));
     await user.click(await screen.findByTestId('send-as-thread-research'));
 
-    await findPane(NEW_THREAD);
+    await waitFor(() => expect(home.starts).toHaveLength(1));
     expect(home.starts[0]).not.toHaveProperty('model_tier');
     expect(home.starts[0].profile_id).toBe('research');
   });
@@ -813,7 +812,7 @@ describe('Starting and moving threads from Home', () => {
 
       await sendTo(user, homePane, 'send-as-thread-research-kimi_k3');
 
-      await findPane(NEW_THREAD);
+      await waitFor(() => expect(home.starts).toHaveLength(1));
       expect(home.starts[0]).toMatchObject({ profile_id: 'research', model_tier: 'kimi_k3' });
     });
 
@@ -828,7 +827,7 @@ describe('Starting and moving threads from Home', () => {
 
       await sendTo(user, homePane, 'send-as-thread-research-standard');
 
-      await findPane(NEW_THREAD);
+      await waitFor(() => expect(home.starts).toHaveLength(1));
       expect(home.starts[0]).toMatchObject({ profile_id: 'research', model_tier: 'standard' });
     });
   });

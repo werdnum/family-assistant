@@ -117,6 +117,20 @@ class ConfirmationRequestsRepository(BaseRepository):
         row = await self._db.fetch_one(stmt)
         return self._row_to_typed(row) if row is not None else None
 
+    async def conversations_with_requests(
+        self, conversation_ids: Collection[str]
+    ) -> set[str]:
+        """Which of ``conversation_ids`` have ever asked for a confirmation."""
+        if not conversation_ids:
+            return set()
+        table = confirmation_requests_table
+        rows = await self._db.fetch_all(
+            select(table.c.origin_conversation_id)
+            .where(table.c.origin_conversation_id.in_(list(conversation_ids)))
+            .distinct()
+        )
+        return {row["origin_conversation_id"] for row in rows}
+
     async def list_pending_for_user(self, user_id: str) -> list[ConfirmationRequestRow]:
         """List pending confirmation requests for a target user."""
         now = datetime.now(UTC)
