@@ -310,7 +310,9 @@ final class HomeThreadsUITests: XCTestCase {
         XCTAssertFalse(element("thread-title").exists)
         attachScreenshot(named: "home-quick-answer")
 
-        let open = element("quick-answer-open")
+        // Found by label: the transcript row's own identifier covers the
+        // identifiers of what is inside it.
+        let open = app.buttons["Open thread: Compare heat pumps"]
         XCTAssertTrue(open.waitForExistence(timeout: 10))
         open.tap()
         XCTAssertTrue(element("thread-title").waitForExistence(timeout: 20))
