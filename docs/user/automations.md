@@ -157,6 +157,28 @@ actually needed. Pass `new_conversation=True` to have that hand-off start afresh
 your Home, or a new web conversation where threads aren't in use — rather than continue the current
 one.
 
+## Keeping one thread per thing
+
+An automation that starts a new conversation each time (`conversation: "new"`) can instead keep
+everything about one thing in one thread — every event for the same household task, say. Add any
+of these to its `action_config`; each is text with `{...}` fields filled from the event (for
+example `{data.task.id}`):
+
+- **`thread_key`**: every firing whose key comes out the same goes to the same thread, which the
+  first of them opens. `"tuit:task:{data.task.id}"` gives each task its own thread.
+- **`thread_id`**: continue this existing thread, such as one whose id was stored on the task
+  earlier (`"{data.task.external_keys.fa_thread_andrew}"`).
+- **`thread_title`**: the title of a thread the firing opens, such as `"{data.task.title}"`,
+  instead of the automation's name and date.
+
+If a field is missing from the event, that setting is skipped. A thread is only continued if it is
+yours, in the web app, and on the same assistant profile the automation runs on; otherwise the
+firing falls back to the key, and then to a fresh thread. A firing that lands in a thread you are
+using waits for the turn in progress to finish, and it sees the thread's earlier conversation.
+
+A schedule has no event, so only a fixed `thread_key` (or title) applies there: every run shares one
+thread. Scripts pass the same choices to `wake_llm(..., new_conversation=True, thread_key=...)`.
+
 ## Events from outside your household
 
 An event trigger can carry content from outside — a webhook, an email — so the assistant turn it

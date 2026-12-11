@@ -23,6 +23,10 @@ from family_assistant.security.taint import TurnTaintTracker
 from family_assistant.storage.database import Database
 from family_assistant.storage.tasks import TaskPriority
 from family_assistant.threads.home import ensure_web_home
+from family_assistant.threads.wake_routing import (
+    WAKE_THREAD_CONFIG_KEYS,
+    render_wake_thread_target,
+)
 
 if TYPE_CHECKING:
     from family_assistant.config_models import AppConfig
@@ -286,6 +290,19 @@ def validate_wake_destination(
     author the error while they can still fix it.
     """
     destination = wake_destination(action_config)
+    routing_keys = [k for k in WAKE_THREAD_CONFIG_KEYS if k in action_config]
+    if routing_keys:
+        if destination != WAKE_CONVERSATION_NEW:
+            raise WakeDestinationError(
+                f"action_config {', '.join(routing_keys)} only apply to a wake "
+                "with conversation 'new'."
+            )
+        for key in routing_keys:
+            if not isinstance(action_config[key], str):
+                raise WakeDestinationError(
+                    f"action_config.{key} must be a string template, such as "
+                    "'tuit:task:{data.task.id}'."
+                )
     if destination == WAKE_CONVERSATION_HOME:
         assert_home_allowed(
             interface_type=interface_type,
@@ -365,6 +382,7 @@ async def execute_action(
     tool_call_review_trigger_payload_trusted: bool = False,
     definition_taint_tracker: TurnTaintTracker | None = None,
     definition_gate: DefinitionGateOutcome | None = None,
+    routing_data: Mapping[str, object] | None = None,
 ) -> None:
     """
     Execute an action. Used by both event listeners and scheduled tasks.
@@ -399,6 +417,10 @@ async def execute_action(
             comes from a source the operator declared trusted, so it adds no
             taint to the woken turn or script firing. Set for event sources and
             MCP servers configured with trusted_events.
+        routing_data: What a new-conversation wake's thread_id, thread_key and
+            thread_title templates are filled from: the triggering event. Kept
+            apart from ``context`` so a listener that leaves the event out of
+            its prompt can still route by it.
         allow_wake_llm: Whether the acting profile may wake the LLM. When False,
             a wake_llm action is refused loudly (see assert_wake_llm_allowed)
             rather than being enqueued for a turn that would escape the profile's
@@ -467,6 +489,9 @@ async def execute_action(
             payload["processing_profile_id"] = processing_profile_id
         if wants_new_conversation(action_config):
             payload["new_conversation"] = True
+            wake_thread = render_wake_thread_target(action_config, routing_data or {})
+            if wake_thread:
+                payload["wake_thread"] = wake_thread
         home_owner = home_owner_for(action_config, created_by_user_id)
         if home_owner is not None:
             payload["home_owner_user_id"] = home_owner
