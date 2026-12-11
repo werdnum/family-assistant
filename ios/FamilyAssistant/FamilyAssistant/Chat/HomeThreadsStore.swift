@@ -56,6 +56,10 @@ final class HomeThreadsStore {
     /// the user: on screen, uncovered, with the app active. Home sets it.
     @ObservationIgnored var homeIsInFront: @MainActor () -> Bool = { false }
 
+    /// Whether a sheet covers Home, as Home last said. Observed, so a quick
+    /// answer that arrived under a sheet is marked read once it is uncovered.
+    var isHomeCoveredBySheet = false
+
     func thread(forSourceToolCallID toolCallID: String) -> ChatThreadSummary? {
         threads.first { $0.sourceToolCallID == toolCallID }
     }

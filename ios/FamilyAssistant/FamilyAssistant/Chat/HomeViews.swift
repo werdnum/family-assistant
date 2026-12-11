@@ -380,6 +380,7 @@ struct HomeRootView: View {
         }
         .onChange(of: showsSwitcher || store.presentedSheet != nil) { _, covered in
             viewModel.setCoveredBySheet(covered)
+            store.isHomeCoveredBySheet = covered
         }
         .onChange(of: notificationManager.pendingPushHint) { _, _ in
             consumePendingPushHint()

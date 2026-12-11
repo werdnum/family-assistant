@@ -3943,7 +3943,8 @@ struct QuickAnswerCardView: View {
         .task(id: AnswerVisibility(
             unread: thread.unreadCount,
             isWorking: isWorking,
-            sceneActive: scenePhase == .active
+            sceneActive: scenePhase == .active,
+            covered: store.isHomeCoveredBySheet
         )) {
             await store.answerShown(thread)
         }
@@ -3981,6 +3982,7 @@ struct QuickAnswerCardView: View {
         let unread: Int
         let isWorking: Bool
         let sceneActive: Bool
+        let covered: Bool
     }
 }
 
