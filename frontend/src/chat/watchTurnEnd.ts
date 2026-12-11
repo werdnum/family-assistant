@@ -3,9 +3,10 @@ import { conversationStreamUrl } from './conversationStream';
 /**
  * Wait, without showing it, for a turn running in a conversation nobody has
  * open: a question asked from Home, answered in its own thread. When the turn
- * ends, acknowledge it, so the server doesn't push the reply to a user who is
- * looking at it already, and call `onEnded` so the caller can read what the
- * turn left behind. `onEnded` is also called if the stream fails, since the
+ * ends, call `onEnded` so the caller can read what the turn left behind, and
+ * acknowledge the turn if `answerOnScreen` says the user is looking at where
+ * its answer shows, so the server doesn't push it to them as well. Otherwise
+ * the push goes out as it would for any turn nobody watched. `onEnded` is also called if the stream fails, since the
  * stored record is then the only way to learn the outcome.
  *
  * Returns a function that stops watching.
@@ -13,7 +14,8 @@ import { conversationStreamUrl } from './conversationStream';
 export function watchTurnEnd(
   conversationId: string,
   turn: { turnId: string; firstSeq: number },
-  onEnded: () => void
+  onEnded: () => void,
+  answerOnScreen: () => boolean
 ): () => void {
   if (typeof EventSource === 'undefined') {
     return () => undefined;
@@ -44,7 +46,7 @@ export function watchTurnEnd(
     if (typeof data.turn_id === 'string' && data.turn_id !== turn.turnId) {
       return;
     }
-    if (typeof data.seq === 'number') {
+    if (typeof data.seq === 'number' && answerOnScreen()) {
       void fetch('/api/v1/chat/ack', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

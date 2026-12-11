@@ -619,10 +619,19 @@ const ChatAppContent: React.FC<ChatAppProps> = ({ profileId = 'default_assistant
         return;
       }
       turnWatchesRef.current.get(conversationId)?.();
-      const stop = watchTurnEnd(conversationId, turn, () => {
-        turnWatchesRef.current.delete(conversationId);
-        refreshHomeThreads();
-      });
+      const stop = watchTurnEnd(
+        conversationId,
+        turn,
+        () => {
+          turnWatchesRef.current.delete(conversationId);
+          refreshHomeThreads();
+        },
+        // Home, where the answer shows, is in front of the user.
+        () =>
+          document.visibilityState === 'visible' &&
+          centerConversationIdRef.current === homeConversationIdRef.current &&
+          !panelCoversCenterRef.current
+      );
       turnWatchesRef.current.set(conversationId, stop);
     },
     [refreshHomeThreads]
