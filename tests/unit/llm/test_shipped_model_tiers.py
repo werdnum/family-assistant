@@ -200,7 +200,7 @@ def test_default_assistant_keeps_the_gemini_sonnet_chain(
     }
 
 
-@pytest.mark.parametrize("profile_id", ["complex_tasks", "mcp_subagent"])
+@pytest.mark.parametrize("profile_id", ["complex_tasks", "worker"])
 def test_deep_profiles_run_the_opus_sol_chain(
     shipped_config: AppConfig, profile_id: str
 ) -> None:

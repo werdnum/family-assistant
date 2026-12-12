@@ -2082,8 +2082,8 @@ class MCPAdapterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
-    # Processing profile the tool runs under; None means the default profile.
-    profile_id: str | None = None
+    # Explicit None inherits the application default instead of the MCP worker.
+    profile_id: str | None = "worker"
     # How long one tool call waits for a turn before handing back a turn id to
     # collect the reply with. Under ChatGPT's one-minute cap on a tool call.
     reply_wait_seconds: float = Field(default=45.0, gt=0, le=55)

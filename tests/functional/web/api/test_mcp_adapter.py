@@ -68,7 +68,9 @@ def mcp_app(
         "web": app_fixture.state.web_chat_interface,
         "mcp": WebChatInterface(db_engine, interface_type="mcp"),
     }
-    _configure_adapter(app_fixture, db_engine, MCPAdapterConfig(enabled=True))
+    _configure_adapter(
+        app_fixture, db_engine, MCPAdapterConfig(enabled=True, profile_id=profile_id)
+    )
     app_fixture.router.routes[:] = [
         route
         for route in app_fixture.router.routes
@@ -238,7 +240,9 @@ async def test_slow_turn_is_collected_with_get_family_assistant_reply(
     ))
     api_mock_llm_client.response_gate = asyncio.Event()
     _configure_adapter(
-        mcp_app, db_engine, MCPAdapterConfig(enabled=True, reply_wait_seconds=0.05)
+        mcp_app,
+        db_engine,
+        MCPAdapterConfig(enabled=True, profile_id=None, reply_wait_seconds=0.05),
     )
 
     async with mcp_session(mcp_app) as session:
@@ -254,7 +258,9 @@ async def test_slow_turn_is_collected_with_get_family_assistant_reply(
 
         api_mock_llm_client.response_gate.set()
         _configure_adapter(
-            mcp_app, db_engine, MCPAdapterConfig(enabled=True, reply_wait_seconds=30)
+            mcp_app,
+            db_engine,
+            MCPAdapterConfig(enabled=True, profile_id=None, reply_wait_seconds=30),
         )
         collected = await session.call_tool(
             "get_family_assistant_reply", {"conversation_id": conversation_id}
@@ -411,13 +417,14 @@ async def test_another_users_conversation_is_not_found(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("yaml_profile", "env_profile", "expected_reply"),
+    ("settings", "env_profile", "expected_reply"),
     [
-        (None, None, "Default reply."),
-        ("mcp_subagent", None, "Subagent reply."),
-        ("chat_api_test_profile", "mcp_subagent", "Subagent reply."),
+        ({}, None, "Worker reply."),
+        ({"profile_id": None}, None, "Default reply."),
+        ({"profile_id": "chat_api_test_profile"}, None, "Default reply."),
+        ({"profile_id": "chat_api_test_profile"}, "worker", "Worker reply."),
     ],
-    ids=["unset", "yaml", "env-over-yaml"],
+    ids=["unset", "null", "yaml", "env-over-yaml"],
 )
 async def test_question_uses_operator_selected_profile(
     mcp_app: FastAPI,
@@ -425,14 +432,12 @@ async def test_question_uses_operator_selected_profile(
     api_mock_llm_client: RuleBasedMockLLMClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    yaml_profile: str | None,
+    settings: dict[str, str | None],
     env_profile: str | None,
     expected_reply: str,
 ) -> None:
     config_path = tmp_path / "config.yaml"
-    adapter_settings: dict[str, str | bool] = {"enabled": True}
-    if yaml_profile is not None:
-        adapter_settings["profile_id"] = yaml_profile
+    adapter_settings = {"enabled": True, **settings}
     config_path.write_text(yaml.safe_dump({"mcp_adapter": adapter_settings}))
     if env_profile is not None:
         monkeypatch.setenv("MCP_ADAPTER_PROFILE_ID", env_profile)
@@ -443,14 +448,14 @@ async def test_question_uses_operator_selected_profile(
     )
 
     config: AppConfig = mcp_app.state.config
-    profile = next(p for p in config.service_profiles if p.id == "mcp_subagent")
+    profile = next(p for p in config.service_profiles if p.id == "worker")
     default = api_test_processing_service
     api_mock_llm_client.default_response = LLMOutput(content="Default reply.")
-    subagent_client = RuleBasedMockLLMClient(
-        rules=[], default_response=LLMOutput(content="Subagent reply.")
+    worker_client = RuleBasedMockLLMClient(
+        rules=[], default_response=LLMOutput(content="Worker reply.")
     )
     mcp_app.state.processing_services[profile.id] = ProcessingService(
-        llm_client=subagent_client,
+        llm_client=worker_client,
         tools_provider=default.tools_provider,
         service_config=replace(
             default.service_config,
