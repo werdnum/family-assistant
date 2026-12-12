@@ -633,6 +633,114 @@ async def test_get_message_history_tool_looks_up_a_turn_and_a_call_by_id(
 
 
 @pytest.mark.asyncio
+async def test_get_message_history_tool_searches_every_profile_by_default(
+    db_engine: AsyncEngine,
+) -> None:
+    """A search finds threads on other profiles unless a profile is named."""
+    db = Database(engine=db_engine)
+    now = datetime.now(UTC)
+    await _store_user_message(
+        db,
+        conversation_id="current",
+        user_id="user-a",
+        content="Passport renewal on the default profile",
+        timestamp=now - timedelta(minutes=1),
+    )
+    await _store_user_message(
+        db,
+        conversation_id="current",
+        user_id="user-a",
+        content="Passport photos on the complex profile",
+        timestamp=now,
+        processing_profile_id="complex_tasks",
+    )
+    context = _build_exec_context(db)
+
+    everywhere = await get_message_history_tool(exec_context=context, query="passport")
+    narrowed = await get_message_history_tool(
+        exec_context=context, query="passport", processing_profile_id="default"
+    )
+
+    assert {
+        row["content"] for row in cast("dict[str, Any]", everywhere.data)["results"]
+    } == {
+        "Passport renewal on the default profile",
+        "Passport photos on the complex profile",
+    }
+    assert [
+        row["content"] for row in cast("dict[str, Any]", narrowed.data)["results"]
+    ] == ["Passport renewal on the default profile"]
+
+
+@pytest.mark.asyncio
+async def test_get_message_history_tool_subconversation_defaults(
+    db_engine: AsyncEngine,
+) -> None:
+    """A delegated run sees main threads and its own; an id lookup sees any."""
+    db = Database(engine=db_engine)
+    now = datetime.now(UTC)
+    await _store_user_message(
+        db,
+        conversation_id="current",
+        user_id="user-a",
+        content="Visa question in the main thread",
+        timestamp=now - timedelta(minutes=2),
+    )
+    await _store_user_message(
+        db,
+        conversation_id="current",
+        user_id="user-a",
+        content="Visa question in this delegation",
+        timestamp=now - timedelta(minutes=1),
+        subconversation_id="sub-own",
+    )
+    await _store_user_message(
+        db,
+        conversation_id="current",
+        user_id="user-a",
+        content="Visa question in a browser session",
+        timestamp=now,
+        turn_id="turn-browser",
+        processing_profile_id="browser_profile",
+        subconversation_id="sub-browser",
+    )
+
+    async def contents(
+        context: ToolExecutionContext,
+        *,
+        query: str | None = None,
+        subconversation_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> set[str]:
+        result = await get_message_history_tool(
+            exec_context=context,
+            query=query,
+            subconversation_id=subconversation_id,
+            turn_id=turn_id,
+        )
+        return {
+            row["content"] for row in cast("dict[str, Any]", result.data)["results"]
+        }
+
+    delegated = _build_exec_context(db, subconversation_id="sub-own")
+    main = _build_exec_context(db)
+
+    assert await contents(delegated, query="visa") == {
+        "Visa question in the main thread",
+        "Visa question in this delegation",
+    }
+    assert await contents(main, query="visa") == {"Visa question in the main thread"}
+    assert await contents(main, query="visa", subconversation_id="*") == {
+        "Visa question in the main thread",
+        "Visa question in this delegation",
+        "Visa question in a browser session",
+    }
+    assert await contents(main, turn_id="turn-browser") == {
+        "Visa question in a browser session"
+    }
+
+
+@pytest.mark.asyncio
 async def test_get_message_history_tool_pages_through_a_long_turn(
     db_engine: AsyncEngine,
 ) -> None:
@@ -926,9 +1034,9 @@ async def test_semantic_history_search_prefilters_access_before_vector_limit(
     assert data["results"][0]["content"] == "The accessible passport note"
     assert captured_query is not None
     assert captured_query.limit == 1
-    assert {filter_.key for filter_ in captured_query.metadata_filters} == {
-        "processing_profile_id",
-    }
+    # Neither the profile nor the subconversation is filtered by default; the
+    # source-id prefilter above is what scopes access.
+    assert captured_query.metadata_filters == []
 
 
 @pytest.mark.asyncio
@@ -1750,6 +1858,8 @@ async def _store_user_message(
     timestamp: datetime,
     turn_id: str | None = None,
     interface_type: str = "test",
+    processing_profile_id: str = "default",
+    subconversation_id: str | None = None,
 ) -> None:
     await db.message_history.add_message(
         UserMessage.from_trusted_user(content=content),
@@ -1758,7 +1868,8 @@ async def _store_user_message(
         timestamp=timestamp,
         turn_id=turn_id,
         user_id=user_id,
-        processing_profile_id="default",
+        processing_profile_id=processing_profile_id,
+        subconversation_id=subconversation_id,
     )
 
 
@@ -1886,6 +1997,7 @@ def _build_exec_context(
     embedding_generator: EmbeddingGenerator | None = None,
     taint_tracker: InMemoryTurnTaintTracker | None = None,
     interface_type: str = "test",
+    subconversation_id: str | None = None,
 ) -> ToolExecutionContext:
     return ToolExecutionContext(
         interface_type=interface_type,
@@ -1904,6 +2016,7 @@ def _build_exec_context(
         attachment_registry=None,
         timezone=ZoneInfo("UTC"),
         processing_profile_id="default",
+        subconversation_id=subconversation_id,
         embedding_generator=embedding_generator,
         taint_tracker=taint_tracker,
         credential_resolvers=None,

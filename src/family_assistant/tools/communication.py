@@ -176,11 +176,11 @@ COMMUNICATION_TOOLS_DEFINITION: list[ToolDefinition] = [
                     },
                     "processing_profile_id": {
                         "type": "string",
-                        "description": "Optional processing profile filter. Omit to use the current profile. Use '*' only when explicitly broadening profile scope is appropriate.",
+                        "description": "Optional processing profile filter. Omit to search every profile, which is usually what you want; name a profile only to narrow results to it.",
                     },
                     "subconversation_id": {
                         "type": "string",
-                        "description": "Optional subconversation filter. Omit to use the current subconversation/main conversation. Use '*' only when explicitly broadening subconversation scope is appropriate.",
+                        "description": "Optional subconversation filter. Omit to search the main conversation plus the subconversation you are running in, if any; exact lookups by id omit it to find the rows wherever they are. Use '*' to include every subconversation (delegated runs, browser sessions).",
                     },
                     "limit": {
                         "type": "integer",
@@ -311,8 +311,10 @@ async def get_message_history_tool(
         end_time: Optional inclusive ISO datetime upper bound.
         has_attachments: Optional attachment presence filter.
         has_error: Optional error presence filter.
-        processing_profile_id: Optional profile filter; defaults to current profile.
-        subconversation_id: Optional subconversation filter; defaults to current value.
+        processing_profile_id: Optional profile filter; defaults to every profile.
+        subconversation_id: Optional subconversation filter; defaults to the main
+            conversation plus the caller's own subconversation, and to every
+            subconversation for an exact lookup.
         limit: Maximum number of results.
         include_context: Number of neighboring messages per side to include.
         turn_id: Optional exact lookup of one turn's rows.
@@ -335,16 +337,22 @@ async def get_message_history_tool(
     effective_embedding_generator = (
         embedding_generator or exec_context.embedding_generator
     )
+    is_exact_lookup = bool(turn_id or tool_call_ids or message_ids)
+    # The profile and subconversation filters are relevance defaults, not access
+    # control (the user and conversation scope is), so the defaults favour
+    # finding the row: every profile, and for an exact lookup, whichever
+    # subconversation the named rows were written in.
     effective_profile_id = (
-        exec_context.processing_profile_id
-        if processing_profile_id is None
-        else processing_profile_id
+        "*" if processing_profile_id is None else processing_profile_id
     )
-    effective_subconversation_id = (
-        exec_context.subconversation_id
-        if subconversation_id is None
-        else subconversation_id
-    )
+    subconversation_includes_main = False
+    if subconversation_id is not None:
+        effective_subconversation_id = subconversation_id
+    elif is_exact_lookup:
+        effective_subconversation_id = "*"
+    else:
+        effective_subconversation_id = exec_context.subconversation_id
+        subconversation_includes_main = effective_subconversation_id is not None
     try:
         history_query = MessageHistoryQuery(
             query=query,
@@ -359,6 +367,7 @@ async def get_message_history_tool(
             has_error=has_error,
             processing_profile_id=effective_profile_id,
             subconversation_id=effective_subconversation_id,
+            subconversation_includes_main=subconversation_includes_main,
             limit=limit,
             include_context=include_context,
             message_ids=tuple(message_ids or ()),
@@ -652,6 +661,7 @@ def _message_history_metadata_filters(
     if (
         history_query.subconversation_id is not None
         and history_query.subconversation_id != "*"
+        and not history_query.subconversation_includes_main
     ):
         filters.append(
             MetadataFilter(
