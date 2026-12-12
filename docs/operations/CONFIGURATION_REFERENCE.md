@@ -602,10 +602,15 @@ every other address on that email's `To` and `Cc` lines, minus the sender and th
 addresses (the envelope recipient, `outbound_from_address` and `allowed_recipient_addresses`). If
 none of the assistant's addresses is on those lines, the sender Bcc'd it, and nobody else is copied.
 The turn's prompt names everyone who will read the reply. Other messages on the conversation, such
-as confirmation results, go to the sender only. The copied people never receive anything the sender
-did not address to them, but they do read model output from a turn that can use the profile's read
-tools. That is an accepted residual: the authenticated sender chose them, and the prompt tells the
-model to leave out private household details nobody asked it to share.
+as confirmation results, go to the sender only.
+
+A turn that made a sensitive read (any tool tagged both `read_only` and `sensitive_data`, which the
+taint tracker records on the reply's own history row) answers the sender only, with a line saying
+the others were left off. Reply-all is kept for turns that read none of the household's data. This
+adds no review or confirmation. Context that providers put in the system prompt (prompt notes, for
+example) is not a recorded read, so a reply-all turn can still draw on it; that is an accepted
+residual, and the prompt tells the model to leave out private household details nobody asked it to
+share.
 
 | Option                     | Default        | Environment variable             | Sensitive |
 | -------------------------- | -------------- | -------------------------------- | --------- |

@@ -231,6 +231,35 @@ def _resolve_email_processing_service(
     return cast("ProcessingService", candidate)
 
 
+SENDER_ONLY_REPLY_NOTE = (
+    "\n\n[This reply went to you only, not to the others on the email, because "
+    "it drew on your saved information. Forward it if you want them to see it.]"
+)
+
+
+async def _turn_read_household_data(
+    exec_context: ToolExecutionContext, assistant_message_internal_id: int | None
+) -> bool:
+    """Whether the turn behind this reply read any of the household's data.
+
+    The reply's own history row carries the turn's taint snapshot, and every
+    tool tagged ``sensitive_data`` records a sensitive read there. A reply
+    whose row or stamp cannot be found counts as having read something, so
+    the fallback is the narrower audience.
+    """
+    if assistant_message_internal_id is None:
+        return True
+    row = await exec_context.db_context.message_history.get_row_by_internal_id(
+        assistant_message_internal_id
+    )
+    if row is None:
+        return True
+    taint_metadata = row.get("taint_metadata_json")
+    if not isinstance(taint_metadata, dict):
+        return True
+    return bool(cast("dict[str, object]", taint_metadata).get("sensitive_reads"))
+
+
 async def handle_email_intake_action(
     exec_context: ToolExecutionContext,
     payload: EmailIntakeActionPayload,
@@ -340,10 +369,20 @@ async def handle_email_intake_action(
                 "\n\n[The assistant generated attachments, but email replies do "
                 "not support attachments yet. The text response was sent without them.]"
             )
+        reply_all = bool(cc_addresses) and not await _turn_read_household_data(
+            exec_context, result.assistant_message_internal_id
+        )
+        if cc_addresses and not reply_all:
+            text_reply += SENDER_ONLY_REPLY_NOTE
         try:
-            await email_interface.send_reply_all(
-                conversation_id=conversation_id, text=text_reply
-            )
+            if reply_all:
+                await email_interface.send_reply_all(
+                    conversation_id=conversation_id, text=text_reply
+                )
+            else:
+                await email_interface.send_message(
+                    conversation_id=conversation_id, text=text_reply
+                )
         except ChatDeliveryError:
             logger.exception(
                 "Email intake response for row %s could not be delivered",

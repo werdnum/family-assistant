@@ -11,6 +11,7 @@ import pytest
 from family_assistant.config_models import AppConfig, ToolCallReviewConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.email_intake.actions import (
+    SENDER_ONLY_REPLY_NOTE,
     build_email_action_prompt,
     handle_email_intake_action,
 )
@@ -1185,6 +1186,99 @@ async def test_approved_email_confirmation_executes_exact_tool_and_notifies_send
     assert outbound_client.sent[1].to_address == "buyer@example.com"
     assert outbound_client.sent[1].cc_addresses == ()
     assert "Approved action completed" in outbound_client.sent[1].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_reply_that_read_household_data_goes_to_the_sender_only(
+    db_engine: AsyncEngine,
+) -> None:
+    """A turn that read notes answers the sender alone, not everyone on Cc."""
+    outbound_client = FakeOutboundEmailClient()
+    app_config = _household_sender_app_config()
+    email_interface = _email_chat_interface(
+        db_engine=db_engine,
+        outbound_client=outbound_client,
+        app_config=app_config,
+    )
+    service = _build_email_processing_service(
+        app_config,
+        RuleBasedMockLLMClient(
+            rules=[
+                (
+                    _first_turn,
+                    LLMOutput(tool_calls=[_tool_call("list_notes", {})]),
+                ),
+                (
+                    _contains_tool_result,
+                    LLMOutput(content="Your notes say the tickets are paid."),
+                ),
+            ]
+        ),
+        # Production always wraps profile tools in the taint tracker, which is
+        # what records the read; list_notes is allowed, so nothing is reviewed.
+        reviewer_llm_client=RuleBasedMockLLMClient(rules=[]),
+    )
+    email_db_id = await _store_email(
+        db_engine, cc="Coach <coach@example.org>, buyer@example.com"
+    )
+
+    await handle_email_intake_action(
+        _execution_context(
+            db=Database(engine=db_engine),
+            service=service,
+            email_interface=email_interface,
+            email_db_id=email_db_id,
+        ),
+        {"email_db_id": email_db_id},
+    )
+
+    assert len(outbound_client.sent) == 1
+    sent = outbound_client.sent[0]
+    assert sent.to_address == "buyer@example.com"
+    assert sent.cc_addresses == ()
+    assert sent.text == (
+        "Your notes say the tickets are paid." + SENDER_ONLY_REPLY_NOTE
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_reply_that_read_nothing_still_copies_everyone(
+    db_engine: AsyncEngine,
+) -> None:
+    """A turn that read none of the household's data keeps reply-all."""
+    outbound_client = FakeOutboundEmailClient()
+    app_config = _household_sender_app_config()
+    email_interface = _email_chat_interface(
+        db_engine=db_engine,
+        outbound_client=outbound_client,
+        app_config=app_config,
+    )
+    service = _build_email_processing_service(
+        app_config,
+        RuleBasedMockLLMClient(
+            rules=[(_first_turn, LLMOutput(content="Sounds good, see you there."))]
+        ),
+        reviewer_llm_client=RuleBasedMockLLMClient(rules=[]),
+    )
+    email_db_id = await _store_email(
+        db_engine, cc="Coach <coach@example.org>, buyer@example.com"
+    )
+
+    await handle_email_intake_action(
+        _execution_context(
+            db=Database(engine=db_engine),
+            service=service,
+            email_interface=email_interface,
+            email_db_id=email_db_id,
+        ),
+        {"email_db_id": email_db_id},
+    )
+
+    assert len(outbound_client.sent) == 1
+    assert outbound_client.sent[0].cc_addresses == ("coach@example.org",)
+    assert outbound_client.sent[0].text == "Sounds good, see you there."
 
 
 def _household_sender_app_config() -> AppConfig:

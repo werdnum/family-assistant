@@ -44,6 +44,10 @@ When you email the assistant with other people on the To or Cc line, its reply g
 your email: to you, with the others copied. It never adds anyone you didn't include, and it writes
 knowing who will read it, so it leaves out private household details you didn't ask it to share.
 
+If answering means looking up your saved information (notes, documents, calendar or past
+conversations), the reply goes to you only, with a line at the end saying so. Forward it if you want
+the others to see it.
+
 To keep the reply to yourself, Bcc the assistant instead. It then answers only you. Later messages
 about the same email, such as the result of an action you approved, also go only to you.
 
