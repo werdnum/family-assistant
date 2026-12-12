@@ -200,8 +200,14 @@ def test_default_assistant_keeps_the_gemini_sonnet_chain(
     }
 
 
-def test_complex_tasks_runs_the_opus_sol_chain(shipped_config: AppConfig) -> None:
-    assert _tier_config_for(shipped_config, "complex_tasks") == {
+@pytest.mark.parametrize("profile_id", ["complex_tasks", "worker"])
+def test_deep_profiles_run_the_opus_sol_chain(
+    shipped_config: AppConfig, profile_id: str
+) -> None:
+    profile = shipped_profile(shipped_config, profile_id)
+    assert profile.processing_config.model_tier == "deep"
+    assert shipped_config.model_tiers["deep"].runtime == "claude_code"
+    assert _tier_config_for(shipped_config, profile_id) == {
         "retry_config": {
             "primary": {
                 "provider": "anthropic",

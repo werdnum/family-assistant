@@ -166,6 +166,33 @@ def test_shipped_profiles_define_effective_tool_policy() -> None:
             assert advertised_decisions - {ToolPolicyDecision.DENY}, profile_id
 
 
+def test_worker_keeps_household_tools_and_approvals_without_github() -> None:
+    _, profiles = _load_resolved_profiles()
+    worker = next(profile for profile in profiles if profile.id == "worker")
+    engine = _build_profile_policy_engine(
+        worker.id,
+        worker.tools_policy,
+        worker.operator_tools_policy,
+        _load_global_tools_policy(),
+        worker.excluded_global_tools,
+        memory_read=worker.processing_config.memory_read,
+    )
+    local = {tool.name: tool for tool in LOCAL_TOOL_DESCRIPTORS}
+    assert (
+        engine.evaluate(local["search_calendar_events"]).decision
+        is ToolPolicyDecision.ALLOW
+    )
+    assert (
+        engine.evaluate(local["delete_calendar_event"]).decision
+        is ToolPolicyDecision.CONFIRM
+    )
+    for server_id in ("github-repos", "github-issues", "github-pull-requests"):
+        result = engine.evaluate_for_execution(
+            _make_mcp_descriptor(server_id), can_confirm=True
+        )
+        assert result.decision is ToolPolicyDecision.DENY, server_id
+
+
 def test_confined_profile_private_read_inventory_is_sensitive_tagged() -> None:
     """Audit every reachable read in every shipped confined profile."""
     _, profiles = _load_resolved_profiles()
@@ -343,6 +370,7 @@ def test_delegation_to_engineer_is_review_gated_not_blocked() -> None:
         "complex_tasks": PolicyEngine.from_policy_config(
             profile_by_id["complex_tasks"].tools_policy
         ),
+        "worker": PolicyEngine.from_policy_config(profile_by_id["worker"].tools_policy),
         "telephone": PolicyEngine.from_policy_config(
             profile_by_id["telephone"].tools_policy
         ),
@@ -387,8 +415,8 @@ def test_delegation_to_engineer_is_review_gated_not_blocked() -> None:
         assert decision.decision is ToolPolicyDecision.DENY, denied_target
 
     # Profiles that block specific internal targets outright keep blocking them.
-    for source_id in ("default_profile_settings", "complex_tasks", "telephone"):
-        to_reminder = source_engines[source_id].evaluate_for_execution(
+    for source_id, engine in source_engines.items():
+        to_reminder = engine.evaluate_for_execution(
             delegate,
             arguments={"target_service_id": "reminder"},
             can_confirm=True,

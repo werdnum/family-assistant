@@ -96,10 +96,11 @@ revocation works from there with no new UI.
 ### Trust
 
 The tool runs as the authenticated user, under the profile the operator configures for the adapter
-(the default profile unless `mcp_adapter.profile_id` says otherwise; remote delegation-only profiles
-are refused). The question text arrives from a machine acting for that user, so the turn starts with
-the same taint the A2A endpoints give a peer's message — recognized machine, not direct user input —
-and the existing taint policy decides what that means for each tool.
+(`worker` by default). Setting `mcp_adapter.profile_id` to `null` uses the application default. The
+adapter refuses remote delegation-only profiles. The question text arrives from a machine acting for
+that user, so the turn starts with the same taint the A2A endpoints give a peer's message —
+recognized machine, not direct user input — and the existing taint policy decides what that means
+for each tool.
 
 The question is still the request the turn answers, so the tool-call reviewer must see it: a
 reviewer with no request to weigh a call against can only refuse it. The question is stamped with an

@@ -4530,21 +4530,32 @@ user, so an enabled adapter is refused at startup rather than answering anyone w
 
 ### mcp_adapter.profile_id
 
-The processing profile `ask_family_assistant` runs under. `null` means the default profile
-(`DEFAULT_SERVICE_PROFILE_ID`). A remote delegation-only profile (`remote_a2a`) is refused.
-Environment override: `MCP_ADAPTER_PROFILE_ID`.
+Selects the local processing profile for calls to `ask_family_assistant` at `/api/mcp`. Omitting
+this setting selects `worker`. Use `null` to inherit the application default
+(`DEFAULT_SERVICE_PROFILE_ID`). Set `MCP_ADAPTER_PROFILE_ID` to override the YAML value. An unknown
+ID or a remote delegation-only profile (`remote_a2a`) returns a tool error to the MCP client.
 
-| Property  | Value                |
-| --------- | -------------------- |
-| Required  | No                   |
-| Default   | `null`               |
-| Sensitive | No                   |
-| Example   | `household_readonly` |
+The shipped `worker` profile handles general household work for another assistant. It returns
+concise results, evidence and outstanding approvals. It reads household memory and excludes these
+conversations from memory review. Its own policy shares the shipped household rules and approval
+checks, excluding the GitHub MCP servers. Apply deployment-specific grants and restrictions directly
+to the worker's `tools_policy` or through `global_tools_policy`.
+
+It uses the `deep` tier. With [CLAUDE_CODE_OAUTH_TOKEN](#claude_code_oauth_token) configured, the
+shipped tier runs Claude Opus 5.5 on the subscription. Without a token or if the session fails
+before producing output, the tier can incur API charges for Opus and its GPT Sol fallback.
+
+| Property  | Value               |
+| --------- | ------------------- |
+| Required  | No                  |
+| Default   | `worker`            |
+| Sensitive | No                  |
+| Example   | `default_assistant` |
 
 ```yaml
 mcp_adapter:
   enabled: true
-  profile_id: null
+  profile_id: default_assistant
 ```
 
 ### mcp_adapter.reply_wait_seconds

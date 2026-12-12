@@ -124,7 +124,7 @@ def test_the_shipped_memory_readers_are_the_household_profiles_and_the_curator(
     shipped_config: AppConfig,
 ) -> None:
     """Contribution implies reading, the curator reads to curate, and the
-    council and its members read what the assistant reads."""
+    council, its members and the MCP worker read what the assistant reads."""
     reading = sorted(
         profile.id
         for profile in shipped_config.service_profiles
@@ -137,6 +137,7 @@ def test_the_shipped_memory_readers_are_the_household_profiles_and_the_curator(
         "council_member",
         "default_assistant",
         "memory_curator",
+        "worker",
     ]
 
 
