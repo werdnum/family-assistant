@@ -1230,7 +1230,8 @@ default_profile_settings:
   tools_policy:
     default_decision: "deny"
     rules:
-      - match:
+      - &household_tools
+        match:
           names:
             - "add_or_update_note"
             - "propose_memory_edits"
@@ -1336,19 +1337,23 @@ default_profile_settings:
             - "run_authenticated_site_task"
         decision: "allow"
         priority: 10
-      - match:
+      - &household_servers
+        match:
           mcp_server_ids:
             - "time"
             - "brave"
             - "homeassistant"
             - "google-maps"
-            # Read-only GitHub (enforced by the `/readonly` endpoints) and
-            # single-page fetches. Both return externally authored text, so
-            # taint gates whatever a turn does after reading them.
+            - "scrape"
+        decision: "allow"
+        priority: 10
+      # GitHub is a separate grant so the MCP worker can share household tools
+      # without gaining repository access.
+      - match:
+          mcp_server_ids:
             - "github-repos"
             - "github-issues"
             - "github-pull-requests"
-            - "scrape"
         decision: "allow"
         priority: 10
       # Per-target delegation rules match the delegation tag rather than a tool
@@ -1356,45 +1361,52 @@ default_profile_settings:
       # turn to target_service_id -- always get the same decision. The status
       # tools carry the tag too but take no target_service_id, so these never
       # match them.
-      - match:
+      - &deny_reminder
+        match:
           tags_all: ["delegation"]
           argument_equals:
             target_service_id: "reminder"
         decision: "deny"
         priority: 99
-      - match:
+      - &deny_event_handler
+        match:
           tags_all: ["delegation"]
           argument_equals:
             target_service_id: "event_handler"
         decision: "deny"
         priority: 99
-      - match:
+      - &deny_external_phone
+        match:
           tags_all: ["delegation"]
           argument_equals:
             target_service_id: "telephone_external"
         decision: "deny"
         priority: 99
-      - match:
+      - &review_engineer
+        match:
           tags_all: ["delegation"]
           argument_equals:
             target_service_id: "engineer"
         decision: "review"
         priority: 99
         description: "Delegating to the read-only engineer profile is allowed when approved by tool-call review."
-      - match:
+      - &confirm_ops_automation
+        match:
           tags_all: ["delegation"]
           argument_equals:
             target_service_id: "ops_automation"
         decision: "confirm"
         priority: 99
         description: "Delegating setup work to the ops_automation profile is allowed but requires user confirmation (the human approval boundary for standing up an unattended automation)."
-      - match:
+      - &confirm_calendar_changes
+        match:
           names:
             - "delete_calendar_event"
             - "modify_calendar_event"
         decision: "confirm"
         priority: 20
-      - match:
+      - &confirm_site_task
+        match:
           names:
             - "run_authenticated_site_task"
         decision: "confirm"
@@ -1478,8 +1490,20 @@ service_profiles:
       materially more likely to improve the result.
   - id: "worker"
     description: "General household work requested by another assistant over MCP."
-    # The MCP adapter selects this profile directly. Keep it out of the
-    # internal delegation catalog and inherit the standard household tool policy.
+    # Share the household rules, including confirmation and delegation checks.
+    # Only named servers are available, even when others load on demand.
+    tools_policy:
+      default_decision: "deny"
+      rules:
+        - *household_tools
+        - *household_servers
+        - *deny_reminder
+        - *deny_event_handler
+        - *deny_external_phone
+        - *review_engineer
+        - *confirm_ops_automation
+        - *confirm_calendar_changes
+        - *confirm_site_task
     processing_config:
       allowed_delegation_sources: []
       include_aggregated_context: true

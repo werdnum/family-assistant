@@ -4536,8 +4536,10 @@ this setting selects `worker`. Use `null` to inherit the application default
 ID or a remote delegation-only profile (`remote_a2a`) returns a tool error to the MCP client.
 
 The shipped `worker` profile handles general household work for another assistant. It returns
-concise results, evidence and outstanding approvals. It inherits the standard household tool policy,
-reads household memory and excludes these conversations from memory review.
+concise results, evidence and outstanding approvals. It reads household memory and excludes these
+conversations from memory review. Its own policy shares the shipped household rules and approval
+checks, excluding the GitHub MCP servers. Apply deployment-specific grants and restrictions directly
+to the worker's `tools_policy` or through `global_tools_policy`.
 
 It uses the `deep` tier. With [CLAUDE_CODE_OAUTH_TOKEN](#claude_code_oauth_token) configured, the
 shipped tier runs Claude Opus 5.5 on the subscription. Without a token or if the session fails
