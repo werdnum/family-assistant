@@ -4535,17 +4535,25 @@ setting or use `null` to inherit the application default (`DEFAULT_SERVICE_PROFI
 `MCP_ADAPTER_PROFILE_ID` to override the YAML value. An unknown ID or a remote delegation-only
 profile (`remote_a2a`) returns a tool error to the MCP client.
 
-| Property  | Value      |
-| --------- | ---------- |
-| Required  | No         |
-| Default   | `null`     |
-| Sensitive | No         |
-| Example   | `research` |
+The shipped `mcp_subagent` profile handles general household work for another assistant. It returns
+concise results, evidence and outstanding approvals. It inherits the standard household tool policy,
+reads household memory and excludes these conversations from memory review.
+
+It uses the `deep` tier. With [CLAUDE_CODE_OAUTH_TOKEN](#claude_code_oauth_token) configured, the
+shipped tier runs Claude Opus 5.5 on the subscription. Without a token or if the session fails
+before producing output, the tier can incur API charges for Opus and its GPT Sol fallback.
+
+| Property  | Value          |
+| --------- | -------------- |
+| Required  | No             |
+| Default   | `null`         |
+| Sensitive | No             |
+| Example   | `mcp_subagent` |
 
 ```yaml
 mcp_adapter:
   enabled: true
-  profile_id: research
+  profile_id: mcp_subagent
 ```
 
 ### mcp_adapter.reply_wait_seconds

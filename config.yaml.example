@@ -184,7 +184,7 @@
 # Omit profile_id to use the application's default profile.
 # mcp_adapter:
 #   enabled: true
-#   profile_id: research
+#   profile_id: mcp_subagent
 
 # --- MCP (Model Context Protocol) Servers ---
 # Configure external MCP servers. These override the defaults in defaults.yaml.

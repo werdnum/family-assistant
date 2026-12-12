@@ -414,8 +414,8 @@ async def test_another_users_conversation_is_not_found(
     ("yaml_profile", "env_profile", "expected_reply"),
     [
         (None, None, "Default reply."),
-        ("research", None, "Research reply."),
-        ("chat_api_test_profile", "research", "Research reply."),
+        ("mcp_subagent", None, "Subagent reply."),
+        ("chat_api_test_profile", "mcp_subagent", "Subagent reply."),
     ],
     ids=["unset", "yaml", "env-over-yaml"],
 )
@@ -429,20 +429,6 @@ async def test_question_uses_operator_selected_profile(
     env_profile: str | None,
     expected_reply: str,
 ) -> None:
-    default = api_test_processing_service
-    api_mock_llm_client.default_response = LLMOutput(content="Default reply.")
-    research = ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="Research reply.")
-        ),
-        tools_provider=default.tools_provider,
-        service_config=replace(default.service_config, id="research"),
-        context_providers=default.context_providers,
-        server_url=default.server_url,
-        app_config=default.app_config,
-        attachment_registry=default.attachment_registry,
-    )
-    mcp_app.state.processing_services["research"] = research
     config_path = tmp_path / "config.yaml"
     adapter_settings: dict[str, str | bool] = {"enabled": True}
     if yaml_profile is not None:
@@ -454,6 +440,27 @@ async def test_question_uses_operator_selected_profile(
         monkeypatch.delenv("MCP_ADAPTER_PROFILE_ID", raising=False)
     mcp_app.state.config = load_config(
         config_file_path=str(config_path), load_dotenv_file=False
+    )
+
+    config: AppConfig = mcp_app.state.config
+    profile = next(p for p in config.service_profiles if p.id == "mcp_subagent")
+    default = api_test_processing_service
+    api_mock_llm_client.default_response = LLMOutput(content="Default reply.")
+    subagent_client = RuleBasedMockLLMClient(
+        rules=[], default_response=LLMOutput(content="Subagent reply.")
+    )
+    mcp_app.state.processing_services[profile.id] = ProcessingService(
+        llm_client=subagent_client,
+        tools_provider=default.tools_provider,
+        service_config=replace(
+            default.service_config,
+            id=profile.id,
+            prompts=profile.processing_config.prompts,
+        ),
+        context_providers=default.context_providers,
+        server_url=default.server_url,
+        app_config=config,
+        attachment_registry=default.attachment_registry,
     )
 
     async with mcp_session(mcp_app) as session:
