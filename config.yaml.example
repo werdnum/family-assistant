@@ -179,6 +179,13 @@
 #           password: "your_password"
 #           name: "Front Door"
 
+# --- Inbound MCP calls to Family Assistant ---
+# Choose the local service profile that answers ask_family_assistant at /api/mcp.
+# Omit profile_id to use the application's default profile.
+# mcp_adapter:
+#   enabled: true
+#   profile_id: research
+
 # --- MCP (Model Context Protocol) Servers ---
 # Configure external MCP servers. These override the defaults in defaults.yaml.
 # Supported transports: "stdio" (default, local process), "sse" (remote

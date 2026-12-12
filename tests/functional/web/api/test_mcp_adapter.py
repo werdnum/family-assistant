@@ -7,10 +7,13 @@ mock LLM, so what is verified is what claude.ai or Claude Code would see.
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from mcp import ClientSession
@@ -18,6 +21,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp.types import TextContent
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from family_assistant.config_loader import load_config
 from family_assistant.config_models import AppConfig, MCPAdapterConfig
 from family_assistant.llm import LLMOutput
 from family_assistant.llm.messages import AssistantMessage, UserMessage
@@ -118,6 +122,7 @@ async def test_list_tools_advertises_ask_family_assistant(mcp_app: FastAPI) -> N
     tool = next(t for t in tools.tools if t.name == "ask_family_assistant")
     assert set(tool.inputSchema["required"]) == {"question"}
     assert "conversation_id" in tool.inputSchema["properties"]
+    assert "profile_id" not in tool.inputSchema["properties"]
     assert tool.outputSchema is not None
     assert {"status", "reply", "conversation_id"} <= set(tool.outputSchema["required"])
     assert "conversation_id" in (tool.description or "")
@@ -402,6 +407,61 @@ async def test_another_users_conversation_is_not_found(
         == 1
     )
     assert api_mock_llm_client.get_calls() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("yaml_profile", "env_profile", "expected_reply"),
+    [
+        (None, None, "Default reply."),
+        ("research", None, "Research reply."),
+        ("chat_api_test_profile", "research", "Research reply."),
+    ],
+    ids=["unset", "yaml", "env-over-yaml"],
+)
+async def test_question_uses_operator_selected_profile(
+    mcp_app: FastAPI,
+    api_test_processing_service: ProcessingService,
+    api_mock_llm_client: RuleBasedMockLLMClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    yaml_profile: str | None,
+    env_profile: str | None,
+    expected_reply: str,
+) -> None:
+    default = api_test_processing_service
+    api_mock_llm_client.default_response = LLMOutput(content="Default reply.")
+    research = ProcessingService(
+        llm_client=RuleBasedMockLLMClient(
+            rules=[], default_response=LLMOutput(content="Research reply.")
+        ),
+        tools_provider=default.tools_provider,
+        service_config=replace(default.service_config, id="research"),
+        context_providers=default.context_providers,
+        server_url=default.server_url,
+        app_config=default.app_config,
+        attachment_registry=default.attachment_registry,
+    )
+    mcp_app.state.processing_services["research"] = research
+    config_path = tmp_path / "config.yaml"
+    adapter_settings: dict[str, str | bool] = {"enabled": True}
+    if yaml_profile is not None:
+        adapter_settings["profile_id"] = yaml_profile
+    config_path.write_text(yaml.safe_dump({"mcp_adapter": adapter_settings}))
+    if env_profile is not None:
+        monkeypatch.setenv("MCP_ADAPTER_PROFILE_ID", env_profile)
+    else:
+        monkeypatch.delenv("MCP_ADAPTER_PROFILE_ID", raising=False)
+    mcp_app.state.config = load_config(
+        config_file_path=str(config_path), load_dotenv_file=False
+    )
+
+    async with mcp_session(mcp_app) as session:
+        result = await session.call_tool("ask_family_assistant", {"question": "Hello?"})
+
+    assert not result.isError
+    assert result.structuredContent is not None
+    assert result.structuredContent["reply"] == expected_reply
 
 
 @pytest.mark.asyncio

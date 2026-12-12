@@ -4530,21 +4530,22 @@ user, so an enabled adapter is refused at startup rather than answering anyone w
 
 ### mcp_adapter.profile_id
 
-The processing profile `ask_family_assistant` runs under. `null` means the default profile
-(`DEFAULT_SERVICE_PROFILE_ID`). A remote delegation-only profile (`remote_a2a`) is refused.
-Environment override: `MCP_ADAPTER_PROFILE_ID`.
+Selects the local processing profile for calls to `ask_family_assistant` at `/api/mcp`. Omit this
+setting or use `null` to inherit the application default (`DEFAULT_SERVICE_PROFILE_ID`). Set
+`MCP_ADAPTER_PROFILE_ID` to override the YAML value. An unknown ID or a remote delegation-only
+profile (`remote_a2a`) returns a tool error to the MCP client.
 
-| Property  | Value                |
-| --------- | -------------------- |
-| Required  | No                   |
-| Default   | `null`               |
-| Sensitive | No                   |
-| Example   | `household_readonly` |
+| Property  | Value      |
+| --------- | ---------- |
+| Required  | No         |
+| Default   | `null`     |
+| Sensitive | No         |
+| Example   | `research` |
 
 ```yaml
 mcp_adapter:
   enabled: true
-  profile_id: null
+  profile_id: research
 ```
 
 ### mcp_adapter.reply_wait_seconds
