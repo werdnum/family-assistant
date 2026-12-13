@@ -77,7 +77,10 @@ struct AskUserQuestionCardView: View {
     private var hasAnySelection: Bool {
         question.questions.contains { item in
             let chosen = selectedByQ[item.id] ?? []
-            let custom = (otherTextByQ[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let custom =
+                (otherOpenByQ[item.id] ?? false)
+                ? (otherTextByQ[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
             return !chosen.isEmpty || !custom.isEmpty
         }
     }
@@ -240,6 +243,9 @@ struct AskUserQuestionCardView: View {
                 if item.allowOther && !otherOpen {
                     Button {
                         otherOpenByQ[item.id] = true
+                        if !item.multiSelect {
+                            selectedByQ[item.id] = []
+                        }
                     } label: {
                         Text("Other…")
                             .font(.subheadline)
@@ -313,6 +319,7 @@ struct AskUserQuestionCardView: View {
         } else {
             current = [label]
             otherOpenByQ[item.id] = false
+            otherTextByQ[item.id] = ""
         }
         selectedByQ[item.id] = current
     }
@@ -323,11 +330,19 @@ struct AskUserQuestionCardView: View {
         submit(answers: nil, freeText: trimmed, optionIndex: nil)
     }
 
-    private func submitStructuredAnswers() {
+    static func collectStructuredAnswers(
+        questions: [ChatUserQuestionItem],
+        selectedByQ: [String: [String]],
+        otherOpenByQ: [String: Bool],
+        otherTextByQ: [String: String]
+    ) -> [String: [String]] {
         var collected: [String: [String]] = [:]
-        for item in question.questions {
+        for item in questions {
             var vals = selectedByQ[item.id] ?? []
-            let custom = (otherTextByQ[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let custom =
+                (otherOpenByQ[item.id] ?? false)
+                ? (otherTextByQ[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
             if !custom.isEmpty {
                 if item.multiSelect {
                     vals.append(custom)
@@ -339,6 +354,16 @@ struct AskUserQuestionCardView: View {
                 collected[item.id] = vals
             }
         }
+        return collected
+    }
+
+    private func submitStructuredAnswers() {
+        let collected = Self.collectStructuredAnswers(
+            questions: question.questions,
+            selectedByQ: selectedByQ,
+            otherOpenByQ: otherOpenByQ,
+            otherTextByQ: otherTextByQ
+        )
         guard !collected.isEmpty else { return }
         submit(answers: collected, freeText: nil, optionIndex: nil)
     }

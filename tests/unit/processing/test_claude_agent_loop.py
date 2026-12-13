@@ -88,6 +88,12 @@ from family_assistant.tools.types import (
     ToolExecutionContext,
     ToolResult,
 )
+from family_assistant.tools.user_interaction import (
+    ASK_USER_QUESTION_TOOL_NAME,
+    SUGGEST_RESPONSES_TOOL_NAME,
+    ask_user_question_tool,
+    suggest_responses_tool,
+)
 from tests.mocks.fake_claude_code import (
     SESSION_ID,
     FakeClaudeCode,
@@ -1265,3 +1271,150 @@ async def test_a_turn_without_a_deadline_adds_nothing_after_calls(
 
     assert not any("[Turn budget]" in text for text in _opening_texts(fake))
     assert "hookSpecificOutput" not in fake.post_tool_use_outputs[call.id]
+
+
+@pytest.mark.asyncio
+async def test_ask_user_question_terminates_claude_agent_turn_and_links_terminal_message(
+    db_engine: AsyncEngine,
+) -> None:
+    call = FakeToolUse(
+        id="ask-1",
+        name=mcp_tool_name(ASK_USER_QUESTION_TOOL_NAME),
+        input={
+            "title": "Pick a day",
+            "questions": [
+                {
+                    "id": "day",
+                    "header": "Day",
+                    "question": "Which day works best?",
+                    "options": [
+                        {"label": "Saturday"},
+                        {"label": "Sunday"},
+                    ],
+                }
+            ],
+        },
+    )
+    fake = FakeClaudeCode(
+        responses=[
+            FakeResponse([call]),
+            # Should never be reached once ask_user_question interrupts the session.
+            FakeResponse([FakeText("Should not run.")]),
+        ]
+    )
+    service = _service(
+        fake,
+        extra_tools={ASK_USER_QUESTION_TOOL_NAME: ask_user_question_tool},
+    )
+
+    events = [
+        event
+        async for event in service.handle_chat_interaction_stream(
+            db_context=Database(db_engine),
+            interface_type="web",
+            conversation_id="conv-ask-claude",
+            trigger_content_parts=[{"type": "text", "text": "Schedule dinner"}],
+            trigger_interface_message_id="msg-1",
+            user_name="TestUser",
+            user_id="user-1",
+        )
+    ]
+
+    done_events = [
+        event
+        for event in events
+        if event.type == "done" and event.metadata and "user_question" in event.metadata
+    ]
+    assert len(done_events) == 1
+    assert done_events[0].metadata is not None
+    question_payload = done_events[0].metadata.get("user_question")
+    assert isinstance(question_payload, dict)
+    request_id = str(question_payload["request_id"])
+    assert question_payload["status"] == "pending"
+
+    db = Database(db_engine)
+    pending = await db.user_questions.list_pending_for_user(
+        "user-1", conversation_id="conv-ask-claude"
+    )
+    assert [row["id"] for row in pending] == [request_id]
+
+    history = await db.message_history.get_recent(
+        interface_type="web",
+        conversation_id="conv-ask-claude",
+        limit=20,
+        current_time=datetime.now(UTC),
+    )
+    terminal_assistants = [
+        msg
+        for msg in history
+        if isinstance(msg, AssistantMessage) and msg.user_question_id == request_id
+    ]
+    assert len(terminal_assistants) == 1
+    assert not any(
+        isinstance(msg, AssistantMessage) and msg.content == "Should not run."
+        for msg in history
+    )
+
+
+@pytest.mark.asyncio
+async def test_suggest_responses_attaches_chips_to_claude_agent_terminal_message(
+    db_engine: AsyncEngine,
+) -> None:
+    call = FakeToolUse(
+        id="suggest-1",
+        name=mcp_tool_name(SUGGEST_RESPONSES_TOOL_NAME),
+        input={"suggestions": ["Track package", "Add reminder"]},
+    )
+    fake = FakeClaudeCode(
+        responses=[
+            FakeResponse([call]),
+            FakeResponse([FakeText("Your parcel arrives tomorrow.")]),
+        ]
+    )
+    service = _service(
+        fake,
+        extra_tools={SUGGEST_RESPONSES_TOOL_NAME: suggest_responses_tool},
+    )
+
+    events = [
+        event
+        async for event in service.handle_chat_interaction_stream(
+            db_context=Database(db_engine),
+            interface_type="web",
+            conversation_id="conv-chips-claude",
+            trigger_content_parts=[{"type": "text", "text": "Where is my parcel?"}],
+            trigger_interface_message_id="msg-1",
+            user_name="TestUser",
+            user_id="user-1",
+        )
+    ]
+
+    done_events = [
+        event
+        for event in events
+        if event.type == "done"
+        and event.metadata
+        and event.metadata.get("suggested_responses")
+    ]
+    assert len(done_events) == 1
+    assert done_events[0].metadata is not None
+    assert done_events[0].metadata.get("suggested_responses") == [
+        "Track package",
+        "Add reminder",
+    ]
+
+    db = Database(db_engine)
+    history = await db.message_history.get_recent(
+        interface_type="web",
+        conversation_id="conv-chips-claude",
+        limit=20,
+        current_time=datetime.now(UTC),
+    )
+    terminal = [
+        msg
+        for msg in history
+        if isinstance(msg, AssistantMessage)
+        and msg.content == "Your parcel arrives tomorrow."
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].suggested_responses == ["Track package", "Add reminder"]

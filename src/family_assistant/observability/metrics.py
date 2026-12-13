@@ -274,7 +274,8 @@ CLAUDE_AGENT_SESSIONS = Counter(
     "family_assistant_claude_agent_sessions",
     (
         "Claude Agent SDK sessions, by how they ended: completed, max_turns, "
-        "ended_quietly, review_terminated, cancelled, billing_refused (the "
+        "ended_quietly, awaiting_user_question, review_terminated, cancelled, "
+        "billing_refused (the "
         "session would have been billed to an API key), auth_failed, "
         "rate_limited or error."
     ),

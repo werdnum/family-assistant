@@ -252,6 +252,13 @@ class UserQuestionsRepository(BaseRepository):
             conditions.append(
                 user_questions_table.c.subconversation_id == subconversation_id
             )
+        # Skip the UPDATE (and the sync_cursor_counter row lock it takes) when
+        # no pending question exists for this conversation.
+        existing = await self._db.fetch_one(
+            select(user_questions_table.c.id).where(and_(*conditions)).limit(1)
+        )
+        if existing is None:
+            return []
         stmt = (
             update(user_questions_table)
             .where(and_(*conditions))

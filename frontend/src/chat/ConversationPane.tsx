@@ -29,6 +29,7 @@ import {
 } from './chatControls';
 import { type ConversationDraft, type TurnToFollow, useChatShell } from './chatShell';
 import { LOADING_MARKER } from './constants';
+import { redirectToLogin } from './conversationStream';
 import {
   type HomeTurnActions,
   HomeTurnActionsContext,
@@ -1502,7 +1503,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       return next;
     });
     setMessages((prev) => {
-      const targetId = currentAssistantMessageIdRef.current;
+      const targetId = streamingMessageIdRef.current;
       if (!targetId) {
         return prev;
       }
@@ -1533,7 +1534,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
 
   const handleSuggestedResponses = useCallback((suggestions: string[]) => {
     setMessages((prev) => {
-      const targetId = currentAssistantMessageIdRef.current;
+      const targetId = streamingMessageIdRef.current;
       if (!targetId) {
         return prev;
       }

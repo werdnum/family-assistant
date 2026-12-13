@@ -68,6 +68,9 @@ export const streamResumeTuning = {
  * @param {Function} [options.onToolCall] - Callback when tool calls are updated (receives array of all tool calls and the turn's text so far, which each call's `textOffset` indexes)
  * @param {Function} [options.onToolConfirmationRequest] - Callback when tool confirmation is requested
  * @param {Function} [options.onToolConfirmationResult] - Callback when tool confirmation result is received
+ * @param {Function} [options.onUserQuestionRequest] - Callback when an AskUserQuestion prompt arrives over SSE
+ * @param {Function} [options.onUserQuestionAnswered] - Callback when an AskUserQuestion prompt is answered or superseded
+ * @param {Function} [options.onSuggestedResponses] - Callback when suggested response chips arrive over SSE
  * @param {Function} [options.onError] - Callback when an error occurs (receives Error object)
  * @param {Function} [options.onComplete] - Callback when stream completes (receives { content, toolCalls, completed, turnId, streamedTurnId, reasoningInfo }). `reasoningInfo` is what the turn reported about the LLM call that served it (model, resolved model tier and who chose it). `turnId` is the id this send was kicked off with, so caller-side bookkeeping keyed at send time still matches; `streamedTurnId` is the turn actually followed, which differs only when a refused send adopted the conversation's running turn.
  * @param {Function} [options.onUserInput] - Callback when a mid-turn steering message is injected into the running turn (receives the message content and the submitting client's `input_id`, or null when it sent none). Lets the UI render the steering message as a user bubble while the turn continues, and tells a sender that this turn consumed its own submission.

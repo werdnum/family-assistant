@@ -56,6 +56,8 @@ HOUSEHOLD_READS = {
     "jq_query",
     "report_technical_problem",
     "finish_thread",
+    "ask_user_question",
+    "suggest_responses",
 }
 DELEGATE = next(d for d in LOCAL_TOOL_DESCRIPTORS if d.name == "delegate_to_service")
 

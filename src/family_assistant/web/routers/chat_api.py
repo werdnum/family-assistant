@@ -4892,13 +4892,11 @@ async def get_tool_confirmation(
 
 
 def _get_user_question_service(request: Request) -> UserQuestionService:
-    """Return the app's shared UserQuestionService, creating it on first use."""
+    """Return the app's UserQuestionService bound to the current database engine."""
     service = getattr(request.app.state, "user_question_service", None)
     if isinstance(service, UserQuestionService):
         return service
-    service = UserQuestionService(db=Database(request.app.state.database_engine))
-    request.app.state.user_question_service = service
-    return service
+    return UserQuestionService(db=Database(request.app.state.database_engine))
 
 
 @chat_api_router.get("/v1/chat/questions/pending")

@@ -71,6 +71,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({ questi
     });
     if (!item.multi_select) {
       setOtherOpenByQ((prev) => ({ ...prev, [item.id]: false }));
+      setOtherTextByQ((prev) => ({ ...prev, [item.id]: '' }));
     }
   };
 
@@ -92,7 +93,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({ questi
     const answers: Record<string, string[]> = {};
     for (const q of liveQuestion.questions) {
       const chosen = [...(selectedByQ[q.id] ?? [])];
-      const custom = (otherTextByQ[q.id] ?? '').trim();
+      const custom = otherOpenByQ[q.id] ? (otherTextByQ[q.id] ?? '').trim() : '';
       if (custom) {
         if (q.multi_select) {
           chosen.push(custom);
@@ -112,7 +113,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({ questi
 
   const hasAnySelection = liveQuestion.questions.some((q) => {
     const chosen = selectedByQ[q.id] ?? [];
-    const custom = (otherTextByQ[q.id] ?? '').trim();
+    const custom = otherOpenByQ[q.id] ? (otherTextByQ[q.id] ?? '').trim() : '';
     return chosen.length > 0 || custom.length > 0;
   });
 
@@ -209,7 +210,12 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({ questi
                   <button
                     type="button"
                     disabled={submitting}
-                    onClick={() => setOtherOpenByQ((prev) => ({ ...prev, [item.id]: true }))}
+                    onClick={() => {
+                      setOtherOpenByQ((prev) => ({ ...prev, [item.id]: true }));
+                      if (!item.multi_select) {
+                        setSelectedByQ((prev) => ({ ...prev, [item.id]: [] }));
+                      }
+                    }}
                     data-testid={`question-other-toggle-${item.id}`}
                     className="rounded-xl border border-dashed border-border/80 px-3 py-2 text-sm text-muted-foreground hover:border-primary/50 hover:text-foreground transition-colors"
                   >

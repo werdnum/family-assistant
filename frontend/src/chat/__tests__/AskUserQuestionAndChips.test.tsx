@@ -155,6 +155,58 @@ describe('AskUserQuestionCard', () => {
     expect(screen.getByTestId('question-answer-summary')).toHaveTextContent('Sunday');
     expect(screen.queryByTestId('question-option-day-0')).not.toBeInTheDocument();
   });
+
+  it('clears hidden Other text when switching back to a predefined option on multi-question single-select', async () => {
+    const user = userEvent.setup();
+    const answerQuestion = vi.fn().mockResolvedValue(undefined);
+    const question = makeSingleQuestion({
+      request_id: 'q_multi_q_1',
+      questions: [
+        {
+          id: 'day',
+          header: 'Day',
+          question: 'Which day?',
+          options: [{ label: 'Saturday' }, { label: 'Sunday' }],
+          multi_select: false,
+          allow_other: true,
+        },
+        {
+          id: 'time',
+          header: 'Time',
+          question: 'Which time?',
+          options: [{ label: 'Morning' }, { label: 'Evening' }],
+          multi_select: false,
+          allow_other: true,
+        },
+      ],
+    });
+
+    render(
+      <UserQuestionProvider
+        value={{
+          questionsById: new Map([[question.request_id, question]]),
+          answerQuestion,
+          sendSuggestedResponse: vi.fn(),
+        }}
+      >
+        <AskUserQuestionCard question={question} />
+      </UserQuestionProvider>
+    );
+
+    await user.click(screen.getByTestId('question-other-toggle-day'));
+    await user.type(screen.getByTestId('question-other-input-day'), 'Friday');
+    // Switch back to a predefined option — the hidden Other text must not override it.
+    await user.click(screen.getByTestId('question-option-day-1'));
+    await user.click(screen.getByTestId('question-option-time-0'));
+    await user.click(screen.getByTestId('question-submit-button'));
+
+    await waitFor(() => {
+      expect(answerQuestion).toHaveBeenCalledWith('q_multi_q_1', {
+        answers: { day: ['Sunday'], time: ['Morning'] },
+        interface: 'web',
+      });
+    });
+  });
 });
 
 describe('SuggestedResponseChips', () => {

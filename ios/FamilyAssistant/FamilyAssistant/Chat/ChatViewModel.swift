@@ -1449,6 +1449,7 @@ final class ChatViewModel {
         // retry bubble / banner can't linger over an unrelated conversation.
         failedSends.removeAll()
         threadInlineMessage = nil
+        userQuestionsByID.removeAll()
     }
 
     func changeProfile(to profileID: String) {
@@ -1636,10 +1637,13 @@ final class ChatViewModel {
                 hasConversationMetadata = true
                 conversationMetadataLoadFailed = false
             }
-            replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(Self.renderMessages(
+            let rendered = Self.renderMessages(
                 from: response.messages,
                 runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
-            )))
+            )
+            let combined = withLiveFollowBubbles(rendered)
+            reconcileUserQuestions(from: combined, authoritative: rendered, replace: true)
+            replaceMessagesPreservingPagedBackWindow(combined)
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
             browserLiveView.apply(frame: response.browserView)
             await attachDiscoveredActiveTurns(response.activeTurns)
@@ -2087,6 +2091,7 @@ final class ChatViewModel {
             }
             guard !delta.isEmpty else {
                 retireBubblesWithSavedReplies()
+                await reconcilePendingUserQuestions(conversationID: id, skipping: [])
                 errorMessage = nil
                 recordAdvisorySuccess(operation: .messagesMerge)
                 return
@@ -2102,6 +2107,7 @@ final class ChatViewModel {
                 return
             }
             let rendered = Self.renderMessages(from: delta, runningTurnIDs: Self.runningTurnIDs(in: activeTurns))
+            reconcileUserQuestions(from: rendered, authoritative: rendered, replace: false)
             // Drop optimistic local placeholders now that persisted copies exist,
             // then append the fetched delta. Still-running live-follow bubbles are
             // preserved and ordered by creation time (see withLiveFollowBubbles):
@@ -2115,6 +2121,8 @@ final class ChatViewModel {
             let existingIDs = Set(merged.map(\.id))
             merged.append(contentsOf: rendered.filter { !existingIDs.contains($0.id) })
             replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(merged))
+            let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
+            await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
             persistedMessagesConversationID = id
             errorMessage = nil
             recordAdvisorySuccess(operation: .messagesMerge)
@@ -2291,6 +2299,68 @@ final class ChatViewModel {
         userQuestionsByID[question.requestID] = question
         for idx in messages.indices where messages[idx].userQuestionID == question.requestID {
             messages[idx].userQuestion = question
+        }
+    }
+
+    /// Reconcile cached question state against freshly loaded messages so a missed
+    /// `user_question_answered` SSE event cannot leave a card stuck pending.
+    func reconcileUserQuestions(
+        from displayedMessages: [ChatMessage],
+        authoritative: [ChatMessage],
+        replace: Bool
+    ) {
+        if replace {
+            userQuestionsByID = [:]
+        }
+        for msg in displayedMessages {
+            if let question = msg.userQuestion {
+                userQuestionsByID[question.requestID] = question
+            }
+        }
+        for msg in authoritative {
+            if let question = msg.userQuestion {
+                userQuestionsByID[question.requestID] = question
+            }
+        }
+    }
+
+    /// Refresh any locally-pending questions for `conversationID` that were not
+    /// carried in an incremental delta fetch (e.g., answered on another client or
+    /// from a push notification while the app was backgrounded).
+    private func reconcilePendingUserQuestions(
+        conversationID id: String,
+        skipping alreadyUpdatedIDs: Set<String>
+    ) async {
+        var pendingIDs: Set<String> = []
+        for (requestID, question) in userQuestionsByID
+            where question.status == .pending
+                && question.conversationID == id
+                && !alreadyUpdatedIDs.contains(requestID)
+        {
+            pendingIDs.insert(requestID)
+        }
+        for msg in messages {
+            if let question = msg.userQuestion,
+               question.status == .pending,
+               question.conversationID == id,
+               !alreadyUpdatedIDs.contains(question.requestID)
+            {
+                pendingIDs.insert(question.requestID)
+            }
+        }
+        guard !pendingIDs.isEmpty else {
+            return
+        }
+        for requestID in pendingIDs {
+            guard self.conversationID == id else {
+                return
+            }
+            if let refreshed = try? await apiClient.fetchUserQuestion(requestID: requestID) {
+                guard self.conversationID == id else {
+                    return
+                }
+                upsertUserQuestion(refreshed)
+            }
         }
     }
 

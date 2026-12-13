@@ -339,10 +339,128 @@ final class AskUserQuestionTests: XCTestCase {
     }
     """
 
+    func testCollectStructuredAnswersIgnoresHiddenOtherText() {
+        let questions = [
+            ChatUserQuestionItem(
+                id: "day",
+                header: "Day",
+                question: "Which day?",
+                options: [
+                    ChatUserQuestionOption(label: "Saturday", description: nil),
+                    ChatUserQuestionOption(label: "Sunday", description: nil),
+                ],
+                multiSelect: false,
+                allowOther: true
+            ),
+            ChatUserQuestionItem(
+                id: "time",
+                header: "Time",
+                question: "Which time?",
+                options: [
+                    ChatUserQuestionOption(label: "Morning", description: nil),
+                    ChatUserQuestionOption(label: "Evening", description: nil),
+                ],
+                multiSelect: false,
+                allowOther: true
+            ),
+        ]
+
+        // Hidden custom text on "day" must be ignored once Other is closed.
+        let collected = AskUserQuestionCardView.collectStructuredAnswers(
+            questions: questions,
+            selectedByQ: ["day": ["Sunday"]],
+            otherOpenByQ: ["day": false, "time": true],
+            otherTextByQ: ["day": "Friday", "time": "Late afternoon"]
+        )
+
+        XCTAssertEqual(collected["day"], ["Sunday"])
+        XCTAssertEqual(collected["time"], ["Late afternoon"])
+    }
+
+    func testReconcileUserQuestionsOverwritesStalePendingCacheWithAnsweredHistory() {
+        seedStoredAuth()
+        let authManager = makeAuthManager()
+        let vm = ChatViewModel(authManager: authManager)
+
+        let item = ChatUserQuestionItem(
+            id: "q1",
+            header: "Day",
+            question: "Which day?",
+            options: [
+                ChatUserQuestionOption(label: "Saturday", description: nil),
+                ChatUserQuestionOption(label: "Sunday", description: nil),
+            ],
+            multiSelect: false,
+            allowOther: true
+        )
+        let pending = ChatUserQuestion(
+            requestID: "q_stale_1",
+            status: .pending,
+            conversationID: "conv_1",
+            turnID: "t_1",
+            toolCallID: nil,
+            processingProfileID: nil,
+            title: "Pick a day",
+            questions: [item],
+            answers: nil,
+            answerText: nil,
+            answerTurnID: nil,
+            answeredAt: nil,
+            answeredViaInterface: nil,
+            createdAt: nil,
+            updatedAt: nil
+        )
+        let answered = ChatUserQuestion(
+            requestID: "q_stale_1",
+            status: .answered,
+            conversationID: "conv_1",
+            turnID: "t_1",
+            toolCallID: nil,
+            processingProfileID: nil,
+            title: "Pick a day",
+            questions: [item],
+            answers: ["q1": ["Sunday"]],
+            answerText: "Sunday",
+            answerTurnID: "t_2",
+            answeredAt: Date(),
+            answeredViaInterface: "web",
+            createdAt: nil,
+            updatedAt: nil
+        )
+
+        // Simulate stale pending entry left behind after a missed SSE answer event.
+        vm.userQuestionsByID[pending.requestID] = pending
+
+        let historyMessage = ChatMessage(
+            id: "msg_10",
+            role: .assistant,
+            text: "Pick a day",
+            createdAt: Date(),
+            toolCalls: [],
+            attachments: [],
+            isLoading: false,
+            status: .complete,
+            userQuestionID: answered.requestID,
+            userQuestion: answered
+        )
+        vm.reconcileUserQuestions(
+            from: [historyMessage],
+            authoritative: [historyMessage],
+            replace: true
+        )
+
+        XCTAssertEqual(vm.userQuestionsByID["q_stale_1"]?.status, .answered)
+        XCTAssertEqual(vm.userQuestionsByID["q_stale_1"]?.answerText, "Sunday")
+    }
+
     private func seedStoredAuth() {
         UserDefaults.standard.set("https://assistant.example.test", forKey: "fa_server_url")
-        KeychainHelper.save(key: "fa_access_token", string: "test-access-token")
+        KeychainHelper.save(key: "fa_api_token", string: "test-api-token")
         KeychainHelper.save(key: "fa_refresh_token", string: "test-refresh-token")
+        UserDefaults.standard.set(
+            ISO8601DateFormatter().string(from: Date().addingTimeInterval(7200)),
+            forKey: "fa_token_expiry"
+        )
     }
 
     private func makeAuthManager() -> AuthManager {
@@ -355,7 +473,8 @@ final class AskUserQuestionTests: XCTestCase {
 
     private func resetStoredAuth() {
         UserDefaults.standard.removeObject(forKey: "fa_server_url")
-        KeychainHelper.delete(key: "fa_access_token")
+        UserDefaults.standard.removeObject(forKey: "fa_token_expiry")
+        KeychainHelper.delete(key: "fa_api_token")
         KeychainHelper.delete(key: "fa_refresh_token")
     }
 
