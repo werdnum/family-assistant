@@ -83,6 +83,17 @@ struct AskUserQuestionCardView: View {
         )
     }
 
+    /// Suppress a message's text segments only when it is the persisted terminal
+    /// fallback row written solely to carry the plain-text question for non-rich
+    /// clients. Live-streamed / live-follow bubbles hold real prose and tool calls
+    /// written before `ask_user_question` and must stay visible above the card.
+    static func shouldSuppressFallbackSegments(
+        for message: ChatMessage,
+        hasLiveQuestion: Bool
+    ) -> Bool {
+        hasLiveQuestion && message.id.hasPrefix("msg_") && message.toolCalls.isEmpty
+    }
+
     static func areAllQuestionsAnswered(
         questions: [ChatUserQuestionItem],
         selectedByQ: [String: [String]],

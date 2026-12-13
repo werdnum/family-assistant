@@ -425,6 +425,42 @@ final class AskUserQuestionTests: XCTestCase {
         XCTAssertEqual(startedThread?.includeContext, true)
     }
 
+    func testShouldSuppressFallbackSegmentsPreservesStreamedProse() {
+        let liveMessage = ChatMessage(
+            id: "local_assistant_1",
+            role: .assistant,
+            text: "I checked your calendar and found two open slots.",
+            createdAt: Date(),
+            toolCalls: [],
+            attachments: [],
+            isLoading: false,
+            status: .running
+        )
+        XCTAssertFalse(
+            AskUserQuestionCardView.shouldSuppressFallbackSegments(
+                for: liveMessage,
+                hasLiveQuestion: true
+            )
+        )
+
+        let persistedFallback = ChatMessage(
+            id: "msg_42",
+            role: .assistant,
+            text: "Which day works best?\n  1. Saturday\n  2. Sunday",
+            createdAt: Date(),
+            toolCalls: [],
+            attachments: [],
+            isLoading: false,
+            status: .complete
+        )
+        XCTAssertTrue(
+            AskUserQuestionCardView.shouldSuppressFallbackSegments(
+                for: persistedFallback,
+                hasLiveQuestion: true
+            )
+        )
+    }
+
     func testReconcileUserQuestionsOverwritesStalePendingCacheWithAnsweredHistory() {
         seedStoredAuth()
         let authManager = makeAuthManager()

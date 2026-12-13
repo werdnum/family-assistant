@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { AskUserQuestionCard } from '../AskUserQuestionCard';
 import { SuggestedResponseChips } from '../SuggestedResponseChips';
+import { shouldSuppressQuestionFallbackContent } from '../Thread';
 import type { UserQuestion } from '../types';
 import { UserQuestionProvider } from '../UserQuestionContext';
 
@@ -235,5 +236,32 @@ describe('SuggestedResponseChips', () => {
 
     await user.click(screen.getByTestId('suggested-response-chip-1'));
     expect(sendSuggestedResponse).toHaveBeenCalledWith('Add reminder', 42);
+  });
+});
+
+describe('shouldSuppressQuestionFallbackContent', () => {
+  it('preserves streamed prose and tool calls while suppressing persisted fallback rows', () => {
+    // Live-streamed message (no persisted internal_id) keeps its prose and tool calls visible.
+    expect(
+      shouldSuppressQuestionFallbackContent(true, undefined, [
+        { type: 'text', text: 'I found two open slots this weekend.' },
+        { type: 'tool-call', toolName: 'ask_user_question' },
+      ])
+    ).toBe(false);
+
+    // Persisted fallback row (internal_id set, no tool calls) suppresses redundant plain text.
+    expect(
+      shouldSuppressQuestionFallbackContent(true, 101, [
+        { type: 'text', text: 'Which day works best?\n  1. Saturday\n  2. Sunday' },
+      ])
+    ).toBe(true);
+
+    // Any persisted row that carries tool calls still renders them.
+    expect(
+      shouldSuppressQuestionFallbackContent(true, 100, [
+        { type: 'text', text: 'Checking calendar…' },
+        { type: 'tool-call', toolName: 'ask_user_question' },
+      ])
+    ).toBe(false);
   });
 });

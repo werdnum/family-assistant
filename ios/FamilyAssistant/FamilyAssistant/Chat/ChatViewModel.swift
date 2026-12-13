@@ -5933,7 +5933,9 @@ final class ChatViewModel {
             }
         case .userQuestionRequest, .userQuestionAnswered:
             if let question = event.userQuestion {
+                flushPendingTextNow()
                 userQuestionsByID[question.requestID] = question
+                messages[index].isLoading = false
                 messages[index].userQuestionID = question.requestID
                 messages[index].userQuestion = question
             }
@@ -6058,7 +6060,7 @@ final class ChatViewModel {
         if let index = messages.firstIndex(where: { $0.id == assistantMessageID }) {
             messages[index].isLoading = false
             messages[index].status = messages[index].status == .failed ? .failed : .complete
-            if messages[index].text.isEmpty && messages[index].toolCalls.isEmpty {
+            if messages[index].text.isEmpty && messages[index].toolCalls.isEmpty && messages[index].userQuestion == nil {
                 messages[index].text = "Done."
             }
         }

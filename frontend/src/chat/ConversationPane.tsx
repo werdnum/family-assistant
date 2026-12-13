@@ -1508,15 +1508,23 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       if (!targetId) {
         return prev;
       }
-      return prev.map((msg) =>
-        msg.id === targetId
-          ? {
-              ...msg,
-              user_question_id: question.request_id,
-              user_question: question,
-            }
-          : msg
-      );
+      return prev.map((msg) => {
+        if (msg.id !== targetId) {
+          return msg;
+        }
+        const isLoadingPlaceholderOnly =
+          Array.isArray(msg.content) &&
+          msg.content.length === 1 &&
+          msg.content[0]?.type === 'text' &&
+          msg.content[0]?.text === LOADING_MARKER;
+        return {
+          ...msg,
+          content: isLoadingPlaceholderOnly ? [] : msg.content,
+          isLoading: false,
+          user_question_id: question.request_id,
+          user_question: question,
+        };
+      });
     });
   }, []);
 

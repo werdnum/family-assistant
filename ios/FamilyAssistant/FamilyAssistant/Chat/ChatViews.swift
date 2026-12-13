@@ -907,21 +907,15 @@ struct MessageBubble: View {
             let liveQuestion: ChatUserQuestion? =
                 message.userQuestionID.flatMap { retryViewModel?.userQuestionsByID[$0] }
                 ?? message.userQuestion
+            let suppressFallbackSegments = AskUserQuestionCardView.shouldSuppressFallbackSegments(
+                for: message,
+                hasLiveQuestion: liveQuestion != nil
+            )
 
             if message.isLoading && message.text.isEmpty && message.toolCalls.isEmpty && liveQuestion == nil {
                 LoadingDotsView()
             }
-            if let liveQuestion {
-                AskUserQuestionCardView(question: liveQuestion) { answers, freeText, optionIndex in
-                    guard let retryViewModel else { return }
-                    try await retryViewModel.answerQuestion(
-                        liveQuestion,
-                        answers: answers,
-                        freeText: freeText,
-                        optionIndex: optionIndex
-                    )
-                }
-            } else {
+            if !suppressFallbackSegments {
                 // Text and tool calls in the order they happened, so text written
                 // after a lookup sits below it.
                 ForEach(message.segments) { segment in
@@ -954,6 +948,17 @@ struct MessageBubble: View {
                             }
                         }
                     }
+                }
+            }
+            if let liveQuestion {
+                AskUserQuestionCardView(question: liveQuestion) { answers, freeText, optionIndex in
+                    guard let retryViewModel else { return }
+                    try await retryViewModel.answerQuestion(
+                        liveQuestion,
+                        answers: answers,
+                        freeText: freeText,
+                        optionIndex: optionIndex
+                    )
                 }
             }
             if let suggestions = message.suggestedResponses,
