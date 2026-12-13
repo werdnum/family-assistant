@@ -118,6 +118,8 @@ def test_shipped_coder_profile_grants_no_family_assistant_tools(
         "report_technical_problem",
         "finish_thread",
         "execute_script",
+        "ask_user_question",
+        "suggest_responses",
     }
 
 

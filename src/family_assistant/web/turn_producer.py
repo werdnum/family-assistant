@@ -52,6 +52,10 @@ from family_assistant.services.confirmation_waiters import (
 )
 from family_assistant.services.notification_targets import notify_conversation
 from family_assistant.services.notifier import MESSAGE_CATEGORY, NotificationMetadata
+from family_assistant.services.user_question_service import (
+    MAX_NOTIFICATION_OPTIONS,
+    format_question_notification,
+)
 from family_assistant.storage.database import Database
 from family_assistant.tools.confirmation import render_tool_confirmation
 from family_assistant.tools.outcomes import classify_tool_outcome
@@ -369,6 +373,8 @@ async def run_turn_producer(
         # matching what the old streaming endpoint put on its final event.
         # ast-grep-ignore: no-dict-any - holds the provider's reasoning_info blob (token counts, model id, optional vendor fields) passed through verbatim to turn_ended
         last_reasoning_info: dict[str, Any] | None = None
+        asked_user_question_id: str | None = None
+        turn_suggested_responses: list[str] | None = None
 
         async for event in processing_service.handle_chat_interaction_stream(
             db_context=stream_db_context,
@@ -400,6 +406,17 @@ async def run_turn_producer(
                 record = hub.get_turn(conversation_id, turn_id)
                 if record is not None:
                     record.error_reported = True
+            if event.type == "done" and event.metadata:
+                raw_question = event.metadata.get("user_question")
+                if isinstance(raw_question, dict):
+                    raw_req_id = raw_question.get("request_id")
+                    if isinstance(raw_req_id, str) and raw_req_id:
+                        asked_user_question_id = raw_req_id
+                raw_suggestions = event.metadata.get("suggested_responses")
+                if isinstance(raw_suggestions, list) and raw_suggestions:
+                    turn_suggested_responses = [
+                        s for s in raw_suggestions if isinstance(s, str)
+                    ]
             reasoning_info = await _publish_llm_event(
                 hub=hub,
                 conversation_id=conversation_id,
@@ -460,6 +477,8 @@ async def run_turn_producer(
                 conversation_id=conversation_id,
                 turn_id=turn_id,
                 reply_text="".join(final_reply_parts).strip(),
+                asked_user_question_id=asked_user_question_id,
+                suggested_responses=turn_suggested_responses,
             )
 
     try:
@@ -890,6 +909,22 @@ async def _publish_llm_event(
                     },
                 )
         if event.metadata:
+            raw_suggestions = event.metadata.get("suggested_responses")
+            if isinstance(raw_suggestions, list) and raw_suggestions:
+                await hub.publish(
+                    conversation_id,
+                    "suggested_responses",
+                    turn_id=turn_id,
+                    payload={"suggestions": list(raw_suggestions)},
+                )
+            raw_question = event.metadata.get("user_question")
+            if isinstance(raw_question, dict):
+                await hub.publish(
+                    conversation_id,
+                    "user_question_request",
+                    turn_id=turn_id,
+                    payload=dict(raw_question),
+                )
             reasoning_info = event.metadata.get("reasoning_info")
             # MessageReasoningInfo is a TypedDict; widen to a plain dict so the
             # hub stays decoupled from the LLM message types and the payload
@@ -937,23 +972,70 @@ async def _notify_disconnected_reply(
     conversation_id: str,
     turn_id: str,
     reply_text: str,
+    asked_user_question_id: str | None = None,
+    suggested_responses: list[str] | None = None,
 ) -> None:
-    """Deliver a completed assistant reply via push when no subscriber acked.
+    """Deliver a completed assistant reply or pending question via push when no subscriber acked.
 
     Same contract as the original chat_api implementation: skip if there's
-    no reply text and no notifier configured. The ack check happens upstream
-    (``hub.wait_for_delivery``) so by the time this fires we know the live
-    stream did NOT deliver the turn end to anyone listening.
+    no reply text (nor pending question) and no notifier configured. The ack
+    check happens upstream (``hub.wait_for_delivery``) so by the time this
+    fires we know the live stream did NOT deliver the turn end to anyone
+    listening.
     """
     notifier = getattr(web_chat_interface, "notifier", None)
-    if not reply_text or notifier is None:
+    if notifier is None:
         log_turn_event(
             "push_skipped",
             conversation_id=conversation_id,
             turn_id=turn_id,
-            reason="no_reply_text" if not reply_text else "no_notifier",
+            reason="no_notifier",
         )
         return
+
+    if asked_user_question_id:
+        question_row = await db_context.user_questions.get(asked_user_question_id)
+        if question_row is not None and question_row["status"] == "pending":
+            title, body, metadata = format_question_notification(question_row)
+            try:
+                dispatched = await notify_conversation(
+                    notifier,
+                    db_context,
+                    interface_type=interface_type,
+                    conversation_id=conversation_id,
+                    title=title,
+                    body=body,
+                    metadata=metadata,
+                )
+            except Exception:
+                log_turn_event(
+                    "push_failed", conversation_id=conversation_id, turn_id=turn_id
+                )
+                logger.warning(
+                    "Failed to send question push notification for conv=%s",
+                    conversation_id,
+                    exc_info=True,
+                )
+            else:
+                log_turn_event(
+                    "push_sent" if dispatched else "push_skipped",
+                    conversation_id=conversation_id,
+                    turn_id=turn_id,
+                    reason=None if dispatched else "not_dispatched",
+                )
+            return
+
+    if not reply_text:
+        log_turn_event(
+            "push_skipped",
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            reason="no_reply_text",
+        )
+        return
+    clean_suggestions = (
+        suggested_responses[:MAX_NOTIFICATION_OPTIONS] if suggested_responses else None
+    )
     try:
         dispatched = await notify_conversation(
             notifier,
@@ -966,6 +1048,9 @@ async def _notify_disconnected_reply(
                 category=MESSAGE_CATEGORY,
                 conversation_id=conversation_id,
                 turn_id=turn_id,
+                suggested_responses=clean_suggestions,
+                allow_free_text=True if clean_suggestions else None,
+                mutable_content=True if clean_suggestions else None,
             ),
         )
     except Exception:

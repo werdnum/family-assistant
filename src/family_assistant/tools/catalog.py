@@ -250,6 +250,11 @@ from family_assistant.tools.threads import (
     read_home_messages_tool,
     start_thread_tool,
 )
+from family_assistant.tools.user_interaction import (
+    USER_INTERACTION_TOOLS_DEFINITION,
+    ask_user_question_tool,
+    suggest_responses_tool,
+)
 from family_assistant.tools.video_generation import (
     VIDEO_GENERATION_TOOLS_DEFINITION,
     generate_video_tool,
@@ -322,6 +327,7 @@ _LOCAL_TOOL_DEFINITIONS: list[ToolDefinition] = (
     + MEMORY_TOOLS_DEFINITION
     + SERVICE_TOOLS_DEFINITION
     + THREAD_TOOLS_DEFINITION
+    + USER_INTERACTION_TOOLS_DEFINITION
     + TASK_TOOLS_DEFINITION
     + DOCUMENT_TOOLS_DEFINITION
     + EVENT_TOOLS_DEFINITION
@@ -383,6 +389,8 @@ _LOCAL_TOOL_IMPLEMENTATIONS: dict[str, ToolImplementation] = {
     "delegate_to_service": delegate_to_service_tool,
     "start_thread": start_thread_tool,
     "finish_thread": finish_thread_tool,
+    "ask_user_question": ask_user_question_tool,
+    "suggest_responses": suggest_responses_tool,
     "list_threads": list_threads_tool,
     "read_home_messages": read_home_messages_tool,
     "get_delegation_status": get_delegation_status_tool,
@@ -576,6 +584,18 @@ _CORE_TOOL_METADATA_BY_NAME: dict[str, LocalToolMetadata] = {
     # thread's own message into the user's own Home, carrying its taint.
     "finish_thread": _metadata(
         ToolTag.STATE_CHANGING,
+        ToolTag.OUTPUT_TRUSTED,
+    ),
+    # Presents structured questions to the authenticated user and pauses the
+    # turn; carries no external/state sink so tainted turns can ask the user
+    # for explicit authorization.
+    "ask_user_question": _metadata(
+        ToolTag.READ_ONLY,
+        ToolTag.OUTPUT_TRUSTED,
+    ),
+    # Attaches lightweight 1-tap suggested response chips to the turn's reply.
+    "suggest_responses": _metadata(
+        ToolTag.READ_ONLY,
         ToolTag.OUTPUT_TRUSTED,
     ),
     # OUTPUT_TRUSTED: like list_delegations, the tool adds each fact's own taint

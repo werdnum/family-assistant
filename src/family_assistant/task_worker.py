@@ -212,6 +212,10 @@ from family_assistant.services.turn_resumption import (
     resumed_model_selection,
 )
 from family_assistant.services.user_identity import UserIdentityResolver
+from family_assistant.services.user_question_service import (
+    MAX_NOTIFICATION_OPTIONS,
+    format_question_notification,
+)
 from family_assistant.storage.database import (
     Database,
     DatabaseExecutor,
@@ -1687,6 +1691,50 @@ async def _send_llm_callback_reply(
         ) from e
 
 
+async def _build_callback_notification(
+    db_context: Database,
+    *,
+    conversation_id: str,
+    content: str | None,
+    assistant_message_internal_id: int,
+) -> tuple[str, str, NotificationMetadata]:
+    """Build push notification fields from a persisted callback assistant row."""
+    row = await db_context.message_history.get_row_by_internal_id(
+        assistant_message_internal_id
+    )
+    row_turn_id = (
+        str(row["turn_id"]) if row is not None and row.get("turn_id") else None
+    )
+    raw_question_id = row.get("user_question_id") if row is not None else None
+    question_id = str(raw_question_id) if raw_question_id else None
+    if question_id:
+        question_row = await db_context.user_questions.get(question_id)
+        if question_row is not None and question_row["status"] == "pending":
+            return format_question_notification(question_row)
+
+    raw_suggestions = row.get("suggested_responses") if row is not None else None
+    clean_suggestions: list[str] | None = None
+    if isinstance(raw_suggestions, list):
+        candidates = [
+            s.strip() for s in raw_suggestions if isinstance(s, str) and s.strip()
+        ]
+        if candidates:
+            clean_suggestions = candidates[:MAX_NOTIFICATION_OPTIONS]
+
+    return (
+        "New message",
+        content or "",
+        NotificationMetadata(
+            category=MESSAGE_CATEGORY,
+            conversation_id=conversation_id,
+            turn_id=row_turn_id,
+            suggested_responses=clean_suggestions,
+            allow_free_text=True if clean_suggestions else None,
+            mutable_content=True if clean_suggestions else None,
+        ),
+    )
+
+
 async def _deliver_llm_callback_reply(
     *,
     db_context: Database,
@@ -1720,7 +1768,18 @@ async def _deliver_llm_callback_reply(
         # The turn already saved this reply where these clients read it, so
         # sending would save it again and show it twice. The row's own id is
         # what send_message would have returned for a fresh save.
-        await chat_interface.announce_persisted_message(conversation_id, content or "")
+        title, body, metadata = await _build_callback_notification(
+            db_context,
+            conversation_id=conversation_id,
+            content=content,
+            assistant_message_internal_id=assistant_message_internal_id,
+        )
+        await chat_interface.announce_persisted_message(
+            conversation_id,
+            body,
+            notification_title=title,
+            notification_metadata=metadata,
+        )
         sent_message_id = str(assistant_message_internal_id)
     else:
         sent_message_id = await _send_llm_callback_reply(

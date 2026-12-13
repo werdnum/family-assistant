@@ -80,6 +80,7 @@ from family_assistant.storage.types import (
     MessageHistoryRow,
     ReviewRejectionNoticeDict,
 )
+from family_assistant.storage.user_questions import user_questions_table
 from family_assistant.storage.vector import delete_documents_by_source
 
 logger = logging.getLogger(__name__)
@@ -1328,6 +1329,8 @@ class MessageHistoryRepository(BaseRepository):
         error_traceback: str | None = None
         provider_metadata: ProviderMetadataDict | GeminiProviderMetadata | None = None
         activated_tools: list[str] | None = None
+        suggested_responses: list[str] | None = None
+        user_question_id: str | None = None
         taint_metadata = getattr(message, "taint_metadata", None)
         if isinstance(message, UserMessage):
             taint_metadata = message.authorship_taint_metadata
@@ -1365,6 +1368,8 @@ class MessageHistoryRepository(BaseRepository):
         if isinstance(message, AssistantMessage):
             tool_calls = message.tool_calls
             provider_metadata = message.provider_metadata
+            suggested_responses = message.suggested_responses
+            user_question_id = message.user_question_id
         elif isinstance(message, ToolMessage):
             tool_call_id = message.tool_call_id
             tool_name = message.name
@@ -1398,6 +1403,8 @@ class MessageHistoryRepository(BaseRepository):
             provider_metadata=provider_metadata,
             taint_metadata=taint_metadata,
             activated_tools=activated_tools,
+            suggested_responses=suggested_responses,
+            user_question_id=user_question_id,
         )
 
     async def _insert_message(
@@ -1423,6 +1430,8 @@ class MessageHistoryRepository(BaseRepository):
         provider_metadata: ProviderMetadataDict | GeminiProviderMetadata | None = None,
         taint_metadata: TaintMetadata | None = None,
         activated_tools: list[str] | None = None,
+        suggested_responses: list[str] | None = None,
+        user_question_id: str | None = None,
     ) -> int:
         """
         Internal method that serializes and inserts a message into the database.
@@ -1478,6 +1487,8 @@ class MessageHistoryRepository(BaseRepository):
             if taint_metadata is not None
             else None,
             "user_id": user_id,
+            "suggested_responses": suggested_responses,
+            "user_question_id": user_question_id,
         }
 
         # Remove None values except for fields that explicitly allow None
@@ -2417,6 +2428,7 @@ class MessageHistoryRepository(BaseRepository):
                     processing_profile_id=destination_profile_id,
                     turn_id=moved_turn_id,
                     timestamp=_nth_copy_time(now, index),
+                    preserve_user_question_id=True,
                 )
                 await txn.execute(
                     update(attachment_metadata_table)
@@ -2427,6 +2439,22 @@ class MessageHistoryRepository(BaseRepository):
                     )
                 )
                 copied.append(copy_id)
+            moved_question_ids = [
+                str(row["user_question_id"])
+                for row in rows
+                if row.get("user_question_id") is not None
+            ]
+            if moved_question_ids:
+                await txn.execute(
+                    update(user_questions_table)
+                    .where(user_questions_table.c.id.in_(moved_question_ids))
+                    .values(
+                        conversation_id=destination_conversation_id,
+                        processing_profile_id=destination_profile_id,
+                        turn_id=moved_turn_id,
+                        updated_at=now,
+                    )
+                )
             deleted = await txn.execute(
                 message_history_table.delete().where(
                     message_history_table.c.internal_id.in_([
@@ -2706,11 +2734,15 @@ class MessageHistoryRepository(BaseRepository):
         processing_profile_id: str,
         turn_id: str,
         timestamp: datetime,
+        preserve_user_question_id: bool = False,
     ) -> int:
         """Insert ``row`` verbatim at the top level of another conversation.
 
         Interface message ids and thread roots point into the source
-        conversation, so they are not carried.
+        conversation, so they are not carried. ``user_question_id`` is only
+        carried when the turn itself is being moved (which also relocates the
+        linked ``user_questions`` row) so copied turns never duplicate an
+        actionable prompt pointing back at the source conversation.
         """
         values = {
             column.name: row[column.name]
@@ -2726,6 +2758,8 @@ class MessageHistoryRepository(BaseRepository):
             interface_message_id=None,
             thread_root_id=None,
         )
+        if not preserve_user_question_id:
+            values["user_question_id"] = None
         metadata = row["provider_metadata"]
         if isinstance(metadata, dict) and metadata.get("provider") == "anthropic":
             # Anthropic thinking blocks are bound to the history before them,
@@ -3848,6 +3882,18 @@ class MessageHistoryRepository(BaseRepository):
 
             msg["provider_metadata"] = provider_metadata
 
+        # Handle suggested_responses deserialization
+        if isinstance(msg.get("suggested_responses"), str):
+            try:
+                msg["suggested_responses"] = json.loads(
+                    cast("str", msg["suggested_responses"])
+                )
+            except json.JSONDecodeError:
+                self._logger.warning(
+                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
+                )
+                msg["suggested_responses"] = None
+
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
         )
@@ -3999,6 +4045,18 @@ class MessageHistoryRepository(BaseRepository):
             # (it has a different structure than tool-call-level provider_metadata)
             msg["provider_metadata"] = provider_metadata
 
+        # Handle suggested_responses deserialization
+        if isinstance(msg.get("suggested_responses"), str):
+            try:
+                msg["suggested_responses"] = json.loads(
+                    cast("str", msg["suggested_responses"])
+                )
+            except json.JSONDecodeError:
+                self._logger.warning(
+                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
+                )
+                msg["suggested_responses"] = None
+
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
         )
@@ -4081,6 +4139,8 @@ class MessageHistoryRepository(BaseRepository):
                 provider_metadata=msg.get("provider_metadata"),
                 taint_metadata=msg.get("taint_metadata"),
                 ended_quietly=bool(msg.get("is_internal")),
+                suggested_responses=msg.get("suggested_responses"),
+                user_question_id=msg.get("user_question_id"),
             )
         elif role == "tool":
             return ToolMessage(

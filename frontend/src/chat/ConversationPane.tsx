@@ -29,6 +29,7 @@ import {
 } from './chatControls';
 import { type ConversationDraft, type TurnToFollow, useChatShell } from './chatShell';
 import { LOADING_MARKER } from './constants';
+import { redirectToLogin } from './conversationStream';
 import {
   type HomeTurnActions,
   HomeTurnActionsContext,
@@ -52,6 +53,7 @@ import { ThreadBanner } from './ThreadBanner';
 import { ThreadErrorBoundary } from './ThreadErrorBoundary';
 import { ThreadStateDot } from './ThreadStateDot';
 import { ToolConfirmationProvider } from './ToolConfirmationContext';
+import { type AnswerUserQuestionPayload, UserQuestionProvider } from './UserQuestionContext';
 import { markThreadDone, type ThreadAttachment } from './threadsApi';
 import { ThreadsContext } from './threadsContext';
 import { isTerminalToolOutcome, type TerminalToolOutcome } from './toolOutcome';
@@ -66,6 +68,7 @@ import {
   MessageReasoningInfo,
   ThreadSummary,
   TurnRating,
+  type UserQuestion,
 } from './types';
 import { useConversationShareLink } from './useConversationShareLink';
 import { useLiveMessageUpdates } from './useLiveMessageUpdates';
@@ -750,7 +753,8 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       profileId: string,
       text: string,
       attachments: ThreadAttachment[],
-      pickedTier: string | null | undefined
+      pickedTier: string | null | undefined,
+      anchorMessageId?: number
     ) => Promise<void>
   >(async () => {});
   const abandonSendAsThreadRef = useRef<() => void>(() => {});
@@ -758,6 +762,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   // as a turn of its thread, instead of starting a new one.
   const [replyTarget, setReplyTarget] = useState<ThreadSummary | null>(null);
   const replyTargetRef = useRef<ThreadSummary | null>(null);
+  const [questionsById, setQuestionsById] = useState<Map<string, UserQuestion>>(() => new Map());
   replyTargetRef.current = isHome ? replyTarget : null;
   const toolCallMessageIdRef = useRef<string | null>(null);
   const lastStreamingErrorRef = useRef<string | null>(null);
@@ -1492,6 +1497,62 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     []
   );
 
+  const handleUserQuestionRequest = useCallback((question: UserQuestion) => {
+    setQuestionsById((prev) => {
+      const next = new Map(prev);
+      next.set(question.request_id, question);
+      return next;
+    });
+    setMessages((prev) => {
+      const targetId = streamingMessageIdRef.current;
+      if (!targetId) {
+        return prev;
+      }
+      return prev.map((msg) => {
+        if (msg.id !== targetId) {
+          return msg;
+        }
+        const isLoadingPlaceholderOnly =
+          Array.isArray(msg.content) &&
+          msg.content.length === 1 &&
+          msg.content[0]?.type === 'text' &&
+          msg.content[0]?.text === LOADING_MARKER;
+        return {
+          ...msg,
+          content: isLoadingPlaceholderOnly ? [] : msg.content,
+          isLoading: false,
+          user_question_id: question.request_id,
+          user_question: question,
+        };
+      });
+    });
+  }, []);
+
+  const handleUserQuestionAnswered = useCallback((question: UserQuestion) => {
+    setQuestionsById((prev) => {
+      const next = new Map(prev);
+      next.set(question.request_id, question);
+      return next;
+    });
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.user_question_id === question.request_id ? { ...msg, user_question: question } : msg
+      )
+    );
+  }, []);
+
+  const handleSuggestedResponses = useCallback((suggestions: string[]) => {
+    setMessages((prev) => {
+      const targetId = streamingMessageIdRef.current;
+      if (!targetId) {
+        return prev;
+      }
+      return prev.map((msg) =>
+        msg.id === targetId ? { ...msg, suggested_responses: suggestions } : msg
+      );
+    });
+  }, []);
+
   // Initialize streaming hook
   const { sendStreamingMessage, cancelStream, stopTurn, steerStream, isStreaming } =
     useStreamingResponse({
@@ -1502,6 +1563,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       onToolCall: handleStreamingToolCall,
       onToolConfirmationRequest: onConfirmationRequest,
       onToolConfirmationResult: onConfirmationResult,
+      onUserQuestionRequest: handleUserQuestionRequest,
+      onUserQuestionAnswered: handleUserQuestionAnswered,
+      onSuggestedResponses: handleSuggestedResponses,
       onUserInput: handleStreamingUserInput,
       onCancelled: handleStreamingCancelled,
       onBrowserFrame: handleBrowserFrame,
@@ -1891,6 +1955,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               started_thread: msg.started_thread ?? undefined,
               review_rejection: msg.review_rejection ?? undefined,
               feedback: msg.feedback ?? undefined,
+              suggested_responses: msg.suggested_responses ?? undefined,
+              user_question_id: msg.user_question_id ?? undefined,
+              user_question: msg.user_question ?? undefined,
             });
             return;
           }
@@ -1963,8 +2030,28 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
             started_thread: msg.started_thread ?? undefined,
             review_rejection: msg.review_rejection ?? undefined,
             feedback: msg.feedback ?? undefined,
+            suggested_responses: msg.suggested_responses ?? undefined,
+            user_question_id: msg.user_question_id ?? undefined,
+            user_question: msg.user_question ?? undefined,
           });
         });
+
+        // Hydrate live questions map from persisted messages.
+        const loadedQuestions: UserQuestion[] = [];
+        for (const msg of processedMessages) {
+          if (msg.user_question) {
+            loadedQuestions.push(msg.user_question);
+          }
+        }
+        if (loadedQuestions.length > 0) {
+          setQuestionsById((prev) => {
+            const next = new Map(prev);
+            for (const q of loadedQuestions) {
+              next.set(q.request_id, q);
+            }
+            return next;
+          });
+        }
 
         // Ensure all messages have content as arrays before setting
         let messagesWithArrayContent = suppressDuplicateTurnAttachments(
@@ -2730,7 +2817,8 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     threadProfileId: string,
     text: string,
     attachments: ThreadAttachment[],
-    pickedTier: string | null | undefined
+    pickedTier: string | null | undefined,
+    anchorMessageId?: number
   ) => {
     const tierState = modelTierFor(modelTierStateRef.current, conversationId, currentProfileId);
     const chosenTier = pickedTier !== undefined ? pickedTier : (tierState?.selected ?? null);
@@ -2746,6 +2834,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       text,
       attachments.map((attachment) => attachment.id),
       modelTier,
+      anchorMessageId ?? null,
     ]);
     const pending = pendingThreadStartRef.current;
     const turnId = pending?.key === key ? pending.turnId : generateUUID();
@@ -2760,6 +2849,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           turn_id: turnId,
           ...(attachments.length > 0 ? { attachments } : {}),
           ...(modelTier ? { model_tier: modelTier } : {}),
+          ...(anchorMessageId !== undefined
+            ? { anchor_message_id: anchorMessageId, include_context: true }
+            : {}),
         },
         { stayInHome: true }
       );
@@ -3053,6 +3145,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           turn_id: message.turnId,
           feedback: message.feedback,
           unrateable: message.unrateable,
+          suggested_responses: message.suggested_responses,
+          user_question_id: message.user_question_id,
+          user_question: message.user_question,
         },
       },
     };
@@ -3061,6 +3156,67 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     }
     return convertedMessage;
   }, []);
+
+  const answerQuestion = useCallback(
+    async (requestId: string, payload: AnswerUserQuestionPayload) => {
+      const response = await fetch(
+        `/api/v1/chat/questions/${encodeURIComponent(requestId)}/answer`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ interface: 'web', ...payload }),
+        }
+      );
+      if (response.status === 401) {
+        redirectToLogin();
+        return;
+      }
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(
+          typeof errBody.detail === 'string'
+            ? errBody.detail
+            : `Failed to answer question (${response.status})`
+        );
+      }
+      const data = (await response.json()) as {
+        question: UserQuestion;
+        turn_id?: string | null;
+        conversation_id: string;
+      };
+      if (data.question) {
+        handleUserQuestionAnswered(data.question);
+      }
+      if (data.conversation_id && data.conversation_id === conversationIdRef.current) {
+        void loadConversationMessages(data.conversation_id, true);
+      }
+    },
+    [handleUserQuestionAnswered, loadConversationMessages]
+  );
+
+  const sendSuggestedResponse = useCallback(
+    async (text: string, anchorMessageId?: number) => {
+      // In Home, anchor the new thread to the originating Home message so
+      // contextual chips ("Add to calendar", etc.) carry their exchange instead
+      // of opening an empty thread.
+      const homeProfileId = homeProfileIdRef.current;
+      if (homeProfileId) {
+        await sendAsThreadRef.current(homeProfileId, text, [], undefined, anchorMessageId);
+        return;
+      }
+      await handleNew({ content: [{ text }] });
+    },
+    [handleNew]
+  );
+
+  const userQuestionContextValue = useMemo(
+    () => ({
+      questionsById,
+      answerQuestion,
+      sendSuggestedResponse,
+    }),
+    [questionsById, answerQuestion, sendSuggestedResponse]
+  );
 
   // The composer Stop button (onCancel) handler. Stop the turn server-side; if
   // it could not be secured (the server also rejects the turn's pending tool
@@ -3401,13 +3557,15 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       <ThreadErrorBoundary>
         <ChatControlsContext.Provider value={chatControls}>
           <ToolConfirmationProvider value={{ pendingConfirmations, handleConfirmation }}>
-            <ThreadsContext.Provider value={threadsContextValue}>
-              <HomeTurnActionsContext.Provider value={homeTurnActions}>
-                <TurnFeedbackContext.Provider value={turnFeedback}>
-                  <Thread />
-                </TurnFeedbackContext.Provider>
-              </HomeTurnActionsContext.Provider>
-            </ThreadsContext.Provider>
+            <UserQuestionProvider value={userQuestionContextValue}>
+              <ThreadsContext.Provider value={threadsContextValue}>
+                <HomeTurnActionsContext.Provider value={homeTurnActions}>
+                  <TurnFeedbackContext.Provider value={turnFeedback}>
+                    <Thread />
+                  </TurnFeedbackContext.Provider>
+                </HomeTurnActionsContext.Provider>
+              </ThreadsContext.Provider>
+            </UserQuestionProvider>
           </ToolConfirmationProvider>
         </ChatControlsContext.Provider>
       </ThreadErrorBoundary>

@@ -65,7 +65,7 @@ def _is_permanently_invalid(status_code: int, reason: str | None) -> bool:
     )
 
 
-def _build_payload(
+def build_apns_payload(
     title: str, body: str, metadata: NotificationMetadata | None
 ) -> bytes:
     """Build the APNs JSON payload, embedding category and custom userInfo fields.
@@ -83,8 +83,14 @@ def _build_payload(
         category = fields.pop("category", None)
         if category:
             aps["category"] = category
+        mutable_content = fields.pop("mutable_content", None)
+        if mutable_content:
+            aps["mutable-content"] = 1
         payload.update(fields)
     return json.dumps(payload).encode("utf-8")
+
+
+_build_payload = build_apns_payload
 
 
 class ApnsAuthKeyError(RuntimeError):

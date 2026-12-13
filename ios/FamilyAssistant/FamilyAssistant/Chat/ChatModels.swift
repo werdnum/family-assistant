@@ -576,6 +576,144 @@ struct ChatMessage: Identifiable, Equatable {
     var reviewRejection: ChatReviewRejection? = nil
     /// The user's thumbs up or down on the turn this message belongs to.
     var feedback: ChatTurnRating? = nil
+    /// Optional one-tap suggested follow-up chips attached via suggest_responses.
+    var suggestedResponses: [String]? = nil
+    /// Durable AskUserQuestion id for a question-bearing terminal assistant message.
+    var userQuestionID: String? = nil
+    /// Hydrated AskUserQuestion payload for interactive rendering.
+    var userQuestion: ChatUserQuestion? = nil
+}
+
+struct ChatUserQuestionOption: Codable, Equatable {
+    let label: String
+    let description: String?
+}
+
+struct ChatUserQuestionItem: Codable, Equatable, Identifiable {
+    let id: String
+    let header: String
+    let question: String
+    let options: [ChatUserQuestionOption]
+    let multiSelect: Bool
+    let allowOther: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case header
+        case question
+        case options
+        case multiSelect = "multi_select"
+        case allowOther = "allow_other"
+    }
+
+    init(
+        id: String,
+        header: String,
+        question: String,
+        options: [ChatUserQuestionOption],
+        multiSelect: Bool = false,
+        allowOther: Bool = true
+    ) {
+        self.id = id
+        self.header = header
+        self.question = question
+        self.options = options
+        self.multiSelect = multiSelect
+        self.allowOther = allowOther
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        header = try container.decodeIfPresent(String.self, forKey: .header) ?? ""
+        question = try container.decode(String.self, forKey: .question)
+        options = try container.decode([ChatUserQuestionOption].self, forKey: .options)
+        multiSelect = try container.decodeIfPresent(Bool.self, forKey: .multiSelect) ?? false
+        allowOther = try container.decodeIfPresent(Bool.self, forKey: .allowOther) ?? true
+    }
+}
+
+enum ChatUserQuestionStatus: String, Codable, Equatable {
+    case pending
+    case answered
+    case superseded
+    case cancelled
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = ChatUserQuestionStatus(rawValue: raw) ?? .unknown
+    }
+}
+
+struct ChatUserQuestion: Codable, Equatable, Identifiable {
+    let requestID: String
+    let status: ChatUserQuestionStatus
+    let conversationID: String
+    let turnID: String?
+    let toolCallID: String?
+    let processingProfileID: String?
+    let title: String?
+    let questions: [ChatUserQuestionItem]
+    let answers: [String: [String]]?
+    let answerText: String?
+    let answerTurnID: String?
+    let answeredAt: Date?
+    let answeredViaInterface: String?
+    let createdAt: Date?
+    let updatedAt: Date?
+
+    var id: String { requestID }
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case status
+        case conversationID = "conversation_id"
+        case turnID = "turn_id"
+        case toolCallID = "tool_call_id"
+        case processingProfileID = "processing_profile_id"
+        case title
+        case questions
+        case answers
+        case answerText = "answer_text"
+        case answerTurnID = "answer_turn_id"
+        case answeredAt = "answered_at"
+        case answeredViaInterface = "answered_via_interface"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ChatPendingUserQuestionsResponse: Decodable {
+    let questions: [ChatUserQuestion]
+}
+
+struct ChatAnswerQuestionRequest: Encodable {
+    let answers: [String: [String]]?
+    let freeText: String?
+    let optionIndex: Int?
+    let interface: String
+
+    enum CodingKeys: String, CodingKey {
+        case answers
+        case freeText = "free_text"
+        case optionIndex = "option_index"
+        case interface
+    }
+}
+
+struct ChatAnswerQuestionResponse: Decodable, Equatable {
+    let status: String
+    let question: ChatUserQuestion
+    let turnID: String?
+    let conversationID: String
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case question
+        case turnID = "turn_id"
+        case conversationID = "conversation_id"
+    }
 }
 
 /// Script review refused to run an automation: why, and the artifacts whose
@@ -1636,6 +1774,9 @@ struct ChatBackendMessage: Decodable, Equatable {
     let reviewRejection: ChatReviewRejection?
     /// The caller's rating of the row's turn, on every row of a rated turn.
     let feedback: ChatTurnRating?
+    let suggestedResponses: [String]?
+    let userQuestionID: String?
+    let userQuestion: ChatUserQuestion?
 
     enum CodingKeys: String, CodingKey {
         case internalID = "internal_id"
@@ -1656,6 +1797,9 @@ struct ChatBackendMessage: Decodable, Equatable {
         case startedThread = "started_thread"
         case reviewRejection = "review_rejection"
         case feedback
+        case suggestedResponses = "suggested_responses"
+        case userQuestionID = "user_question_id"
+        case userQuestion = "user_question"
     }
 
     init(from decoder: Decoder) throws {
@@ -1683,6 +1827,9 @@ struct ChatBackendMessage: Decodable, Equatable {
         startedThread = try container.decodeIfPresent(String.self, forKey: .startedThread)
         reviewRejection = try container.decodeIfPresent(ChatReviewRejection.self, forKey: .reviewRejection)
         feedback = try container.decodeIfPresent(ChatTurnRating.self, forKey: .feedback)
+        suggestedResponses = try container.decodeIfPresent([String].self, forKey: .suggestedResponses)
+        userQuestionID = try container.decodeIfPresent(String.self, forKey: .userQuestionID)
+        userQuestion = try container.decodeIfPresent(ChatUserQuestion.self, forKey: .userQuestion)
 
         if let content = try? container.decode(String.self, forKey: .content) {
             text = content

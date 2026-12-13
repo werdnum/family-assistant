@@ -42,6 +42,18 @@ phone's refresh token is used only with the backend, never transferred to the wa
 [user setup](../../docs/user/interfaces.md#apple-watch). Check microphone capture, speaker or
 Bluetooth playback, sign-in and calling without the phone on a physical watch before release.
 
+### Notification Service Extension (`FamilyAssistantNotificationService`)
+
+`FamilyAssistantNotificationService` (`dev.andrewgarrett.assistant.NotificationService`) is an
+embedded `UNNotificationServiceExtension` target that intercepts APNs notifications carrying
+`"mutable-content": 1`. Using the shared `NotificationShared/NotificationActionPayload.swift` logic,
+it dynamically registers per-notification `UNNotificationCategory` actions carrying exact
+`AskUserQuestion` option labels or `suggest_responses` chip labels plus an inline `Reply`
+(`UNTextInputNotificationAction`), so users can answer questions or tap suggested replies straight
+from the lock screen. No App Group or extra entitlements are required (`UNUserNotificationCenter`
+categories are shared with the host app container automatically). When changing the iOS bundle
+identifier, also update `PRODUCT_BUNDLE_IDENTIFIER` on `FamilyAssistantNotificationService`.
+
 ### Authentication Flow
 
 The app uses a PKCE-based auth flow to securely obtain API credentials:

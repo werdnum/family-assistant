@@ -904,39 +904,76 @@ struct MessageBubble: View {
             }
             .foregroundStyle(.secondary)
 
-            if message.isLoading && message.text.isEmpty && message.toolCalls.isEmpty {
+            let liveQuestion: ChatUserQuestion? =
+                message.userQuestionID.flatMap { retryViewModel?.userQuestionsByID[$0] }
+                ?? message.userQuestion
+            let suppressFallbackSegments = AskUserQuestionCardView.shouldSuppressFallbackSegments(
+                for: message,
+                hasLiveQuestion: liveQuestion != nil
+            )
+
+            if message.isLoading && message.text.isEmpty && message.toolCalls.isEmpty && liveQuestion == nil {
                 LoadingDotsView()
             }
-            // Text and tool calls in the order they happened, so text written
-            // after a lookup sits below it.
-            ForEach(message.segments) { segment in
-                switch segment {
-                case .text(_, let text):
-                    // Always route through the budgeted renderer. It decides plain
-                    // vs markdown on a bounded prefix, so a huge plain response
-                    // can't render as one unbounded `Text` and the syntax scan
-                    // stays bounded — both layout-watchdog hazards if the plain
-                    // fast path lived here.
-                    NativeMarkdownView(markdown: text)
-                case .tools(_, let toolCalls):
-                    // In Home, a call that started a thread is the thread's card,
-                    // kept out of the collapsed group so it is always visible.
-                    let split = ThreadCardSplit(
-                        toolCalls: toolCalls,
-                        showsCards: homeThreads != nil,
-                        hasThread: { homeThreads?.thread(forSourceToolCallID: $0) != nil }
-                    )
-                    if !split.otherCalls.isEmpty {
-                        ToolGroupView(
-                            toolCalls: split.otherCalls,
-                            hoistedAttachmentKeys: hoistedKeys,
-                            attachmentLoader: attachmentLoader
+            if !suppressFallbackSegments {
+                // Text and tool calls in the order they happened, so text written
+                // after a lookup sits below it.
+                ForEach(message.segments) { segment in
+                    switch segment {
+                    case .text(_, let text):
+                        // Always route through the budgeted renderer. It decides plain
+                        // vs markdown on a bounded prefix, so a huge plain response
+                        // can't render as one unbounded `Text` and the syntax scan
+                        // stays bounded — both layout-watchdog hazards if the plain
+                        // fast path lived here.
+                        NativeMarkdownView(markdown: text)
+                    case .tools(_, let toolCalls):
+                        // In Home, a call that started a thread is the thread's card,
+                        // kept out of the collapsed group so it is always visible.
+                        let split = ThreadCardSplit(
+                            toolCalls: toolCalls,
+                            showsCards: homeThreads != nil,
+                            hasThread: { homeThreads?.thread(forSourceToolCallID: $0) != nil }
                         )
-                    }
-                    if let homeThreads {
-                        ForEach(split.threadCalls) { call in
-                            ThreadCardView(call: call, store: homeThreads)
+                        if !split.otherCalls.isEmpty {
+                            ToolGroupView(
+                                toolCalls: split.otherCalls,
+                                hoistedAttachmentKeys: hoistedKeys,
+                                attachmentLoader: attachmentLoader
+                            )
                         }
+                        if let homeThreads {
+                            ForEach(split.threadCalls) { call in
+                                ThreadCardView(call: call, store: homeThreads)
+                            }
+                        }
+                    }
+                }
+            }
+            if let liveQuestion {
+                AskUserQuestionCardView(question: liveQuestion) { answers, freeText, optionIndex in
+                    guard let retryViewModel else { return }
+                    try await retryViewModel.answerQuestion(
+                        liveQuestion,
+                        answers: answers,
+                        freeText: freeText,
+                        optionIndex: optionIndex
+                    )
+                }
+            }
+            if let suggestions = message.suggestedResponses,
+               !suggestions.isEmpty,
+               let retryViewModel,
+               !retryViewModel.isStreaming,
+               retryViewModel.messages.last?.id == message.id
+            {
+                SuggestedResponseChipsView(
+                    suggestions: suggestions,
+                    disabled: retryViewModel.isSubmittingDraft
+                ) { text in
+                    let anchorID = ReadMarkerGate.persistedID(of: message.id)
+                    Task {
+                        await retryViewModel.sendSuggestedResponse(text, anchorMessageID: anchorID)
                     }
                 }
             }

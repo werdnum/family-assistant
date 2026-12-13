@@ -376,6 +376,10 @@ class AssistantMessage(BaseModel):
     # and not delivered. It is not serialized: is_internal on the saved row
     # carries the same fact, and reading the row back restores it.
     ended_quietly: bool = Field(default=False, exclude=True)
+    # Suggested 1-tap follow-up response chips attached via suggest_responses.
+    suggested_responses: list[str] | None = Field(default=None, exclude=True)
+    # Durable user_questions.id for a terminal row emitted by ask_user_question.
+    user_question_id: str | None = Field(default=None, exclude=True)
 
     model_config = ConfigDict(extra="forbid")
 

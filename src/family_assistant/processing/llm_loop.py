@@ -547,6 +547,7 @@ class LLMStreamingLoop:
         pending_attachment_ids: list[
             str
         ] = []  # Track attachment IDs from attach_to_response calls
+        pending_suggested_responses: list[str] | None = None
         can_confirm = request_confirmation_callback is not None
 
         # Activation is part of the conversation: each activating tool message
@@ -1005,6 +1006,12 @@ class LLMStreamingLoop:
                 )
                 return
 
+            is_terminal_assistant_row = not effective_tool_calls
+            row_suggested_responses = (
+                list(pending_suggested_responses)
+                if is_terminal_assistant_row and pending_suggested_responses
+                else None
+            )
             assistant_message_for_turn = AssistantMessage(
                 content=final_content,
                 tool_calls=effective_tool_calls,
@@ -1014,12 +1021,16 @@ class LLMStreamingLoop:
                 # round the loop is its own provider call, and the row saved
                 # for this message is where that call's cost and timing live.
                 reasoning_info=serialized_reasoning_info,
+                suggested_responses=row_suggested_responses,
             )
 
             # Yield a synthetic "done" event with the complete assistant message.
             done_metadata = await build_done_metadata(
                 assistant_message_for_turn, serialized_reasoning_info
             )
+            if row_suggested_responses:
+                done_metadata["suggested_responses"] = row_suggested_responses
+                pending_suggested_responses = None
 
             yield (
                 LLMStreamEvent(type="done", metadata=done_metadata),
@@ -1216,6 +1227,8 @@ class LLMStreamingLoop:
                 asyncio.create_task(_execute_tool_call(tool_call))
                 for tool_call in regular_tool_calls
             ]
+            asked_user_question: dict[str, object] | None = None
+            asked_user_question_plain_text: str | None = None
 
             try:
                 # Process results as they complete. Unexpected exceptions from
@@ -1225,6 +1238,13 @@ class LLMStreamingLoop:
                     event = result.stream_event
                     llm_message = result.llm_message
                     result.apply_attachment_updates(pending_attachment_ids)
+                    if result.suggested_responses:
+                        pending_suggested_responses = list(result.suggested_responses)
+                    if result.asked_user_question is not None:
+                        asked_user_question = result.asked_user_question
+                        asked_user_question_plain_text = (
+                            result.asked_user_question_plain_text
+                        )
 
                     # A skill loaded with get_note can declare tools or whole MCP
                     # servers in its frontmatter. They are activated here, before
@@ -1337,6 +1357,27 @@ class LLMStreamingLoop:
                         ),
                     ),
                     quiet_assistant_message,
+                )
+                return
+
+            if asked_user_question is not None:
+                question_request_id = str(asked_user_question.get("request_id") or "")
+                question_fallback_text = (
+                    asked_user_question_plain_text
+                    or "Please answer the question above."
+                )
+                question_assistant_message = AssistantMessage(
+                    content=question_fallback_text,
+                    taint_metadata=taint_tracker.snapshot().to_metadata(),
+                    user_question_id=question_request_id or None,
+                )
+                question_done_metadata = await build_done_metadata(
+                    question_assistant_message, None
+                )
+                question_done_metadata["user_question"] = asked_user_question
+                yield (
+                    LLMStreamEvent(type="done", metadata=question_done_metadata),
+                    question_assistant_message,
                 )
                 return
 

@@ -168,6 +168,7 @@ final class ChatViewModel {
     /// into the next one; returning puts it back in the composer.
     private var savedDrafts: [String: ConversationDraft] = [:]
     var pendingConfirmations: [ChatPendingConfirmation] = []
+    var userQuestionsByID: [String: ChatUserQuestion] = [:]
     /// Background delegations the open conversation is waiting on.
     private(set) var pendingDelegations: [ChatPendingDelegation] = []
     let browserLiveView: BrowserLiveViewController
@@ -1448,6 +1449,7 @@ final class ChatViewModel {
         // retry bubble / banner can't linger over an unrelated conversation.
         failedSends.removeAll()
         threadInlineMessage = nil
+        userQuestionsByID.removeAll()
     }
 
     func changeProfile(to profileID: String) {
@@ -1635,10 +1637,13 @@ final class ChatViewModel {
                 hasConversationMetadata = true
                 conversationMetadataLoadFailed = false
             }
-            replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(Self.renderMessages(
+            let rendered = Self.renderMessages(
                 from: response.messages,
                 runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
-            )))
+            )
+            let combined = withLiveFollowBubbles(rendered)
+            reconcileUserQuestions(from: combined, authoritative: rendered, replace: true)
+            replaceMessagesPreservingPagedBackWindow(combined)
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
             browserLiveView.apply(frame: response.browserView)
             await attachDiscoveredActiveTurns(response.activeTurns)
@@ -2086,6 +2091,7 @@ final class ChatViewModel {
             }
             guard !delta.isEmpty else {
                 retireBubblesWithSavedReplies()
+                await reconcilePendingUserQuestions(conversationID: id, skipping: [])
                 errorMessage = nil
                 recordAdvisorySuccess(operation: .messagesMerge)
                 return
@@ -2101,6 +2107,7 @@ final class ChatViewModel {
                 return
             }
             let rendered = Self.renderMessages(from: delta, runningTurnIDs: Self.runningTurnIDs(in: activeTurns))
+            reconcileUserQuestions(from: rendered, authoritative: rendered, replace: false)
             // Drop optimistic local placeholders now that persisted copies exist,
             // then append the fetched delta. Still-running live-follow bubbles are
             // preserved and ordered by creation time (see withLiveFollowBubbles):
@@ -2114,6 +2121,8 @@ final class ChatViewModel {
             let existingIDs = Set(merged.map(\.id))
             merged.append(contentsOf: rendered.filter { !existingIDs.contains($0.id) })
             replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(merged))
+            let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
+            await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
             persistedMessagesConversationID = id
             errorMessage = nil
             recordAdvisorySuccess(operation: .messagesMerge)
@@ -2256,6 +2265,108 @@ final class ChatViewModel {
             return
         }
         _ = await sendDraft(fallbackFromSteer: false)
+    }
+
+    func sendSuggestedResponse(_ text: String, anchorMessageID: Int? = nil) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isStreaming, !isSubmittingDraft else {
+            return
+        }
+        // Submit via the routed-prompt path so composer draft text and attachments
+        // remain untouched, and carry the originating Home message when in Home.
+        await sendDraft(
+            fallbackFromSteer: false,
+            routedPrompt: trimmed,
+            anchorMessageID: anchorMessageID
+        )
+    }
+
+    func answerQuestion(
+        _ question: ChatUserQuestion,
+        answers: [String: [String]]?,
+        freeText: String?,
+        optionIndex: Int?
+    ) async throws {
+        let response = try await apiClient.answerUserQuestion(
+            requestID: question.requestID,
+            answers: answers,
+            freeText: freeText,
+            optionIndex: optionIndex,
+            interface: "ios"
+        )
+        upsertUserQuestion(response.question)
+        if response.conversationID == currentConversationID() {
+            await mergeNewMessages(conversationID: response.conversationID, userInitiated: true)
+        }
+    }
+
+    private func upsertUserQuestion(_ question: ChatUserQuestion) {
+        userQuestionsByID[question.requestID] = question
+        for idx in messages.indices where messages[idx].userQuestionID == question.requestID {
+            messages[idx].userQuestion = question
+        }
+    }
+
+    /// Reconcile cached question state against freshly loaded messages so a missed
+    /// `user_question_answered` SSE event cannot leave a card stuck pending.
+    func reconcileUserQuestions(
+        from displayedMessages: [ChatMessage],
+        authoritative: [ChatMessage],
+        replace: Bool
+    ) {
+        if replace {
+            userQuestionsByID = [:]
+        }
+        for msg in displayedMessages {
+            if let question = msg.userQuestion {
+                userQuestionsByID[question.requestID] = question
+            }
+        }
+        for msg in authoritative {
+            if let question = msg.userQuestion {
+                userQuestionsByID[question.requestID] = question
+            }
+        }
+    }
+
+    /// Refresh any locally-pending questions for `conversationID` that were not
+    /// carried in an incremental delta fetch (e.g., answered on another client or
+    /// from a push notification while the app was backgrounded).
+    private func reconcilePendingUserQuestions(
+        conversationID id: String,
+        skipping alreadyUpdatedIDs: Set<String>
+    ) async {
+        var pendingIDs: Set<String> = []
+        for (requestID, question) in userQuestionsByID
+            where question.status == .pending
+                && question.conversationID == id
+                && !alreadyUpdatedIDs.contains(requestID)
+        {
+            pendingIDs.insert(requestID)
+        }
+        for msg in messages {
+            if let question = msg.userQuestion,
+               question.status == .pending,
+               question.conversationID == id,
+               !alreadyUpdatedIDs.contains(question.requestID)
+            {
+                pendingIDs.insert(question.requestID)
+            }
+        }
+        guard !pendingIDs.isEmpty else {
+            return
+        }
+        for requestID in pendingIDs {
+            guard self.conversationID == id else {
+                return
+            }
+            if let refreshed = try? await apiClient.fetchUserQuestion(requestID: requestID) {
+                guard self.conversationID == id else {
+                    return
+                }
+                upsertUserQuestion(refreshed)
+            }
+        }
     }
 
     // MARK: - Home's thread actions
@@ -2593,7 +2704,11 @@ final class ChatViewModel {
     /// what the user was typing. A routed prompt never steers a running turn;
     /// it is refused (and its caller retries) until the conversation is idle.
     @discardableResult
-    private func sendDraft(fallbackFromSteer: Bool, routedPrompt: String? = nil) async -> Bool {
+    private func sendDraft(
+        fallbackFromSteer: Bool,
+        routedPrompt: String? = nil,
+        anchorMessageID: Int? = nil
+    ) async -> Bool {
         let isRouted = routedPrompt != nil
         let submittedDraftText = routedPrompt ?? draftText
         let submittedDraftAttachments = isRouted ? [] : draftAttachments
@@ -2616,15 +2731,17 @@ final class ChatViewModel {
             if let startHomeThread {
                 // A held prompt is retried under the same id, so a start whose
                 // answer was lost isn't made twice.
-                let turnID = routedThreadTurnIDs[prompt] ?? UUID().uuidString
-                routedThreadTurnIDs[prompt] = turnID
+                let retryKey = anchorMessageID.map { "\($0):\(prompt)" } ?? prompt
+                let turnID = routedThreadTurnIDs[retryKey] ?? UUID().uuidString
+                routedThreadTurnIDs[retryKey] = turnID
                 let started = await startHomeThread(HomeThreadStart(
                     turnID: turnID,
                     profileID: defaultProfileID,
-                    prompt: prompt
+                    prompt: prompt,
+                    anchorMessageID: anchorMessageID
                 ))
                 if started {
-                    routedThreadTurnIDs[prompt] = nil
+                    routedThreadTurnIDs[retryKey] = nil
                 }
                 return started
             }
@@ -5117,6 +5234,18 @@ final class ChatViewModel {
             if let frame = event.browserFrame {
                 browserLiveView.apply(frame: frame)
             }
+        case .userQuestionRequest, .userQuestionAnswered:
+            if let question = event.userQuestion {
+                upsertUserQuestion(question)
+            }
+        case .suggestedResponses:
+            if let suggestions = event.suggestedResponses,
+               !suggestions.isEmpty,
+               let turnID = event.turnID,
+               let idx = messages.lastIndex(where: { $0.turnID == turnID && $0.role == .assistant })
+            {
+                messages[idx].suggestedResponses = suggestions
+            }
         case .userInput:
             // Skip a late follow-stream echo for a turn that has already ended
             // (its persisted steering row is reconciled via history), mirroring
@@ -5802,6 +5931,18 @@ final class ChatViewModel {
             if event.status == "cancelled" && messages[index].text.isEmpty {
                 messages[index].text = "Response stopped."
             }
+        case .userQuestionRequest, .userQuestionAnswered:
+            if let question = event.userQuestion {
+                flushPendingTextNow()
+                userQuestionsByID[question.requestID] = question
+                messages[index].isLoading = false
+                messages[index].userQuestionID = question.requestID
+                messages[index].userQuestion = question
+            }
+        case .suggestedResponses:
+            if let suggestions = event.suggestedResponses, !suggestions.isEmpty {
+                messages[index].suggestedResponses = suggestions
+            }
         case .turnStarted, .connected, .message, .heartbeat, .streamDropped, .userInput, .browserFrame:
             break
         }
@@ -5919,7 +6060,7 @@ final class ChatViewModel {
         if let index = messages.firstIndex(where: { $0.id == assistantMessageID }) {
             messages[index].isLoading = false
             messages[index].status = messages[index].status == .failed ? .failed : .complete
-            if messages[index].text.isEmpty && messages[index].toolCalls.isEmpty {
+            if messages[index].text.isEmpty && messages[index].toolCalls.isEmpty && messages[index].userQuestion == nil {
                 messages[index].text = "Done."
             }
         }
@@ -6411,7 +6552,10 @@ final class ChatViewModel {
                 movedToThread: backend.movedToThread,
                 startedThread: backend.startedThread,
                 reviewRejection: backend.reviewRejection,
-                feedback: backend.feedback
+                feedback: backend.feedback,
+                suggestedResponses: backend.suggestedResponses,
+                userQuestionID: backend.userQuestionID,
+                userQuestion: backend.userQuestion
             )
         }
         return rendered

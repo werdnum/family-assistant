@@ -224,6 +224,9 @@ class _ToolOutcome:
     event: LLMStreamEvent
     message: ToolMessage
     attachment_updates: Callable[[list[str]], None] | None = None
+    suggested_responses: list[str] | None = None
+    asked_user_question: dict[str, object] | None = None
+    asked_user_question_plain_text: str | None = None
     # Set once the loop's caller has taken the result, and so saved every row
     # before it. Only then is the result returned to Claude Code.
     handed_over: asyncio.Event = field(default_factory=asyncio.Event)
@@ -404,6 +407,9 @@ class _TurnSession:
         self.response: _PendingResponse | None = None
         self.reported_usage: set[str] = set()
         self.pending_attachment_ids: list[str] = []
+        self.pending_suggested_responses: list[str] | None = None
+        self.asked_user_question: dict[str, object] | None = None
+        self.asked_user_question_plain_text: str | None = None
         self.turn_ending = False
         # A graceful shutdown asked this turn to stop: when, and whether the
         # session has been interrupted for it.
@@ -527,11 +533,16 @@ class _TurnSession:
         )
         if self.review_state.terminal_denial_escalation_message is not None:
             self.turn_ending = True
+        if result.asked_user_question is not None:
+            self.turn_ending = True
         await self._answer(
             _ToolOutcome(
                 event=result.stream_event,
                 message=result.llm_message,
                 attachment_updates=result.apply_attachment_updates,
+                suggested_responses=result.suggested_responses,
+                asked_user_question=result.asked_user_question,
+                asked_user_question_plain_text=result.asked_user_question_plain_text,
             )
         )
         return _mcp_result(result.llm_message)
@@ -556,7 +567,12 @@ class _TurnSession:
         await taken.wait()
 
     async def _emit_done(
-        self, message: AssistantMessage, reasoning: MessageReasoningInfo | None
+        self,
+        message: AssistantMessage,
+        reasoning: MessageReasoningInfo | None,
+        *,
+        suggested_responses: list[str] | None = None,
+        user_question: dict[str, object] | None = None,
     ) -> None:
         metadata, self.pending_attachment_ids = await self.loop.build_done_metadata(
             message,
@@ -567,6 +583,10 @@ class _TurnSession:
             user_id=self.turn.user_id,
             llm_client=self.turn.llm_client,
         )
+        if suggested_responses:
+            metadata["suggested_responses"] = suggested_responses
+        if user_question is not None:
+            metadata["user_question"] = user_question
         await self._emit(LLMStreamEvent(type="done", metadata=metadata), message)
         # The turn so far, for the tool-call review of every later call.
         self.turn.messages.append(message)
@@ -605,15 +625,25 @@ class _TurnSession:
             self._record_call(current, reasoning, outcome="success", timing=timing)
         text = "".join(current.text)
         if text.strip() or current.tool_calls:
+            is_terminal_assistant_row = not current.tool_calls
+            row_suggested_responses = (
+                list(self.pending_suggested_responses)
+                if is_terminal_assistant_row and self.pending_suggested_responses
+                else None
+            )
             await self._emit_done(
                 AssistantMessage(
                     content=text or None,
                     tool_calls=current.tool_calls or None,
                     taint_metadata=self.turn.taint_tracker.snapshot().to_metadata(),
                     reasoning_info=reasoning,
+                    suggested_responses=row_suggested_responses,
                 ),
                 reasoning,
+                suggested_responses=row_suggested_responses,
             )
+            if row_suggested_responses:
+                self.pending_suggested_responses = None
         # Each call's result reaches the inbox only after this, so it is output
         # behind the message that made it.
         for call in current.tool_calls:
@@ -789,6 +819,13 @@ class _TurnSession:
             if isinstance(item, _ToolOutcome):
                 if item.attachment_updates is not None:
                     item.attachment_updates(self.pending_attachment_ids)
+                if item.suggested_responses:
+                    self.pending_suggested_responses = list(item.suggested_responses)
+                if item.asked_user_question is not None:
+                    self.asked_user_question = item.asked_user_question
+                    self.asked_user_question_plain_text = (
+                        item.asked_user_question_plain_text
+                    )
                 self.outstanding.discard(item.message.tool_call_id)
                 await self._emit(item.event, item.message)
                 self.turn.messages.append(item.message)
@@ -917,6 +954,24 @@ class _TurnSession:
             )
             await self._emit_closing(
                 quiet_end_record(self.quiet_reason), ended_quietly=True
+            )
+            return
+        if self.asked_user_question is not None:
+            self.outcome = "awaiting_user_question"
+            question_request_id = str(self.asked_user_question.get("request_id") or "")
+            question_fallback_text = (
+                self.asked_user_question_plain_text
+                or "Please answer the question above."
+            )
+            question_assistant_message = AssistantMessage(
+                content=question_fallback_text,
+                taint_metadata=self.turn.taint_tracker.snapshot().to_metadata(),
+                user_question_id=question_request_id or None,
+            )
+            await self._emit_done(
+                question_assistant_message,
+                None,
+                user_question=self.asked_user_question,
             )
             return
         result = self.result

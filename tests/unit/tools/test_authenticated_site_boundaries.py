@@ -250,6 +250,8 @@ def test_a_global_grant_by_glob_is_counted_against_the_profile(
                         "jq_query",
                         "finish_thread",
                         "execute_script",
+                        "ask_user_question",
+                        "suggest_responses",
                         "read_*",
                     ]
                 },

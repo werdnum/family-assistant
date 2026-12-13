@@ -103,6 +103,40 @@ export interface MessageReasoningInfo {
   experiment_arm?: string | null;
 }
 
+export interface UserQuestionOption {
+  label: string;
+  description?: string | null;
+}
+
+export interface UserQuestionItem {
+  id: string;
+  header: string;
+  question: string;
+  options: UserQuestionOption[];
+  multi_select: boolean;
+  allow_other: boolean;
+}
+
+export type UserQuestionStatus = 'pending' | 'answered' | 'superseded' | 'cancelled';
+
+export interface UserQuestion {
+  request_id: string;
+  status: UserQuestionStatus;
+  conversation_id: string;
+  turn_id?: string | null;
+  tool_call_id?: string | null;
+  processing_profile_id?: string | null;
+  title?: string | null;
+  questions: UserQuestionItem[];
+  answers?: Record<string, string[]> | null;
+  answer_text?: string | null;
+  answer_turn_id?: string | null;
+  answered_at?: string | null;
+  answered_via_interface?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -144,6 +178,12 @@ export interface Message {
   feedback?: TurnRating;
   /** A marker made here with no stored reply behind it, so nothing to rate. */
   unrateable?: boolean;
+  /** Optional one-tap suggested follow-up chips attached via suggest_responses. */
+  suggested_responses?: string[];
+  /** Durable AskUserQuestion id for a question-bearing terminal assistant message. */
+  user_question_id?: string;
+  /** Hydrated AskUserQuestion payload for interactive rendering. */
+  user_question?: UserQuestion;
 }
 
 export type TurnRating = 'up' | 'down';
@@ -245,6 +285,9 @@ export interface BackendConversationMessage extends Record<string, unknown> {
   /** On a card telling the user script review refused to run an automation. */
   review_rejection?: ReviewRejectionNotice | null;
   feedback?: TurnRating | null;
+  suggested_responses?: string[] | null;
+  user_question_id?: string | null;
+  user_question?: UserQuestion | null;
 }
 
 export interface ActiveTurnInfo {

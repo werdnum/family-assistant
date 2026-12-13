@@ -1285,6 +1285,9 @@ class ToolExecutor:
             llm_message = output.llm_message
             stream_metadata = output.stream_metadata
             auto_attachment_ids = output.auto_attachment_ids
+            asked_user_question: dict[str, object] | None = None
+            asked_user_question_plain_text: str | None = None
+            suggested_responses: list[str] | None = None
 
             if function_name == "attach_to_response":
                 (
@@ -1300,6 +1303,31 @@ class ToolExecutor:
                         llm_message = llm_message.model_copy(
                             update={"attachments": explicit_attachments}
                         )
+            elif (
+                function_name == "ask_user_question"
+                and isinstance(result, ToolResult)
+                and isinstance(result.data, dict)
+                and result.data.get("status") == "pending"
+                and isinstance(result.data.get("user_question"), dict)
+            ):
+                asked_user_question = result.data["user_question"]
+                raw_plain = result.data.get("plain_text")
+                asked_user_question_plain_text = (
+                    raw_plain if isinstance(raw_plain, str) else None
+                )
+            elif (
+                function_name == "suggest_responses"
+                and isinstance(result, ToolResult)
+                and isinstance(result.data, dict)
+                and result.data.get("status") == "ok"
+                and isinstance(result.data.get("suggestions"), list)
+            ):
+                raw_suggestions = result.data["suggestions"]
+                parsed_suggestions = [
+                    item for item in raw_suggestions if isinstance(item, str)
+                ]
+                if parsed_suggestions:
+                    suggested_responses = parsed_suggestions
 
             span.set_attribute("tool.status", "success")
             span.set_attribute("tool.result_size", len(content_for_stream))
@@ -1318,4 +1346,7 @@ class ToolExecutor:
                 else None,
                 large_result_attachment_ids=output.large_result_attachment_ids or None,
                 explicit_attachment_ids=explicit_attachment_ids,
+                asked_user_question=asked_user_question,
+                asked_user_question_plain_text=asked_user_question_plain_text,
+                suggested_responses=suggested_responses,
             )

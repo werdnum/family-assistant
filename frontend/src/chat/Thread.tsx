@@ -73,7 +73,15 @@ import { offersIntelligenceChoice, useProfiles } from './profilesContext';
 import { ToolGroup } from './ToolGroup';
 import { TooltipIconButton } from './TooltipIconButton';
 import { useTurnFeedback } from './turnFeedback';
-import type { MessageReasoningInfo, ReviewRejectionNotice, TurnRating } from './types';
+import { AskUserQuestionCard } from './AskUserQuestionCard';
+import { SuggestedResponseChips } from './SuggestedResponseChips';
+import { useUserQuestionContext } from './UserQuestionContext';
+import type {
+  MessageReasoningInfo,
+  ReviewRejectionNotice,
+  TurnRating,
+  UserQuestion,
+} from './types';
 
 const messageContentComponents = {
   Text: MarkdownText,
@@ -748,6 +756,33 @@ export function hasCopyableAssistantContent(content: unknown): boolean {
   });
 }
 
+/**
+ * Whether a message's text content is solely the backend's plain-text fallback
+ * for an AskUserQuestion card (persisted terminal row with no tool calls) and
+ * should therefore be hidden when the interactive card is rendered.
+ *
+ * Live-streamed messages (which lack a persisted `internal_id`) accumulate the
+ * assistant's preceding prose and tool calls before `user_question_request`
+ * arrives and never receive the fallback text over SSE, so their content must
+ * stay visible above the card.
+ */
+export function shouldSuppressQuestionFallbackContent(
+  hasResolvedQuestion: boolean,
+  internalId: number | undefined,
+  content: unknown
+): boolean {
+  if (!hasResolvedQuestion || internalId === undefined) {
+    return false;
+  }
+  if (
+    Array.isArray(content) &&
+    content.some((part) => typeof part === 'object' && part !== null && part.type === 'tool-call')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 const AssistantMessage: React.FC = () => {
   const message = useAuiState((s) => s.message);
   const { profilesById, tierLabels, error } = useProfiles();
@@ -773,7 +808,17 @@ const AssistantMessage: React.FC = () => {
     turn_id?: string;
     feedback?: TurnRating;
     unrateable?: boolean;
+    suggested_responses?: string[];
+    user_question_id?: string;
+    user_question?: UserQuestion;
   };
+  const isLastMessage = useAuiState((s) => s.message.isLast);
+  const isThreadRunning = useAuiState((s) => s.thread.isRunning);
+  const userQuestionCtx = useUserQuestionContext();
+  const resolvedQuestion =
+    (custom.user_question_id
+      ? userQuestionCtx?.questionsById.get(custom.user_question_id)
+      : undefined) ?? custom.user_question;
   if (custom.moved_to_thread) {
     return <MovedTurnMarker threadConversationId={custom.moved_to_thread} />;
   }
@@ -796,6 +841,19 @@ const AssistantMessage: React.FC = () => {
   // (a tier removed since the turn ran) still names what served the turn.
   const tierLabel = isExperiment ? 'Experiment' : tierId ? (tierLabels[tierId] ?? tierId) : null;
   const hasCopyableContent = hasCopyableAssistantContent(message?.content);
+  const showLoadingDots = isLoading && !resolvedQuestion;
+  const suppressFallbackContent = shouldSuppressQuestionFallbackContent(
+    Boolean(resolvedQuestion),
+    custom.internal_id,
+    message?.content
+  );
+  const hasVisibleMessageContent = Array.isArray(message?.content)
+    ? message.content.some(
+        (part) => part.type !== 'text' || (Boolean(part.text) && part.text !== LOADING_MARKER)
+      )
+    : typeof message?.content === 'string'
+      ? Boolean(message.content) && message.content !== LOADING_MARKER
+      : Boolean(message?.content);
 
   return (
     <MessagePrimitive.Root
@@ -866,7 +924,7 @@ const AssistantMessage: React.FC = () => {
             )}
             <div className="relative">
               <div className="prose-sm overflow-x-auto" data-testid="assistant-message-content">
-                {isLoading ? (
+                {showLoadingDots ? (
                   <div className="flex items-center gap-1.5 py-2">
                     <div className="w-1.5 h-1.5 bg-primary/40 rounded-full animate-bounce [animation-delay:-0.32s]"></div>
                     <div className="w-1.5 h-1.5 bg-primary/40 rounded-full animate-bounce [animation-delay:-0.16s]"></div>
@@ -874,19 +932,33 @@ const AssistantMessage: React.FC = () => {
                   </div>
                 ) : (
                   <>
-                    {Array.isArray(message.content) ? (
-                      // @ts-expect-error - assistant-ui tool type mismatch
-                      <MessagePrimitive.Parts components={messageContentComponents} />
-                    ) : typeof message.content === 'string' ? (
-                      <MarkdownText text={message.content} />
-                    ) : message.content ? (
-                      <MarkdownText text={String(message.content)} />
-                    ) : (
-                      <div className="text-muted-foreground italic">No content</div>
-                    )}
+                    {!suppressFallbackContent &&
+                      (hasVisibleMessageContent ? (
+                        Array.isArray(message.content) ? (
+                          // @ts-expect-error - assistant-ui tool type mismatch
+                          <MessagePrimitive.Parts components={messageContentComponents} />
+                        ) : typeof message.content === 'string' ? (
+                          <MarkdownText text={message.content} />
+                        ) : (
+                          <MarkdownText text={String(message.content)} />
+                        )
+                      ) : resolvedQuestion ? null : (
+                        <div className="text-muted-foreground italic">No content</div>
+                      ))}
+                    {resolvedQuestion && <AskUserQuestionCard question={resolvedQuestion} />}
                   </>
                 )}
               </div>
+              {!isLoading &&
+                isLastMessage &&
+                !isThreadRunning &&
+                Array.isArray(custom.suggested_responses) &&
+                custom.suggested_responses.length > 0 && (
+                  <SuggestedResponseChips
+                    suggestions={custom.suggested_responses}
+                    anchorMessageId={custom.internal_id}
+                  />
+                )}
               {/* Images the assistant attached, shown inline rather than only
                   behind the collapsed attachments tool group. */}
               <AssistantResponseImages />

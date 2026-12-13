@@ -191,6 +191,9 @@ _PROGRESS_EVENT_TYPES = frozenset({
     "user_input",
     "tool_confirmation_request",
     "tool_confirmation_result",
+    "user_question_request",
+    "user_question_answered",
+    "suggested_responses",
     "error",
 })
 

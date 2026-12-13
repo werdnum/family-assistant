@@ -87,6 +87,8 @@ class StreamEventMetadata(TypedDict, total=False):
     provider: str
     model: str
     provider_external_read: ProviderExternalRead
+    suggested_responses: list[str]
+    user_question: dict[str, object]
 
 
 StreamingMetadata = StreamEventMetadata
