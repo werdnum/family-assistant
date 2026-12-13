@@ -84,6 +84,7 @@ from family_assistant.services.tool_call_review import (
     GATED_EXTERNAL_FUNCTIONS,
     DelegatingPolicyContext,
     HumanConfirmationDecision,
+    HumanQuestionAnswer,
     ToolCallReviewConstraints,
     ToolCallReviewer,
     ToolCallReviewInput,
@@ -3786,6 +3787,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
         human_decisions = await self._human_confirmation_decisions(
             context=context, messages=messages
         )
+        human_question_answers = await self._human_question_answers(context=context)
         destination_echo = compute_trusted_destination_echo(
             _destination_argument(descriptor, arguments),
             messages,
@@ -3849,6 +3851,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
             else (),
             watched_call=watched,
             human_decisions=human_decisions,
+            human_question_answers=human_question_answers,
             browser_handed_back=browser_handed_back,
             stored_definition_change=await describe_stored_definition_change(
                 descriptor, context.db_context, arguments
@@ -3966,6 +3969,35 @@ class TaintTrackingToolsProvider(ToolsProvider):
                 )
             )
         return tuple(decisions)
+
+    async def _human_question_answers(
+        self,
+        *,
+        context: ToolExecutionContext,
+    ) -> tuple[HumanQuestionAnswer, ...]:
+        """Recorded human answers to AskUserQuestion prompts in this conversation."""
+        rows = await context.db_context.user_questions.list_answered_for_conversation(
+            conversation_id=context.conversation_id,
+            subconversation_id=context.subconversation_id,
+        )
+        recorded: list[HumanQuestionAnswer] = []
+        for row in rows:
+            answered_at = row["answered_at"]
+            if answered_at is None:
+                continue
+            recorded.append(
+                HumanQuestionAnswer(
+                    request_id=row["id"],
+                    title=row["title"],
+                    questions=tuple(dict(q) for q in row["questions_json"]),
+                    answers=row["answers_json"],
+                    answer_text=row["answer_text"],
+                    status=row["status"],
+                    answered_at=answered_at,
+                    answered_via_interface=row["answered_via_interface"],
+                )
+            )
+        return tuple(recorded)
 
     def _start_shadow_review(
         self,

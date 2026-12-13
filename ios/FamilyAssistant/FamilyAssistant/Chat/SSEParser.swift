@@ -26,6 +26,10 @@ struct ChatStreamEvent: Equatable {
     var toolOutcome: ChatToolStatus? = nil
     /// Ephemeral live browser preview frame metadata (`browser_frame` event).
     var browserFrame: ChatBrowserViewFrame? = nil
+    /// Structured AskUserQuestion payload (`user_question_request` / `user_question_answered`).
+    var userQuestion: ChatUserQuestion? = nil
+    /// One-tap suggested response chips (`suggested_responses`).
+    var suggestedResponses: [String]? = nil
 }
 
 enum ChatAttachmentSource: String, Equatable {
@@ -49,6 +53,9 @@ enum ChatStreamEventType: String, Equatable {
     case heartbeat
     case streamDropped
     case browserFrame
+    case userQuestionRequest
+    case userQuestionAnswered
+    case suggestedResponses
 }
 
 struct ChatConfirmationResult: Equatable {
@@ -159,6 +166,20 @@ final class SSEParser {
                 let frame = try? JSONDecoder.chatDecoder.decode(ChatBrowserViewFrame.self, from: data)
                 var decoded = baseEvent(type: .browserFrame)
                 decoded.browserFrame = frame
+                return decoded
+            case .userQuestionRequest, .userQuestionAnswered:
+                let question = try? JSONDecoder.chatDecoder.decode(ChatUserQuestion.self, from: data)
+                var decoded = baseEvent(type: eventType)
+                decoded.userQuestion = question
+                return decoded
+            case .suggestedResponses:
+                let suggestions: [String]? = if case .array(let items) = payload["suggestions"] {
+                    items.compactMap(\.stringValue)
+                } else {
+                    nil
+                }
+                var decoded = baseEvent(type: .suggestedResponses)
+                decoded.suggestedResponses = suggestions
                 return decoded
             default:
                 break
@@ -344,6 +365,12 @@ final class SSEParser {
             "streamDropped"
         case "browser_frame":
             "browserFrame"
+        case "user_question_request":
+            "userQuestionRequest"
+        case "user_question_answered":
+            "userQuestionAnswered"
+        case "suggested_responses":
+            "suggestedResponses"
         default:
             value
         }

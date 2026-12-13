@@ -26,6 +26,7 @@ from family_assistant.storage.sync_tracking import (
     sync_tombstones_table,
 )
 from family_assistant.storage.turn_feedback import turn_feedback_table
+from family_assistant.storage.user_questions import user_questions_table
 
 
 def _in_range(table: Table, after: int, through: int) -> ColumnElement[bool]:
@@ -119,6 +120,33 @@ class SyncRepository(BaseRepository):
             .where(
                 _in_range(sync_tombstones_table, after, through),
                 sync_tombstones_table.c.kind == "confirmation",
+                sync_tombstones_table.c.owner_user_id.in_(target_user_ids),
+            )
+            .limit(1)
+        )
+        return removed is not None
+
+    async def user_questions_changed(
+        self, target_user_ids: Collection[str], after: int, through: int
+    ) -> bool:
+        """Whether any of the caller's user questions changed."""
+        if not target_user_ids:
+            return False
+        changed = await self._db.fetch_value(
+            select(user_questions_table.c.id)
+            .where(
+                _in_range(user_questions_table, after, through),
+                user_questions_table.c.target_user_id.in_(target_user_ids),
+            )
+            .limit(1)
+        )
+        if changed is not None:
+            return True
+        removed = await self._db.fetch_value(
+            select(sync_tombstones_table.c.id)
+            .where(
+                _in_range(sync_tombstones_table, after, through),
+                sync_tombstones_table.c.kind == "user_question",
                 sync_tombstones_table.c.owner_user_id.in_(target_user_ids),
             )
             .limit(1)

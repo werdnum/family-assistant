@@ -168,6 +168,7 @@ final class ChatViewModel {
     /// into the next one; returning puts it back in the composer.
     private var savedDrafts: [String: ConversationDraft] = [:]
     var pendingConfirmations: [ChatPendingConfirmation] = []
+    var userQuestionsByID: [String: ChatUserQuestion] = [:]
     /// Background delegations the open conversation is waiting on.
     private(set) var pendingDelegations: [ChatPendingDelegation] = []
     let browserLiveView: BrowserLiveViewController
@@ -2256,6 +2257,41 @@ final class ChatViewModel {
             return
         }
         _ = await sendDraft(fallbackFromSteer: false)
+    }
+
+    func sendSuggestedResponse(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isStreaming, !isSubmittingDraft else {
+            return
+        }
+        draftText = trimmed
+        await sendDraft()
+    }
+
+    func answerQuestion(
+        _ question: ChatUserQuestion,
+        answers: [String: [String]]?,
+        freeText: String?,
+        optionIndex: Int?
+    ) async throws {
+        let response = try await apiClient.answerUserQuestion(
+            requestID: question.requestID,
+            answers: answers,
+            freeText: freeText,
+            optionIndex: optionIndex,
+            interface: "ios"
+        )
+        upsertUserQuestion(response.question)
+        if response.conversationID == currentConversationID() {
+            await mergeNewMessages(conversationID: response.conversationID, userInitiated: true)
+        }
+    }
+
+    private func upsertUserQuestion(_ question: ChatUserQuestion) {
+        userQuestionsByID[question.requestID] = question
+        for idx in messages.indices where messages[idx].userQuestionID == question.requestID {
+            messages[idx].userQuestion = question
+        }
     }
 
     // MARK: - Home's thread actions
@@ -5117,6 +5153,18 @@ final class ChatViewModel {
             if let frame = event.browserFrame {
                 browserLiveView.apply(frame: frame)
             }
+        case .userQuestionRequest, .userQuestionAnswered:
+            if let question = event.userQuestion {
+                upsertUserQuestion(question)
+            }
+        case .suggestedResponses:
+            if let suggestions = event.suggestedResponses,
+               !suggestions.isEmpty,
+               let turnID = event.turnID,
+               let idx = messages.lastIndex(where: { $0.turnID == turnID && $0.role == .assistant })
+            {
+                messages[idx].suggestedResponses = suggestions
+            }
         case .userInput:
             // Skip a late follow-stream echo for a turn that has already ended
             // (its persisted steering row is reconciled via history), mirroring
@@ -5802,6 +5850,16 @@ final class ChatViewModel {
             if event.status == "cancelled" && messages[index].text.isEmpty {
                 messages[index].text = "Response stopped."
             }
+        case .userQuestionRequest, .userQuestionAnswered:
+            if let question = event.userQuestion {
+                userQuestionsByID[question.requestID] = question
+                messages[index].userQuestionID = question.requestID
+                messages[index].userQuestion = question
+            }
+        case .suggestedResponses:
+            if let suggestions = event.suggestedResponses, !suggestions.isEmpty {
+                messages[index].suggestedResponses = suggestions
+            }
         case .turnStarted, .connected, .message, .heartbeat, .streamDropped, .userInput, .browserFrame:
             break
         }
@@ -6411,7 +6469,10 @@ final class ChatViewModel {
                 movedToThread: backend.movedToThread,
                 startedThread: backend.startedThread,
                 reviewRejection: backend.reviewRejection,
-                feedback: backend.feedback
+                feedback: backend.feedback,
+                suggestedResponses: backend.suggestedResponses,
+                userQuestionID: backend.userQuestionID,
+                userQuestion: backend.userQuestion
             )
         }
         return rendered

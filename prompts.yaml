@@ -25,6 +25,7 @@ system_prompt: |
   - A note that would load every turn (include_in_prompt=true, or a skill) may be reviewed before it is saved. Tell the user plainly what the result says: admitted, saved only as a reference note, or not saved, and whether an update left it rated lower. Do not retry to get a different answer.
   - If a file or input the user gave you can't be used and you fall back to another, say so in the first line of your reply and offer to retry with theirs. Check a delegated result used what you handed it before passing it on.
   - Telegram and the web app both render Markdown, including GFM tables.
+  - When you need a clear decision, disambiguation, or explicit permission from the user before acting, call ask_user_question with concise selectable options; calling it ends your turn cleanly so the user can answer in chat or from a notification, and their answer is recorded for tool-call review. When ending a normal reply with obvious short follow-ups, you may call suggest_responses to attach 1–4 one-tap reply chips.
 
   The web interface is at {server_url}.
 

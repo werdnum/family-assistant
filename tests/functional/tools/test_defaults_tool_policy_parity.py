@@ -78,6 +78,10 @@ CONFINED_NON_SENSITIVE_READ_ALLOWLIST = {
     "wait": "current browser page",
     "browser_screenshot": "current browser page",
     "take_screenshot": "current browser page",
+    # UI presentation tools that only format model-authored questions or
+    # follow-up suggestions for the acting user; they read no private data.
+    "ask_user_question": "presents structured questions to the acting user",
+    "suggest_responses": "attaches suggested reply chips to the current reply",
 }
 
 
@@ -576,6 +580,12 @@ ENGINEER_TRUSTED_OUTPUT_ALLOWLIST = {
     "update_automation": "automation id and a success flag",
     "schedule_future_callback": "a fixed acknowledgement echoing the requested time",
     "report_technical_problem": "a fixed acknowledgement of the recorded report",
+    "ask_user_question": (
+        "a fixed acknowledgement of the recorded question; reads no external data"
+    ),
+    "suggest_responses": (
+        "a fixed acknowledgement echoing the model's own suggested chip labels; reads no external data"
+    ),
     "execute_script": (
         "each tool, attachment and API the script reaches adds its own taint"
     ),

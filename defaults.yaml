@@ -1121,6 +1121,13 @@ global_tools_policy:
       decision: "allow"
       priority: 50
       description: "execute_script is available in every profile: it is programmatic tool calling, and every tool a script calls is checked against the running profile's own policy."
+    - match:
+        names:
+          - "ask_user_question"
+          - "suggest_responses"
+      decision: "allow"
+      priority: 50
+      description: "ask_user_question and suggest_responses are interactive UI presentation tools available to user-facing profiles; profiles that withhold global tools exclude them via excluded_global_tools."
 
 default_profile_settings:
   # Specific models a delegating model may pin any tiered profile to by name
@@ -1356,12 +1363,12 @@ default_profile_settings:
             - "github-pull-requests"
         decision: "allow"
         priority: 10
-      # Per-target delegation rules match the delegation tag rather than a tool
-      # name, so delegate_to_service and start_thread -- both of which hand a
-      # turn to target_service_id -- always get the same decision. The status
-      # tools carry the tag too but take no target_service_id, so these never
-      # match them.
       - &deny_reminder
+        # Per-target delegation rules match the delegation tag rather than a tool
+        # name, so delegate_to_service and start_thread -- both of which hand a
+        # turn to target_service_id -- always get the same decision. The status
+        # tools carry the tag too but take no target_service_id, so these never
+        # match them.
         match:
           tags_all: ["delegation"]
           argument_equals:
@@ -1495,15 +1502,15 @@ service_profiles:
     tools_policy:
       default_decision: "deny"
       rules:
-        - *household_tools
-        - *household_servers
-        - *deny_reminder
-        - *deny_event_handler
-        - *deny_external_phone
-        - *review_engineer
-        - *confirm_ops_automation
-        - *confirm_calendar_changes
-        - *confirm_site_task
+        - *household_tools 
+        - *household_servers 
+        - *deny_reminder 
+        - *deny_event_handler 
+        - *deny_external_phone 
+        - *review_engineer 
+        - *confirm_ops_automation 
+        - *confirm_calendar_changes 
+        - *confirm_site_task 
     processing_config:
       allowed_delegation_sources: []
       include_aggregated_context: true
@@ -1659,6 +1666,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands:
       - "/coder"
   - id: "browser_profile"
@@ -2342,6 +2351,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands:
       - "/browse_authenticated"
   - id: "credential_browser_visual_profile"
@@ -2407,6 +2418,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands: []
   # --- Authenticated-site variants ---------------------------------------
   # The two profiles an authenticated-site run executes under. They are not the
@@ -2503,6 +2516,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands: []
   - id: "authenticated_browser_visual_profile"
     description: "Visual half of an authenticated-site run, driven by Gemini's native computer-use capability against the same confined browser session. Invoked only by delegation from authenticated_browser_profile."
@@ -2564,6 +2579,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands: []
   - id: "event_handler"
     description: "Restricted assistant profile for automated script-event integration. Read-only and non-destructive tools only."
@@ -2690,6 +2707,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands: []
   - id: "memory_curator"
     description: "Internal background profile that reviews a settled conversation and proposes edits to the household memory notes. Not a delegation target: it is run by the memory review task with a rendered transcript as its request."
@@ -2832,6 +2851,8 @@ service_profiles:
       - "report_technical_problem"
       - "finish_thread"
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands: []
   - id: "telephone"
     description: "Assistant profile for telephone interactions via Asterisk Live API."
@@ -2963,6 +2984,8 @@ service_profiles:
     # attachment API would resolve any attachment the acting user owns.
     excluded_global_tools:
       - "execute_script"
+      - "ask_user_question"
+      - "suggest_responses"
     slash_commands: []
   - id: "council_member"
     description: "Internal research seat for the council profile. Not for direct use: only the council delegates here, choosing the member's model with model_tier."

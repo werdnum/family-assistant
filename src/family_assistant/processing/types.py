@@ -238,6 +238,11 @@ class ToolExecutionResult:
     # (which is told the IDs in the tool result) but never queued for display:
     # from the user's perspective these are working data, not a deliverable.
     large_result_attachment_ids: list[str] | None = None
+    # Structured payload emitted when ask_user_question persists a pending question.
+    asked_user_question: dict[str, object] | None = None
+    asked_user_question_plain_text: str | None = None
+    # One-tap follow-up chips queued by suggest_responses for the turn's reply.
+    suggested_responses: list[str] | None = None
 
     def apply_attachment_updates(self, pending_attachment_ids: list[str]) -> None:
         """Apply attachment queue updates from this tool result to pending IDs."""

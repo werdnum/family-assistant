@@ -124,6 +124,12 @@ SYNCED_TABLES: dict[str, SyncedTable] = {
         conversation_column="origin_conversation_id",
         owner_column="target_user_id",
     ),
+    "user_questions": SyncedTable(
+        kind="user_question",
+        entity_column="id",
+        conversation_column="conversation_id",
+        owner_column="target_user_id",
+    ),
     "delegation_runs": SyncedTable(
         kind="delegation",
         entity_column="delegation_id",

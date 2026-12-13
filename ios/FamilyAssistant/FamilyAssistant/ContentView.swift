@@ -55,6 +55,24 @@ struct ContentView: View {
                         onFinished: { notificationManager.clearPendingConfirmationModal() }
                     )
                 }
+                .sheet(item: Binding(
+                    get: { notificationManager.pendingQuestionModal },
+                    set: { if $0 == nil { notificationManager.clearPendingQuestionModal() } }
+                )) { modal in
+                    QuestionModalView(
+                        request: modal,
+                        authManager: authManager,
+                        onFinished: { conversationID in
+                            notificationManager.clearPendingQuestionModal()
+                            if let conversationID, !conversationID.isEmpty {
+                                navigateToPendingNotificationPath(
+                                    "/chat?conversation_id=\(conversationID)",
+                                    baseURL: baseURL
+                                )
+                            }
+                        }
+                    )
+                }
                 // A terminal auth failure clears the tokens but keeps the shell
                 // mounted (so re-auth is in-place, not a full teardown). Present a
                 // global sign-in affordance over any tab: without it, a rejection

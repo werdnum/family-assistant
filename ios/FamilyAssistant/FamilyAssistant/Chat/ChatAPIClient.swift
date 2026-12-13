@@ -984,6 +984,60 @@ struct ChatAPIClient {
         }
     }
 
+    func fetchPendingUserQuestions(conversationID: String? = nil) async throws -> [ChatUserQuestion] {
+        var components = URLComponents(
+            url: try apiURL("/api/v1/chat/questions/pending"),
+            resolvingAgainstBaseURL: false
+        )
+        if let conversationID {
+            components?.queryItems = [URLQueryItem(name: "conversation_id", value: conversationID)]
+        }
+        guard let url = components?.url else {
+            throw ChatAPIError.invalidServerURL
+        }
+        let (data, response) = try await authorizedGETWithAuthRetry(url: url)
+        try validate(response: response, data: data)
+        return try JSONDecoder.chatDecoder.decode(ChatPendingUserQuestionsResponse.self, from: data).questions
+    }
+
+    func fetchUserQuestion(requestID: String) async throws -> ChatUserQuestion {
+        let encodedID = Self.encodedPathComponent(requestID)
+        let (data, response) = try await authorizedGETWithAuthRetry(
+            url: apiURL("/api/v1/chat/questions/\(encodedID)")
+        )
+        try validate(response: response, data: data)
+        return try JSONDecoder.chatDecoder.decode(ChatUserQuestion.self, from: data)
+    }
+
+    func answerUserQuestion(
+        requestID: String,
+        answers: [String: [String]]? = nil,
+        freeText: String? = nil,
+        optionIndex: Int? = nil,
+        interface: String = "ios"
+    ) async throws -> ChatAnswerQuestionResponse {
+        let encodedID = Self.encodedPathComponent(requestID)
+        var request = try await authManager.authorizedRequest(
+            url: apiURL("/api/v1/chat/questions/\(encodedID)/answer"),
+            method: "POST"
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder.chatEncoder.encode(
+            ChatAnswerQuestionRequest(
+                answers: answers,
+                freeText: freeText,
+                optionIndex: optionIndex,
+                interface: interface
+            )
+        )
+        let (data, response) = try await urlSession.dataExpectingJSON(
+            for: request,
+            authWallError: ChatAPIError.authWall
+        )
+        try validate(response: response, data: data)
+        return try JSONDecoder.chatDecoder.decode(ChatAnswerQuestionResponse.self, from: data)
+    }
+
     func uploadAttachment(fileURL: URL, mimeType: String) async throws -> ChatUploadResponse {
         let values = try fileURL.resourceValues(forKeys: [.fileSizeKey, .nameKey])
         let fileSize = values.fileSize ?? 0

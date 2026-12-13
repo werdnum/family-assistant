@@ -9,6 +9,7 @@ from family_assistant.storage.database import Database
 # APNs notification categories the iOS client registers actions/handling for.
 CONFIRMATION_CATEGORY = "FAMILY_ASSISTANT_CONFIRMATION"
 MESSAGE_CATEGORY = "FAMILY_ASSISTANT_MESSAGE"
+QUESTION_CATEGORY = "FAMILY_ASSISTANT_QUESTION"
 
 
 class NotificationMetadata(BaseModel):
@@ -33,14 +34,21 @@ class NotificationMetadata(BaseModel):
     url: str | None = None
     action_kind: str | None = None
     action_url: str | None = None
+    # Dynamic notification action payloads for AskUserQuestion and suggested response chips.
+    question_options: list[str] | None = None
+    allow_free_text: bool | None = None
+    question_count: int | None = None
+    suggested_responses: list[str] | None = None
+    # Sets APNs aps["mutable-content"] = 1 so the Notification Service Extension runs.
+    mutable_content: bool | None = None
 
-    def web_push_data(self) -> dict[str, str]:
+    def web_push_data(self) -> dict[str, object]:
         """Return the set fields keyed for the Web Push service worker (camelCase).
 
         The PWA service worker reads ``data.conversationId``; mirror its naming so notification
         taps deep-link instead of falling back to the default view.
         """
-        mapping = {
+        mapping: dict[str, object] = {
             "category": self.category,
             "conversationId": self.conversation_id,
             "turnId": self.turn_id,
@@ -49,6 +57,10 @@ class NotificationMetadata(BaseModel):
             "url": self.url,
             "actionKind": self.action_kind,
             "actionUrl": self.action_url,
+            "questionOptions": self.question_options,
+            "allowFreeText": self.allow_free_text,
+            "questionCount": self.question_count,
+            "suggestedResponses": self.suggested_responses,
         }
         return {key: value for key, value in mapping.items() if value is not None}
 

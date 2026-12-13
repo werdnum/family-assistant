@@ -73,7 +73,15 @@ import { offersIntelligenceChoice, useProfiles } from './profilesContext';
 import { ToolGroup } from './ToolGroup';
 import { TooltipIconButton } from './TooltipIconButton';
 import { useTurnFeedback } from './turnFeedback';
-import type { MessageReasoningInfo, ReviewRejectionNotice, TurnRating } from './types';
+import { AskUserQuestionCard } from './AskUserQuestionCard';
+import { SuggestedResponseChips } from './SuggestedResponseChips';
+import { useUserQuestionContext } from './UserQuestionContext';
+import type {
+  MessageReasoningInfo,
+  ReviewRejectionNotice,
+  TurnRating,
+  UserQuestion,
+} from './types';
 
 const messageContentComponents = {
   Text: MarkdownText,
@@ -773,7 +781,17 @@ const AssistantMessage: React.FC = () => {
     turn_id?: string;
     feedback?: TurnRating;
     unrateable?: boolean;
+    suggested_responses?: string[];
+    user_question_id?: string;
+    user_question?: UserQuestion;
   };
+  const isLastMessage = useAuiState((s) => s.message.isLast);
+  const isThreadRunning = useAuiState((s) => s.thread.isRunning);
+  const userQuestionCtx = useUserQuestionContext();
+  const resolvedQuestion =
+    (custom.user_question_id
+      ? userQuestionCtx?.questionsById.get(custom.user_question_id)
+      : undefined) ?? custom.user_question;
   if (custom.moved_to_thread) {
     return <MovedTurnMarker threadConversationId={custom.moved_to_thread} />;
   }
@@ -874,7 +892,7 @@ const AssistantMessage: React.FC = () => {
                   </div>
                 ) : (
                   <>
-                    {Array.isArray(message.content) ? (
+                    {resolvedQuestion ? null : Array.isArray(message.content) ? (
                       // @ts-expect-error - assistant-ui tool type mismatch
                       <MessagePrimitive.Parts components={messageContentComponents} />
                     ) : typeof message.content === 'string' ? (
@@ -884,9 +902,17 @@ const AssistantMessage: React.FC = () => {
                     ) : (
                       <div className="text-muted-foreground italic">No content</div>
                     )}
+                    {resolvedQuestion && <AskUserQuestionCard question={resolvedQuestion} />}
                   </>
                 )}
               </div>
+              {!isLoading &&
+                isLastMessage &&
+                !isThreadRunning &&
+                Array.isArray(custom.suggested_responses) &&
+                custom.suggested_responses.length > 0 && (
+                  <SuggestedResponseChips suggestions={custom.suggested_responses} />
+                )}
               {/* Images the assistant attached, shown inline rather than only
                   behind the collapsed attachments tool group. */}
               <AssistantResponseImages />

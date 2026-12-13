@@ -29,6 +29,7 @@ from .scripts import ScriptsRepository
 from .taint_audit import TaintAuditEventsRepository
 from .tasks import TasksRepository
 from .turn_feedback import TurnFeedbackRepository
+from .user_questions import UserQuestionsRepository
 from .vector import VectorRepository
 from .voice_sessions import VoiceSessionsRepository
 from .worker_tasks import WorkerTasksRepository
@@ -63,6 +64,7 @@ __all__ = [
     "TaintAuditEventsRepository",
     "TasksRepository",
     "TurnFeedbackRepository",
+    "UserQuestionsRepository",
     "VectorRepository",
     "VoiceSessionsRepository",
     "WorkerTasksRepository",

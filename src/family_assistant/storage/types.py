@@ -292,6 +292,8 @@ class MessageHistoryRow(TypedDict):
     # What a review-rejection card names, when the row is one.
     review_rejection: ReviewRejectionNoticeDict | None
     review_rejection_key: str | None
+    suggested_responses: NotRequired[list[str] | None]
+    user_question_id: NotRequired[str | None]
     # The cursor of the transaction that last wrote the row (see
     # storage/sync_tracking.py). Absent on rows built outside a query.
     sync_cursor: NotRequired[int]

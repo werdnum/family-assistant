@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import os
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 @MainActor
 @Observable
@@ -24,6 +24,7 @@ final class NotificationManager {
     var errorMessage: String?
     var pendingNavigationPath: String?
     var pendingConfirmationModal: PendingConfirmationModal?
+    var pendingQuestionModal: PendingQuestionModal?
     // A push that arrived while the app is foregrounded. Mirrors
     // `pendingNavigationPath`: an @Observable hint `ContentView` observes and hands
     // to the chat view model for a targeted conversation + list refresh (§4.6).
@@ -45,13 +46,14 @@ final class NotificationManager {
     }
 
     private enum Actions {
-        static let approve = "FAMILY_ASSISTANT_APPROVE"
-        static let deny = "FAMILY_ASSISTANT_DENY"
+        static let approve = NotificationActionID.approve
+        static let deny = NotificationActionID.deny
     }
 
     private enum Categories {
-        static let confirmation = "FAMILY_ASSISTANT_CONFIRMATION"
-        static let message = "FAMILY_ASSISTANT_MESSAGE"
+        static let confirmation = NotificationCategoryID.confirmation
+        static let message = NotificationCategoryID.message
+        static let question = NotificationCategoryID.question
     }
 
     init(pushGapTracker: PushGapTracker = .shared) {
@@ -64,29 +66,14 @@ final class NotificationManager {
     }
 
     static func registerNotificationCategories() {
-        let approve = UNNotificationAction(
-            identifier: Actions.approve,
-            title: "Approve",
-            options: [.authenticationRequired]
-        )
-        let deny = UNNotificationAction(
-            identifier: Actions.deny,
-            title: "Deny",
-            options: [.authenticationRequired, .destructive]
-        )
-        let confirmation = UNNotificationCategory(
-            identifier: Categories.confirmation,
-            actions: [approve, deny],
-            intentIdentifiers: [],
-            options: []
-        )
-        let message = UNNotificationCategory(
-            identifier: Categories.message,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        UNUserNotificationCenter.current().setNotificationCategories([confirmation, message])
+        let center = UNUserNotificationCenter.current()
+        let baseline = NotificationActionBuilder.staticCategories()
+        center.getNotificationCategories { existing in
+            let dynamicExisting = existing.filter {
+                NotificationCategoryID.isDynamicCategory($0.identifier)
+            }
+            center.setNotificationCategories(baseline.union(dynamicExisting))
+        }
     }
 
     func bind(authManager: AuthManager) {
@@ -209,7 +196,7 @@ final class NotificationManager {
         pendingPushHint = nil
     }
 
-    func handleNotificationResponse(_ response: UNNotificationResponse) {
+    func handleNotificationResponse(_ response: UNNotificationResponse) async {
         let content = response.notification.request.content
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
            let turnID = stringValue(content.userInfo["turn_id"])
@@ -220,37 +207,89 @@ final class NotificationManager {
                 delivery: .tapped
             )
         }
-        handleNotificationAction(
+        let userText = (response as? UNTextInputNotificationResponse)?.userText
+        await handleNotificationActionAsync(
             actionIdentifier: response.actionIdentifier,
             categoryIdentifier: content.categoryIdentifier,
             title: content.title,
             body: content.body,
-            userInfo: content.userInfo
+            userInfo: content.userInfo,
+            userText: userText
         )
     }
 
-    /// Route a notification response to confirmation submission, a confirmation modal, or a deep
-    /// link. Exposed separately from ``handleNotificationResponse(_:)`` because
-    /// ``UNNotificationResponse`` cannot be constructed directly in unit tests.
+    /// Synchronous convenience entry point for tests and non-async callers.
     func handleNotificationAction(
         actionIdentifier: String,
         categoryIdentifier: String,
         title: String,
         body: String,
-        userInfo: [AnyHashable: Any]
+        userInfo: [AnyHashable: Any],
+        userText: String? = nil
     ) {
+        if let backgroundWork = routeNotificationAction(
+            actionIdentifier: actionIdentifier,
+            categoryIdentifier: categoryIdentifier,
+            title: title,
+            body: body,
+            userInfo: userInfo,
+            userText: userText
+        ) {
+            Task {
+                await backgroundWork()
+            }
+        }
+    }
+
+    /// Async entry point used by `AppDelegate.userNotificationCenter(_:didReceive:) async`
+    /// so iOS holds the background execution window open until background submissions complete.
+    func handleNotificationActionAsync(
+        actionIdentifier: String,
+        categoryIdentifier: String,
+        title: String,
+        body: String,
+        userInfo: [AnyHashable: Any],
+        userText: String? = nil
+    ) async {
+        if let backgroundWork = routeNotificationAction(
+            actionIdentifier: actionIdentifier,
+            categoryIdentifier: categoryIdentifier,
+            title: title,
+            body: body,
+            userInfo: userInfo,
+            userText: userText
+        ) {
+            await backgroundWork()
+        }
+    }
+
+    private func routeNotificationAction(
+        actionIdentifier: String,
+        categoryIdentifier: String,
+        title: String,
+        body: String,
+        userInfo: [AnyHashable: Any],
+        userText: String?
+    ) -> (() async -> Void)? {
         switch actionIdentifier {
         case Actions.approve:
-            submitConfirmation(from: userInfo, approved: true)
+            return { await self.performConfirmationSubmission(from: userInfo, approved: true) }
         case Actions.deny:
-            submitConfirmation(from: userInfo, approved: false)
+            return { await self.performConfirmationSubmission(from: userInfo, approved: false) }
         case UNNotificationDefaultActionIdentifier:
-            // Tapping the notification body opens the in-app confirmation modal when the
-            // notification is a confirmation; otherwise it deep-links like any other notification.
             if categoryIdentifier == Categories.confirmation,
                let requestID = stringValue(userInfo["request_id"])
             {
                 pendingConfirmationModal = PendingConfirmationModal(
+                    requestID: requestID,
+                    conversationID: stringValue(userInfo["conversation_id"]),
+                    title: title,
+                    body: body
+                )
+            } else if NotificationCategoryID.isQuestionCategory(categoryIdentifier),
+                      let requestID = stringValue(userInfo["request_id"])
+            {
+                pendingQuestionModal = PendingQuestionModal(
                     requestID: requestID,
                     conversationID: stringValue(userInfo["conversation_id"]),
                     title: title,
@@ -261,8 +300,16 @@ final class NotificationManager {
             } else if let path = navigationPath(from: userInfo) {
                 pendingNavigationPath = path
             }
+            return nil
         default:
-            break
+            if let parsed = NotificationActionBuilder.parseAction(
+                actionIdentifier: actionIdentifier,
+                userInfo: userInfo,
+                userText: userText
+            ) {
+                return { await self.performParsedAction(parsed, userInfo: userInfo) }
+            }
+            return nil
         }
     }
 
@@ -307,6 +354,10 @@ final class NotificationManager {
 
     func clearPendingConfirmationModal() {
         pendingConfirmationModal = nil
+    }
+
+    func clearPendingQuestionModal() {
+        pendingQuestionModal = nil
     }
 
     var statusLabel: String {
@@ -406,7 +457,20 @@ final class NotificationManager {
         try await performRequest(request)
     }
 
-    private func submitConfirmation(from userInfo: [AnyHashable: Any], approved: Bool) {
+    private func resolvedAuthManager() -> AuthManager? {
+        if let authManager {
+            return authManager
+        }
+        // Cold background launch fallback: SwiftUI's .onAppear may not have run,
+        // so construct an AuthManager directly from persisted Keychain state.
+        let fallback = AuthManager()
+        guard fallback.isAuthenticated else {
+            return nil
+        }
+        return fallback
+    }
+
+    private func performConfirmationSubmission(from userInfo: [AnyHashable: Any], approved: Bool) async {
         guard let requestID = stringValue(userInfo["request_id"]) else {
             if let path = navigationPath(from: userInfo) {
                 pendingNavigationPath = path
@@ -415,22 +479,63 @@ final class NotificationManager {
         }
 
         let conversationID = stringValue(userInfo["conversation_id"])
-        Task {
-            do {
-                try await submitConfirmation(
+        do {
+            try await submitConfirmation(
+                requestID: requestID,
+                conversationID: conversationID,
+                approved: approved
+            )
+            if let path = navigationPath(from: userInfo) {
+                pendingNavigationPath = path
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            ErrorReporter.shared.report(error, component: "Notifications.confirm")
+            if let path = navigationPath(from: userInfo) {
+                pendingNavigationPath = path
+            }
+        }
+    }
+
+    private func performParsedAction(
+        _ action: ParsedNotificationAction,
+        userInfo: [AnyHashable: Any]
+    ) async {
+        do {
+            guard let auth = resolvedAuthManager() else {
+                throw NotificationError.notAuthenticated
+            }
+            let apiClient = ChatAPIClient(authManager: auth)
+            switch action {
+            case .questionOption(let requestID, let optionIndex, _):
+                _ = try await apiClient.answerUserQuestion(
                     requestID: requestID,
-                    conversationID: conversationID,
-                    approved: approved
+                    optionIndex: optionIndex,
+                    interface: "ios_notification"
                 )
-                if let path = navigationPath(from: userInfo) {
-                    pendingNavigationPath = path
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-                ErrorReporter.shared.report(error, component: "Notifications.confirm")
-                if let path = navigationPath(from: userInfo) {
-                    pendingNavigationPath = path
-                }
+            case .questionReply(let requestID, let text, _):
+                _ = try await apiClient.answerUserQuestion(
+                    requestID: requestID,
+                    freeText: text,
+                    interface: "ios_notification"
+                )
+            case .suggestedResponse(let conversationID, let prompt),
+                 .messageReply(let conversationID, let prompt):
+                _ = try await apiClient.startTurn(
+                    turnID: UUID().uuidString,
+                    prompt: prompt,
+                    conversationID: conversationID,
+                    profileID: nil,
+                    attachments: [],
+                    modelTier: nil
+                )
+            }
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            ErrorReporter.shared.report(error, component: "Notifications.answer")
+            if let path = navigationPath(from: userInfo) {
+                pendingNavigationPath = path
             }
         }
     }
@@ -440,7 +545,7 @@ final class NotificationManager {
         conversationID: String?,
         approved: Bool
     ) async throws {
-        guard let authManager else { throw NotificationError.notAuthenticated }
+        guard let authManager = resolvedAuthManager() else { throw NotificationError.notAuthenticated }
         guard let baseURL = authManager.validatedServerURL() else {
             throw NotificationError.invalidServerURL
         }

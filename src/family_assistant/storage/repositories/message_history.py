@@ -1314,6 +1314,8 @@ class MessageHistoryRepository(BaseRepository):
         error_traceback: str | None = None
         provider_metadata: ProviderMetadataDict | GeminiProviderMetadata | None = None
         activated_tools: list[str] | None = None
+        suggested_responses: list[str] | None = None
+        user_question_id: str | None = None
         taint_metadata = getattr(message, "taint_metadata", None)
         if isinstance(message, UserMessage):
             taint_metadata = message.authorship_taint_metadata
@@ -1351,6 +1353,8 @@ class MessageHistoryRepository(BaseRepository):
         if isinstance(message, AssistantMessage):
             tool_calls = message.tool_calls
             provider_metadata = message.provider_metadata
+            suggested_responses = message.suggested_responses
+            user_question_id = message.user_question_id
         elif isinstance(message, ToolMessage):
             tool_call_id = message.tool_call_id
             tool_name = message.name
@@ -1384,6 +1388,8 @@ class MessageHistoryRepository(BaseRepository):
             provider_metadata=provider_metadata,
             taint_metadata=taint_metadata,
             activated_tools=activated_tools,
+            suggested_responses=suggested_responses,
+            user_question_id=user_question_id,
         )
 
     async def _insert_message(
@@ -1409,6 +1415,8 @@ class MessageHistoryRepository(BaseRepository):
         provider_metadata: ProviderMetadataDict | GeminiProviderMetadata | None = None,
         taint_metadata: TaintMetadata | None = None,
         activated_tools: list[str] | None = None,
+        suggested_responses: list[str] | None = None,
+        user_question_id: str | None = None,
     ) -> int:
         """
         Internal method that serializes and inserts a message into the database.
@@ -1464,6 +1472,8 @@ class MessageHistoryRepository(BaseRepository):
             if taint_metadata is not None
             else None,
             "user_id": user_id,
+            "suggested_responses": suggested_responses,
+            "user_question_id": user_question_id,
         }
 
         # Remove None values except for fields that explicitly allow None
@@ -3834,6 +3844,18 @@ class MessageHistoryRepository(BaseRepository):
 
             msg["provider_metadata"] = provider_metadata
 
+        # Handle suggested_responses deserialization
+        if isinstance(msg.get("suggested_responses"), str):
+            try:
+                msg["suggested_responses"] = json.loads(
+                    cast("str", msg["suggested_responses"])
+                )
+            except json.JSONDecodeError:
+                self._logger.warning(
+                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
+                )
+                msg["suggested_responses"] = None
+
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
         )
@@ -3985,6 +4007,18 @@ class MessageHistoryRepository(BaseRepository):
             # (it has a different structure than tool-call-level provider_metadata)
             msg["provider_metadata"] = provider_metadata
 
+        # Handle suggested_responses deserialization
+        if isinstance(msg.get("suggested_responses"), str):
+            try:
+                msg["suggested_responses"] = json.loads(
+                    cast("str", msg["suggested_responses"])
+                )
+            except json.JSONDecodeError:
+                self._logger.warning(
+                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
+                )
+                msg["suggested_responses"] = None
+
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
         )
@@ -4067,6 +4101,8 @@ class MessageHistoryRepository(BaseRepository):
                 provider_metadata=msg.get("provider_metadata"),
                 taint_metadata=msg.get("taint_metadata"),
                 ended_quietly=bool(msg.get("is_internal")),
+                suggested_responses=msg.get("suggested_responses"),
+                user_question_id=msg.get("user_question_id"),
             )
         elif role == "tool":
             return ToolMessage(

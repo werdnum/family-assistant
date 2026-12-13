@@ -68,6 +68,12 @@ from family_assistant.services.turn_resumption import (
 from family_assistant.services.user_identity import (
     UserIdentityResolver,
 )
+from family_assistant.services.user_question_service import (
+    UserQuestionAlreadyResolvedError,
+    UserQuestionNotFoundError,
+    UserQuestionService,
+    serialize_user_question,
+)
 from family_assistant.storage.artifact_review_status import ArtifactKind, review_path
 from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.confirmation_requests import (
@@ -85,6 +91,7 @@ from family_assistant.storage.repositories.turn_feedback import (
     TurnFeedback,
     TurnRating,
 )
+from family_assistant.storage.repositories.user_questions import UserQuestionRow
 from family_assistant.storage.repositories.voice_sessions import (
     InterruptedVoiceTurn,
     VoiceSessionOutcome,
@@ -571,6 +578,105 @@ class ReviewRejectionNotice(BaseModel):
         )
 
 
+class UserQuestionOptionModel(BaseModel):
+    """One selectable option in an AskUserQuestion prompt."""
+
+    label: str
+    description: str | None = None
+
+
+class UserQuestionItemModel(BaseModel):
+    """One structured question inside an AskUserQuestion prompt."""
+
+    id: str
+    header: str
+    question: str
+    options: list[UserQuestionOptionModel]
+    multi_select: bool = False
+    allow_other: bool = True
+
+
+class UserQuestionResponse(BaseModel):
+    """Serialized durable AskUserQuestion request/answer."""
+
+    request_id: str
+    status: Literal["pending", "answered", "superseded", "cancelled"]
+    conversation_id: str
+    turn_id: str | None = None
+    tool_call_id: str | None = None
+    processing_profile_id: str | None = None
+    title: str | None = None
+    questions: list[UserQuestionItemModel]
+    answers: dict[str, list[str]] | None = None
+    answer_text: str | None = None
+    answer_turn_id: str | None = None
+    answered_at: datetime | None = None
+    answered_via_interface: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PendingUserQuestionsResponse(BaseModel):
+    """Pending AskUserQuestion requests for the current user."""
+
+    questions: list[UserQuestionResponse]
+
+
+class AnswerUserQuestionRequest(BaseModel):
+    """Submission answering a pending AskUserQuestion."""
+
+    answers: dict[str, list[str] | str] | None = None
+    free_text: str | None = None
+    option_index: int | None = None
+    interface: str = "web"
+
+
+class AnswerUserQuestionResponse(BaseModel):
+    """Response after recording an AskUserQuestion answer and starting continuation."""
+
+    status: str
+    question: UserQuestionResponse
+    turn_id: str | None = None
+    conversation_id: str
+
+
+def user_question_response(row: UserQuestionRow) -> UserQuestionResponse:
+    """Convert a ``UserQuestionRow`` into its API response model."""
+    return UserQuestionResponse(
+        request_id=row["id"],
+        status=row["status"],
+        conversation_id=row["conversation_id"],
+        turn_id=row["turn_id"],
+        tool_call_id=row["tool_call_id"],
+        processing_profile_id=row["processing_profile_id"],
+        title=row["title"],
+        questions=[
+            UserQuestionItemModel(
+                id=item["id"],
+                header=item["header"],
+                question=item["question"],
+                options=[
+                    UserQuestionOptionModel(
+                        label=opt["label"],
+                        description=opt.get("description"),
+                    )
+                    for opt in item["options"]
+                ],
+                multi_select=bool(item.get("multi_select", False)),
+                allow_other=bool(item.get("allow_other", True)),
+            )
+            for item in row["questions_json"]
+        ],
+        answers=row["answers_json"],
+        answer_text=row["answer_text"],
+        answer_turn_id=row["answer_turn_id"],
+        answered_at=row["answered_at"],
+        answered_via_interface=row["answered_via_interface"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
 class ConversationMessage(BaseModel):
     """A single message in a conversation."""
 
@@ -648,6 +754,18 @@ class ConversationMessage(BaseModel):
             "The caller's thumbs up/down rating of the turn this message "
             "belongs to, if they gave one. Every row of a rated turn carries it"
         ),
+    )
+    suggested_responses: list[str] | None = Field(
+        None,
+        description="Optional one-tap suggested response chips attached to an assistant reply",
+    )
+    user_question_id: str | None = Field(
+        None,
+        description="Durable AskUserQuestion id for a question-bearing terminal assistant row",
+    )
+    user_question: UserQuestionResponse | None = Field(
+        None,
+        description="Hydrated AskUserQuestion payload when user_question_id is present",
     )
     metadata: dict | None = Field(None, description="Additional message metadata")
 
@@ -2130,6 +2248,25 @@ async def start_chat_turn(
     log_turn_event(
         "user_message_saved", conversation_id=conversation_id, turn_id=payload.turn_id
     )
+
+    # A direct user message supersedes any pending AskUserQuestion prompts in
+    # this conversation so stale cards never linger and the reviewer still sees
+    # what the user replied directly.
+    question_service = _get_user_question_service(request)
+    superseded = await question_service.supersede_pending_for_conversation(
+        conversation_id=conversation_id,
+        answered_by_user_id=user_id,
+        answer_text=payload.prompt,
+        answered_via_interface="chat",
+        answer_turn_id=payload.turn_id,
+    )
+    for item in superseded:
+        await hub.publish(
+            conversation_id,
+            "user_question_answered",
+            turn_id=payload.turn_id,
+            payload=serialize_user_question(item),
+        )
 
     # Now that the user message is committed, ping the owner's activity stream so
     # the conversation surfaces (or bumps) in their list. Done here rather than in
@@ -3644,6 +3781,7 @@ async def revoke_message_share(
 def serialize_conversation_messages(
     messages: list[MessageHistoryRow],
     feedback_by_turn: Mapping[str, TurnFeedback] | None = None,
+    questions_by_id: Mapping[str, UserQuestionRow] | None = None,
 ) -> list[ConversationMessage]:
     """Convert visible history rows to the public conversation message shape."""
     response_messages: list[ConversationMessage] = []
@@ -3693,6 +3831,15 @@ def serialize_conversation_messages(
                     else None
                 ),
                 feedback=feedback.rating if feedback is not None else None,
+                suggested_responses=msg.get("suggested_responses"),
+                user_question_id=(question_id := msg.get("user_question_id")),
+                user_question=(
+                    user_question_response(question_row)
+                    if question_id
+                    and questions_by_id is not None
+                    and (question_row := questions_by_id.get(question_id)) is not None
+                    else None
+                ),
                 metadata=None,
             )
         )
@@ -3808,7 +3955,18 @@ async def get_conversation_messages(
         turn_ids={turn_id for msg in messages if (turn_id := msg.get("turn_id"))},
         user_id=user_id,
     )
-    response_messages = serialize_conversation_messages(messages, feedback_by_turn)
+    question_ids = {qid for msg in messages if (qid := msg.get("user_question_id"))}
+    questions_by_id = (
+        {
+            row["id"]: row
+            for row in await db_context.user_questions.list_by_ids(question_ids)
+        }
+        if question_ids
+        else None
+    )
+    response_messages = serialize_conversation_messages(
+        messages, feedback_by_turn, questions_by_id
+    )
 
     # Get total message count for the conversation
     total_message_count = (
@@ -4730,6 +4888,167 @@ async def get_tool_confirmation(
         created_at=row["created_at"],
         expires_at=row["expires_at"],
         time_remaining_seconds=max(0.0, (row["expires_at"] - now).total_seconds()),
+    )
+
+
+def _get_user_question_service(request: Request) -> UserQuestionService:
+    """Return the app's shared UserQuestionService, creating it on first use."""
+    service = getattr(request.app.state, "user_question_service", None)
+    if isinstance(service, UserQuestionService):
+        return service
+    service = UserQuestionService(db=Database(request.app.state.database_engine))
+    request.app.state.user_question_service = service
+    return service
+
+
+@chat_api_router.get("/v1/chat/questions/pending")
+async def list_pending_user_questions(
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+    conversation_id: str | None = None,
+) -> PendingUserQuestionsResponse:
+    """List pending durable AskUserQuestion prompts owned by the current user."""
+    owner_ids = await caller_owner_user_ids(
+        get_user_identity_resolver(request),
+        db_context,
+        current_user["user_identifier"],
+    )
+    question_service = _get_user_question_service(request)
+    rows = await question_service.list_pending_for_users(
+        user_ids=owner_ids,
+        conversation_id=conversation_id,
+    )
+    return PendingUserQuestionsResponse(
+        questions=[user_question_response(row) for row in rows]
+    )
+
+
+@chat_api_router.get("/v1/chat/questions/{request_id}")
+async def get_user_question(
+    request_id: str,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> UserQuestionResponse:
+    """Return a single durable AskUserQuestion owned by the current user (404 otherwise)."""
+    owner_ids = await caller_owner_user_ids(
+        get_user_identity_resolver(request),
+        db_context,
+        current_user["user_identifier"],
+    )
+    question_service = _get_user_question_service(request)
+    row = await question_service.get_for_user(request_id, user_ids=owner_ids)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return user_question_response(row)
+
+
+@chat_api_router.post("/v1/chat/questions/{request_id}/answer")
+async def answer_user_question(
+    request_id: str,
+    payload: AnswerUserQuestionRequest,
+    request: Request,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db_context: Annotated[Database, Depends(get_db)],
+    default_processing_service: Annotated[
+        ProcessingService, Depends(get_processing_service)
+    ],
+    web_chat_interface: Annotated[WebChatInterface, Depends(get_web_chat_interface)],
+) -> AnswerUserQuestionResponse:
+    """Record a human answer to a pending AskUserQuestion and start the continuation turn."""
+    raw_user_id = current_user["user_identifier"]
+    owner_ids = await caller_owner_user_ids(
+        get_user_identity_resolver(request),
+        db_context,
+        raw_user_id,
+    )
+    question_service = _get_user_question_service(request)
+    try:
+        updated, newly_answered = await question_service.answer_question(
+            request_id=request_id,
+            answering_user_ids=owner_ids,
+            answering_user_id=raw_user_id,
+            answered_via_interface=payload.interface or "web",
+            answers=payload.answers,
+            free_text=payload.free_text,
+            option_index=payload.option_index,
+        )
+    except UserQuestionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Question not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except UserQuestionAlreadyResolvedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Question is already {exc.question['status']}",
+        ) from exc
+
+    hub = get_stream_hub(request)
+    conversation_id = updated["conversation_id"]
+    turn_id = updated["answer_turn_id"]
+
+    if newly_answered:
+        await hub.publish(
+            conversation_id,
+            "user_question_answered",
+            turn_id=updated["turn_id"],
+            payload=serialize_user_question(updated),
+        )
+        answer_prompt = updated["answer_text"] or ""
+        if answer_prompt:
+            new_turn_id = str(uuid.uuid4())
+            try:
+                turn_resp = await start_chat_turn(
+                    ChatTurnRequest(
+                        prompt=answer_prompt,
+                        conversation_id=conversation_id,
+                        profile_id=updated["processing_profile_id"],
+                        interface_type=updated["interface_type"] or "web",
+                        turn_id=new_turn_id,
+                    ),
+                    request,
+                    current_user,
+                    default_processing_service=default_processing_service,
+                    web_chat_interface=web_chat_interface,
+                )
+                turn_id = turn_resp.turn_id
+                attached = await question_service.attach_answer_turn(
+                    request_id=request_id,
+                    answer_turn_id=turn_id,
+                )
+                if attached is not None:
+                    updated = attached
+            except HTTPException as exc:
+                if exc.status_code == status.HTTP_409_CONFLICT:
+                    # A turn is already running in this conversation; steer it so
+                    # the recorded answer reaches the active turn instead of failing.
+                    running = next(
+                        (
+                            t
+                            for t in hub.active_turns(conversation_id)
+                            if t.status == "running"
+                        ),
+                        None,
+                    )
+                    if running is not None and isinstance(
+                        running.mid_turn_controller, WebMidTurnController
+                    ):
+                        await running.mid_turn_controller.add_input(
+                            MidTurnUserInput(
+                                content=answer_prompt,
+                                user_name=user_display_name(current_user),
+                            )
+                        )
+                        turn_id = running.turn_id
+                else:
+                    raise
+
+    return AnswerUserQuestionResponse(
+        status=updated["status"],
+        question=user_question_response(updated),
+        turn_id=turn_id,
+        conversation_id=conversation_id,
     )
 
 

@@ -82,6 +82,9 @@ export const useStreamingResponse = ({
   onToolCall = () => {},
   onToolConfirmationRequest = () => {},
   onToolConfirmationResult = () => {},
+  onUserQuestionRequest = () => {},
+  onUserQuestionAnswered = () => {},
+  onSuggestedResponses = () => {},
   onError = () => {},
   onComplete = () => {},
   onUserInput = () => {},
@@ -807,6 +810,30 @@ export const useStreamingResponse = ({
                 }
               }
 
+              // Handle suggested response chips
+              if (
+                eventType === 'suggested_responses' &&
+                Array.isArray(payload.suggestions) &&
+                payload.suggestions.length > 0
+              ) {
+                onSuggestedResponses(payload.suggestions);
+                continue;
+              }
+
+              // Handle AskUserQuestion request / answer updates
+              if (
+                eventType === 'user_question_request' &&
+                payload.request_id &&
+                Array.isArray(payload.questions)
+              ) {
+                onUserQuestionRequest(payload);
+                continue;
+              }
+              if (eventType === 'user_question_answered' && payload.request_id) {
+                onUserQuestionAnswered(payload);
+                continue;
+              }
+
               // Handle tool confirmation request
               if (payload.request_id && payload.tool_name) {
                 onToolConfirmationRequest({
@@ -1025,6 +1052,9 @@ export const useStreamingResponse = ({
       onToolCall,
       onToolConfirmationRequest,
       onToolConfirmationResult,
+      onUserQuestionRequest,
+      onUserQuestionAnswered,
+      onSuggestedResponses,
       onError,
       onComplete,
       onUserInput,

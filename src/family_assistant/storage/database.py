@@ -95,6 +95,7 @@ if TYPE_CHECKING:
         TaintAuditEventsRepository,
         TasksRepository,
         TurnFeedbackRepository,
+        UserQuestionsRepository,
         VectorRepository,
         VoiceSessionsRepository,
         WorkerTasksRepository,
@@ -676,6 +677,15 @@ class DatabaseExecutor(ABC):
         )
 
         return self._repository(ConfirmationRequestsRepository)
+
+    @property
+    def user_questions(self) -> UserQuestionsRepository:
+        """Get the user questions repository instance."""
+        from family_assistant.storage.repositories import (  # noqa: PLC0415
+            UserQuestionsRepository,
+        )
+
+        return self._repository(UserQuestionsRepository)
 
     @property
     def conversation_shares(self) -> ConversationSharesRepository:

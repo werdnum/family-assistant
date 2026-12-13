@@ -96,9 +96,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        await MainActor.run {
-            notificationManager?.handleNotificationResponse(response)
+        // On a cold background launch (e.g. answering from a lock-screen notification
+        // while the app is terminated), SwiftUI's .onAppear may not have mounted yet.
+        // Fall back to a fresh NotificationManager which reads credentials from Keychain,
+        // and await the submission so iOS holds the background execution window open.
+        let manager = await MainActor.run {
+            self.notificationManager ?? NotificationManager()
         }
+        await manager.handleNotificationResponse(response)
     }
 }
 

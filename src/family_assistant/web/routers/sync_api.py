@@ -48,6 +48,7 @@ from family_assistant.web.routers.chat_api import (
     PendingDelegation,
     PendingToolConfirmation,
     ThreadSummaryResponse,
+    UserQuestionResponse,
     caller_owner_user_ids,
     enrich_persisted_attachments,
     get_stream_hub,
@@ -56,6 +57,7 @@ from family_assistant.web.routers.chat_api import (
     serialize_conversation_messages,
     thread_summary_response,
     turn_running_in,
+    user_question_response,
 )
 
 if TYPE_CHECKING:
@@ -145,6 +147,10 @@ class SyncResponse(BaseModel):
     confirmations: list[PendingToolConfirmation] | None = Field(
         ...,
         description="Every pending confirmation, or null when none changed",
+    )
+    user_questions: list[UserQuestionResponse] | None = Field(
+        None,
+        description="Every pending AskUserQuestion prompt, or null when none changed",
     )
     delegations: dict[str, list[PendingDelegation]] = Field(
         ...,
@@ -241,7 +247,16 @@ async def _serialize_messages(
         turn_ids={turn_id for row in rows if (turn_id := row.get("turn_id"))},
         user_id=ctx.user_id,
     )
-    return serialize_conversation_messages(rows, feedback)
+    question_ids = {qid for row in rows if (qid := row.get("user_question_id"))}
+    questions_by_id = (
+        {
+            row["id"]: row
+            for row in await ctx.db.user_questions.list_by_ids(question_ids)
+        }
+        if question_ids
+        else None
+    )
+    return serialize_conversation_messages(rows, feedback, questions_by_id)
 
 
 async def _changed_messages(
@@ -459,6 +474,7 @@ async def build_sync_response(ctx: SyncContext, query: SyncQuery) -> SyncRespons
         rows = await _conversation_rows(ctx, None)
         removed: set[str] = set()
         confirmations_changed = True
+        user_questions_changed = True
         delegation_ids = await ctx.db.delegation_runs.conversation_ids_with_pending()
     else:
         viewer = viewer_for(ctx.config, ctx.user_id)
@@ -478,6 +494,9 @@ async def build_sync_response(ctx: SyncContext, query: SyncQuery) -> SyncRespons
         confirmations_changed = await ctx.db.sync.confirmations_changed(
             ctx.owner_user_ids, after, through
         )
+        user_questions_changed = await ctx.db.sync.user_questions_changed(
+            ctx.owner_user_ids, after, through
+        )
         delegation_ids = await ctx.db.sync.delegation_conversation_ids(after, through)
 
     owned_delegation_ids = await ctx.db.message_history.owned_conversation_ids(
@@ -493,6 +512,16 @@ async def build_sync_response(ctx: SyncContext, query: SyncQuery) -> SyncRespons
             if row["expires_at"] > now
         ]
         if confirmations_changed
+        else None
+    )
+    user_questions = (
+        [
+            user_question_response(row)
+            for row in await ctx.db.user_questions.list_pending_for_users(
+                ctx.owner_user_ids
+            )
+        ]
+        if user_questions_changed
         else None
     )
     progress, focus_seq = _turn_progress(ctx, focus)
@@ -511,6 +540,7 @@ async def build_sync_response(ctx: SyncContext, query: SyncQuery) -> SyncRespons
         removed_conversation_ids=sorted(removed),
         messages=messages,
         confirmations=confirmations,
+        user_questions=user_questions,
         delegations=await _pending_delegations(ctx, owned_delegation_ids),
         running_conversation_ids=sorted(running),
         active_turns=progress,
@@ -528,6 +558,7 @@ def has_news(response: SyncResponse, query: SyncQuery) -> bool:
         or response.conversations
         or response.removed_conversation_ids
         or response.confirmations is not None
+        or response.user_questions is not None
         or response.delegations
         or set(response.running_conversation_ids) != query.running
         or any(
