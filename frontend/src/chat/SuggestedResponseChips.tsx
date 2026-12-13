@@ -4,6 +4,7 @@ import { useUserQuestionContext } from './UserQuestionContext';
 
 interface SuggestedResponseChipsProps {
   suggestions: string[];
+  anchorMessageId?: number;
   disabled?: boolean;
 }
 
@@ -12,6 +13,7 @@ interface SuggestedResponseChipsProps {
  */
 export const SuggestedResponseChips: React.FC<SuggestedResponseChipsProps> = ({
   suggestions,
+  anchorMessageId,
   disabled = false,
 }) => {
   const ctx = useUserQuestionContext();
@@ -27,7 +29,7 @@ export const SuggestedResponseChips: React.FC<SuggestedResponseChipsProps> = ({
     }
     setSendingIndex(index);
     try {
-      await ctx.sendSuggestedResponse(text);
+      await ctx.sendSuggestedResponse(text, anchorMessageId);
     } finally {
       setSendingIndex(null);
     }

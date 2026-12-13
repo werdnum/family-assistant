@@ -105,17 +105,19 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({ questi
         answers[q.id] = chosen;
       }
     }
-    if (Object.keys(answers).length === 0) {
+    if (Object.keys(answers).length !== liveQuestion.questions.length) {
       return;
     }
     void submitPayload({ answers, interface: 'web' });
   };
 
-  const hasAnySelection = liveQuestion.questions.some((q) => {
-    const chosen = selectedByQ[q.id] ?? [];
-    const custom = otherOpenByQ[q.id] ? (otherTextByQ[q.id] ?? '').trim() : '';
-    return chosen.length > 0 || custom.length > 0;
-  });
+  const allQuestionsAnswered =
+    liveQuestion.questions.length > 0 &&
+    liveQuestion.questions.every((q) => {
+      const chosen = selectedByQ[q.id] ?? [];
+      const custom = otherOpenByQ[q.id] ? (otherTextByQ[q.id] ?? '').trim() : '';
+      return chosen.length > 0 || custom.length > 0;
+    });
 
   if (!isPending) {
     return (
@@ -263,7 +265,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({ questi
             <Button
               type="submit"
               size="sm"
-              disabled={submitting || !hasAnySelection}
+              disabled={submitting || !allQuestionsAnswered}
               data-testid="question-submit-button"
             >
               {submitting && <Loader2Icon size={14} className="animate-spin mr-1.5" />}

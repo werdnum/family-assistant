@@ -966,7 +966,10 @@ struct MessageBubble: View {
                     suggestions: suggestions,
                     disabled: retryViewModel.isSubmittingDraft
                 ) { text in
-                    Task { await retryViewModel.sendSuggestedResponse(text) }
+                    let anchorID = ReadMarkerGate.persistedID(of: message.id)
+                    Task {
+                        await retryViewModel.sendSuggestedResponse(text, anchorMessageID: anchorID)
+                    }
                 }
             }
             // Attachments belong with the answer, not behind a disclosure arrow:

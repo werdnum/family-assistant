@@ -2267,13 +2267,18 @@ final class ChatViewModel {
         _ = await sendDraft(fallbackFromSteer: false)
     }
 
-    func sendSuggestedResponse(_ text: String) async {
+    func sendSuggestedResponse(_ text: String, anchorMessageID: Int? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isStreaming, !isSubmittingDraft else {
             return
         }
-        draftText = trimmed
-        await sendDraft()
+        // Submit via the routed-prompt path so composer draft text and attachments
+        // remain untouched, and carry the originating Home message when in Home.
+        await sendDraft(
+            fallbackFromSteer: false,
+            routedPrompt: trimmed,
+            anchorMessageID: anchorMessageID
+        )
     }
 
     func answerQuestion(
@@ -2699,7 +2704,11 @@ final class ChatViewModel {
     /// what the user was typing. A routed prompt never steers a running turn;
     /// it is refused (and its caller retries) until the conversation is idle.
     @discardableResult
-    private func sendDraft(fallbackFromSteer: Bool, routedPrompt: String? = nil) async -> Bool {
+    private func sendDraft(
+        fallbackFromSteer: Bool,
+        routedPrompt: String? = nil,
+        anchorMessageID: Int? = nil
+    ) async -> Bool {
         let isRouted = routedPrompt != nil
         let submittedDraftText = routedPrompt ?? draftText
         let submittedDraftAttachments = isRouted ? [] : draftAttachments
@@ -2722,15 +2731,17 @@ final class ChatViewModel {
             if let startHomeThread {
                 // A held prompt is retried under the same id, so a start whose
                 // answer was lost isn't made twice.
-                let turnID = routedThreadTurnIDs[prompt] ?? UUID().uuidString
-                routedThreadTurnIDs[prompt] = turnID
+                let retryKey = anchorMessageID.map { "\($0):\(prompt)" } ?? prompt
+                let turnID = routedThreadTurnIDs[retryKey] ?? UUID().uuidString
+                routedThreadTurnIDs[retryKey] = turnID
                 let started = await startHomeThread(HomeThreadStart(
                     turnID: turnID,
                     profileID: defaultProfileID,
-                    prompt: prompt
+                    prompt: prompt,
+                    anchorMessageID: anchorMessageID
                 ))
                 if started {
-                    routedThreadTurnIDs[prompt] = nil
+                    routedThreadTurnIDs[retryKey] = nil
                 }
                 return started
             }

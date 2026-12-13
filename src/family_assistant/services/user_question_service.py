@@ -266,6 +266,12 @@ def resolve_answer_payload(
     if not normalized_answers:
         raise ValueError("At least one question must be answered.")
 
+    missing_ids = [q["id"] for q in questions if q["id"] not in normalized_answers]
+    if missing_ids:
+        raise ValueError(
+            f"Every question must be answered (missing: {', '.join(missing_ids)})."
+        )
+
     answer_text = format_answers_text(questions, normalized_answers)
     return normalized_answers, answer_text
 

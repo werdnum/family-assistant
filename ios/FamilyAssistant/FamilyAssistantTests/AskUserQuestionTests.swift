@@ -375,6 +375,54 @@ final class AskUserQuestionTests: XCTestCase {
 
         XCTAssertEqual(collected["day"], ["Sunday"])
         XCTAssertEqual(collected["time"], ["Late afternoon"])
+
+        // Multi-question completeness requires an answer for every question.
+        XCTAssertFalse(
+            AskUserQuestionCardView.areAllQuestionsAnswered(
+                questions: questions,
+                selectedByQ: ["day": ["Sunday"]],
+                otherOpenByQ: ["day": false, "time": false],
+                otherTextByQ: ["day": "", "time": "Hidden"]
+            )
+        )
+        XCTAssertTrue(
+            AskUserQuestionCardView.areAllQuestionsAnswered(
+                questions: questions,
+                selectedByQ: ["day": ["Sunday"]],
+                otherOpenByQ: ["day": false, "time": true],
+                otherTextByQ: ["day": "", "time": "Late afternoon"]
+            )
+        )
+    }
+
+    func testSendSuggestedResponsePreservesDraftAndAnchorsHomeThread() async {
+        seedStoredAuth()
+        let authManager = makeAuthManager()
+        AskQuestionBackendURLProtocol.respond { request in
+            if request.url?.path.hasSuffix("/messages") == true {
+                return .json(#"{"conversation_id":"web_home_1","messages":[],"count":0,"total_messages":0,"conversation_kind":"home"}"#)
+            }
+            return .json(#"{"detail":"unexpected"}"#, status: 404)
+        }
+        var startedThread: HomeThreadStart?
+        let vm = ChatViewModel(
+            authManager: authManager,
+            conversationID: "web_home_1",
+            role: .home
+        )
+        await vm.selectConversation("web_home_1")
+        vm.startHomeThread = { start in
+            startedThread = start
+            return true
+        }
+        vm.draftText = "Unsent composer draft"
+
+        await vm.sendSuggestedResponse("Add to calendar", anchorMessageID: 77)
+
+        XCTAssertEqual(vm.draftText, "Unsent composer draft")
+        XCTAssertEqual(startedThread?.prompt, "Add to calendar")
+        XCTAssertEqual(startedThread?.anchorMessageID, 77)
+        XCTAssertEqual(startedThread?.includeContext, true)
     }
 
     func testReconcileUserQuestionsOverwritesStalePendingCacheWithAnsweredHistory() {

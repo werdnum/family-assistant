@@ -417,3 +417,63 @@ async def test_scheduled_callback_delivery_carries_question_and_chip_metadata(
     assert c_meta.suggested_responses == ["Track package", "Add reminder"]
     assert c_meta.allow_free_text is True
     assert c_meta.mutable_content is True
+
+
+@pytest.mark.asyncio
+async def test_multi_question_structured_answer_requires_every_question(
+    api_test_client: AsyncClient,
+    db_engine: AsyncEngine,
+) -> None:
+    service = UserQuestionService(db=Database(db_engine))
+    row = await service.create_question(
+        target_user_id="test_user",
+        interface_type="web",
+        conversation_id="web_conv_multi_complete",
+        turn_id="turn_multi_complete",
+        tool_call_id="call_multi_complete",
+        processing_profile_id="default_assistant",
+        title="Plan dinner",
+        questions=[
+            {
+                "id": "day",
+                "header": "Day",
+                "question": "Which day?",
+                "options": [{"label": "Saturday"}, {"label": "Sunday"}],
+                "multi_select": False,
+                "allow_other": True,
+            },
+            {
+                "id": "time",
+                "header": "Time",
+                "question": "Which time?",
+                "options": [{"label": "6pm"}, {"label": "7pm"}],
+                "multi_select": False,
+                "allow_other": True,
+            },
+        ],
+    )
+    question_id = row["id"]
+
+    # Partial submission must be rejected with 400 and keep the request pending.
+    partial_resp = await api_test_client.post(
+        f"/api/v1/chat/questions/{question_id}/answer",
+        json={"answers": {"day": ["Saturday"]}, "interface": "web"},
+    )
+    assert partial_resp.status_code == 400
+    assert "time" in partial_resp.json()["detail"]
+
+    still_pending = await api_test_client.get(f"/api/v1/chat/questions/{question_id}")
+    assert still_pending.status_code == 200
+    assert still_pending.json()["status"] == "pending"
+
+    # Complete submission succeeds.
+    complete_resp = await api_test_client.post(
+        f"/api/v1/chat/questions/{question_id}/answer",
+        json={"answers": {"day": ["Saturday"], "time": ["7pm"]}, "interface": "web"},
+    )
+    assert complete_resp.status_code == 200, complete_resp.text
+    assert complete_resp.json()["status"] == "answered"
+    assert complete_resp.json()["question"]["answers"] == {
+        "day": ["Saturday"],
+        "time": ["7pm"],
+    }

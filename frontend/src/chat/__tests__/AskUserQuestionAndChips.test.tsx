@@ -197,8 +197,12 @@ describe('AskUserQuestionCard', () => {
     await user.type(screen.getByTestId('question-other-input-day'), 'Friday');
     // Switch back to a predefined option — the hidden Other text must not override it.
     await user.click(screen.getByTestId('question-option-day-1'));
+    // Second question is still unanswered, so Submit must remain disabled.
+    const submitButton = screen.getByTestId('question-submit-button');
+    expect(submitButton).toBeDisabled();
     await user.click(screen.getByTestId('question-option-time-0'));
-    await user.click(screen.getByTestId('question-submit-button'));
+    expect(submitButton).toBeEnabled();
+    await user.click(submitButton);
 
     await waitFor(() => {
       expect(answerQuestion).toHaveBeenCalledWith('q_multi_q_1', {
@@ -222,11 +226,14 @@ describe('SuggestedResponseChips', () => {
           sendSuggestedResponse,
         }}
       >
-        <SuggestedResponseChips suggestions={['Track package', 'Add reminder']} />
+        <SuggestedResponseChips
+          suggestions={['Track package', 'Add reminder']}
+          anchorMessageId={42}
+        />
       </UserQuestionProvider>
     );
 
     await user.click(screen.getByTestId('suggested-response-chip-1'));
-    expect(sendSuggestedResponse).toHaveBeenCalledWith('Add reminder');
+    expect(sendSuggestedResponse).toHaveBeenCalledWith('Add reminder', 42);
   });
 });

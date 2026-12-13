@@ -14,7 +14,7 @@ export interface UserQuestionContextValue {
   /** Submit an answer to a pending AskUserQuestion and follow the continuation turn. */
   answerQuestion: (requestId: string, payload: AnswerUserQuestionPayload) => Promise<void>;
   /** Send a one-tap suggested follow-up chip as the user's next message. */
-  sendSuggestedResponse: (text: string) => Promise<void>;
+  sendSuggestedResponse: (text: string, anchorMessageId?: number) => Promise<void>;
 }
 
 const UserQuestionContext = createContext<UserQuestionContextValue | null>(null);

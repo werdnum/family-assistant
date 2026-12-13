@@ -753,7 +753,8 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       profileId: string,
       text: string,
       attachments: ThreadAttachment[],
-      pickedTier: string | null | undefined
+      pickedTier: string | null | undefined,
+      anchorMessageId?: number
     ) => Promise<void>
   >(async () => {});
   const abandonSendAsThreadRef = useRef<() => void>(() => {});
@@ -2808,7 +2809,8 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     threadProfileId: string,
     text: string,
     attachments: ThreadAttachment[],
-    pickedTier: string | null | undefined
+    pickedTier: string | null | undefined,
+    anchorMessageId?: number
   ) => {
     const tierState = modelTierFor(modelTierStateRef.current, conversationId, currentProfileId);
     const chosenTier = pickedTier !== undefined ? pickedTier : (tierState?.selected ?? null);
@@ -2824,6 +2826,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       text,
       attachments.map((attachment) => attachment.id),
       modelTier,
+      anchorMessageId ?? null,
     ]);
     const pending = pendingThreadStartRef.current;
     const turnId = pending?.key === key ? pending.turnId : generateUUID();
@@ -2838,6 +2841,9 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           turn_id: turnId,
           ...(attachments.length > 0 ? { attachments } : {}),
           ...(modelTier ? { model_tier: modelTier } : {}),
+          ...(anchorMessageId !== undefined
+            ? { anchor_message_id: anchorMessageId, include_context: true }
+            : {}),
         },
         { stayInHome: true }
       );
@@ -3181,7 +3187,15 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   );
 
   const sendSuggestedResponse = useCallback(
-    async (text: string) => {
+    async (text: string, anchorMessageId?: number) => {
+      // In Home, anchor the new thread to the originating Home message so
+      // contextual chips ("Add to calendar", etc.) carry their exchange instead
+      // of opening an empty thread.
+      const homeProfileId = homeProfileIdRef.current;
+      if (homeProfileId) {
+        await sendAsThreadRef.current(homeProfileId, text, [], undefined, anchorMessageId);
+        return;
+      }
       await handleNew({ content: [{ text }] });
     },
     [handleNew]

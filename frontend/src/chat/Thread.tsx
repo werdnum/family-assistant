@@ -911,7 +911,10 @@ const AssistantMessage: React.FC = () => {
                 !isThreadRunning &&
                 Array.isArray(custom.suggested_responses) &&
                 custom.suggested_responses.length > 0 && (
-                  <SuggestedResponseChips suggestions={custom.suggested_responses} />
+                  <SuggestedResponseChips
+                    suggestions={custom.suggested_responses}
+                    anchorMessageId={custom.internal_id}
+                  />
                 )}
               {/* Images the assistant attached, shown inline rather than only
                   behind the collapsed attachments tool group. */}

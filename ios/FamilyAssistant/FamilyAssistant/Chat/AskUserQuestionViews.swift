@@ -74,8 +74,23 @@ struct AskUserQuestionCardView: View {
         question.questions.count == 1 && !(question.questions.first?.multiSelect ?? false)
     }
 
-    private var hasAnySelection: Bool {
-        question.questions.contains { item in
+    private var allQuestionsAnswered: Bool {
+        Self.areAllQuestionsAnswered(
+            questions: question.questions,
+            selectedByQ: selectedByQ,
+            otherOpenByQ: otherOpenByQ,
+            otherTextByQ: otherTextByQ
+        )
+    }
+
+    static func areAllQuestionsAnswered(
+        questions: [ChatUserQuestionItem],
+        selectedByQ: [String: [String]],
+        otherOpenByQ: [String: Bool],
+        otherTextByQ: [String: String]
+    ) -> Bool {
+        guard !questions.isEmpty else { return false }
+        return questions.allSatisfy { item in
             let chosen = selectedByQ[item.id] ?? []
             let custom =
                 (otherOpenByQ[item.id] ?? false)
@@ -149,7 +164,7 @@ struct AskUserQuestionCardView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isSubmitting || !hasAnySelection)
+                    .disabled(isSubmitting || !allQuestionsAnswered)
                     .accessibilityIdentifier("question-submit-button")
                 }
             }
@@ -364,7 +379,7 @@ struct AskUserQuestionCardView: View {
             otherOpenByQ: otherOpenByQ,
             otherTextByQ: otherTextByQ
         )
-        guard !collected.isEmpty else { return }
+        guard collected.count == question.questions.count else { return }
         submit(answers: collected, freeText: nil, optionIndex: nil)
     }
 
