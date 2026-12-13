@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from family_assistant.security.taint import TaintMetadata
+    from family_assistant.services.notifier import NotificationMetadata
 
 
 class ChatDeliveryError(RuntimeError):
@@ -79,7 +80,14 @@ class HistoryBackedChatInterface(ChatInterface, Protocol):
     conversation shows the reply twice; announce the existing row instead.
     """
 
-    async def announce_persisted_message(self, conversation_id: str, text: str) -> None:
+    async def announce_persisted_message(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        notification_title: str = "New message",
+        notification_metadata: NotificationMetadata | None = None,
+    ) -> None:
         """Tell the conversation's clients about an already-saved assistant message.
 
         Sends the push notification and live-update ping ``send_message`` would,

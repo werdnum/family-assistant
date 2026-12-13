@@ -80,6 +80,7 @@ from family_assistant.storage.types import (
     MessageHistoryRow,
     ReviewRejectionNoticeDict,
 )
+from family_assistant.storage.user_questions import user_questions_table
 from family_assistant.storage.vector import delete_documents_by_source
 
 logger = logging.getLogger(__name__)
@@ -2413,6 +2414,7 @@ class MessageHistoryRepository(BaseRepository):
                     processing_profile_id=destination_profile_id,
                     turn_id=moved_turn_id,
                     timestamp=_nth_copy_time(now, index),
+                    preserve_user_question_id=True,
                 )
                 await txn.execute(
                     update(attachment_metadata_table)
@@ -2423,6 +2425,22 @@ class MessageHistoryRepository(BaseRepository):
                     )
                 )
                 copied.append(copy_id)
+            moved_question_ids = [
+                str(row["user_question_id"])
+                for row in rows
+                if row.get("user_question_id") is not None
+            ]
+            if moved_question_ids:
+                await txn.execute(
+                    update(user_questions_table)
+                    .where(user_questions_table.c.id.in_(moved_question_ids))
+                    .values(
+                        conversation_id=destination_conversation_id,
+                        processing_profile_id=destination_profile_id,
+                        turn_id=moved_turn_id,
+                        updated_at=now,
+                    )
+                )
             deleted = await txn.execute(
                 message_history_table.delete().where(
                     message_history_table.c.internal_id.in_([
@@ -2702,11 +2720,15 @@ class MessageHistoryRepository(BaseRepository):
         processing_profile_id: str,
         turn_id: str,
         timestamp: datetime,
+        preserve_user_question_id: bool = False,
     ) -> int:
         """Insert ``row`` verbatim at the top level of another conversation.
 
         Interface message ids and thread roots point into the source
-        conversation, so they are not carried.
+        conversation, so they are not carried. ``user_question_id`` is only
+        carried when the turn itself is being moved (which also relocates the
+        linked ``user_questions`` row) so copied turns never duplicate an
+        actionable prompt pointing back at the source conversation.
         """
         values = {
             column.name: row[column.name]
@@ -2722,6 +2744,8 @@ class MessageHistoryRepository(BaseRepository):
             interface_message_id=None,
             thread_root_id=None,
         )
+        if not preserve_user_question_id:
+            values["user_question_id"] = None
         metadata = row["provider_metadata"]
         if isinstance(metadata, dict) and metadata.get("provider") == "anthropic":
             # Anthropic thinking blocks are bound to the history before them,

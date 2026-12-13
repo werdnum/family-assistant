@@ -2519,7 +2519,15 @@ class _AnnouncingChatInterface:
     ) -> str:
         raise AssertionError("a persisted card must not be sent again")
 
-    async def announce_persisted_message(self, conversation_id: str, text: str) -> None:
+    async def announce_persisted_message(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        notification_title: str = "New message",
+        notification_metadata: object | None = None,
+    ) -> None:
+        del notification_title, notification_metadata
         self.announced.append((conversation_id, text))
 
 

@@ -204,7 +204,14 @@ class WebChatInterface(HistoryBackedChatInterface):
                 reason="message",
             )
 
-    async def announce_persisted_message(self, conversation_id: str, text: str) -> None:
+    async def announce_persisted_message(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        notification_title: str = "New message",
+        notification_metadata: NotificationMetadata | None = None,
+    ) -> None:
         """Notify clients of an assistant message already saved to history.
 
         A scheduled callback's turn persists its own reply, so delivering it
@@ -218,8 +225,9 @@ class WebChatInterface(HistoryBackedChatInterface):
             db_context,
             conversation_id,
             text,
-            "New message",
-            NotificationMetadata(
+            notification_title,
+            notification_metadata
+            or NotificationMetadata(
                 category=MESSAGE_CATEGORY,
                 conversation_id=conversation_id,
             ),
