@@ -422,7 +422,7 @@ async def test_card_follows_a_thread_to_done_with_its_echo_and_back_when_it_reop
     await expect(card.locator(chat.THREAD_CARD_STATE)).to_have_text("Done")
     await expect(card).to_contain_text("Acme is cheapest at $2,400")
     await expect(
-        chat.sidebar_group("done").get_by_test_id(f"thread-item-{seeded.thread}")
+        chat.sidebar_group("recent").get_by_test_id(f"thread-item-{seeded.thread}")
     ).to_be_visible()
     echoed = chat.echo_of(seeded.thread)
     await expect(echoed).to_contain_text(

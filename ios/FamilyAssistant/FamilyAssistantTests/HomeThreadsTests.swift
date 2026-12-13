@@ -291,7 +291,7 @@ final class HomeThreadsTests: XCTestCase {
             (.working, "Working", ThreadSwitcherSections.workingTitle),
             (.waiting, "Waiting on you", ThreadSwitcherSections.waitingTitle),
             (.failed, "Failed", ThreadSwitcherSections.failedTitle),
-            (.done, "Done", ThreadSwitcherSections.doneTitle),
+            (.done, "Done", ThreadSwitcherSections.recentTitle),
         ]
         for (state, label, group) in states {
             for closer in [nil, ChatThreadCloser.assistant, .user] {
@@ -319,21 +319,32 @@ final class HomeThreadsTests: XCTestCase {
             homeConversationID: "home"
         )
 
-        XCTAssertEqual(sections.groups.map(\.title), ["Working", "Waiting on you", "Failed", "Done"])
+        XCTAssertEqual(sections.groups.map(\.title), ["Working", "Waiting on you", "Failed", "Recent"])
         XCTAssertEqual(sections.earlier.map(\.conversationID), ["old"])
     }
 
-    func testAQuietThreadIsListedApartAndNotCountedAsWaiting() {
-        var quiet = thread("old", .waiting)
-        quiet.isQuiet = true
-        let threads = [quiet, thread("new", .waiting), thread("d", .done)]
+    func testQuietAndDoneThreadsMergeIntoRecentUnreadFirstThenByDate() {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var quietOld = thread("quiet-old", .waiting, updatedAt: base.addingTimeInterval(100))
+        quietOld.isQuiet = true
+        var quietNew = thread("quiet-new", .waiting, updatedAt: base.addingTimeInterval(300))
+        quietNew.isQuiet = true
+        let doneReadNew = thread("done-read-new", .done, updatedAt: base.addingTimeInterval(400))
+        let doneReadMid = thread("done-read-mid", .done, updatedAt: base.addingTimeInterval(200))
+        let doneUnreadOld = thread("done-unread-old", .done, unread: 1, updatedAt: base.addingTimeInterval(50))
+        let doneUnreadNew = thread("done-unread-new", .done, unread: 2, updatedAt: base.addingTimeInterval(150))
+        let waiting = thread("waiting", .waiting, unread: 1, updatedAt: base.addingTimeInterval(500))
+        let threads = [quietOld, doneReadMid, doneUnreadOld, waiting, quietNew, doneReadNew, doneUnreadNew]
 
         let sections = ThreadSwitcherSections(threads: threads, conversations: [], homeConversationID: "home")
 
-        XCTAssertEqual(sections.groups.map(\.title), ["Waiting on you", "Quiet", "Done"])
-        XCTAssertEqual(sections.groups[1].threads.map(\.conversationID), ["old"])
+        XCTAssertEqual(sections.groups.map(\.title), ["Waiting on you", "Recent"])
+        XCTAssertEqual(
+            sections.groups[1].threads.map(\.conversationID),
+            ["done-unread-new", "done-unread-old", "done-read-new", "quiet-new", "done-read-mid", "quiet-old"]
+        )
         XCTAssertEqual(ThreadSwitcherSections.waitingCount(in: threads), 1)
-        XCTAssertTrue(quiet.canMarkDone, "A quiet thread can still be closed.")
+        XCTAssertTrue(quietOld.canMarkDone, "A quiet thread can still be closed.")
     }
 
     func testOnlyAWaitingThreadReadsAsQuiet() {
@@ -2671,7 +2682,8 @@ final class HomeThreadsTests: XCTestCase {
         preview: String? = nil,
         seed: String? = nil,
         closedBy: ChatThreadCloser? = nil,
-        unread: Int = 0
+        unread: Int = 0,
+        updatedAt: Date = Date()
     ) -> ChatThreadSummary {
         ChatThreadSummary(
             conversationID: id,
@@ -2682,8 +2694,8 @@ final class HomeThreadsTests: XCTestCase {
             sourceToolCallID: nil,
             seedRequest: seed,
             preview: preview,
-            createdAt: Date(),
-            updatedAt: Date(),
+            createdAt: updatedAt,
+            updatedAt: updatedAt,
             closedBy: closedBy,
             unreadCount: unread
         )

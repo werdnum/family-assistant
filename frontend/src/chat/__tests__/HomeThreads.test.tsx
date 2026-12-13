@@ -302,7 +302,7 @@ describe('Home and threads', () => {
     await renderChatApp({ waitForReady: true });
 
     expect(
-      within(await screen.findByTestId('thread-group-done')).getByTestId(
+      within(await screen.findByTestId('thread-group-recent')).getByTestId(
         'thread-item-web_conv_tyres'
       )
     ).toBeInTheDocument();
@@ -484,7 +484,8 @@ describe('Thread state, unread and echoes', () => {
       expect(within(card).getByTestId('thread-card-preview')).toHaveTextContent(
         quotes.preview ?? ''
       );
-      const row = within(screen.getByTestId(`thread-group-${quotes.state}`)).getByTestId(
+      const expectedGroup = quotes.state === 'done' ? 'recent' : quotes.state;
+      const row = within(screen.getByTestId(`thread-group-${expectedGroup}`)).getByTestId(
         'thread-item-web_conv_quotes'
       );
       if (update.closed_by === 'user') {
@@ -519,23 +520,66 @@ describe('Thread state, unread and echoes', () => {
     expect(screen.getByTestId('home-waiting-count')).toHaveTextContent('2 waiting');
   });
 
-  it('lists working threads first and a quiet thread apart from those waiting', async () => {
+  it('merges quiet and done threads into Recent with unread first then sorted by date', async () => {
     serveThreads([
       QUOTES,
-      thread({ conversation_id: 'web_conv_old', title: 'Old', state: 'waiting', quiet: true }),
+      thread({
+        conversation_id: 'web_conv_quiet_old',
+        title: 'Quiet older',
+        state: 'waiting',
+        quiet: true,
+        unread_count: 0,
+        updated_at: '2026-10-18T08:00:00Z',
+      }),
+      thread({
+        conversation_id: 'web_conv_done_read_new',
+        title: 'Done read newer',
+        state: 'done',
+        unread_count: 0,
+        updated_at: '2026-10-18T11:00:00Z',
+      }),
+      thread({
+        conversation_id: 'web_conv_quiet_new',
+        title: 'Quiet newer',
+        state: 'waiting',
+        quiet: true,
+        unread_count: 0,
+        updated_at: '2026-10-18T10:00:00Z',
+      }),
+      thread({
+        conversation_id: 'web_conv_done_unread_old',
+        title: 'Done unread older',
+        state: 'done',
+        unread_count: 1,
+        updated_at: '2026-10-18T07:00:00Z',
+      }),
+      thread({
+        conversation_id: 'web_conv_done_unread_new',
+        title: 'Done unread newer',
+        state: 'done',
+        unread_count: 2,
+        updated_at: '2026-10-18T09:00:00Z',
+      }),
       thread({ conversation_id: 'web_conv_flights', title: 'Flights', state: 'working' }),
     ]);
 
     await renderChatApp({ waitForReady: true });
 
+    const recentGroup = await screen.findByTestId('thread-group-recent');
     expect(
-      within(await screen.findByTestId('thread-group-quiet')).getByTestId(
-        'thread-item-web_conv_old'
-      )
-    ).toBeInTheDocument();
+      within(recentGroup)
+        .getAllByTestId(/^thread-item-web_conv_/)
+        .map((item) => item.getAttribute('data-conversation-id'))
+    ).toEqual([
+      'web_conv_done_unread_new',
+      'web_conv_done_unread_old',
+      'web_conv_done_read_new',
+      'web_conv_quiet_new',
+      'web_conv_quiet_old',
+    ]);
     expect(
       screen.getAllByTestId(/^thread-group-/).map((group) => group.getAttribute('data-testid'))
-    ).toEqual(['thread-group-working', 'thread-group-waiting', 'thread-group-quiet']);
+    ).toEqual(['thread-group-working', 'thread-group-waiting', 'thread-group-recent']);
     expect(screen.getByTestId('home-waiting-count')).toHaveTextContent('1 waiting');
   });
 
@@ -709,7 +753,7 @@ describe('Thread state, unread and echoes', () => {
     );
     expect(within(banner).queryByTestId('thread-mark-done')).toBeNull();
     expect(
-      within(screen.getByTestId('thread-group-done')).getByTestId('thread-item-web_conv_quotes')
+      within(screen.getByTestId('thread-group-recent')).getByTestId('thread-item-web_conv_quotes')
     ).toBeInTheDocument();
   });
 

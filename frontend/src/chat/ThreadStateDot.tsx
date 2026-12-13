@@ -24,19 +24,28 @@ const DOT_CLASSES: Record<ThreadState, string> = {
   failed: 'bg-destructive',
 };
 
-export const ThreadStateDot: React.FC<{ state: ThreadState; className?: string }> = ({
-  state,
-  className,
-}) => (
-  <span
-    role="img"
-    aria-label={THREAD_STATE_LABELS[state]}
-    title={THREAD_STATE_LABELS[state]}
-    data-testid="thread-state-dot"
-    data-state={state}
-    className={cn('inline-block h-2 w-2 shrink-0 rounded-full', DOT_CLASSES[state], className)}
-  />
-);
+export const ThreadStateDot: React.FC<{
+  state: ThreadState;
+  quiet?: boolean;
+  className?: string;
+}> = ({ state, quiet = false, className }) => {
+  const isQuiet = state === 'waiting' && quiet;
+  const label = isQuiet ? 'Quiet' : THREAD_STATE_LABELS[state];
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      data-testid="thread-state-dot"
+      data-state={isQuiet ? 'quiet' : state}
+      className={cn(
+        'inline-block h-2 w-2 shrink-0 rounded-full',
+        isQuiet ? 'bg-muted-foreground/50' : DOT_CLASSES[state],
+        className
+      )}
+    />
+  );
+};
 
 /** The caller's unread count for one thread; nothing when all of it is read. */
 export const ThreadUnreadBadge: React.FC<{ count?: number; className?: string }> = ({

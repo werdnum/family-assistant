@@ -150,7 +150,8 @@ count as visible; Home hidden behind an expanded thread or in a background tab d
 counts are per user.
 
 Both the web sidebar and the iOS **Chats** list (whose badge counts threads waiting on you) list
-**Home** first, followed by threads grouped as **Working**, **Waiting on you**, **Failed**,
-**Quiet** (threads waiting on you that you have already read, until something new arrives), and
-**Done**, then pre-thread or standalone conversations under **Earlier**. Search matches prefix words
-anywhere in a conversation and shows a matching snippet.
+**Home** first, followed by threads grouped as **Working**, **Waiting on you**, **Failed**, and
+**Recent** (quiet threads you have already read together with done threads — unread first, then most
+recently updated), then collapsed **Quick questions** and pre-thread or standalone conversations
+under **Earlier**. Search matches prefix words anywhere in a conversation and shows a matching
+snippet.
