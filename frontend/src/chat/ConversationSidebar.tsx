@@ -17,19 +17,21 @@ import {
   ThreadUnreadBadge,
   threadStatusText,
 } from './ThreadStateDot';
-import { Conversation, ConversationSidebarProps, ThreadState, ThreadSummary } from './types';
+import { Conversation, ConversationSidebarProps, ThreadSummary } from './types';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_PAGE_SIZE = 50;
 
 // Threads that need the user come first.
-type ThreadGroup = ThreadState | 'quiet' | 'quick';
+type ThreadGroup = 'working' | 'waiting' | 'failed' | 'recent' | 'quick';
 
 /** What is moving comes first, and what has settled last. */
-const THREAD_GROUPS: ThreadGroup[] = ['working', 'waiting', 'failed', 'quiet', 'done', 'quick'];
+const THREAD_GROUPS: ThreadGroup[] = ['working', 'waiting', 'failed', 'recent', 'quick'];
 const THREAD_GROUP_LABELS: Record<ThreadGroup, string> = {
-  ...THREAD_STATE_LABELS,
-  quiet: 'Quiet',
+  working: THREAD_STATE_LABELS.working,
+  waiting: THREAD_STATE_LABELS.waiting,
+  failed: THREAD_STATE_LABELS.failed,
+  recent: 'Recent',
   quick: 'Quick questions',
 };
 
@@ -37,6 +39,8 @@ const THREAD_GROUP_LABELS: Record<ThreadGroup, string> = {
  * A question answered in Home in one exchange has nothing more to ask of the
  * user, so once it settles it is kept out of the way under Quick questions,
  * collapsed, and found again by search. The one open now stays where it is.
+ * Quiet waiting threads and done threads share Recent so newly finished threads
+ * are not buried beneath older quiet ones.
  */
 const threadGroup = (thread: ThreadSummary, openConversationId?: string | null): ThreadGroup => {
   if (
@@ -46,8 +50,32 @@ const threadGroup = (thread: ThreadSummary, openConversationId?: string | null):
   ) {
     return 'quick';
   }
-  return thread.state === 'waiting' && thread.quiet ? 'quiet' : thread.state;
+  if (thread.state === 'done' || (thread.state === 'waiting' && thread.quiet)) {
+    return 'recent';
+  }
+  return thread.state;
 };
+
+/** Unread threads first, then everything else sorted by most recent activity. */
+const sortRecentThreads = (threads: ThreadSummary[]): ThreadSummary[] =>
+  [...threads].sort((a, b) => {
+    const aUnread = (a.unread_count ?? 0) > 0 ? 1 : 0;
+    const bUnread = (b.unread_count ?? 0) > 0 ? 1 : 0;
+    if (aUnread !== bUnread) {
+      return bUnread - aUnread;
+    }
+    const aTime = Date.parse(a.updated_at);
+    const bTime = Date.parse(b.updated_at);
+    const aInvalid = Number.isNaN(aTime);
+    const bInvalid = Number.isNaN(bTime);
+    if (aInvalid !== bInvalid) {
+      return aInvalid ? 1 : -1;
+    }
+    if (!aInvalid && aTime !== bTime) {
+      return bTime - aTime;
+    }
+    return 0;
+  });
 
 interface SearchResults {
   query: string;
@@ -256,9 +284,10 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
         </div>
       )}
       {THREAD_GROUPS.map((group) => {
-        const threads = home.threads.filter(
+        const grouped = home.threads.filter(
           (thread) => threadGroup(thread, currentConversationId) === group
         );
+        const threads = group === 'recent' ? sortRecentThreads(grouped) : grouped;
         if (threads.length === 0) {
           return null;
         }
@@ -305,10 +334,10 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
                     data-closed-by={thread.closed_by ?? undefined}
                   >
                     <span className="flex min-w-0 items-center gap-2 text-sm">
-                      <ThreadStateDot state={thread.state} />
+                      <ThreadStateDot state={thread.state} quiet={thread.quiet} />
                       <span
                         className={`min-w-0 flex-1 truncate ${
-                          group === 'done' ? 'text-muted-foreground' : ''
+                          thread.state === 'done' ? 'text-muted-foreground' : ''
                         }`}
                       >
                         {thread.title}

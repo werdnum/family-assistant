@@ -411,8 +411,8 @@ struct ThreadCardSplit {
 }
 
 /// The chat switcher's contents: Home, then threads grouped by what they
-/// need, then the ordinary conversations under "Earlier". Every done thread is
-/// listed under Done until something reopens it.
+/// need, then the ordinary conversations under "Earlier". Quiet and done
+/// threads share "Recent" so finished threads aren't buried under quiet ones.
 struct ThreadSwitcherSections: Equatable {
     struct Group: Equatable, Identifiable {
         let title: String
@@ -430,12 +430,12 @@ struct ThreadSwitcherSections: Equatable {
     static let waitingTitle = ThreadPresentationState.label(for: .waiting)
     static let workingTitle = ThreadPresentationState.label(for: .working)
     static let failedTitle = ThreadPresentationState.label(for: .failed)
-    static let doneTitle = ThreadPresentationState.label(for: .done)
-    static let quietTitle = ThreadPresentationState.label(for: .quiet)
+    static let recentTitle = "Recent"
 
-    /// Threads keep the server's order (newest first) within their group,
-    /// grouped by `ThreadPresentationState`, with what is moving first and
-    /// what has settled last. Earlier holds only conversations
+    /// Threads are grouped with what is moving first and what has settled last.
+    /// Quiet and done threads share Recent, with unread threads first and
+    /// everything else sorted by `updatedAt` (newest first); other groups keep
+    /// the server's order (newest first). Earlier holds only conversations
     /// that are neither Home nor one of its threads. A settled one-shot goes
     /// under Quick questions, except `openConversationID`, the one open now,
     /// which stays where it is.
@@ -448,8 +448,7 @@ struct ThreadSwitcherSections: Equatable {
         var waiting: [ChatThreadSummary] = []
         var working: [ChatThreadSummary] = []
         var failed: [ChatThreadSummary] = []
-        var done: [ChatThreadSummary] = []
-        var quiet: [ChatThreadSummary] = []
+        var recent: [ChatThreadSummary] = []
         var quick: [ChatThreadSummary] = []
         for thread in threads {
             if thread.isSettledQuickQuestion, thread.conversationID != openConversationID {
@@ -459,17 +458,26 @@ struct ThreadSwitcherSections: Equatable {
             switch thread.presentationState {
             case .working: working.append(thread)
             case .failed: failed.append(thread)
-            case .done: done.append(thread)
             case .waiting: waiting.append(thread)
-            case .quiet: quiet.append(thread)
+            case .quiet, .done: recent.append(thread)
             }
         }
+        let sortedRecent = recent.enumerated().sorted { lhs, rhs in
+            let lhsUnread = lhs.element.unreadCount > 0
+            let rhsUnread = rhs.element.unreadCount > 0
+            if lhsUnread != rhsUnread {
+                return lhsUnread
+            }
+            if lhs.element.updatedAt != rhs.element.updatedAt {
+                return lhs.element.updatedAt > rhs.element.updatedAt
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
         groups = [
             Group(title: Self.workingTitle, threads: working),
             Group(title: Self.waitingTitle, threads: waiting),
             Group(title: Self.failedTitle, threads: failed),
-            Group(title: Self.quietTitle, threads: quiet),
-            Group(title: Self.doneTitle, threads: done),
+            Group(title: Self.recentTitle, threads: sortedRecent),
         ].filter { !$0.threads.isEmpty }
         quickQuestions = quick
         let excluded = Set(threads.map(\.conversationID)).union([homeConversationID].compactMap { $0 })
