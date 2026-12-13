@@ -287,16 +287,24 @@ def _message_history_taint_metadata(
 
 def _subconversation_filter(
     subconversation_id: str | None,
+    *,
+    include_main: bool = False,
 ) -> ColumnElement[bool] | None:
     """Build the subconversation scope filter, or ``None`` for no filter.
 
     ``"*"`` matches every subconversation (no filter); ``None`` restricts to the
-    main conversation (``IS NULL``); any other value matches that subconversation.
+    main conversation (``IS NULL``); any other value matches that subconversation,
+    and the main conversation too when ``include_main`` is set.
     """
     if subconversation_id == "*":
         return None
     if subconversation_id is None:
         return message_history_table.c.subconversation_id.is_(None)
+    if include_main:
+        return or_(
+            message_history_table.c.subconversation_id.is_(None),
+            message_history_table.c.subconversation_id == subconversation_id,
+        )
     return message_history_table.c.subconversation_id == subconversation_id
 
 
@@ -363,6 +371,8 @@ class MessageHistoryQuery:
     has_error: bool | None = None
     processing_profile_id: str | None = None
     subconversation_id: str | None = None
+    # With a specific subconversation_id, also match main-conversation rows.
+    subconversation_includes_main: bool = False
     limit: int = _DEFAULT_MESSAGE_HISTORY_LIMIT
     include_context: int = 0
     # Exact lookups: a row matches if it carries any of these ids.
@@ -904,6 +914,7 @@ class MessageHistoryRepository(BaseRepository):
                 has_error=access_query.has_error,
                 processing_profile_id=access_query.processing_profile_id,
                 subconversation_id=access_query.subconversation_id,
+                subconversation_includes_main=access_query.subconversation_includes_main,
                 interface_type=access_query.interface_type,
                 current_conversation_id=access_query.current_conversation_id,
                 current_user_id=access_query.current_user_id,
@@ -1218,7 +1229,10 @@ class MessageHistoryRepository(BaseRepository):
                     == query.processing_profile_id
                 )
 
-        subconversation_condition = _subconversation_filter(query.subconversation_id)
+        subconversation_condition = _subconversation_filter(
+            query.subconversation_id,
+            include_main=query.subconversation_includes_main,
+        )
         if subconversation_condition is not None:
             conditions.append(subconversation_condition)
 

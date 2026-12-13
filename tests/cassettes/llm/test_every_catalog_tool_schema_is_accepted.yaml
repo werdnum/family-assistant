@@ -611,10 +611,8 @@ interactions:
       inclusive ISO datetime upper bound."},"has_attachments":{"type":"boolean","description":"Optional
       filter for messages with or without attachments."},"has_error":{"type":"boolean","description":"Optional
       filter for error messages or tool/message rows with tracebacks."},"processing_profile_id":{"type":"string","description":"Optional
-      processing profile filter. Omit to use the current profile. Use ''*'' only when
-      explicitly broadening profile scope is appropriate."},"subconversation_id":{"type":"string","description":"Optional
-      subconversation filter. Omit to use the current subconversation/main conversation.
-      Use ''*'' only when explicitly broadening subconversation scope is appropriate."},"limit":{"type":"integer","description":"Optional
+      processing profile filter. Omit to search every profile, which is usually what you want; name a profile only to narrow results to it."},"subconversation_id":{"type":"string","description":"Optional
+      subconversation filter. Omit to search the main conversation plus the subconversation you are running in, if any; exact lookups by id omit it to find the rows wherever they are. Use ''*'' to include every subconversation (delegated runs, browser sessions)."},"limit":{"type":"integer","description":"Optional
       maximum number of results. Default is 20, maximum is 100.","default":20},"include_context":{"type":"integer","description":"Optional
       number of neighboring messages per side to include for each result. Default
       is 0, maximum is 10.","default":0},"content_offset":{"type":"integer","description":"Optional
@@ -2156,10 +2154,8 @@ interactions:
       inclusive ISO datetime upper bound."},"has_attachments":{"type":"boolean","description":"Optional
       filter for messages with or without attachments."},"has_error":{"type":"boolean","description":"Optional
       filter for error messages or tool/message rows with tracebacks."},"processing_profile_id":{"type":"string","description":"Optional
-      processing profile filter. Omit to use the current profile. Use ''*'' only when
-      explicitly broadening profile scope is appropriate."},"subconversation_id":{"type":"string","description":"Optional
-      subconversation filter. Omit to use the current subconversation/main conversation.
-      Use ''*'' only when explicitly broadening subconversation scope is appropriate."},"limit":{"type":"integer","description":"Optional
+      processing profile filter. Omit to search every profile, which is usually what you want; name a profile only to narrow results to it."},"subconversation_id":{"type":"string","description":"Optional
+      subconversation filter. Omit to search the main conversation plus the subconversation you are running in, if any; exact lookups by id omit it to find the rows wherever they are. Use ''*'' to include every subconversation (delegated runs, browser sessions)."},"limit":{"type":"integer","description":"Optional
       maximum number of results. Default is 20, maximum is 100.","default":20},"include_context":{"type":"integer","description":"Optional
       number of neighboring messages per side to include for each result. Default
       is 0, maximum is 10.","default":0},"content_offset":{"type":"integer","description":"Optional
@@ -3745,10 +3741,8 @@ interactions:
       inclusive ISO datetime upper bound."},"has_attachments":{"type":"boolean","description":"Optional
       filter for messages with or without attachments."},"has_error":{"type":"boolean","description":"Optional
       filter for error messages or tool/message rows with tracebacks."},"processing_profile_id":{"type":"string","description":"Optional
-      processing profile filter. Omit to use the current profile. Use ''*'' only when
-      explicitly broadening profile scope is appropriate."},"subconversation_id":{"type":"string","description":"Optional
-      subconversation filter. Omit to use the current subconversation/main conversation.
-      Use ''*'' only when explicitly broadening subconversation scope is appropriate."},"limit":{"type":"integer","description":"Optional
+      processing profile filter. Omit to search every profile, which is usually what you want; name a profile only to narrow results to it."},"subconversation_id":{"type":"string","description":"Optional
+      subconversation filter. Omit to search the main conversation plus the subconversation you are running in, if any; exact lookups by id omit it to find the rows wherever they are. Use ''*'' to include every subconversation (delegated runs, browser sessions)."},"limit":{"type":"integer","description":"Optional
       maximum number of results. Default is 20, maximum is 100.","default":20},"include_context":{"type":"integer","description":"Optional
       number of neighboring messages per side to include for each result. Default
       is 0, maximum is 10.","default":0},"content_offset":{"type":"integer","description":"Optional
@@ -5365,10 +5359,8 @@ interactions:
       inclusive ISO datetime upper bound."},"has_attachments":{"type":"boolean","description":"Optional
       filter for messages with or without attachments."},"has_error":{"type":"boolean","description":"Optional
       filter for error messages or tool/message rows with tracebacks."},"processing_profile_id":{"type":"string","description":"Optional
-      processing profile filter. Omit to use the current profile. Use ''*'' only when
-      explicitly broadening profile scope is appropriate."},"subconversation_id":{"type":"string","description":"Optional
-      subconversation filter. Omit to use the current subconversation/main conversation.
-      Use ''*'' only when explicitly broadening subconversation scope is appropriate."},"limit":{"type":"integer","description":"Optional
+      processing profile filter. Omit to search every profile, which is usually what you want; name a profile only to narrow results to it."},"subconversation_id":{"type":"string","description":"Optional
+      subconversation filter. Omit to search the main conversation plus the subconversation you are running in, if any; exact lookups by id omit it to find the rows wherever they are. Use ''*'' to include every subconversation (delegated runs, browser sessions)."},"limit":{"type":"integer","description":"Optional
       maximum number of results. Default is 20, maximum is 100.","default":20},"include_context":{"type":"integer","description":"Optional
       number of neighboring messages per side to include for each result. Default
       is 0, maximum is 10.","default":0},"content_offset":{"type":"integer","description":"Optional
@@ -7002,10 +6994,8 @@ interactions:
       inclusive ISO datetime upper bound."},"has_attachments":{"type":"boolean","description":"Optional
       filter for messages with or without attachments."},"has_error":{"type":"boolean","description":"Optional
       filter for error messages or tool/message rows with tracebacks."},"processing_profile_id":{"type":"string","description":"Optional
-      processing profile filter. Omit to use the current profile. Use ''*'' only when
-      explicitly broadening profile scope is appropriate."},"subconversation_id":{"type":"string","description":"Optional
-      subconversation filter. Omit to use the current subconversation/main conversation.
-      Use ''*'' only when explicitly broadening subconversation scope is appropriate."},"limit":{"type":"integer","description":"Optional
+      processing profile filter. Omit to search every profile, which is usually what you want; name a profile only to narrow results to it."},"subconversation_id":{"type":"string","description":"Optional
+      subconversation filter. Omit to search the main conversation plus the subconversation you are running in, if any; exact lookups by id omit it to find the rows wherever they are. Use ''*'' to include every subconversation (delegated runs, browser sessions)."},"limit":{"type":"integer","description":"Optional
       maximum number of results. Default is 20, maximum is 100.","default":20},"include_context":{"type":"integer","description":"Optional
       number of neighboring messages per side to include for each result. Default
       is 0, maximum is 10.","default":0},"content_offset":{"type":"integer","description":"Optional
