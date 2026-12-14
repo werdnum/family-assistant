@@ -18,6 +18,7 @@ from sqlalchemy import update as sqlalchemy_update
 from telegram import (
     Bot,
     ForceReply,
+    InlineKeyboardMarkup,
     Message,
     MessageOriginChannel,
     MessageOriginChat,
@@ -26,9 +27,10 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, Conflict
+from telegram.error import BadRequest, Conflict, TelegramError
 from telegram.ext import (
     CallbackContext,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -60,6 +62,11 @@ from family_assistant.services.user_identity import (
     UserIdentityResolutionError,
     UserIdentityResolver,
 )
+from family_assistant.services.user_question_service import (
+    UserQuestionAlreadyResolvedError,
+    UserQuestionNotFoundError,
+    UserQuestionService,
+)
 from family_assistant.storage.message_history import (
     message_history_table,  # For error handling db update
 )
@@ -80,14 +87,27 @@ from family_assistant.telegram.rich_messages import (
 )
 from family_assistant.telegram.turn_resumption import TELEGRAM_RESUMER
 from family_assistant.telegram.types import AttachmentData, TriggerAttachment
+from family_assistant.telegram.user_questions import (
+    QuestionAnswerCallback,
+    QuestionSubmitCallback,
+    QuestionToggleCallback,
+    TelegramQuestionDraftStore,
+    build_question_keyboard,
+    build_reply_markup_for_assistant_message,
+    parse_suggested_response_callback,
+    parse_user_question_callback,
+)
 from family_assistant.tools.confirmation import render_tool_confirmation
 
 if TYPE_CHECKING:
+    from telegram import CallbackQuery
+
     from family_assistant.interfaces import ChatInterface
     from family_assistant.llm.model_selection import ResolvedModelSelection
     from family_assistant.processing import DelegatableService
     from family_assistant.storage.database import Database
     from family_assistant.storage.types import MessageHistoryRow
+    from family_assistant.storage.user_questions import UserQuestionRow
     from family_assistant.telegram.protocols import (
         ConfirmationUIManager,
         MessageBatcher,
@@ -276,6 +296,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         self._active_processing_tasks: dict[int, asyncio.Task[None]] = {}
         # Strong references to resumed turns, which no update handler owns.
         self._resumed_turn_tasks: set[asyncio.Task[None]] = set()
+        self._question_drafts = TelegramQuestionDraftStore()
 
     def _resolve_telegram_user(
         self, telegram_user_id: int
@@ -436,7 +457,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         text: str,
         parse_mode: ParseMode | None,
         reply_to_message_id: int | None,
-        reply_markup: ForceReply | None = None,
+        reply_markup: ForceReply | InlineKeyboardMarkup | None = None,
     ) -> Message | None:
         """Sends a message, splitting it into chunks if it's too long."""
         chunks = split_message_text(text)
@@ -451,6 +472,9 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                 f"Sending as {len(chunks)} messages."
             )
 
+        markup_chunk_index = (
+            len(chunks) - 1 if isinstance(reply_markup, InlineKeyboardMarkup) else 0
+        )
         first_sent_message: Message | None = None
         for i, chunk_text in enumerate(chunks):
             sent_msg = await bot.send_message(
@@ -458,7 +482,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                 text=chunk_text,
                 parse_mode=parse_mode,
                 reply_to_message_id=reply_to_message_id if i == 0 else None,
-                reply_markup=reply_markup if i == 0 else None,
+                reply_markup=reply_markup if i == markup_chunk_index else None,
             )
             if i == 0:
                 first_sent_message = sent_msg
@@ -569,6 +593,12 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         force_reply_markup = ForceReply(selective=False)
 
         if text_reply:
+            interactive_markup = await build_reply_markup_for_assistant_message(
+                self.database, assistant_internal_id
+            )
+            reply_markup: ForceReply | InlineKeyboardMarkup = (
+                interactive_markup or force_reply_markup
+            )
             sent_assistant_message = None
             if should_attempt_rich_message(text_reply):
                 try:
@@ -577,7 +607,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                         chat_id=chat_id,
                         text=text_reply,
                         reply_to_message_id=reply_to_message_id,
-                        reply_markup=force_reply_markup,
+                        reply_markup=reply_markup,
                     )
                     logger.info(
                         "Sent assistant response as Telegram rich message to chat %s.",
@@ -602,7 +632,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                         text=text_to_send,
                         parse_mode=ParseMode.MARKDOWN_V2 if parse_mode else None,
                         reply_to_message_id=reply_to_message_id,
-                        reply_markup=force_reply_markup,
+                        reply_markup=reply_markup,
                     )
                 except BadRequest as parse_err:
                     # Defense-in-depth: If Telegram still rejects due to parse errors, fall back to plain text
@@ -617,7 +647,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                             text=text_reply,
                             parse_mode=None,
                             reply_to_message_id=reply_to_message_id,
-                            reply_markup=force_reply_markup,
+                            reply_markup=reply_markup,
                         )
                     else:
                         raise
@@ -1246,6 +1276,14 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                     chat_interfaces = self._get_chat_interfaces()
                     confirmation_ui_managers = self._get_confirmation_ui_managers()
                     turn_id = str(uuid.uuid4())
+                    if formatted_user_text_content:
+                        await self._supersede_pending_telegram_questions(
+                            bot=context.bot,
+                            chat_id=chat_id,
+                            answered_by_user_id=resolved_user.user_id,
+                            answer_text=formatted_user_text_content,
+                            answer_turn_id=turn_id,
+                        )
                     turn_lease = await self._arm_turn_lease(
                         service=selected_processing_service,
                         chat_id=chat_id,
@@ -1541,9 +1579,22 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
             )
         )
 
+        application.add_handler(
+            CallbackQueryHandler(
+                self.user_question_callback_handler,
+                pattern=r"^uq:",
+            )
+        )
+        application.add_handler(
+            CallbackQueryHandler(
+                self.suggested_response_callback_handler,
+                pattern=r"^sr:",
+            )
+        )
+
         application.add_error_handler(self.error_handler)
         logger.info(
-            "Telegram handlers registered (start, generic commands, unknown commands, message, error)."
+            "Telegram handlers registered (start, generic commands, unknown commands, message, interactive callbacks, error)."
         )
 
     async def _authorize_slash_command(
@@ -1993,6 +2044,15 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
 
             chat_interfaces = self._get_chat_interfaces()
             confirmation_ui_managers = self._get_confirmation_ui_managers()
+            turn_id = str(uuid.uuid4())
+            if request_text.strip():
+                await self._supersede_pending_telegram_questions(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    answered_by_user_id=resolved_user.user_id,
+                    answer_text=request_text.strip(),
+                    answer_turn_id=turn_id,
+                )
 
             async with self._typing_notifications(context.bot, chat_id):
                 result = await service.handle_chat_interaction(
@@ -2014,6 +2074,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                     model_selection=model_selection,
                     thread_root_id=thread_root_id,
                     mid_turn_input_provider=mid_turn_controller,
+                    turn_id=turn_id,
                 )
 
                 final_llm_content_to_send = result.text_reply
@@ -2026,6 +2087,12 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
             reply_target_message_id_for_bot = update.message.message_id
 
             if final_llm_content_to_send:
+                interactive_markup = await build_reply_markup_for_assistant_message(
+                    db_ctx, last_assistant_internal_id
+                )
+                reply_markup: ForceReply | InlineKeyboardMarkup = (
+                    interactive_markup or force_reply_markup
+                )
                 sent_assistant_message = None
                 if should_attempt_rich_message(final_llm_content_to_send):
                     try:
@@ -2034,7 +2101,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                             chat_id=chat_id,
                             text=final_llm_content_to_send,
                             reply_to_message_id=reply_target_message_id_for_bot,
-                            reply_markup=force_reply_markup,
+                            reply_markup=reply_markup,
                         )
                         logger.info(
                             "Sent slash command response as Telegram rich message to chat %s.",
@@ -2061,7 +2128,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                             text=text_to_send,
                             parse_mode=ParseMode.MARKDOWN_V2 if parse_mode else None,
                             reply_to_message_id=reply_target_message_id_for_bot,
-                            reply_markup=force_reply_markup,
+                            reply_markup=reply_markup,
                         )
                     except BadRequest as parse_err:
                         # Defense-in-depth: If Telegram still rejects due to parse errors, fall back to plain text
@@ -2076,7 +2143,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                                 text=final_llm_content_to_send,
                                 parse_mode=None,
                                 reply_to_message_id=reply_target_message_id_for_bot,
-                                reply_markup=force_reply_markup,
+                                reply_markup=reply_markup,
                             )
                         else:
                             raise
@@ -2511,3 +2578,576 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
             return
 
         await self.message_batcher.add_to_batch(update, context, attachments or None)
+
+    async def _supersede_pending_telegram_questions(
+        self,
+        *,
+        bot: Bot,
+        chat_id: int,
+        answered_by_user_id: str,
+        answer_text: str,
+        answer_turn_id: str,
+    ) -> None:
+        """Supersede pending AskUserQuestion rows in this chat and strip stale keyboards."""
+        question_service = UserQuestionService(db=self.database)
+        try:
+            superseded = await question_service.supersede_pending_for_conversation(
+                conversation_id=str(chat_id),
+                answered_by_user_id=answered_by_user_id,
+                answer_text=answer_text,
+                answered_via_interface="telegram",
+                answer_turn_id=answer_turn_id,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to supersede pending Telegram questions for chat %s", chat_id
+            )
+            return
+
+        for question_row in superseded:
+            self._question_drafts.pop(chat_id, question_row["id"])
+            with contextlib.suppress(Exception):
+                origin_row = await self._origin_assistant_row_for_question(question_row)
+                if origin_row is not None:
+                    msg_id = _telegram_message_id(
+                        origin_row.get("interface_message_id")
+                    )
+                    if msg_id is not None:
+                        await bot.edit_message_reply_markup(
+                            chat_id=chat_id,
+                            message_id=msg_id,
+                            reply_markup=None,
+                        )
+
+    async def _origin_assistant_row_for_question(
+        self, question_row: UserQuestionRow
+    ) -> MessageHistoryRow | None:
+        """Look up the persisted Telegram assistant row that delivered *question_row*."""
+        turn_id = question_row.get("turn_id")
+        if not turn_id:
+            return None
+        rows = await self.database.message_history.get_rows_by_turn_id(turn_id)
+        for row in rows:
+            if (
+                row.get("user_question_id") == question_row["id"]
+                and row["interface_type"] == "telegram"
+            ):
+                return row
+        return None
+
+    async def _mark_telegram_question_message_resolved(
+        self,
+        query: CallbackQuery,
+        *,
+        status_line: str,
+    ) -> None:
+        """Append a status line to a Telegram question message and clear its inline keyboard."""
+        message = query.message
+        if isinstance(message, Message) and message.text:
+            updated_text = f"{message.text.rstrip()}\n\n{status_line}"
+            if len(updated_text) <= TELEGRAM_MAX_MESSAGE_LENGTH:
+                try:
+                    await query.edit_message_text(
+                        text=updated_text,
+                        parse_mode=None,
+                        reply_markup=None,
+                    )
+                    return
+                except TelegramError as edit_err:
+                    logger.debug(
+                        "Could not edit Telegram question message text (%s); stripping keyboard instead.",
+                        edit_err,
+                    )
+        with contextlib.suppress(TelegramError):
+            await query.edit_message_reply_markup(reply_markup=None)
+
+    async def _execute_callback_turn(
+        self,
+        *,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        resolved_user: ResolvedUserIdentity,
+        user_name: str,
+        prompt_text: str,
+        service: ProcessingService,
+        origin_message_id: int,
+        replied_to_interface_id: str,
+        thread_root_id: int | None,
+        controller: TelegramMidTurnController,
+        turn_id: str,
+        supersede_pending: bool,
+    ) -> tuple[list[tuple[Update, list[AttachmentData] | None]], TurnLease | None]:
+        """Execute a button-triggered turn and deliver its reply."""
+        if supersede_pending and prompt_text.strip():
+            await self._supersede_pending_telegram_questions(
+                bot=context.bot,
+                chat_id=chat_id,
+                answered_by_user_id=resolved_user.user_id,
+                answer_text=prompt_text.strip(),
+                answer_turn_id=turn_id,
+            )
+
+        turn_lease: TurnLease | None = None
+        pending_mid_turn_batch: list[tuple[Update, list[AttachmentData] | None]] = []
+        async with self._typing_notifications(context.bot, chat_id):
+            turn_lease = await self._arm_turn_lease(
+                service=service,
+                chat_id=chat_id,
+                turn_id=turn_id,
+                user_id=resolved_user.user_id,
+                user_name=user_name,
+            )
+            async with self._active_turn(chat_id, controller=controller):
+                self._track_turn_lease(turn_lease, controller)
+                try:
+                    result = await service.handle_chat_interaction(
+                        db_context=self.database,
+                        interface_type="telegram",
+                        conversation_id=str(chat_id),
+                        trigger_content_parts=[text_content(prompt_text)],
+                        trigger_interface_message_id=None,
+                        user_name=user_name,
+                        user_id=resolved_user.user_id,
+                        replied_to_interface_id=replied_to_interface_id,
+                        chat_interface=self.telegram_service.chat_interface,
+                        chat_interfaces=self._get_chat_interfaces(),
+                        confirmation_ui_managers=self._get_confirmation_ui_managers(),
+                        request_confirmation_callback=self._confirmation_callback_for(
+                            resolved_user.user_id
+                        ),
+                        mid_turn_input_provider=controller,
+                        turn_id=turn_id,
+                        thread_root_id=thread_root_id,
+                    )
+                except asyncio.CancelledError:
+                    logger.info(
+                        "Telegram callback turn for chat %s was interrupted.",
+                        chat_id,
+                    )
+                    return [], turn_lease
+
+            if not controller.should_interrupt():
+                pending_mid_turn_batch = await controller.pop_unconsumed_batch()
+
+        await self._deliver_turn_reply(
+            context.bot,
+            chat_id,
+            text_reply=result.text_reply,
+            assistant_internal_id=result.assistant_message_internal_id,
+            error_traceback=result.error_traceback,
+            attachment_ids=result.attachment_ids,
+            reply_to_message_id=origin_message_id,
+            on_behalf_of_user_id=resolved_user.user_id,
+        )
+        return pending_mid_turn_batch, turn_lease
+
+    async def _run_callback_turn(
+        self,
+        *,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        resolved_user: ResolvedUserIdentity,
+        user_name: str,
+        prompt_text: str,
+        processing_profile_id: str | None,
+        origin_message_id: int,
+        replied_to_interface_id: str | None = None,
+        thread_root_id: int | None,
+        controller: TelegramMidTurnController,
+        question_request_id: str | None = None,
+    ) -> None:
+        """Run a continuation turn from an inline button click, releasing *controller* on exit."""
+        service = (
+            self._local_service_for_profile(processing_profile_id)
+            or self.processing_service
+        )
+        turn_id = str(uuid.uuid4())
+        if question_request_id is not None:
+            with contextlib.suppress(Exception):
+                await UserQuestionService(db=self.database).attach_answer_turn(
+                    request_id=question_request_id,
+                    answer_turn_id=turn_id,
+                )
+
+        turn_lease: TurnLease | None = None
+        pending_mid_turn_batch: list[tuple[Update, list[AttachmentData] | None]] = []
+        try:
+            pending_mid_turn_batch, turn_lease = await self._execute_callback_turn(
+                context=context,
+                chat_id=chat_id,
+                resolved_user=resolved_user,
+                user_name=user_name,
+                prompt_text=prompt_text,
+                service=service,
+                origin_message_id=origin_message_id,
+                replied_to_interface_id=(
+                    replied_to_interface_id
+                    if replied_to_interface_id is not None
+                    else str(origin_message_id)
+                ),
+                thread_root_id=thread_root_id,
+                controller=controller,
+                turn_id=turn_id,
+                supersede_pending=question_request_id is None,
+            )
+            await self._release_turn_lease(turn_lease)
+        except Exception:
+            logger.exception(
+                "Unhandled error running Telegram callback turn for chat %s", chat_id
+            )
+            if turn_lease is not None:
+                with contextlib.suppress(Exception):
+                    await self._release_turn_lease(turn_lease)
+            with contextlib.suppress(Exception):
+                await self._send_message_chunks(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    text="Sorry, an unexpected error occurred.",
+                    parse_mode=None,
+                    reply_to_message_id=origin_message_id,
+                )
+            return
+        finally:
+            self._release_turn_slot(chat_id, controller)
+
+        if pending_mid_turn_batch:
+            await self.process_batch(
+                chat_id=chat_id,
+                batch=pending_mid_turn_batch,
+                context=context,
+            )
+
+    async def _thread_root_for_telegram_message(self, message_id: int) -> int | None:
+        row = await self.database.message_history.get_row_by_interface_id(
+            interface_type="telegram",
+            interface_message_id=str(message_id),
+        )
+        if row is None:
+            return None
+        return row.get("thread_root_id") or row.get("internal_id")
+
+    async def _submit_telegram_user_question(
+        self,
+        *,
+        query: CallbackQuery,
+        context: ContextTypes.DEFAULT_TYPE,
+        parsed: QuestionAnswerCallback | QuestionSubmitCallback,
+        chat_id: int,
+        message_id: int,
+        resolved_user: ResolvedUserIdentity,
+        owner_ids: set[str],
+        user_name: str,
+        controller: TelegramMidTurnController,
+    ) -> bool:
+        """Record a submitted AskUserQuestion answer and start the continuation turn.
+
+        Returns True when *controller* has been handed off to ``_run_callback_turn``.
+        """
+        question_service = UserQuestionService(db=self.database)
+        question_row = await question_service.get_for_user(
+            parsed.request_id, user_ids=owner_ids
+        )
+        if (
+            question_row is None
+            or question_row["interface_type"] != "telegram"
+            or question_row["conversation_id"] != str(chat_id)
+        ):
+            await query.answer("Question not found.")
+            return False
+
+        if question_row["status"] != "pending":
+            self._question_drafts.pop(chat_id, parsed.request_id)
+            recorded_text = question_row.get("answer_text")
+            status_line = (
+                f"Answered: {recorded_text} ✅"
+                if recorded_text
+                else f"Question {question_row['status']}."
+            )
+            await self._mark_telegram_question_message_resolved(
+                query, status_line=status_line
+            )
+            await query.answer(f"Already {question_row['status']}.")
+            return False
+
+        answers_payload: dict[str, list[str]] | None = None
+        option_index: int | None = None
+        if isinstance(parsed, QuestionSubmitCallback):
+            selections = self._question_drafts.get(chat_id, parsed.request_id)
+            answers_payload = self._question_drafts.build_answers_payload(
+                question_row, selections
+            )
+            if len(answers_payload) < len(question_row["questions_json"]):
+                await query.answer("Please select an option for every question first.")
+                return False
+        else:
+            option_index = parsed.option_index
+
+        try:
+            updated_row, newly_answered = await question_service.answer_question(
+                request_id=parsed.request_id,
+                answering_user_ids=owner_ids,
+                answering_user_id=resolved_user.user_id,
+                answered_via_interface="telegram",
+                answers=answers_payload,
+                option_index=option_index,
+            )
+        except UserQuestionNotFoundError:
+            await query.answer("Question not found.")
+            return False
+        except ValueError as val_err:
+            await query.answer(str(val_err)[:180])
+            return False
+        except UserQuestionAlreadyResolvedError as resolved_err:
+            self._question_drafts.pop(chat_id, parsed.request_id)
+            recorded_text = resolved_err.question.get("answer_text")
+            status_line = (
+                f"Answered: {recorded_text} ✅"
+                if recorded_text
+                else f"Question {resolved_err.question['status']}."
+            )
+            await self._mark_telegram_question_message_resolved(
+                query, status_line=status_line
+            )
+            await query.answer(f"Already {resolved_err.question['status']}.")
+            return False
+
+        self._question_drafts.pop(chat_id, parsed.request_id)
+        answer_text = updated_row["answer_text"] or ""
+        await self._mark_telegram_question_message_resolved(
+            query,
+            status_line=f"Answered: {answer_text} ✅" if answer_text else "Answered ✅",
+        )
+        if not newly_answered:
+            await query.answer("Already recorded.")
+            return False
+
+        await query.answer("Answer recorded")
+        if not answer_text:
+            return False
+
+        origin_row = await self._origin_assistant_row_for_question(updated_row)
+        if origin_row is not None:
+            thread_root_id = origin_row.get("thread_root_id") or origin_row.get(
+                "internal_id"
+            )
+            replied_to_interface_id = origin_row.get("interface_message_id") or str(
+                message_id
+            )
+        else:
+            thread_root_id = await self._thread_root_for_telegram_message(message_id)
+            replied_to_interface_id = str(message_id)
+
+        await self._run_callback_turn(
+            context=context,
+            chat_id=chat_id,
+            resolved_user=resolved_user,
+            user_name=user_name,
+            prompt_text=answer_text,
+            processing_profile_id=updated_row["processing_profile_id"],
+            origin_message_id=message_id,
+            replied_to_interface_id=replied_to_interface_id,
+            thread_root_id=thread_root_id,
+            controller=controller,
+            question_request_id=parsed.request_id,
+        )
+        return True
+
+    async def user_question_callback_handler(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle inline button taps for AskUserQuestion messages."""
+        query = update.callback_query
+        if query is None or query.data is None or query.from_user is None:
+            return
+
+        parsed = parse_user_question_callback(query.data)
+        if parsed is None:
+            await query.answer("Invalid selection.")
+            return
+
+        resolved_user = self._resolve_telegram_user(query.from_user.id)
+        if resolved_user is None:
+            await query.answer("Unauthorized.")
+            return
+
+        if not isinstance(query.message, Message):
+            await query.answer("Message is no longer available.")
+            return
+
+        chat_id = query.message.chat_id
+        message_id = query.message.message_id
+        owner_ids = self.user_identity_resolver.owner_ids_canonicalizing_to(
+            resolved_user.user_id
+        ) | {resolved_user.user_id}
+
+        if isinstance(parsed, QuestionToggleCallback):
+            question_service = UserQuestionService(db=self.database)
+            question_row = await question_service.get_for_user(
+                parsed.request_id, user_ids=owner_ids
+            )
+            if (
+                question_row is None
+                or question_row["interface_type"] != "telegram"
+                or question_row["conversation_id"] != str(chat_id)
+            ):
+                await query.answer("Question not found.")
+                return
+            if question_row["status"] != "pending":
+                self._question_drafts.pop(chat_id, parsed.request_id)
+                recorded_text = question_row.get("answer_text")
+                status_line = (
+                    f"Answered: {recorded_text} ✅"
+                    if recorded_text
+                    else f"Question {question_row['status']}."
+                )
+                await self._mark_telegram_question_message_resolved(
+                    query, status_line=status_line
+                )
+                await query.answer(f"Already {question_row['status']}.")
+                return
+
+            updated_selections = self._question_drafts.toggle(
+                chat_id,
+                question_row,
+                parsed.question_index,
+                parsed.option_index,
+            )
+            if updated_selections is None:
+                await query.answer("Invalid option.")
+                return
+
+            new_markup = build_question_keyboard(question_row, updated_selections)
+            with contextlib.suppress(TelegramError):
+                await query.edit_message_reply_markup(reply_markup=new_markup)
+            await query.answer("Selection updated")
+            return
+
+        if chat_id in self._active_mid_turns:
+            await query.answer(
+                "I'm still working on your previous request. Wait for it to finish or /interrupt."
+            )
+            return
+
+        controller = self._reserve_turn_slot(chat_id)
+        handed_off = False
+        user_name = query.from_user.first_name or resolved_user.label or "User"
+        try:
+            handed_off = await self._submit_telegram_user_question(
+                query=query,
+                context=context,
+                parsed=parsed,
+                chat_id=chat_id,
+                message_id=message_id,
+                resolved_user=resolved_user,
+                owner_ids=owner_ids,
+                user_name=user_name,
+                controller=controller,
+            )
+        finally:
+            if not handed_off:
+                self._release_turn_slot(chat_id, controller)
+
+    async def _dispatch_suggested_response(
+        self,
+        *,
+        query: CallbackQuery,
+        context: ContextTypes.DEFAULT_TYPE,
+        assistant_internal_id: int,
+        suggestion_index: int,
+        chat_id: int,
+        message_id: int,
+        resolved_user: ResolvedUserIdentity,
+        user_name: str,
+        controller: TelegramMidTurnController,
+    ) -> bool:
+        """Resolve a tapped suggested response chip and run a follow-up turn."""
+        row = await self.database.message_history.get_row_by_internal_id(
+            assistant_internal_id
+        )
+        if (
+            row is None
+            or row["interface_type"] != "telegram"
+            or row["conversation_id"] != str(chat_id)
+            or row["role"] != "assistant"
+        ):
+            await query.answer("Suggestion is no longer available.")
+            return False
+
+        raw_suggestions = row.get("suggested_responses")
+        cleaned = (
+            [s.strip() for s in raw_suggestions if isinstance(s, str) and s.strip()]
+            if isinstance(raw_suggestions, list)
+            else []
+        )
+        if suggestion_index >= len(cleaned):
+            await query.answer("Suggestion is no longer available.")
+            return False
+
+        chosen_reply = cleaned[suggestion_index]
+        with contextlib.suppress(TelegramError):
+            await query.edit_message_reply_markup(reply_markup=None)
+        await query.answer("Sending reply...")
+
+        thread_root_id = row.get("thread_root_id") or row.get("internal_id")
+        replied_to_interface_id = row.get("interface_message_id") or str(message_id)
+        await self._run_callback_turn(
+            context=context,
+            chat_id=chat_id,
+            resolved_user=resolved_user,
+            user_name=user_name,
+            prompt_text=chosen_reply,
+            processing_profile_id=row.get("processing_profile_id"),
+            origin_message_id=message_id,
+            replied_to_interface_id=replied_to_interface_id,
+            thread_root_id=thread_root_id,
+            controller=controller,
+        )
+        return True
+
+    async def suggested_response_callback_handler(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle inline button taps for suggested response chips."""
+        query = update.callback_query
+        if query is None or query.data is None or query.from_user is None:
+            return
+
+        parsed = parse_suggested_response_callback(query.data)
+        if parsed is None:
+            await query.answer("Invalid selection.")
+            return
+
+        resolved_user = self._resolve_telegram_user(query.from_user.id)
+        if resolved_user is None:
+            await query.answer("Unauthorized.")
+            return
+
+        if not isinstance(query.message, Message):
+            await query.answer("Message is no longer available.")
+            return
+
+        chat_id = query.message.chat_id
+        if chat_id in self._active_mid_turns:
+            await query.answer(
+                "I'm still working on your previous request. Wait for it to finish or /interrupt."
+            )
+            return
+
+        controller = self._reserve_turn_slot(chat_id)
+        handed_off = False
+        user_name = query.from_user.first_name or resolved_user.label or "User"
+        try:
+            handed_off = await self._dispatch_suggested_response(
+                query=query,
+                context=context,
+                assistant_internal_id=parsed.assistant_internal_id,
+                suggestion_index=parsed.suggestion_index,
+                chat_id=chat_id,
+                message_id=query.message.message_id,
+                resolved_user=resolved_user,
+                user_name=user_name,
+                controller=controller,
+            )
+        finally:
+            if not handed_off:
+                self._release_turn_slot(chat_id, controller)
