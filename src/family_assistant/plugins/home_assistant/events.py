@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 import janus
 from homeassistant_api import WebsocketClient
+from niquests import Session
 
 from family_assistant.events.sources import BaseEventSource, EventSource
 from family_assistant.events.validation import ValidationError, ValidationResult
@@ -31,6 +32,14 @@ logger = logging.getLogger(__name__)
 # Very permissive - actual validation via API is more important
 # Allows letters, numbers, underscore in both parts
 ENTITY_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$")
+
+# Home Assistant pings every websocket client every 55 seconds, and the client's
+# read deadline restarts on every frame it receives, pings included. A read
+# timeout of about two heartbeats therefore fires only when the connection has
+# died, not whenever Home Assistant has no events to send; niquests' default of
+# 30 seconds dropped the subscription every time the house was quiet that long.
+WEBSOCKET_CONNECT_TIMEOUT_SECONDS = 10.0
+WEBSOCKET_READ_TIMEOUT_SECONDS = 120.0
 
 
 class HAStateInfoDict(TypedDict):
@@ -80,6 +89,7 @@ class HomeAssistantSource(BaseEventSource, EventSource):
         self._max_reconnect_delay = 300.0  # Max delay (5 minutes)
         self._reconnect_delay = self._base_reconnect_delay
         self._reconnect_attempts = 0
+        self._websocket_read_timeout = WEBSOCKET_READ_TIMEOUT_SECONDS
 
         # Health check parameters
         self._health_check_interval = 30.0  # Check every 30 seconds
@@ -183,7 +193,12 @@ class HomeAssistantSource(BaseEventSource, EventSource):
         ws_url = self.api_url.replace("http://", "ws://").replace("https://", "wss://")
         ws_url = ws_url.rstrip("/api") + "/api/websocket"
         logger.info(f"[{self.source_id}] Connecting to WebSocket at {ws_url}")
-        with WebsocketClient(api_url=ws_url, token=self.token) as ws_client:
+        session = Session(
+            timeout=(WEBSOCKET_CONNECT_TIMEOUT_SECONDS, self._websocket_read_timeout)
+        )
+        with WebsocketClient(
+            api_url=ws_url, token=self.token, session=session
+        ) as ws_client:
             logger.info(f"[{self.source_id}] Connected to Home Assistant WebSocket")
             self._connection_healthy = True
             self._reconnect_attempts = 0
