@@ -176,8 +176,12 @@ RUN echo "apt refresh: ${APT_REFRESH_DATE}" && \
 # come after the last `apt-get upgrade`: the earlier apt layer is cached for weeks, so this one
 # upgrades the nodejs package whenever NodeSource has shipped a release since, and dpkg rewrites
 # the bundled npm over an upgrade made before it.
+#
+# HOME=/root because the earlier `ENV HOME=/home/appuser` also applies to root: npm would otherwise
+# leave a root-owned cache in /home/appuser/.npm, and every `npx` the app later runs as appuser
+# (the meshy MCP server) fails with EACCES before it can speak MCP.
 ARG NPM_VERSION=11.21.2
-RUN npm install --global "npm@${NPM_VERSION}" && npm --version
+RUN HOME=/root npm install --global "npm@${NPM_VERSION}" && npm --version && rm -rf /root/.npm
 
 # Switch to appuser for browser installation
 USER appuser
@@ -252,6 +256,14 @@ RUN set -eu; \
 # survives, whichever layer it came from.
 COPY docker/check-node-vendored.js /tmp/check-node-vendored.js
 RUN node /tmp/check-node-vendored.js && rm /tmp/check-node-vendored.js
+
+# The app writes caches under its home at runtime (npx resolves MCP servers into ~/.npm), so a
+# root step that left anything there unwritable to appuser fails the build here rather than in
+# production.
+RUN if find /home/appuser ! -user appuser -print -quit | grep -q .; then \
+        echo "files under /home/appuser not owned by appuser:" >&2; \
+        find /home/appuser ! -user appuser >&2; exit 1; \
+    fi
 USER appuser
 
 # --- Runtime Configuration ---
