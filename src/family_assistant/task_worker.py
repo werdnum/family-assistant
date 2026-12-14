@@ -109,6 +109,10 @@ from family_assistant.storage.delegation_runs import (
     DelegationLocalFailureKind,
     DelegationNotifyStage,
 )
+from family_assistant.telegram.interface import TelegramChatInterface
+from family_assistant.telegram.user_questions import (
+    build_reply_markup_for_assistant_message,
+)
 from family_assistant.tools.services import (
     DELEGATED_PROFILE_RUN_TASK_TYPE,
     continue_waiting_parent,
@@ -1661,7 +1665,24 @@ async def _send_llm_callback_reply(
         db_context,
         assistant_message_internal_id,
     )
+    telegram_reply_markup = (
+        await build_reply_markup_for_assistant_message(
+            db_context, assistant_message_internal_id
+        )
+        if isinstance(chat_interface, TelegramChatInterface)
+        else None
+    )
     try:
+        if isinstance(chat_interface, TelegramChatInterface):
+            return await chat_interface.send_message(
+                conversation_id=conversation_id,
+                text=content or "",
+                parse_mode="MarkdownV2",
+                attachment_ids=attachment_ids,
+                on_behalf_of_user_id=owner_user_id,
+                taint_metadata=delivery_taint_metadata,
+                reply_markup=telegram_reply_markup,
+            )
         return await chat_interface.send_message(
             conversation_id=conversation_id,
             text=content or "",

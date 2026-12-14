@@ -8,7 +8,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from PIL import Image
-from telegram import ForceReply, InputMediaPhoto, Message
+from telegram import ForceReply, InlineKeyboardMarkup, InputMediaPhoto, Message
 from telegram.constants import ParseMode
 from telegram.error import (
     BadRequest,
@@ -107,6 +107,7 @@ class TelegramChatInterface(ChatInterface):
         attachment_ids: list[str] | None = None,
         on_behalf_of_user_id: str | None = None,
         taint_metadata: TaintMetadata | None = None,
+        reply_markup: ForceReply | InlineKeyboardMarkup | None = None,
     ) -> str:
         """
         Sends a message to the specified Telegram chat.
@@ -170,13 +171,19 @@ class TelegramChatInterface(ChatInterface):
                     on_behalf_of_user_id=on_behalf_of_user_id,
                 )
 
+            effective_reply_markup: ForceReply | InlineKeyboardMarkup = (
+                reply_markup
+                if reply_markup is not None
+                else ForceReply(selective=False)
+            )
+
             if should_attempt_rich_message(text, parse_mode):
                 try:
                     sent_msg = await self._send_rich_message_honouring_flood_control(
                         chat_id=chat_id_int,
                         text=text,
                         reply_to_message_id=reply_to_msg_id_int,
-                        reply_markup=ForceReply(selective=False),
+                        reply_markup=effective_reply_markup,
                     )
                     logger.info(
                         "Delivered message to %s as Telegram rich message.",
@@ -198,6 +205,11 @@ class TelegramChatInterface(ChatInterface):
                     f"Sending as {len(chunks)} messages."
                 )
 
+            markup_chunk_index = (
+                len(chunks) - 1
+                if isinstance(effective_reply_markup, InlineKeyboardMarkup)
+                else 0
+            )
             first_message_id: str | None = None
             for index, chunk in enumerate(chunks):
                 is_first = index == 0
@@ -206,7 +218,9 @@ class TelegramChatInterface(ChatInterface):
                     text=chunk,
                     parse_mode=tg_parse_mode,
                     reply_to_message_id=reply_to_msg_id_int if is_first else None,
-                    reply_markup=ForceReply(selective=False) if is_first else None,
+                    reply_markup=(
+                        effective_reply_markup if index == markup_chunk_index else None
+                    ),
                 )
                 if is_first:
                     first_message_id = message_id
@@ -240,7 +254,7 @@ class TelegramChatInterface(ChatInterface):
         text: str,
         parse_mode: ParseMode | None,
         reply_to_message_id: int | None,
-        reply_markup: ForceReply | None,
+        reply_markup: ForceReply | InlineKeyboardMarkup | None,
     ) -> str:
         """Send one already-sized piece of a message, formatting it if asked.
 
@@ -288,7 +302,7 @@ class TelegramChatInterface(ChatInterface):
         chat_id: int,
         text: str,
         reply_to_message_id: int | None,
-        reply_markup: ForceReply | None,
+        reply_markup: ForceReply | InlineKeyboardMarkup | None,
     ) -> Message:
         """Send a rich message, waiting out flood control when Telegram asks."""
         attempts = 0
@@ -321,7 +335,7 @@ class TelegramChatInterface(ChatInterface):
         text: str,
         parse_mode: ParseMode | None,
         reply_to_message_id: int | None,
-        reply_markup: ForceReply | None,
+        reply_markup: ForceReply | InlineKeyboardMarkup | None,
     ) -> Message:
         """Send one message, waiting out flood control when Telegram asks.
 
