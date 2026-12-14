@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from family_assistant.processing import DelegatableService
     from family_assistant.storage.database import Database
     from family_assistant.storage.types import MessageHistoryRow
+    from family_assistant.storage.user_questions import UserQuestionRow
     from family_assistant.telegram.protocols import (
         ConfirmationUIManager,
         MessageBatcher,
@@ -2605,24 +2606,34 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
 
         for question_row in superseded:
             self._question_drafts.pop(chat_id, question_row["id"])
-            turn_id = question_row.get("turn_id")
-            if not turn_id:
-                continue
             with contextlib.suppress(Exception):
-                rows = await self.database.message_history.get_rows_by_turn_id(turn_id)
-                for row in rows:
-                    if (
-                        row.get("user_question_id") == question_row["id"]
-                        and row["interface_type"] == "telegram"
-                    ):
-                        msg_id = _telegram_message_id(row.get("interface_message_id"))
-                        if msg_id is not None:
-                            await bot.edit_message_reply_markup(
-                                chat_id=chat_id,
-                                message_id=msg_id,
-                                reply_markup=None,
-                            )
-                        break
+                origin_row = await self._origin_assistant_row_for_question(question_row)
+                if origin_row is not None:
+                    msg_id = _telegram_message_id(
+                        origin_row.get("interface_message_id")
+                    )
+                    if msg_id is not None:
+                        await bot.edit_message_reply_markup(
+                            chat_id=chat_id,
+                            message_id=msg_id,
+                            reply_markup=None,
+                        )
+
+    async def _origin_assistant_row_for_question(
+        self, question_row: UserQuestionRow
+    ) -> MessageHistoryRow | None:
+        """Look up the persisted Telegram assistant row that delivered *question_row*."""
+        turn_id = question_row.get("turn_id")
+        if not turn_id:
+            return None
+        rows = await self.database.message_history.get_rows_by_turn_id(turn_id)
+        for row in rows:
+            if (
+                row.get("user_question_id") == question_row["id"]
+                and row["interface_type"] == "telegram"
+            ):
+                return row
+        return None
 
     async def _mark_telegram_question_message_resolved(
         self,
@@ -2660,6 +2671,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         prompt_text: str,
         service: ProcessingService,
         origin_message_id: int,
+        replied_to_interface_id: str,
         thread_root_id: int | None,
         controller: TelegramMidTurnController,
         turn_id: str,
@@ -2696,7 +2708,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                         trigger_interface_message_id=None,
                         user_name=user_name,
                         user_id=resolved_user.user_id,
-                        replied_to_interface_id=str(origin_message_id),
+                        replied_to_interface_id=replied_to_interface_id,
                         chat_interface=self.telegram_service.chat_interface,
                         chat_interfaces=self._get_chat_interfaces(),
                         confirmation_ui_managers=self._get_confirmation_ui_managers(),
@@ -2739,6 +2751,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         prompt_text: str,
         processing_profile_id: str | None,
         origin_message_id: int,
+        replied_to_interface_id: str | None = None,
         thread_root_id: int | None,
         controller: TelegramMidTurnController,
         question_request_id: str | None = None,
@@ -2767,6 +2780,11 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                 prompt_text=prompt_text,
                 service=service,
                 origin_message_id=origin_message_id,
+                replied_to_interface_id=(
+                    replied_to_interface_id
+                    if replied_to_interface_id is not None
+                    else str(origin_message_id)
+                ),
                 thread_root_id=thread_root_id,
                 controller=controller,
                 turn_id=turn_id,
@@ -2907,7 +2925,18 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         if not answer_text:
             return False
 
-        thread_root_id = await self._thread_root_for_telegram_message(message_id)
+        origin_row = await self._origin_assistant_row_for_question(updated_row)
+        if origin_row is not None:
+            thread_root_id = origin_row.get("thread_root_id") or origin_row.get(
+                "internal_id"
+            )
+            replied_to_interface_id = origin_row.get("interface_message_id") or str(
+                message_id
+            )
+        else:
+            thread_root_id = await self._thread_root_for_telegram_message(message_id)
+            replied_to_interface_id = str(message_id)
+
         await self._run_callback_turn(
             context=context,
             chat_id=chat_id,
@@ -2916,6 +2945,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
             prompt_text=answer_text,
             processing_profile_id=updated_row["processing_profile_id"],
             origin_message_id=message_id,
+            replied_to_interface_id=replied_to_interface_id,
             thread_root_id=thread_root_id,
             controller=controller,
             question_request_id=parsed.request_id,
@@ -3059,6 +3089,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         await query.answer("Sending reply...")
 
         thread_root_id = row.get("thread_root_id") or row.get("internal_id")
+        replied_to_interface_id = row.get("interface_message_id") or str(message_id)
         await self._run_callback_turn(
             context=context,
             chat_id=chat_id,
@@ -3067,6 +3098,7 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
             prompt_text=chosen_reply,
             processing_profile_id=row.get("processing_profile_id"),
             origin_message_id=message_id,
+            replied_to_interface_id=replied_to_interface_id,
             thread_root_id=thread_root_id,
             controller=controller,
         )

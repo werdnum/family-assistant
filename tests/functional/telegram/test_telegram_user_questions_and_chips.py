@@ -627,3 +627,85 @@ async def test_scheduled_callback_delivery_to_telegram_attaches_question_keyboar
     _, _, keyboard = _extract_message_and_keyboard(sent)
     assert [row[0]["text"] for row in keyboard] == ["Yes", "Snooze 30m"]
     assert keyboard[0][0]["callback_data"] == f"uq:a:{created['id']}:0"
+
+
+@pytest.mark.asyncio
+async def test_telegram_multichunk_question_callback_preserves_thread_root(
+    telegram_handler_fixture: TelegramHandlerTestFixture,
+) -> None:
+    """Clicking a keyboard on a later chunk still resolves the originating thread_root_id."""
+    fixture = telegram_handler_fixture
+    mock_llm = cast("RuleBasedMockLLMClient", fixture.mock_llm)
+    mock_llm.rules = [
+        (
+            lambda args: (
+                "proceed now" in get_last_message_text(args.get("messages", [])).lower()
+            ),
+            MockLLMOutput(content="Continued on the same thread"),
+        )
+    ]
+
+    # Persist an originating turn whose first-chunk Telegram message ID is 700,
+    # belonging to an existing thread root, while the inline keyboard sits on
+    # a later chunk (message ID 701).
+    root_internal_id = await fixture.database.message_history.add_message(
+        AssistantMessage(content="Original thread root message"),
+        interface_type="telegram",
+        conversation_id=str(USER_CHAT_ID),
+        timestamp=datetime.now(UTC),
+        interface_message_id="699",
+        turn_id="root-turn-1",
+    )
+
+    question_service = UserQuestionService(db=fixture.database)
+    created = await question_service.create_question(
+        target_user_id=str(USER_ID),
+        interface_type="telegram",
+        conversation_id=str(USER_CHAT_ID),
+        turn_id="multi-chunk-turn-1",
+        questions=[
+            UserQuestionItemDict(
+                id="confirm",
+                header="Confirm",
+                question="Long multi-chunk question?",
+                options=[{"label": "Proceed now"}, {"label": "Hold off"}],
+                multi_select=False,
+                allow_other=True,
+            )
+        ],
+    )
+    await fixture.database.message_history.add_message(
+        AssistantMessage(
+            content="Long multi-chunk question?",
+            user_question_id=created["id"],
+        ),
+        interface_type="telegram",
+        conversation_id=str(USER_CHAT_ID),
+        timestamp=datetime.now(UTC),
+        interface_message_id="700",
+        turn_id="multi-chunk-turn-1",
+        thread_root_id=root_internal_id,
+    )
+
+    # Tap button on chunk 2 (message_id=701, NOT 700).
+    await _dispatch_callback_update(
+        fixture,
+        callback_data=f"uq:a:{created['id']}:0",
+        message_id=701,
+        message_text="Long multi-chunk question?",
+    )
+
+    await assert_bot_sent_message(
+        fixture.telegram_client, "Continued on the same thread"
+    )
+
+    stored = await fixture.database.user_questions.get(created["id"])
+    assert stored is not None
+    assert stored["status"] == "answered"
+    assert stored["answer_turn_id"] is not None
+
+    answer_rows = await fixture.database.message_history.get_rows_by_turn_id(
+        stored["answer_turn_id"]
+    )
+    assert answer_rows
+    assert all(row["thread_root_id"] == root_internal_id for row in answer_rows)
