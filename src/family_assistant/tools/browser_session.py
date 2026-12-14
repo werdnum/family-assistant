@@ -40,6 +40,7 @@ from rebrowser_playwright.async_api import (
     async_playwright,
 )
 
+from family_assistant.tools.browser_downloads import LocalDownloadStore
 from family_assistant.utils.stealth_browser import (
     create_stealth_context,
     launch_stealth_browser,
@@ -63,6 +64,8 @@ logger = logging.getLogger(__name__)
 _LIVE_VIEW_SKIP_TOOLS = frozenset({
     "browser_request_handoff",
     "browser_report_login_outcome",
+    "browser_list_downloads",
+    "browser_get_download",
 })
 _LIVE_VIEW_SCREENSHOT_TIMEOUT_SECONDS = 5.0
 
@@ -205,6 +208,22 @@ class BrowserSession:
     # not act on a stale frame).
     last_screenshot: ScreenshotGeometry | None = None
     last_screenshot_invalidation_reason: str | None = None
+    # Local Playwright download capture store (unused on remote browser-server).
+    local_downloads: LocalDownloadStore = field(
+        default_factory=LocalDownloadStore, repr=False
+    )
+    _download_listener_pages: set[int] = field(default_factory=set, repr=False)
+    # Maps browser download_id -> AttachmentRegistry attachment_id so re-fetching
+    # the same download_id within a session does not create duplicate attachments.
+    stored_download_attachments: dict[str, str] = field(default_factory=dict)
+
+    def _attach_download_listener(self, page: Page) -> None:
+        page_key = id(page)
+        if page_key in self._download_listener_pages:
+            return
+        self._download_listener_pages.add(page_key)
+        page.on("download", self.local_downloads.start_download)
+        page.on("close", lambda *_args: self._download_listener_pages.discard(page_key))
 
     async def ensure_page(self) -> Page:
         """Ensure a browser page is available, creating one if necessary."""
@@ -223,10 +242,13 @@ class BrowserSession:
                 self.browser,
                 viewport={"width": self.screen_width, "height": self.screen_height},
                 timezone_id=self.timezone_id,
+                accept_downloads=True,
             )
+            context.on("page", self._attach_download_listener)
             self.context = context
 
         page = await context.new_page()
+        self._attach_download_listener(page)
         self.page = page
         return page
 
@@ -259,6 +281,9 @@ class BrowserSession:
             await self.context.close()
             self.context = None
             self.page = None
+        self._download_listener_pages.clear()
+        await self.local_downloads.cleanup()
+        self.stored_download_attachments.clear()
 
         if self.browser is not None:
             await self.browser.close()

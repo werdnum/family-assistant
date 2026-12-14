@@ -102,7 +102,9 @@ request Keychute autofill. For MFA or CAPTCHA, use human browser handoff.
 
 - Autofill does not return password values. Account access requires an approved credential release,
   an optional configured saved-site preset, or human login handoff.
-- Cannot download files to the user's device.
+- Downloaded files (such as bank CSV/OFX/PDF exports) are captured in the browser session and saved
+  as attachments via `browser_get_download` (use `browser_list_downloads` to inspect them and
+  `attach_to_response` to return them to the user or caller).
 - Cannot bypass CAPTCHAs or paywalls.
 - May be blocked by anti-bot protection on some sites.
 

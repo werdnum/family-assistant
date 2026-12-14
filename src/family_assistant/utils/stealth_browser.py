@@ -109,6 +109,7 @@ async def create_stealth_context(
     ignore_https_errors: bool = False,
     locale: str = "en-US",
     timezone_id: str | None = None,
+    accept_downloads: bool = True,
 ) -> BrowserContext:
     """Create a browser context with stealth configuration.
 
@@ -120,6 +121,7 @@ async def create_stealth_context(
         locale: Browser locale setting. Defaults to "en-US".
         timezone_id: IANA timezone ID (e.g., "America/New_York"). If None, uses
             system default.
+        accept_downloads: Whether to accept browser file downloads. Defaults to True.
 
     Returns:
         A BrowserContext configured for stealth operation.
@@ -141,6 +143,7 @@ async def create_stealth_context(
         ignore_https_errors=ignore_https_errors,
         locale=locale,
         timezone_id=timezone_id,
+        accept_downloads=accept_downloads,
         # Device scale factor for high-DPI displays
         device_scale_factor=1,
         # Enable JavaScript

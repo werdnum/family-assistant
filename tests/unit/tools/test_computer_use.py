@@ -137,6 +137,17 @@ class FakeBrowserBackend:
     async def claim_handback(self, session_id: str, handback_token: str) -> JsonDict:
         return {}
 
+    async def list_downloads(self) -> list[dict[str, object]]:
+        return []
+
+    async def get_download_content(
+        self, download_id: str, *, wait_seconds: float = 15.0
+    ) -> tuple[dict[str, object], bytes]:
+        raise RuntimeError(f"unexpected download fetch: {download_id}")
+
+    def consume_recent_downloads(self) -> list[dict[str, object]]:
+        return []
+
     async def close(self) -> None:
         pass
 
