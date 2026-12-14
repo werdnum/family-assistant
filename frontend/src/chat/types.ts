@@ -290,6 +290,11 @@ export interface BackendConversationMessage extends Record<string, unknown> {
   user_question?: UserQuestion | null;
 }
 
+export interface PendingSteerInfo {
+  content: string;
+  input_id?: string | null;
+}
+
 export interface ActiveTurnInfo {
   turn_id: string;
   started_at?: string;
@@ -297,6 +302,7 @@ export interface ActiveTurnInfo {
   latest_seq?: number;
   // 'running' | 'complete' | 'failed'
   status: string;
+  pending_steers?: PendingSteerInfo[];
 }
 
 export interface BrowserViewFrame {

@@ -135,14 +135,22 @@ async def test_steer_input_injects_midturn_message(
     await steer_input.fill("actually, focus on tomorrow")
     await page.locator('[data-testid="steer-button"]').click()
 
+    # While the turn is still parked, the accepted steer shows up in the pending
+    # queue above the composer.
+    pending_steer = page.locator(
+        '[data-testid="pending-steer"]:has-text("focus on tomorrow")'
+    )
+    await pending_steer.wait_for(state="visible", timeout=10000)
+
     # Let the turn proceed: it runs the tool, drains the steer, and finishes.
     release.set()
 
-    # The steering message renders as a user bubble...
+    # The steering message renders as a user bubble and leaves the pending queue...
     await page.wait_for_selector(
         '[data-testid="user-message-content"]:has-text("focus on tomorrow")',
         timeout=15000,
     )
+    await pending_steer.wait_for(state="hidden", timeout=10000)
     # ...and the turn's final reply reflects it.
     await page.wait_for_selector(
         '[data-testid="assistant-message-content"]:has-text("focusing on tomorrow")',

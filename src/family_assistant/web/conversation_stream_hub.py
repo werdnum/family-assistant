@@ -78,8 +78,9 @@ class StreamEvent:
         seq: Monotonic per-conversation sequence number assigned by the hub.
         type: Discriminator. One of ``turn_started``, ``text``, ``tool_call``,
             ``tool_result``, ``tool_confirmation_request``,
-            ``tool_confirmation_result``, ``attachment``, ``user_input``,
-            ``error``, ``turn_ended``, ``heartbeat``, ``stream_dropped``.
+            ``tool_confirmation_result``, ``attachment``, ``steer_queued``,
+            ``user_input``, ``error``, ``turn_ended``, ``heartbeat``,
+            ``stream_dropped``.
         turn_id: Owning turn UUID. ``None`` for connection-level events
             (heartbeat, stream_dropped).
         payload: Type-specific JSON-serializable data. The wire-layer

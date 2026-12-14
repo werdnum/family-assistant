@@ -4260,6 +4260,8 @@ final class ChatViewModelTests: XCTestCase {
         model.draftText = "second steer"
         await model.sendSteerDraft()
         XCTAssertEqual(privateStringArray("awaitingEchoSteers", in: model), ["first steer", "second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.prompt), ["first steer", "second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.kind), [.queued, .queued])
 
         firstStream.finish(
             appending:
@@ -4268,7 +4270,10 @@ final class ChatViewModelTests: XCTestCase {
         try await waitUntil { turnStarts.value == 2 }
 
         XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), ["second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.prompt), ["second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.kind), [.followUp])
         model.cancelStream()
+        XCTAssertTrue(model.pendingSteers.isEmpty)
         secondStream.finish()
     }
 
@@ -5820,6 +5825,178 @@ final class ChatViewModelTests: XCTestCase {
 
         holdStream.finish()
         model = nil
+    }
+
+    func testPendingSteersHydrateFromActiveTurnsAndClearOnUserInput() async throws {
+        let holdStream = HangingStream()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_pending_steers",
+                      "messages":[
+                        {"internal_id":1,"role":"user","content":"Earlier","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":1,
+                      "total_messages":1,
+                      "has_more_before":false,
+                      "has_more_after":false,
+                      "active_turns":[
+                        {
+                          "turn_id":"turn-pending-1",
+                          "started_at":"2026-06-08T12:00:00Z",
+                          "latest_seq":1,
+                          "status":"running",
+                          "pending_steers":[
+                            {"content":"hydrated steer","input_id":"in-hydrated"}
+                          ]
+                        }
+                      ]
+                    }
+                    """
+                )
+            }
+            if request.httpMethod == "GET", path == "/api/v1/chat/conversations" {
+                return .json(#"{"conversations":[],"count":0}"#)
+            }
+            if request.httpMethod == "GET", path.hasSuffix("/stream") {
+                return .hangingStream(
+                    """
+                    event: steer_queued
+                    data: {"turn_id":"turn-pending-1","prompt":"live remote steer","input_id":"in-live","seq":2}
+
+                    event: user_input
+                    data: {"turn_id":"turn-pending-1","content":"hydrated steer","input_id":"in-hydrated","seq":3}
+
+                    """,
+                    controller: holdStream
+                )
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        var model: ChatViewModel? = makeViewModel(conversationID: "web_conv_pending_steers")
+        await model?.selectConversation("web_conv_pending_steers")
+
+        try await waitUntil {
+            model?.pendingSteers.map(\.prompt) == ["live remote steer"]
+        }
+        XCTAssertEqual(model?.pendingSteers.map(\.prompt), ["live remote steer"])
+        XCTAssertEqual(model?.pendingSteers.map(\.kind), [.queued])
+        XCTAssertTrue(model?.messages.contains(where: { $0.text == "hydrated steer" && $0.role == .user }) == true)
+
+        holdStream.finish()
+        model = nil
+    }
+
+    func testSteerQueuedWithoutInputIDDoesNotDuplicateAcrossSendAndFollowStreams() async throws {
+        let firstSendStream = HangingStream()
+        let secondSendStream = HangingStream()
+        let firstFollowStream = HangingStream()
+        let secondFollowStream = HangingStream()
+        let postedTurnID = AtomicString()
+        let sendConnects = AtomicCounter()
+        let followConnects = AtomicCounter()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            let query = request.url?.query ?? ""
+            if request.httpMethod == "GET", path == "/api/v1/chat/conversations" {
+                return .json(#"{"conversations":[],"count":0}"#)
+            }
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_dual_stream_steer",
+                      "messages":[],
+                      "count":0,
+                      "total_messages":0,
+                      "has_more_before":false,
+                      "has_more_after":false
+                    }
+                    """
+                )
+            }
+            if request.httpMethod == "POST", path == "/api/v1/chat/turns" {
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                postedTurnID.set(turnID)
+                return .json(
+                    #"{"turn_id":"\#(turnID)","conversation_id":"web_conv_dual_stream_steer","first_seq":0}"#
+                )
+            }
+            if request.httpMethod == "POST", path.hasSuffix("/steer") {
+                return .json(
+                    #"{"turn_id":"\#(postedTurnID.value ?? "turn-dual")","conversation_id":"web_conv_dual_stream_steer","accepted":true}"#
+                )
+            }
+            if request.httpMethod == "GET", path.hasSuffix("/stream") {
+                if query.contains("follow=true") {
+                    switch followConnects.increment() {
+                    case 1:
+                        return .hangingStream("", controller: firstFollowStream)
+                    default:
+                        return .hangingStream("", controller: secondFollowStream)
+                    }
+                }
+                let turnID = postedTurnID.value ?? "turn-dual"
+                switch sendConnects.increment() {
+                case 1:
+                    return .hangingStream(
+                        "event: turn_started\ndata: {\"turn_id\":\"\(turnID)\",\"seq\":0}\n\n",
+                        controller: firstSendStream
+                    )
+                default:
+                    return .hangingStream(
+                        "event: user_input\ndata: {\"turn_id\":\"\(turnID)\",\"content\":\"focus on tomorrow\",\"seq\":2}\n\n",
+                        controller: secondSendStream
+                    )
+                }
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_dual_stream_steer",
+            liveReconnectInitialDelaySeconds: 0.01,
+            liveReconnectMaxDelaySeconds: 0.01
+        )
+        await model.selectConversation("web_conv_dual_stream_steer")
+        try await waitUntil { followConnects.value >= 1 }
+
+        model.draftText = "Start work"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && postedTurnID.value != nil }
+        let turnID = try XCTUnwrap(postedTurnID.value)
+
+        model.draftText = "focus on tomorrow"
+        await model.sendSteerDraft()
+        XCTAssertEqual(model.pendingSteers.map(\.prompt), ["focus on tomorrow"])
+
+        // Deliver the same steer_queued event (with no input_id) on BOTH the
+        // follow stream and the active send stream (plus a duplicate seq replay),
+        // then let the send stream resume and deliver the user_input echo.
+        let queuedFrame = "event: steer_queued\ndata: {\"turn_id\":\"\(turnID)\",\"prompt\":\"focus on tomorrow\",\"seq\":1}\n\n"
+        firstFollowStream.finish(appending: queuedFrame)
+        try await waitUntil { followConnects.value >= 2 }
+        XCTAssertEqual(model.pendingSteers.map(\.prompt), ["focus on tomorrow"])
+
+        firstSendStream.finish(appending: queuedFrame + queuedFrame)
+
+        // Once user_input arrives on the resumed send stream, no stale "Queued"
+        // pill should remain.
+        try await waitUntil {
+            model.messages.contains(where: { $0.role == .user && $0.text == "focus on tomorrow" })
+                && model.pendingSteers.isEmpty
+        }
+        XCTAssertTrue(model.pendingSteers.isEmpty)
+
+        model.cancelStream()
+        secondSendStream.finish()
+        secondFollowStream.finish()
     }
 
     func testLiveFollowUserInputEchoDoesNotDuplicatePersistedUserRow() async throws {

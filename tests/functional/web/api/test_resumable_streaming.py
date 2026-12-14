@@ -1491,8 +1491,8 @@ async def test_active_turns_contract_shape_in_messages(
 ) -> None:
     """Pin the exact ``active_turns`` wire shape surfaced by GET /messages so the
     iOS ``ChatConversationMessagesResponse`` decoder stays in sync: each entry has
-    ``turn_id`` (str), ``started_at`` (ISO-8601 timestamp), ``latest_seq`` (int)
-    and ``status`` (str), and nothing else."""
+    ``turn_id`` (str), ``started_at`` (ISO-8601 timestamp), ``latest_seq`` (int),
+    ``status`` (str) and ``pending_steers`` (list), and nothing else."""
     conversation_id = f"conv_turns_{uuid.uuid4().hex[:8]}"
     turn_id = str(uuid.uuid4())
     started_at = datetime(2026, 7, 21, 12, 34, 56, tzinfo=UTC)
@@ -1519,13 +1519,20 @@ async def test_active_turns_contract_shape_in_messages(
     assert len(active_turns) == 1, active_turns
     turn = active_turns[0]
 
-    assert set(turn.keys()) == {"turn_id", "started_at", "latest_seq", "status"}
+    assert set(turn.keys()) == {
+        "turn_id",
+        "started_at",
+        "latest_seq",
+        "status",
+        "pending_steers",
+    }
     assert turn["turn_id"] == turn_id
     assert isinstance(turn["turn_id"], str)
     assert isinstance(turn["latest_seq"], int)
     assert turn["latest_seq"] >= 1
     assert turn["status"] == "running"
     assert isinstance(turn["status"], str)
+    assert turn["pending_steers"] == []
     # started_at is an ISO-8601 timestamp that round-trips to the seeded value.
     parsed = datetime.fromisoformat(turn["started_at"])
     assert parsed == started_at

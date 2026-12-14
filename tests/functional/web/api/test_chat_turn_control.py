@@ -2020,3 +2020,108 @@ async def test_send_message_signals_followers_once(
 
     assert [event.type for event in events] == ["turn_started", "turn_ended"]
     assert [item.reason for item in _drain_activity(activity)] == ["turn_ended"]
+
+
+async def test_steer_publishes_steer_queued_and_exposes_pending_steers_on_messages(
+    app_fixture: FastAPI,
+    api_test_client: AsyncClient,
+    api_mock_llm_client: RuleBasedMockLLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queued steers surface on both the SSE stream and /messages active_turns until drained."""
+    user_prompt = "Run a slow lookup"
+    steer_text = "actually check Friday"
+    steer_input_id = f"input_{uuid.uuid4().hex[:8]}"
+    api_mock_llm_client.rules.append((
+        lambda args: _user_message_contains(args, steer_text),
+        _reply("Checked Friday."),
+    ))
+    api_mock_llm_client.rules.append((
+        lambda args: _user_message_contains(args, user_prompt),
+        LLMOutput(
+            content="",
+            tool_calls=[
+                ToolCallItem(
+                    id="call_pending_steer",
+                    type="function",
+                    function=ToolCallFunction(name="list_notes", arguments="{}"),
+                )
+            ],
+            reasoning_info=MessageReasoningInfo(
+                prompt_tokens=10, completion_tokens=10, total_tokens=20
+            ),
+        ),
+    ))
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(
+        api_mock_llm_client,
+        "generate_response",
+        _gate_first_llm_call(api_mock_llm_client.generate_response, started, release),
+    )
+
+    turn_id = str(uuid.uuid4())
+    conversation_id = f"conv_pendingsteer_{uuid.uuid4().hex[:8]}"
+    post = await api_test_client.post(
+        "/api/v1/chat/turns",
+        json={
+            "turn_id": turn_id,
+            "conversation_id": conversation_id,
+            "prompt": user_prompt,
+            "interface_type": "web",
+        },
+    )
+    assert post.status_code == 200, post.text
+
+    hub: ConversationStreamHub = app_fixture.state.conversation_stream_hub
+    handle = await hub.subscribe(conversation_id, from_seq=0)
+    try:
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            steer = await api_test_client.post(
+                f"/api/v1/chat/turns/{turn_id}/steer",
+                json={
+                    "conversation_id": conversation_id,
+                    "prompt": steer_text,
+                    "input_id": steer_input_id,
+                },
+            )
+            assert steer.status_code == 200, steer.text
+
+            messages_resp = await api_test_client.get(
+                f"/api/v1/chat/conversations/{conversation_id}/messages"
+            )
+            assert messages_resp.status_code == 200, messages_resp.text
+            active_turns = messages_resp.json()["active_turns"]
+            running = next(t for t in active_turns if t["turn_id"] == turn_id)
+            assert running["pending_steers"] == [
+                {"content": steer_text, "input_id": steer_input_id}
+            ]
+        finally:
+            release.set()
+
+        await wait_for_condition(
+            _turn_complete(hub, conversation_id, turn_id), description="turn complete"
+        )
+        events = _drain(handle)
+        queued_events = [e for e in events if e.type == "steer_queued"]
+        echo_events = [e for e in events if e.type == "user_input"]
+        assert len(queued_events) == 1
+        assert queued_events[0].payload["prompt"] == steer_text
+        assert queued_events[0].payload["input_id"] == steer_input_id
+        assert "content" not in queued_events[0].payload
+        assert len(echo_events) == 1
+        assert queued_events[0].seq < echo_events[0].seq
+
+        # Once completed, active_turns reports no pending steers.
+        after_resp = await api_test_client.get(
+            f"/api/v1/chat/conversations/{conversation_id}/messages"
+        )
+        assert after_resp.status_code == 200
+        finished = next(
+            t for t in after_resp.json()["active_turns"] if t["turn_id"] == turn_id
+        )
+        assert finished["pending_steers"] == []
+    finally:
+        hub.unsubscribe(conversation_id, handle.queue)

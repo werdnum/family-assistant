@@ -6,6 +6,14 @@ import type { ThreadSummary } from './types';
 /** Outcome of submitting a steer, so the composer knows whether to clear. */
 export type SteerResult = 'accepted' | 'finished' | 'error';
 
+/** A steering message accepted/queued and waiting to be consumed by the assistant. */
+export interface PendingSteer {
+  id: string;
+  prompt: string;
+  /** 'queued' while waiting for the running turn to drain it; 'followup' when queued as the next turn. */
+  kind: 'queued' | 'followup';
+}
+
 /**
  * Mid-run controls shared from ChatApp down into the assistant-ui Thread, where
  * the composer lives. Kept in its own module so Thread doesn't import ChatApp
@@ -24,6 +32,8 @@ export interface ChatControls {
   submitSteer: (prompt: string) => Promise<SteerResult>;
   /** Last steer failure message (transient error), shown above the composer. */
   steerError: string | null;
+  /** Steering messages queued on the running turn or waiting to send as follow-ups. */
+  pendingSteers: PendingSteer[];
   /** Whether the open conversation has history older than what is loaded. */
   hasOlderMessages: boolean;
   olderMessagesStatus: OlderMessagesStatus;

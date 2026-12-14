@@ -116,6 +116,7 @@ export const SubconversationPeekSheet: React.FC<SubconversationPeekSheetProps> =
     () => ({
       submitSteer: noopSubmitSteer,
       steerError: null,
+      pendingSteers: [],
       hasOlderMessages: peek.hasOlderMessages,
       olderMessagesStatus: peek.olderMessagesStatus,
       loadOlderMessages: peek.loadOlderMessages,

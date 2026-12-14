@@ -435,10 +435,13 @@ fallback suppresses a redundant push for an already-delivered reply. Send this a
 POST /api/v1/chat/turns/{turn_id}/steer
 ```
 
-Delivers a user message to a turn that is already running, instead of starting a new one. The LLM
-loop drains it after the current tool round, so the model adapts mid-turn rather than finishing work
-the message has made irrelevant. The message surfaces as a `user_input` event on the conversation
-stream and is persisted to history as the raw text the user typed.
+Delivers a user message to a turn that is already running, instead of starting a new one. While
+queued on the turn's controller, the server emits a `steer_queued` event (`prompt`, optional
+`input_id`) on the conversation stream and includes the item in `active_turns[].pending_steers` on
+`GET /api/v1/chat/conversations/{conversation_id}/messages`. The LLM loop drains it after the
+current tool round, so the model adapts mid-turn rather than finishing work the message has made
+irrelevant. Once drained and persisted, the message surfaces as a `user_input` event on the
+conversation stream and is persisted to history as the raw text the user typed.
 
 **Request body:**
 

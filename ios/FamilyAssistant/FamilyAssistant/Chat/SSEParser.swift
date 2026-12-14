@@ -30,6 +30,8 @@ struct ChatStreamEvent: Equatable {
     var userQuestion: ChatUserQuestion? = nil
     /// One-tap suggested response chips (`suggested_responses`).
     var suggestedResponses: [String]? = nil
+    /// Client-supplied submission id for `steer_queued` and `user_input` events.
+    var inputID: String? = nil
 }
 
 enum ChatAttachmentSource: String, Equatable {
@@ -47,6 +49,7 @@ enum ChatStreamEventType: String, Equatable {
     case error
     case turnStarted
     case turnEnded
+    case steerQueued
     case userInput
     case connected
     case message
@@ -160,8 +163,14 @@ final class SSEParser {
             case .turnEnded, .turnStarted, .heartbeat, .streamDropped, .connected:
                 let errorMessage = payload["error"]?.stringValue
                 return baseEvent(type: eventType, errorMessage: errorMessage, status: payload["status"]?.stringValue)
+            case .steerQueued:
+                var decoded = baseEvent(type: .steerQueued, text: payload["prompt"]?.stringValue)
+                decoded.inputID = payload["input_id"]?.stringValue
+                return decoded
             case .userInput:
-                return baseEvent(type: .userInput, text: payload["content"]?.stringValue)
+                var decoded = baseEvent(type: .userInput, text: payload["content"]?.stringValue)
+                decoded.inputID = payload["input_id"]?.stringValue
+                return decoded
             case .browserFrame:
                 let frame = try? JSONDecoder.chatDecoder.decode(ChatBrowserViewFrame.self, from: data)
                 var decoded = baseEvent(type: .browserFrame)
@@ -359,6 +368,8 @@ final class SSEParser {
             "turnStarted"
         case "turn_ended":
             "turnEnded"
+        case "steer_queued":
+            "steerQueued"
         case "user_input":
             "userInput"
         case "stream_dropped":

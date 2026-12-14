@@ -16,6 +16,7 @@ import {
   CheckIcon,
   ChevronRightIcon,
   ChevronUpIcon,
+  ClockIcon,
   CopyIcon,
   EyeIcon,
   EyeOffIcon,
@@ -403,6 +404,42 @@ const SteerError: React.FC = () => {
   );
 };
 
+// Accepted steers waiting for the running turn to drain them (or queued to run
+// next once the turn finishes), shown right above the composer so the user sees
+// their queued guidance after the input clears.
+const PendingSteers: React.FC = () => {
+  const controls = useChatControls();
+  const pendingSteers = controls?.pendingSteers ?? [];
+  if (pendingSteers.length === 0) {
+    return null;
+  }
+  return (
+    <ul
+      className="flex flex-col gap-1.5"
+      role="status"
+      aria-label="Queued messages"
+      data-testid="pending-steers"
+    >
+      {pendingSteers.map((steer) => (
+        <li
+          key={steer.id}
+          className="flex items-start gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3 py-1.5 text-xs"
+          data-testid="pending-steer"
+          data-steer-kind={steer.kind}
+        >
+          <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 font-medium text-primary">
+            <ClockIcon size={12} aria-hidden="true" />
+            {steer.kind === 'followup' ? 'Next' : 'Queued'}
+          </span>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-foreground/90 line-clamp-3">
+            {steer.prompt}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+};
+
 const Composer: React.FC = () => {
   const aui = useAui();
   const isRunning = useAuiState((s) => s.thread.isRunning);
@@ -449,6 +486,7 @@ const Composer: React.FC = () => {
   return (
     <ComposerPrimitive.Root className="flex flex-col gap-3 max-w-3xl mx-auto w-full">
       <SteerError />
+      <PendingSteers />
       {controls?.sendAsThread?.error && (
         <p
           role="alert"
