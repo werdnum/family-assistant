@@ -25,6 +25,7 @@ import {
   ChatControlsContext,
   type ConversationLoadStatus,
   type OlderMessagesStatus,
+  type PendingSteer,
   type SteerResult,
 } from './chatControls';
 import { type ConversationDraft, type TurnToFollow, useChatShell } from './chatShell';
@@ -785,8 +786,41 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
   // loop never drained them), they're recovered as normal follow-ups rather than
   // silently lost. A list, since the user can submit several steers during one
   // long turn. Each carries the input_id it was submitted with, which is what
-  // the turn's echo names when it consumes the message.
-  const awaitingEchoSteersRef = useRef<{ inputId: string; prompt: string }[]>([]);
+  // the turn's echo names when it consumes the message. `accepted` turns true
+  // once the steer POST succeeds (and the composer clears), so the pending tray
+  // never duplicates text still sitting in the composer during an in-flight POST.
+  const awaitingEchoSteersRef = useRef<{ inputId: string; prompt: string; accepted: boolean }[]>(
+    []
+  );
+  // Pending steers discovered from the server (another tab/device's `steer_queued`
+  // event or hydrated from `active_turns[].pending_steers` on load/reload).
+  const remotePendingSteersRef = useRef<{ id: string; inputId: string | null; prompt: string }[]>(
+    []
+  );
+  const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>([]);
+  const syncPendingSteers = useCallback(() => {
+    const next: PendingSteer[] = [];
+    const seenInputIds = new Set<string>();
+    for (const steer of awaitingEchoSteersRef.current) {
+      if (steer.accepted) {
+        seenInputIds.add(steer.inputId);
+        next.push({ id: steer.inputId, prompt: steer.prompt, kind: 'queued' });
+      }
+    }
+    for (const steer of remotePendingSteersRef.current) {
+      if (steer.inputId && seenInputIds.has(steer.inputId)) {
+        continue;
+      }
+      if (steer.inputId) {
+        seenInputIds.add(steer.inputId);
+      }
+      next.push({ id: steer.id, prompt: steer.prompt, kind: 'queued' });
+    }
+    pendingFollowupsRef.current.forEach((prompt, idx) => {
+      next.push({ id: `followup_${idx}_${prompt.slice(0, 24)}`, prompt, kind: 'followup' });
+    });
+    setPendingSteers(next);
+  }, []);
   // input_ids of steers we have SEEN the turn echo back, i.e. observed it
   // consume. Distinct from the awaiting list above, which is emptied by Stop, a
   // conversation change and the recovery drain — so "not awaiting" says nothing
@@ -799,8 +833,10 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     // Drop any queued/awaiting steers so they can't fire into the new conversation.
     awaitingEchoSteersRef.current = [];
     pendingFollowupsRef.current = [];
+    remotePendingSteersRef.current = [];
     consumedSteerEchoesRef.current = [];
-  }, [conversationId]);
+    syncPendingSteers();
+  }, [conversationId, syncPendingSteers]);
   // handleNew is defined after the streaming callbacks; the completion handler
   // reaches it via this ref to fire a queued follow-up.
   const handleNewRef = useRef<((message: { content: { text: string }[] }) => Promise<void>) | null>(
@@ -1178,6 +1214,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       if (unresolvedOnGiveUp.length > 0) {
         const unresolved = unresolvedOnGiveUp;
         awaitingEchoSteersRef.current = [];
+        remotePendingSteersRef.current = [];
         // Surfaced above the composer rather than as a message: this path
         // reloads persisted history immediately afterwards, which replaces the
         // thread wholesale and would drop a locally appended bubble.
@@ -1229,11 +1266,15 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           awaitingEchoSteersRef.current = [];
           pendingFollowupsRef.current.push(...unEchoed.map((steer) => steer.prompt));
         }
+        remotePendingSteersRef.current = [];
       } else if (completed) {
         // A deliberate Stop: drop everything queued rather than restarting the
         // interaction the user just ended.
         awaitingEchoSteersRef.current = [];
         pendingFollowupsRef.current = [];
+        remotePendingSteersRef.current = [];
+      } else if (reconciledWithoutEnd) {
+        remotePendingSteersRef.current = [];
       }
 
       // Fire the next queued follow-up (a steer that hit an already-finished
@@ -1263,60 +1304,105 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
           }, 0);
         }
       }
+      syncPendingSteers();
     },
-    [conversationId, noteTurnSettled, refreshPendingDelegations]
+    [conversationId, noteTurnSettled, refreshPendingDelegations, syncPendingSteers]
+  );
+
+  // A steering message queued on the running turn (announced over SSE so other
+  // tabs/devices see it while waiting for the next tool round). Local steers
+  // submitted by this tab are already tracked in awaitingEchoSteersRef and
+  // surface as soon as the POST returns and clears the composer.
+  const handleStreamingSteerQueued = useCallback(
+    (prompt: string, inputId: string | null) => {
+      if (inputId) {
+        if (consumedSteerEchoesRef.current.includes(inputId)) {
+          return;
+        }
+        if (awaitingEchoSteersRef.current.some((s) => s.inputId === inputId)) {
+          return;
+        }
+        if (remotePendingSteersRef.current.some((s) => s.inputId === inputId)) {
+          return;
+        }
+      }
+      remotePendingSteersRef.current.push({
+        id: inputId ?? `remote_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+        inputId,
+        prompt,
+      });
+      syncPendingSteers();
+    },
+    [syncPendingSteers]
   );
 
   // A mid-turn steering message the user sent while the turn was running. Render
   // it as a user bubble just before the in-progress assistant bubble so the
   // conversation reads in order; the turn continues streaming after it.
-  const handleStreamingUserInput = useCallback((content: string, inputId: string | null) => {
-    const assistantId = streamingMessageIdRef.current;
-    const steeringMessage: Message = {
-      id: `msg_${Date.now()}_steer_${Math.random().toString(36).slice(2)}`,
-      role: 'user',
-      turnId: activeTurnIdRef.current ?? undefined,
-      content: [{ type: 'text', text: content }],
-      createdAt: new Date(),
-    };
-    setMessages((prev) => {
-      const idx = assistantId ? prev.findIndex((m) => m.id === assistantId) : -1;
-      if (idx === -1) {
-        return [...prev, steeringMessage];
+  const handleStreamingUserInput = useCallback(
+    (content: string, inputId: string | null) => {
+      const assistantId = streamingMessageIdRef.current;
+      const steeringMessage: Message = {
+        id: `msg_${Date.now()}_steer_${Math.random().toString(36).slice(2)}`,
+        role: 'user',
+        turnId: activeTurnIdRef.current ?? undefined,
+        content: [{ type: 'text', text: content }],
+        createdAt: new Date(),
+      };
+      setMessages((prev) => {
+        const idx = assistantId ? prev.findIndex((m) => m.id === assistantId) : -1;
+        if (idx === -1) {
+          return [...prev, steeringMessage];
+        }
+        const next = [...prev];
+        next.splice(idx, 0, steeringMessage);
+        return next;
+      });
+      // An echo with no id comes from a backend that predates the field. Match it
+      // the old way — on the text — so a steer this turn really did consume isn't
+      // left registered and resent as a follow-up. It can't be credited as
+      // positive delivery evidence, since another client's identical message
+      // looks the same.
+      if (!inputId) {
+        const untagged = awaitingEchoSteersRef.current.findIndex(
+          (s) => s.prompt.trim() === content.trim()
+        );
+        if (untagged !== -1) {
+          awaitingEchoSteersRef.current.splice(untagged, 1);
+        }
+        const remoteIdx = remotePendingSteersRef.current.findIndex(
+          (s) => s.prompt.trim() === content.trim()
+        );
+        if (remoteIdx !== -1) {
+          remotePendingSteersRef.current.splice(remoteIdx, 1);
+        }
+        syncPendingSteers();
+        return;
       }
-      const next = [...prev];
-      next.splice(idx, 0, steeringMessage);
-      return next;
-    });
-    // An echo with no id comes from a backend that predates the field. Match it
-    // the old way — on the text — so a steer this turn really did consume isn't
-    // left registered and resent as a follow-up. It can't be credited as
-    // positive delivery evidence, since another client's identical message
-    // looks the same.
-    if (!inputId) {
-      const untagged = awaitingEchoSteersRef.current.findIndex(
-        (s) => s.prompt.trim() === content.trim()
+      // The echo confirms the turn consumed this steer, so drop its awaiting-echo
+      // entry — it isn't recovered as a follow-up later.
+      const idx = awaitingEchoSteersRef.current.findIndex((s) => s.inputId === inputId);
+      if (idx !== -1) {
+        awaitingEchoSteersRef.current.splice(idx, 1);
+      }
+      const remoteIdx = remotePendingSteersRef.current.findIndex(
+        (s) => s.inputId === inputId || (s.inputId === null && s.prompt.trim() === content.trim())
       );
-      if (untagged !== -1) {
-        awaitingEchoSteersRef.current.splice(untagged, 1);
+      if (remoteIdx !== -1) {
+        remotePendingSteersRef.current.splice(remoteIdx, 1);
       }
-      return;
-    }
-    // The echo confirms the turn consumed this steer, so drop its awaiting-echo
-    // entry — it isn't recovered as a follow-up later.
-    const idx = awaitingEchoSteersRef.current.findIndex((s) => s.inputId === inputId);
-    if (idx !== -1) {
-      awaitingEchoSteersRef.current.splice(idx, 1);
-    }
-    // Record it as observed-delivered, which is what lets a steer whose POST
-    // response was lost report success instead of asking the user to resend
-    // something the turn already acted on. Bounded: it only has to outlive an
-    // in-flight steer request, so a short tail is plenty.
-    consumedSteerEchoesRef.current.push(inputId);
-    if (consumedSteerEchoesRef.current.length > 20) {
-      consumedSteerEchoesRef.current.shift();
-    }
-  }, []);
+      syncPendingSteers();
+      // Record it as observed-delivered, which is what lets a steer whose POST
+      // response was lost report success instead of asking the user to resend
+      // something the turn already acted on. Bounded: it only has to outlive an
+      // in-flight steer request, so a short tail is plenty.
+      consumedSteerEchoesRef.current.push(inputId);
+      if (consumedSteerEchoesRef.current.length > 20) {
+        consumedSteerEchoesRef.current.shift();
+      }
+    },
+    [syncPendingSteers]
+  );
 
   // The running turn ended because the user stopped it. Flag it so the
   // completion handler renders a "stopped" affordance (and never an error).
@@ -1566,6 +1652,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       onUserQuestionRequest: handleUserQuestionRequest,
       onUserQuestionAnswered: handleUserQuestionAnswered,
       onSuggestedResponses: handleSuggestedResponses,
+      onSteerQueued: handleStreamingSteerQueued,
       onUserInput: handleStreamingUserInput,
       onCancelled: handleStreamingCancelled,
       onBrowserFrame: handleBrowserFrame,
@@ -1591,365 +1678,465 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     };
 
   // Load messages for a conversation
-  const loadConversationMessages = useCallback(async (convId: string, reload = false) => {
-    // Every load aborts the one before it (they share an abort controller), so
-    // a reload that lands while this conversation is still opening ends that
-    // open. It takes the open over, so the open still settles — with history,
-    // the adopted profile, or an error and Retry — instead of being left
-    // loading forever.
-    const background = reload && openInFlightConvIdRef.current !== convId;
-    const clearConversationLoad = (id: string) =>
-      setConversationLoad((prev) => (prev?.convId === id ? null : prev));
-    const failConversationLoad = (id: string) =>
-      setConversationLoad((prev) =>
-        prev?.convId === id ? { convId: id, status: 'failed' } : prev
-      );
-    let messagesAbortController: AbortController | null = null;
-    try {
-      // A background reload is deferred, so the user can have moved on before it
-      // runs — an aborted stream still reconciles the conversation it was for.
-      // Painting that history now would replace the thread on screen with
-      // another conversation's, under the current one's composer, and would also
-      // abort the load the new conversation has in flight (they share an abort
-      // controller). A foreground load IS the user opening this conversation, so
-      // it proceeds; the state it sets is what makes the ref match.
-      if (background && conversationIdRef.current !== convId) {
-        return 'bailed' as ReloadResult;
-      }
-      const streamWasActiveAtRequestStart = activeStreamConversationIdRef.current === convId;
-
-      // Cancel previous messages request if it exists
-      if (messagesAbortControllerRef.current) {
-        messagesAbortControllerRef.current.abort();
-      }
-
-      // Create new abort controller for messages
-      messagesAbortController = new AbortController();
-      messagesAbortControllerRef.current = messagesAbortController;
-
-      if (!background) {
-        openInFlightConvIdRef.current = convId;
-        setIsLoading(true);
-        setConversationLoad({ convId, status: 'loading' });
-      }
-      // Opening a conversation starts from one page of history; a background
-      // reload of the same conversation keeps whatever window the user has
-      // widened it to.
-      if (!background || historyWindowRef.current.convId !== convId) {
-        historyWindowRef.current = { convId, limit: HISTORY_PAGE_SIZE, floorId: null };
-      }
-      const requestWindow = historyWindowRef.current;
-      // A pinned window asks for a page of headroom, so rows that arrived since
-      // the last load can't push its oldest row out of the response.
-      const requestLimit =
-        requestWindow.floorId === null
-          ? requestWindow.limit
-          : requestWindow.limit + HISTORY_PAGE_SIZE;
-      const params = new URLSearchParams({ limit: String(requestLimit) });
-      // A foreground load is an explicit user open, where we adopt the
-      // conversation's profile; ask the backend to resolve it (it's computed
-      // across the whole conversation, not just the returned page, so adoption
-      // is correct even when the last user message is many rows back). Background
-      // reloads skip it to keep the response cheap.
-      if (!background) {
-        params.set('include_conversation_profile', 'true');
-      }
-      const response = await fetch(`/api/v1/chat/conversations/${convId}/messages?${params}`, {
-        signal: messagesAbortController.signal,
-      });
-      if (response.ok) {
-        const data = (await response.json()) as ConversationMessagesResponse;
-        if (streamWasActiveAtRequestStart || activeStreamConversationIdRef.current === convId) {
-          // A stream is active for this conversation — its own completion will
-          // reconcile. Don't clobber it, and treat this as a supersession. The
-          // stream owns what the thread shows, so the open is over.
-          clearConversationLoad(convId);
-          return 'bailed' as const;
+  const loadConversationMessages = useCallback(
+    async (convId: string, reload = false) => {
+      // Every load aborts the one before it (they share an abort controller), so
+      // a reload that lands while this conversation is still opening ends that
+      // open. It takes the open over, so the open still settles — with history,
+      // the adopted profile, or an error and Retry — instead of being left
+      // loading forever.
+      const background = reload && openInFlightConvIdRef.current !== convId;
+      const clearConversationLoad = (id: string) =>
+        setConversationLoad((prev) => (prev?.convId === id ? null : prev));
+      const failConversationLoad = (id: string) =>
+        setConversationLoad((prev) =>
+          prev?.convId === id ? { convId: id, status: 'failed' } : prev
+        );
+      let messagesAbortController: AbortController | null = null;
+      try {
+        // A background reload is deferred, so the user can have moved on before it
+        // runs — an aborted stream still reconciles the conversation it was for.
+        // Painting that history now would replace the thread on screen with
+        // another conversation's, under the current one's composer, and would also
+        // abort the load the new conversation has in flight (they share an abort
+        // controller). A foreground load IS the user opening this conversation, so
+        // it proceeds; the state it sets is what makes the ref match.
+        if (background && conversationIdRef.current !== convId) {
+          return 'bailed' as ReloadResult;
         }
-        // The user can have left this conversation while the request was in
-        // flight; its history must not replace the one now on screen.
-        if (conversationIdRef.current !== convId) {
-          return 'bailed' as const;
+        const streamWasActiveAtRequestStart = activeStreamConversationIdRef.current === convId;
+
+        // Cancel previous messages request if it exists
+        if (messagesAbortControllerRef.current) {
+          messagesAbortControllerRef.current.abort();
         }
 
-        // Trim the headroom back to the oldest row the user had loaded, and
-        // keep the window pinned there so the next load covers the same range
-        // plus whatever arrives in the meantime.
-        const { messages: fetchedRows, has_more_before: fetchedHasMore } = data;
-        const floorIndex =
-          requestWindow.floorId === null
-            ? -1
-            : fetchedRows.findIndex((row) => row.internal_id === requestWindow.floorId);
-        const historyRows = floorIndex > 0 ? fetchedRows.slice(floorIndex) : fetchedRows;
-        const historyHasMore = floorIndex > 0 || fetchedHasMore === true;
-        const windowIsWidened =
-          requestWindow.floorId !== null || requestWindow.limit > HISTORY_PAGE_SIZE;
-        if (windowIsWidened && historyWindowRef.current === requestWindow) {
-          historyWindowRef.current = {
-            convId,
-            limit: Math.max(historyRows.length, HISTORY_PAGE_SIZE),
-            floorId: historyRows[0]?.internal_id ?? null,
-          };
-        }
+        // Create new abort controller for messages
+        messagesAbortController = new AbortController();
+        messagesAbortControllerRef.current = messagesAbortController;
 
-        if (historyRows.length > 0 && conversationIdRef.current === convId) {
-          setPersistedConversationId(convId);
-        }
-        setOlderHistory({ convId, hasMore: historyHasMore });
-        setOlderMessagesStatus((prev) => (prev === 'failed' ? 'idle' : prev));
-        if (data.browser_view !== undefined) {
-          setBrowserFrame(data.browser_view ?? null);
-        }
-        clearConversationLoad(convId);
-
-        // A foreground load means the user just opened this conversation (every
-        // background reload passes background=true). Adopt the profile its
-        // history was produced under so the follow-up turn loads the matching
-        // (profile-partitioned) history instead of silently dropping context.
-        // The backend resolves latest_user_profile_id from the most recent *user*
-        // message across the whole conversation — not a delegated assistant row,
-        // so a thread that handed off to another profile (e.g. complex_tasks
-        // delegating to engineer) still resumes as the profile the user was
-        // actually talking to, and not bounded by the returned page, so adoption
-        // is correct even when the last user message is many rows back.
         if (!background) {
-          setOpenedThread(data.thread ? { convId, thread: data.thread } : null);
-          const adoptedProfileId = data.latest_user_profile_id;
-          if (typeof adoptedProfileId === 'string' && adoptedProfileId) {
-            setCurrentProfileId(adoptedProfileId);
-            // The tier the conversation is on comes with it, so the control
-            // shows what the next turn will actually run at.
-            const conversationTier = data.conversation_model_tier ?? null;
-            setModelTierState({
-              conversationId: convId,
-              profileId: adoptedProfileId,
-              namesTier: conversationTier !== null,
-              selected: conversationTier,
-            });
-          }
+          openInFlightConvIdRef.current = convId;
+          setIsLoading(true);
+          setConversationLoad({ convId, status: 'loading' });
         }
-
-        // Turns the server still reports as running, so the unconfirmed-reply
-        // reconcile below can tell an in-flight turn (partial rows, reply still
-        // coming) from a finished one whose rows are authoritative.
-        const runningTurnIds = new Set(
-          (data.active_turns ?? [])
-            .filter((turn) => turn.status === 'running')
-            .map((turn) => turn.turn_id)
-        );
-        // Terminal turns whose persisted rows are authoritative (the reply, if
-        // any, is final and won't change). A user-stopped turn ('cancelled') is
-        // finished just like 'complete', so the unconfirmed-reply reconcile must
-        // treat it as terminal too — otherwise stopping a turn that produced no
-        // text could surface a spurious "couldn't confirm the reply" marker.
-        const completedTurnIds = new Set(
-          (data.active_turns ?? [])
-            .filter((turn) => turn.status === 'complete' || turn.status === 'cancelled')
-            .map((turn) => turn.turn_id)
-        );
-
-        const processedMessages: Message[] = [];
-        const toolResponses = new Map<string, string>();
-        const toolOutcomes = new Map<string, TerminalToolOutcome>();
-        const toolAttachments = new Map<string, BackendAttachment[]>();
-
-        // First pass: collect tool responses and attachments
-        historyRows.forEach((msg: BackendConversationMessage) => {
-          if (msg.role === 'tool' && msg.tool_call_id) {
-            const responseContent =
-              typeof msg.content === 'string'
-                ? msg.content
-                : Array.isArray(msg.content)
-                  ? JSON.stringify(msg.content)
-                  : 'Tool executed successfully';
-            toolResponses.set(msg.tool_call_id, responseContent);
-            if (isTerminalToolOutcome(msg.tool_outcome)) {
-              toolOutcomes.set(msg.tool_call_id, msg.tool_outcome);
-            }
-
-            // Collect attachments from tool messages for synthesis
-            const toolMessageAttachments = msg.attachments;
-            if (Array.isArray(toolMessageAttachments) && toolMessageAttachments.length > 0) {
-              toolAttachments.set(msg.tool_call_id, toolMessageAttachments);
-            }
-          }
+        // Opening a conversation starts from one page of history; a background
+        // reload of the same conversation keeps whatever window the user has
+        // widened it to.
+        if (!background || historyWindowRef.current.convId !== convId) {
+          historyWindowRef.current = { convId, limit: HISTORY_PAGE_SIZE, floorId: null };
+        }
+        const requestWindow = historyWindowRef.current;
+        // A pinned window asks for a page of headroom, so rows that arrived since
+        // the last load can't push its oldest row out of the response.
+        const requestLimit =
+          requestWindow.floorId === null
+            ? requestWindow.limit
+            : requestWindow.limit + HISTORY_PAGE_SIZE;
+        const params = new URLSearchParams({ limit: String(requestLimit) });
+        // A foreground load is an explicit user open, where we adopt the
+        // conversation's profile; ask the backend to resolve it (it's computed
+        // across the whole conversation, not just the returned page, so adoption
+        // is correct even when the last user message is many rows back). Background
+        // reloads skip it to keep the response cheap.
+        if (!background) {
+          params.set('include_conversation_profile', 'true');
+        }
+        const response = await fetch(`/api/v1/chat/conversations/${convId}/messages?${params}`, {
+          signal: messagesAbortController.signal,
         });
-
-        historyRows.forEach((msg: BackendConversationMessage) => {
-          if (msg.role === 'tool') {
-            return;
+        if (response.ok) {
+          const data = (await response.json()) as ConversationMessagesResponse;
+          if (streamWasActiveAtRequestStart || activeStreamConversationIdRef.current === convId) {
+            // A stream is active for this conversation — its own completion will
+            // reconcile. Don't clobber it, and treat this as a supersession. The
+            // stream owns what the thread shows, so the open is over.
+            clearConversationLoad(convId);
+            return 'bailed' as const;
+          }
+          // The user can have left this conversation while the request was in
+          // flight; its history must not replace the one now on screen.
+          if (conversationIdRef.current !== convId) {
+            return 'bailed' as const;
           }
 
-          if (msg.role === 'error') {
-            let errorText = 'An error occurred while processing this message.';
-            if (typeof msg.content === 'string' && msg.content.trim()) {
-              errorText = msg.content;
-            } else if (Array.isArray(msg.content)) {
-              const textParts = msg.content
-                .map((part) => (part.type === 'text' ? (part as { text?: unknown }).text : null))
-                .filter((text): text is string => typeof text === 'string' && Boolean(text.trim()));
-              if (textParts.length > 0) {
-                errorText = textParts.join('\n\n');
+          // Trim the headroom back to the oldest row the user had loaded, and
+          // keep the window pinned there so the next load covers the same range
+          // plus whatever arrives in the meantime.
+          const { messages: fetchedRows, has_more_before: fetchedHasMore } = data;
+          const floorIndex =
+            requestWindow.floorId === null
+              ? -1
+              : fetchedRows.findIndex((row) => row.internal_id === requestWindow.floorId);
+          const historyRows = floorIndex > 0 ? fetchedRows.slice(floorIndex) : fetchedRows;
+          const historyHasMore = floorIndex > 0 || fetchedHasMore === true;
+          const windowIsWidened =
+            requestWindow.floorId !== null || requestWindow.limit > HISTORY_PAGE_SIZE;
+          if (windowIsWidened && historyWindowRef.current === requestWindow) {
+            historyWindowRef.current = {
+              convId,
+              limit: Math.max(historyRows.length, HISTORY_PAGE_SIZE),
+              floorId: historyRows[0]?.internal_id ?? null,
+            };
+          }
+
+          if (historyRows.length > 0 && conversationIdRef.current === convId) {
+            setPersistedConversationId(convId);
+          }
+          setOlderHistory({ convId, hasMore: historyHasMore });
+          setOlderMessagesStatus((prev) => (prev === 'failed' ? 'idle' : prev));
+          if (data.browser_view !== undefined) {
+            setBrowserFrame(data.browser_view ?? null);
+          }
+          clearConversationLoad(convId);
+
+          // A foreground load means the user just opened this conversation (every
+          // background reload passes background=true). Adopt the profile its
+          // history was produced under so the follow-up turn loads the matching
+          // (profile-partitioned) history instead of silently dropping context.
+          // The backend resolves latest_user_profile_id from the most recent *user*
+          // message across the whole conversation — not a delegated assistant row,
+          // so a thread that handed off to another profile (e.g. complex_tasks
+          // delegating to engineer) still resumes as the profile the user was
+          // actually talking to, and not bounded by the returned page, so adoption
+          // is correct even when the last user message is many rows back.
+          if (!background) {
+            setOpenedThread(data.thread ? { convId, thread: data.thread } : null);
+            const adoptedProfileId = data.latest_user_profile_id;
+            if (typeof adoptedProfileId === 'string' && adoptedProfileId) {
+              setCurrentProfileId(adoptedProfileId);
+              // The tier the conversation is on comes with it, so the control
+              // shows what the next turn will actually run at.
+              const conversationTier = data.conversation_model_tier ?? null;
+              setModelTierState({
+                conversationId: convId,
+                profileId: adoptedProfileId,
+                namesTier: conversationTier !== null,
+                selected: conversationTier,
+              });
+            }
+          }
+
+          // Turns the server still reports as running, so the unconfirmed-reply
+          // reconcile below can tell an in-flight turn (partial rows, reply still
+          // coming) from a finished one whose rows are authoritative.
+          const runningTurnIds = new Set(
+            (data.active_turns ?? [])
+              .filter((turn) => turn.status === 'running')
+              .map((turn) => turn.turn_id)
+          );
+          // Hydrate any steers currently queued on running turns so a page refresh
+          // or second tab sees them immediately while waiting for the next tool round.
+          const serverPendingSteers = (data.active_turns ?? [])
+            .filter((turn) => turn.status === 'running')
+            .flatMap((turn) => turn.pending_steers ?? []);
+          remotePendingSteersRef.current = serverPendingSteers
+            .filter((steer) => {
+              const id = steer.input_id ?? null;
+              if (!id) {
+                return true;
+              }
+              return (
+                !consumedSteerEchoesRef.current.includes(id) &&
+                !awaitingEchoSteersRef.current.some((local) => local.inputId === id)
+              );
+            })
+            .map((steer, idx) => ({
+              id: steer.input_id ?? `hydrated_${idx}_${steer.content.slice(0, 24)}`,
+              inputId: steer.input_id ?? null,
+              prompt: steer.content,
+            }));
+          syncPendingSteers();
+          // Terminal turns whose persisted rows are authoritative (the reply, if
+          // any, is final and won't change). A user-stopped turn ('cancelled') is
+          // finished just like 'complete', so the unconfirmed-reply reconcile must
+          // treat it as terminal too — otherwise stopping a turn that produced no
+          // text could surface a spurious "couldn't confirm the reply" marker.
+          const completedTurnIds = new Set(
+            (data.active_turns ?? [])
+              .filter((turn) => turn.status === 'complete' || turn.status === 'cancelled')
+              .map((turn) => turn.turn_id)
+          );
+
+          const processedMessages: Message[] = [];
+          const toolResponses = new Map<string, string>();
+          const toolOutcomes = new Map<string, TerminalToolOutcome>();
+          const toolAttachments = new Map<string, BackendAttachment[]>();
+
+          // First pass: collect tool responses and attachments
+          historyRows.forEach((msg: BackendConversationMessage) => {
+            if (msg.role === 'tool' && msg.tool_call_id) {
+              const responseContent =
+                typeof msg.content === 'string'
+                  ? msg.content
+                  : Array.isArray(msg.content)
+                    ? JSON.stringify(msg.content)
+                    : 'Tool executed successfully';
+              toolResponses.set(msg.tool_call_id, responseContent);
+              if (isTerminalToolOutcome(msg.tool_outcome)) {
+                toolOutcomes.set(msg.tool_call_id, msg.tool_outcome);
+              }
+
+              // Collect attachments from tool messages for synthesis
+              const toolMessageAttachments = msg.attachments;
+              if (Array.isArray(toolMessageAttachments) && toolMessageAttachments.length > 0) {
+                toolAttachments.set(msg.tool_call_id, toolMessageAttachments);
               }
             }
+          });
 
-            processedMessages.push({
-              id: `msg_${msg.internal_id}`,
-              role: 'assistant',
-              turnId: msg.turn_id ?? undefined,
-              content: [{ type: 'text', text: errorText }],
-              createdAt: new Date(msg.timestamp),
-              status: { type: 'complete' },
-              internalId: Number(msg.internal_id),
-              feedback: msg.feedback ?? undefined,
-            });
-            return;
-          }
+          historyRows.forEach((msg: BackendConversationMessage) => {
+            if (msg.role === 'tool') {
+              return;
+            }
 
-          if (
-            msg.role === 'assistant' &&
-            ((msg.tool_calls && msg.tool_calls.length > 0) ||
-              (msg.metadata?.attachments && msg.metadata.attachments.length > 0) ||
-              (msg.attachments && msg.attachments.length > 0))
-          ) {
-            const content: MessageContent[] = [];
+            if (msg.role === 'error') {
+              let errorText = 'An error occurred while processing this message.';
+              if (typeof msg.content === 'string' && msg.content.trim()) {
+                errorText = msg.content;
+              } else if (Array.isArray(msg.content)) {
+                const textParts = msg.content
+                  .map((part) => (part.type === 'text' ? (part as { text?: unknown }).text : null))
+                  .filter(
+                    (text): text is string => typeof text === 'string' && Boolean(text.trim())
+                  );
+                if (textParts.length > 0) {
+                  errorText = textParts.join('\n\n');
+                }
+              }
+
+              processedMessages.push({
+                id: `msg_${msg.internal_id}`,
+                role: 'assistant',
+                turnId: msg.turn_id ?? undefined,
+                content: [{ type: 'text', text: errorText }],
+                createdAt: new Date(msg.timestamp),
+                status: { type: 'complete' },
+                internalId: Number(msg.internal_id),
+                feedback: msg.feedback ?? undefined,
+              });
+              return;
+            }
+
+            if (
+              msg.role === 'assistant' &&
+              ((msg.tool_calls && msg.tool_calls.length > 0) ||
+                (msg.metadata?.attachments && msg.metadata.attachments.length > 0) ||
+                (msg.attachments && msg.attachments.length > 0))
+            ) {
+              const content: MessageContent[] = [];
+              if (msg.content) {
+                // Handle content - filter out image_url if present
+                if (typeof msg.content === 'string') {
+                  content.push({ type: 'text', text: msg.content });
+                } else if (Array.isArray(msg.content)) {
+                  for (const part of msg.content) {
+                    if (part.type === 'text') {
+                      content.push({ type: 'text', text: part.text as string });
+                    }
+                    // Skip image_url content types
+                  }
+                }
+              }
+
+              // Process explicit tool calls if present
+
+              if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+                msg.tool_calls.forEach((toolCall) => {
+                  const toolResponse = toolResponses.get(toolCall.id);
+                  const toolName = toolCall.function?.name || toolCall.name || 'unknown';
+                  const argumentSource = toolCall.function?.arguments ?? toolCall.arguments;
+                  const args = parseToolArguments(argumentSource);
+                  const argsText =
+                    typeof argumentSource === 'string' ? argumentSource : JSON.stringify(args);
+                  const directToolAttachments =
+                    toolName === 'attach_to_response'
+                      ? toolAttachments.get(toolCall.id)?.map(normalizeAttachmentForToolArtifact)
+                      : undefined;
+
+                  content.push({
+                    type: 'tool-call',
+                    toolCallId: toolCall.id,
+                    toolName: toolName,
+                    args: args as Record<string, unknown>,
+                    argsText: argsText,
+                    result: toolResponse ?? undefined,
+                    ...(directToolAttachments && directToolAttachments.length > 0
+                      ? {
+                          attachments: directToolAttachments,
+                          artifact: { attachments: directToolAttachments },
+                        }
+                      : {}),
+                    outcome: toolOutcomes.get(toolCall.id),
+                    awaitingResult:
+                      toolResponse === undefined &&
+                      Boolean(msg.turn_id && runningTurnIds.has(msg.turn_id)),
+                    display: isToolCallDisplay(toolCall.display) ? toolCall.display : undefined,
+                  });
+                });
+              }
+
+              // Synthesize attach_to_response for tool call attachments
+              // This extracts attachments from tool messages and associates them with the
+              // assistant message that made the tool call
+              // Collect all attachments from tool calls in this message
+              const allToolAttachments: BackendAttachment[] = [];
+              const allAttachmentIds: string[] = [];
+
+              if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+                msg.tool_calls.forEach((toolCall) => {
+                  const toolName = toolCall.function?.name || toolCall.name || 'unknown';
+                  if (toolName === 'attach_to_response') {
+                    return;
+                  }
+                  const attachments = toolAttachments.get(toolCall.id);
+                  if (attachments && attachments.length > 0) {
+                    allToolAttachments.push(...attachments.map(normalizeAttachmentForToolArtifact));
+                    attachments.forEach((att) => {
+                      if (typeof att.attachment_id === 'string') {
+                        allAttachmentIds.push(att.attachment_id);
+                      }
+                    });
+                  }
+                });
+              }
+
+              // Also check for attachments in the assistant message's metadata
+              // These are attachments queued by tools like attach_to_response
+              const metadataAttachments = msg.metadata?.attachments;
+              if (Array.isArray(metadataAttachments) && metadataAttachments.length > 0) {
+                allToolAttachments.push(
+                  ...metadataAttachments.map(normalizeAttachmentForToolArtifact)
+                );
+                metadataAttachments.forEach((att) => {
+                  if (typeof att.attachment_id === 'string') {
+                    allAttachmentIds.push(att.attachment_id);
+                  }
+                });
+              }
+
+              const assistantAttachments = msg.attachments;
+              const ownAttachmentKeys: string[] = [];
+              if (Array.isArray(assistantAttachments) && assistantAttachments.length > 0) {
+                allToolAttachments.push(
+                  ...assistantAttachments.map(normalizeAttachmentForToolArtifact)
+                );
+                assistantAttachments.forEach((att) => {
+                  if (typeof att.attachment_id === 'string') {
+                    allAttachmentIds.push(att.attachment_id);
+                  }
+                  const key = responseAttachmentKey(att);
+                  if (key) {
+                    ownAttachmentKeys.push(key);
+                  }
+                });
+              }
+
+              if (allToolAttachments.length > 0) {
+                content.push({
+                  type: 'tool-call',
+                  toolCallId: `history_attach_tool_${msg.internal_id}`,
+                  toolName: 'attach_to_response',
+                  args: { attachment_ids: allAttachmentIds },
+                  argsText: JSON.stringify({ attachment_ids: allAttachmentIds }),
+                  result: JSON.stringify({
+                    status: 'attachments_queued',
+                    count: allToolAttachments.length,
+                    attachments: allToolAttachments,
+                  }),
+                  attachments: allToolAttachments,
+                  artifact: {
+                    attachments: allToolAttachments,
+                  },
+                });
+              }
+
+              processedMessages.push({
+                id: `msg_${msg.internal_id}`,
+                role: 'assistant',
+                turnId: msg.turn_id ?? undefined,
+                content: content,
+                createdAt: new Date(msg.timestamp),
+                status: { type: 'complete' },
+                reasoning_info: msg.reasoning_info ?? undefined,
+                internalId: Number(msg.internal_id),
+                hasOwnAttachments: (msg.attachments?.length ?? 0) > 0,
+                ownAttachmentKeys: ownAttachmentKeys.length > 0 ? ownAttachmentKeys : undefined,
+                echoed_from_thread: msg.echoed_from_thread ?? undefined,
+                moved_to_thread: msg.moved_to_thread ?? undefined,
+                started_thread: msg.started_thread ?? undefined,
+                review_rejection: msg.review_rejection ?? undefined,
+                feedback: msg.feedback ?? undefined,
+                suggested_responses: msg.suggested_responses ?? undefined,
+                user_question_id: msg.user_question_id ?? undefined,
+                user_question: msg.user_question ?? undefined,
+              });
+              return;
+            }
+
+            // For user messages with potential attachments
+            const messageContent: MessageContent[] = [];
+            const attachments: Message['attachments'] = [];
+
+            // Handle content - if it's a string, it's just text
             if (msg.content) {
-              // Handle content - filter out image_url if present
               if (typeof msg.content === 'string') {
-                content.push({ type: 'text', text: msg.content });
+                messageContent.push({ type: 'text', text: msg.content });
               } else if (Array.isArray(msg.content)) {
                 for (const part of msg.content) {
                   if (part.type === 'text') {
-                    content.push({ type: 'text', text: part.text as string });
+                    const textValue = (part as { text?: unknown }).text;
+                    if (typeof textValue === 'string') {
+                      messageContent.push({ type: 'text', text: textValue });
+                    }
+                  } else if (part.type === 'image_url') {
+                    const imageUrl = (part as { image_url?: { url?: unknown } }).image_url?.url;
+                    if (typeof imageUrl === 'string') {
+                      attachments.push({
+                        id: `att_${msg.internal_id}_${attachments.length}`,
+                        type: 'image',
+                        name: `Image ${attachments.length + 1}`,
+                        content: imageUrl,
+                      });
+                    }
                   }
-                  // Skip image_url content types
                 }
               }
             }
 
-            // Process explicit tool calls if present
+            // Handle attachments from the dedicated attachments field (new format)
+            if (Array.isArray(msg.attachments)) {
+              for (const attachment of msg.attachments) {
+                const attachmentType =
+                  attachment.type === 'image' || attachment.type === 'document'
+                    ? attachment.type
+                    : 'file';
+                const attachmentName =
+                  typeof attachment.name === 'string'
+                    ? attachment.name
+                    : `Attachment ${attachments.length + 1}`;
+                const contentUrl =
+                  typeof attachment.content_url === 'string' ? attachment.content_url : undefined;
 
-            if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-              msg.tool_calls.forEach((toolCall) => {
-                const toolResponse = toolResponses.get(toolCall.id);
-                const toolName = toolCall.function?.name || toolCall.name || 'unknown';
-                const argumentSource = toolCall.function?.arguments ?? toolCall.arguments;
-                const args = parseToolArguments(argumentSource);
-                const argsText =
-                  typeof argumentSource === 'string' ? argumentSource : JSON.stringify(args);
-                const directToolAttachments =
-                  toolName === 'attach_to_response'
-                    ? toolAttachments.get(toolCall.id)?.map(normalizeAttachmentForToolArtifact)
-                    : undefined;
-
-                content.push({
-                  type: 'tool-call',
-                  toolCallId: toolCall.id,
-                  toolName: toolName,
-                  args: args as Record<string, unknown>,
-                  argsText: argsText,
-                  result: toolResponse ?? undefined,
-                  ...(directToolAttachments && directToolAttachments.length > 0
-                    ? {
-                        attachments: directToolAttachments,
-                        artifact: { attachments: directToolAttachments },
-                      }
-                    : {}),
-                  outcome: toolOutcomes.get(toolCall.id),
-                  awaitingResult:
-                    toolResponse === undefined &&
-                    Boolean(msg.turn_id && runningTurnIds.has(msg.turn_id)),
-                  display: isToolCallDisplay(toolCall.display) ? toolCall.display : undefined,
+                attachments.push({
+                  id: `att_${msg.internal_id}_${attachments.length}`,
+                  type: attachmentType,
+                  name: attachmentName,
+                  content: contentUrl,
                 });
-              });
-            }
-
-            // Synthesize attach_to_response for tool call attachments
-            // This extracts attachments from tool messages and associates them with the
-            // assistant message that made the tool call
-            // Collect all attachments from tool calls in this message
-            const allToolAttachments: BackendAttachment[] = [];
-            const allAttachmentIds: string[] = [];
-
-            if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-              msg.tool_calls.forEach((toolCall) => {
-                const toolName = toolCall.function?.name || toolCall.name || 'unknown';
-                if (toolName === 'attach_to_response') {
-                  return;
-                }
-                const attachments = toolAttachments.get(toolCall.id);
-                if (attachments && attachments.length > 0) {
-                  allToolAttachments.push(...attachments.map(normalizeAttachmentForToolArtifact));
-                  attachments.forEach((att) => {
-                    if (typeof att.attachment_id === 'string') {
-                      allAttachmentIds.push(att.attachment_id);
-                    }
-                  });
-                }
-              });
-            }
-
-            // Also check for attachments in the assistant message's metadata
-            // These are attachments queued by tools like attach_to_response
-            const metadataAttachments = msg.metadata?.attachments;
-            if (Array.isArray(metadataAttachments) && metadataAttachments.length > 0) {
-              allToolAttachments.push(
-                ...metadataAttachments.map(normalizeAttachmentForToolArtifact)
-              );
-              metadataAttachments.forEach((att) => {
-                if (typeof att.attachment_id === 'string') {
-                  allAttachmentIds.push(att.attachment_id);
-                }
-              });
-            }
-
-            const assistantAttachments = msg.attachments;
-            const ownAttachmentKeys: string[] = [];
-            if (Array.isArray(assistantAttachments) && assistantAttachments.length > 0) {
-              allToolAttachments.push(
-                ...assistantAttachments.map(normalizeAttachmentForToolArtifact)
-              );
-              assistantAttachments.forEach((att) => {
-                if (typeof att.attachment_id === 'string') {
-                  allAttachmentIds.push(att.attachment_id);
-                }
-                const key = responseAttachmentKey(att);
-                if (key) {
-                  ownAttachmentKeys.push(key);
-                }
-              });
-            }
-
-            if (allToolAttachments.length > 0) {
-              content.push({
-                type: 'tool-call',
-                toolCallId: `history_attach_tool_${msg.internal_id}`,
-                toolName: 'attach_to_response',
-                args: { attachment_ids: allAttachmentIds },
-                argsText: JSON.stringify({ attachment_ids: allAttachmentIds }),
-                result: JSON.stringify({
-                  status: 'attachments_queued',
-                  count: allToolAttachments.length,
-                  attachments: allToolAttachments,
-                }),
-                attachments: allToolAttachments,
-                artifact: {
-                  attachments: allToolAttachments,
-                },
-              });
+              }
             }
 
             processedMessages.push({
               id: `msg_${msg.internal_id}`,
-              role: 'assistant',
+              role: msg.role,
               turnId: msg.turn_id ?? undefined,
-              content: content,
+              content: messageContent.length > 0 ? messageContent : [{ type: 'text', text: '' }],
               createdAt: new Date(msg.timestamp),
-              status: { type: 'complete' },
+              attachments: attachments.length > 0 ? attachments : undefined,
+              status: msg.role === 'assistant' ? { type: 'complete' } : undefined,
               reasoning_info: msg.reasoning_info ?? undefined,
               internalId: Number(msg.internal_id),
-              hasOwnAttachments: (msg.attachments?.length ?? 0) > 0,
-              ownAttachmentKeys: ownAttachmentKeys.length > 0 ? ownAttachmentKeys : undefined,
               echoed_from_thread: msg.echoed_from_thread ?? undefined,
               moved_to_thread: msg.moved_to_thread ?? undefined,
               started_thread: msg.started_thread ?? undefined,
@@ -1959,229 +2146,162 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
               user_question_id: msg.user_question_id ?? undefined,
               user_question: msg.user_question ?? undefined,
             });
-            return;
-          }
+          });
 
-          // For user messages with potential attachments
-          const messageContent: MessageContent[] = [];
-          const attachments: Message['attachments'] = [];
-
-          // Handle content - if it's a string, it's just text
-          if (msg.content) {
-            if (typeof msg.content === 'string') {
-              messageContent.push({ type: 'text', text: msg.content });
-            } else if (Array.isArray(msg.content)) {
-              for (const part of msg.content) {
-                if (part.type === 'text') {
-                  const textValue = (part as { text?: unknown }).text;
-                  if (typeof textValue === 'string') {
-                    messageContent.push({ type: 'text', text: textValue });
-                  }
-                } else if (part.type === 'image_url') {
-                  const imageUrl = (part as { image_url?: { url?: unknown } }).image_url?.url;
-                  if (typeof imageUrl === 'string') {
-                    attachments.push({
-                      id: `att_${msg.internal_id}_${attachments.length}`,
-                      type: 'image',
-                      name: `Image ${attachments.length + 1}`,
-                      content: imageUrl,
-                    });
-                  }
-                }
-              }
+          // Hydrate live questions map from persisted messages.
+          const loadedQuestions: UserQuestion[] = [];
+          for (const msg of processedMessages) {
+            if (msg.user_question) {
+              loadedQuestions.push(msg.user_question);
             }
           }
+          if (loadedQuestions.length > 0) {
+            setQuestionsById((prev) => {
+              const next = new Map(prev);
+              for (const q of loadedQuestions) {
+                next.set(q.request_id, q);
+              }
+              return next;
+            });
+          }
 
-          // Handle attachments from the dedicated attachments field (new format)
-          if (Array.isArray(msg.attachments)) {
-            for (const attachment of msg.attachments) {
-              const attachmentType =
-                attachment.type === 'image' || attachment.type === 'document'
-                  ? attachment.type
-                  : 'file';
-              const attachmentName =
-                typeof attachment.name === 'string'
-                  ? attachment.name
-                  : `Attachment ${attachments.length + 1}`;
-              const contentUrl =
-                typeof attachment.content_url === 'string' ? attachment.content_url : undefined;
+          // Ensure all messages have content as arrays before setting
+          let messagesWithArrayContent = suppressDuplicateTurnAttachments(
+            mergeConsecutiveToolOnlyAssistantMessages(
+              processedMessages.map((msg) => ({
+                ...msg,
+                content: Array.isArray(msg.content)
+                  ? msg.content
+                  : msg.content
+                    ? [msg.content]
+                    : [],
+              }))
+            )
+          );
 
-              attachments.push({
-                id: `att_${msg.internal_id}_${attachments.length}`,
-                type: attachmentType,
-                name: attachmentName,
-                content: contentUrl,
+          // In-app notification for out-of-band assistant replies. The hub's
+          // live `message`/`turn_ended` events are content-free, so the only
+          // place the reply text is available is the reloaded history. A
+          // background reload (the follow stream's reload path) that surfaces a
+          // newly-arrived assistant message — one we hadn't seen the last time we
+          // loaded this conversation — fires the notification. useNotifications
+          // applies the real gates (enabled, leader tab, permission, page
+          // hidden), so we just pass the message through. Skip the first load of
+          // a conversation (no prior baseline) so opening it doesn't notify for
+          // its existing tail.
+          const latestAssistantMessage = [...historyRows]
+            .reverse()
+            .find((msg) => msg.role === 'assistant');
+          const hadBaseline = lastSeenAssistantIdRef.current.has(convId);
+          const previousAssistantId = lastSeenAssistantIdRef.current.get(convId);
+          if (latestAssistantMessage) {
+            lastSeenAssistantIdRef.current.set(convId, latestAssistantMessage.internal_id);
+          }
+          if (
+            background &&
+            hadBaseline &&
+            latestAssistantMessage &&
+            latestAssistantMessage.internal_id !== previousAssistantId
+          ) {
+            const preview = extractMessagePreview(latestAssistantMessage.content);
+            if (preview) {
+              showNotificationRef.current?.({
+                conversationId: convId,
+                messageId: latestAssistantMessage.internal_id,
+                preview: preview.length > 100 ? `${preview.substring(0, 97)}...` : preview,
+                timestamp: latestAssistantMessage.timestamp,
               });
             }
           }
 
-          processedMessages.push({
-            id: `msg_${msg.internal_id}`,
-            role: msg.role,
-            turnId: msg.turn_id ?? undefined,
-            content: messageContent.length > 0 ? messageContent : [{ type: 'text', text: '' }],
-            createdAt: new Date(msg.timestamp),
-            attachments: attachments.length > 0 ? attachments : undefined,
-            status: msg.role === 'assistant' ? { type: 'complete' } : undefined,
-            reasoning_info: msg.reasoning_info ?? undefined,
-            internalId: Number(msg.internal_id),
-            echoed_from_thread: msg.echoed_from_thread ?? undefined,
-            moved_to_thread: msg.moved_to_thread ?? undefined,
-            started_thread: msg.started_thread ?? undefined,
-            review_rejection: msg.review_rejection ?? undefined,
-            feedback: msg.feedback ?? undefined,
-            suggested_responses: msg.suggested_responses ?? undefined,
-            user_question_id: msg.user_question_id ?? undefined,
-            user_question: msg.user_question ?? undefined,
-          });
-        });
-
-        // Hydrate live questions map from persisted messages.
-        const loadedQuestions: UserQuestion[] = [];
-        for (const msg of processedMessages) {
-          if (msg.user_question) {
-            loadedQuestions.push(msg.user_question);
-          }
-        }
-        if (loadedQuestions.length > 0) {
-          setQuestionsById((prev) => {
-            const next = new Map(prev);
-            for (const q of loadedQuestions) {
-              next.set(q.request_id, q);
+          // Re-derive "couldn't confirm the reply" markers from this authoritative
+          // history. For every turn that gave up (or 410'd) without a confirmed
+          // reply IN THIS conversation: clear it once its reply has landed, or
+          // append the marker while it is finished with no reply. A still-running
+          // turn keeps no marker — its reply is still coming. Running this on every
+          // reload makes the marker self-healing: a reply that arrives later (via
+          // the follow stream's reload) replaces the marker, and a marker a reload
+          // would otherwise wipe is re-appended.
+          let hasRunningUnconfirmed = false;
+          const runningUnconfirmedTurnIds = new Set<string>();
+          for (const [turnId, info] of unconfirmedTurnsRef.current) {
+            if (info.convId !== convId) {
+              continue;
             }
-            return next;
+            if (runningTurnIds.has(turnId)) {
+              // STILL RUNNING wins before any terminal-reply judging: a partial
+              // assistant row (a tool call / partial text persisted mid-turn) is
+              // NOT the final reply while the server reports the turn running. No
+              // marker; keep polling. The always-on follow stream is the primary
+              // completion signal, but it tails future-only and may be
+              // disconnected, so the fallback re-poll guarantees we reconcile.
+              hasRunningUnconfirmed = true;
+              // Once we've OBSERVED the turn running, its completion is now our
+              // responsibility: if it later finishes with no persisted reply (the
+              // producer failed before committing a row), surface the marker —
+              // even for a 410, which we'd otherwise assume succeeded.
+              info.markIfNoReply = true;
+              runningUnconfirmedTurnIds.add(turnId);
+            } else if (
+              hasTerminalReplyForTurn(messagesWithArrayContent, turnId, completedTurnIds)
+            ) {
+              // Finished with a real reply — confirmed.
+              unconfirmedTurnsRef.current.delete(turnId);
+            } else if (info.markIfNoReply) {
+              // A true give-up finished with no reply — surface the marker.
+              messagesWithArrayContent = insertUnconfirmedMarker(
+                messagesWithArrayContent,
+                convId,
+                turnId
+              );
+            } else {
+              // A 410 reconcile finished with no reply: the reply was durably
+              // persisted before eviction (and may just be lagging) — assume
+              // success, no marker, like already_complete. Clear it.
+              unconfirmedTurnsRef.current.delete(turnId);
+            }
+          }
+          // Drive the fallback reconcile poll (below) only while THIS conversation
+          // has a still-running unconfirmed turn. Leave another conversation's
+          // pending flag untouched.
+          setPendingReconcileConvId((prev) =>
+            hasRunningUnconfirmed ? convId : prev === convId ? null : prev
+          );
+
+          setMessages((prev) => {
+            const reloaded = adoptPreviousMessageIds(messagesWithArrayContent, prev);
+            return runningUnconfirmedTurnIds.size > 0
+              ? preserveRunningLoadingMessages(reloaded, prev, runningUnconfirmedTurnIds)
+              : reloaded;
           });
+          return 'applied' as const;
         }
-
-        // Ensure all messages have content as arrays before setting
-        let messagesWithArrayContent = suppressDuplicateTurnAttachments(
-          mergeConsecutiveToolOnlyAssistantMessages(
-            processedMessages.map((msg) => ({
-              ...msg,
-              content: Array.isArray(msg.content) ? msg.content : msg.content ? [msg.content] : [],
-            }))
-          )
-        );
-
-        // In-app notification for out-of-band assistant replies. The hub's
-        // live `message`/`turn_ended` events are content-free, so the only
-        // place the reply text is available is the reloaded history. A
-        // background reload (the follow stream's reload path) that surfaces a
-        // newly-arrived assistant message — one we hadn't seen the last time we
-        // loaded this conversation — fires the notification. useNotifications
-        // applies the real gates (enabled, leader tab, permission, page
-        // hidden), so we just pass the message through. Skip the first load of
-        // a conversation (no prior baseline) so opening it doesn't notify for
-        // its existing tail.
-        const latestAssistantMessage = [...historyRows]
-          .reverse()
-          .find((msg) => msg.role === 'assistant');
-        const hadBaseline = lastSeenAssistantIdRef.current.has(convId);
-        const previousAssistantId = lastSeenAssistantIdRef.current.get(convId);
-        if (latestAssistantMessage) {
-          lastSeenAssistantIdRef.current.set(convId, latestAssistantMessage.internal_id);
+        // A non-OK response is a genuine reconcile failure, not a supersession.
+        if (!background) {
+          failConversationLoad(convId);
         }
-        if (
-          background &&
-          hadBaseline &&
-          latestAssistantMessage &&
-          latestAssistantMessage.internal_id !== previousAssistantId
-        ) {
-          const preview = extractMessagePreview(latestAssistantMessage.content);
-          if (preview) {
-            showNotificationRef.current?.({
-              conversationId: convId,
-              messageId: latestAssistantMessage.internal_id,
-              preview: preview.length > 100 ? `${preview.substring(0, 97)}...` : preview,
-              timestamp: latestAssistantMessage.timestamp,
-            });
-          }
+        return 'failed' as const;
+      } catch (error) {
+        // An AbortError means a newer load superseded this one (bailed); any other
+        // error is a genuine fetch failure.
+        if (error instanceof Error && error.name === 'AbortError') {
+          return 'bailed' as const;
         }
-
-        // Re-derive "couldn't confirm the reply" markers from this authoritative
-        // history. For every turn that gave up (or 410'd) without a confirmed
-        // reply IN THIS conversation: clear it once its reply has landed, or
-        // append the marker while it is finished with no reply. A still-running
-        // turn keeps no marker — its reply is still coming. Running this on every
-        // reload makes the marker self-healing: a reply that arrives later (via
-        // the follow stream's reload) replaces the marker, and a marker a reload
-        // would otherwise wipe is re-appended.
-        let hasRunningUnconfirmed = false;
-        const runningUnconfirmedTurnIds = new Set<string>();
-        for (const [turnId, info] of unconfirmedTurnsRef.current) {
-          if (info.convId !== convId) {
-            continue;
-          }
-          if (runningTurnIds.has(turnId)) {
-            // STILL RUNNING wins before any terminal-reply judging: a partial
-            // assistant row (a tool call / partial text persisted mid-turn) is
-            // NOT the final reply while the server reports the turn running. No
-            // marker; keep polling. The always-on follow stream is the primary
-            // completion signal, but it tails future-only and may be
-            // disconnected, so the fallback re-poll guarantees we reconcile.
-            hasRunningUnconfirmed = true;
-            // Once we've OBSERVED the turn running, its completion is now our
-            // responsibility: if it later finishes with no persisted reply (the
-            // producer failed before committing a row), surface the marker —
-            // even for a 410, which we'd otherwise assume succeeded.
-            info.markIfNoReply = true;
-            runningUnconfirmedTurnIds.add(turnId);
-          } else if (hasTerminalReplyForTurn(messagesWithArrayContent, turnId, completedTurnIds)) {
-            // Finished with a real reply — confirmed.
-            unconfirmedTurnsRef.current.delete(turnId);
-          } else if (info.markIfNoReply) {
-            // A true give-up finished with no reply — surface the marker.
-            messagesWithArrayContent = insertUnconfirmedMarker(
-              messagesWithArrayContent,
-              convId,
-              turnId
-            );
-          } else {
-            // A 410 reconcile finished with no reply: the reply was durably
-            // persisted before eviction (and may just be lagging) — assume
-            // success, no marker, like already_complete. Clear it.
-            unconfirmedTurnsRef.current.delete(turnId);
-          }
+        console.error('Error loading conversation:', error);
+        if (!background) {
+          failConversationLoad(convId);
         }
-        // Drive the fallback reconcile poll (below) only while THIS conversation
-        // has a still-running unconfirmed turn. Leave another conversation's
-        // pending flag untouched.
-        setPendingReconcileConvId((prev) =>
-          hasRunningUnconfirmed ? convId : prev === convId ? null : prev
-        );
-
-        setMessages((prev) => {
-          const reloaded = adoptPreviousMessageIds(messagesWithArrayContent, prev);
-          return runningUnconfirmedTurnIds.size > 0
-            ? preserveRunningLoadingMessages(reloaded, prev, runningUnconfirmedTurnIds)
-            : reloaded;
-        });
-        return 'applied' as const;
+        return 'failed' as const;
+      } finally {
+        // A superseded open leaves the flag to the load that replaced it.
+        if (!background && messagesAbortControllerRef.current === messagesAbortController) {
+          openInFlightConvIdRef.current = null;
+          setIsLoading(false);
+        }
       }
-      // A non-OK response is a genuine reconcile failure, not a supersession.
-      if (!background) {
-        failConversationLoad(convId);
-      }
-      return 'failed' as const;
-    } catch (error) {
-      // An AbortError means a newer load superseded this one (bailed); any other
-      // error is a genuine fetch failure.
-      if (error instanceof Error && error.name === 'AbortError') {
-        return 'bailed' as const;
-      }
-      console.error('Error loading conversation:', error);
-      if (!background) {
-        failConversationLoad(convId);
-      }
-      return 'failed' as const;
-    } finally {
-      // A superseded open leaves the flag to the load that replaced it.
-      if (!background && messagesAbortControllerRef.current === messagesAbortController) {
-        openInFlightConvIdRef.current = null;
-        setIsLoading(false);
-      }
-    }
-  }, []);
+    },
+    [syncPendingSteers]
+  );
   loadConversationMessagesRef.current = loadConversationMessages;
 
   // Widen the open conversation's history window by a page and reload it. A
@@ -3403,12 +3523,21 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       // so delivery is established by identity rather than by matching text that
       // another client — or this one, earlier — could have sent too.
       const inputId = generateUUID();
-      awaitingEchoSteersRef.current.push({ inputId, prompt });
+      awaitingEchoSteersRef.current.push({ inputId, prompt, accepted: false });
       const result = await steerStream({ prompt, inputId });
       if (result === 'accepted') {
         // Left registered (or already removed by its echo): if the turn ends
         // without draining it, the completion handler recovers it as a normal
-        // follow-up instead of losing it.
+        // follow-up instead of losing it. Surface it in the pending tray now
+        // that the server accepted it and the composer is about to clear.
+        const entry = awaitingEchoSteersRef.current.find((steer) => steer.inputId === inputId);
+        if (entry) {
+          entry.accepted = true;
+          remotePendingSteersRef.current = remotePendingSteersRef.current.filter(
+            (remote) => remote.inputId !== inputId
+          );
+          syncPendingSteers();
+        }
         return 'accepted';
       }
       const echoedIdx = consumedSteerEchoesRef.current.indexOf(inputId);
@@ -3453,6 +3582,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       // cleanup.
       if (streamingMessageIdRef.current) {
         pendingFollowupsRef.current.push(prompt);
+        syncPendingSteers();
       } else {
         // Kick off the follow-up without awaiting its full stream: submitSteer
         // must resolve promptly so the composer clears and the action reverts to
@@ -3463,13 +3593,14 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       }
       return 'finished';
     },
-    [steerStream, handleNew]
+    [steerStream, handleNew, syncPendingSteers]
   );
 
   const chatControls = useMemo(
     () => ({
       submitSteer,
       steerError,
+      pendingSteers,
       hasOlderMessages: olderHistory?.convId === conversationId && olderHistory.hasMore,
       olderMessagesStatus,
       loadOlderMessages: () => void loadOlderMessages(),
@@ -3506,6 +3637,7 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
       sendAsThreadError,
       replyTarget,
       steerError,
+      pendingSteers,
       submitSteer,
       olderHistory,
       conversationId,

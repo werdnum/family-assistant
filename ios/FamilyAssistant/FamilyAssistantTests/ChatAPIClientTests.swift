@@ -1074,7 +1074,10 @@ final class ChatAPIClientTests: XCTestCase {
                       "turn_id":"turn-1",
                       "started_at":"2026-06-08T12:00:00Z",
                       "latest_seq":7,
-                      "status":"running"
+                      "status":"running",
+                      "pending_steers":[
+                        {"content":"focus on tomorrow","input_id":"steer-1"}
+                      ]
                     }
                   ]
                 }
@@ -1090,6 +1093,10 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(turn.latestSeq, 7)
         XCTAssertEqual(turn.status, "running")
         XCTAssertEqual(turn.startedAt, Date(timeIntervalSince1970: 1_780_920_000))
+        XCTAssertEqual(
+            turn.pendingSteers,
+            [ChatPendingSteerInfo(content: "focus on tomorrow", inputID: "steer-1")]
+        )
     }
 
     func testGetMessagesWithoutActiveTurnsDecodesEmpty() async throws {

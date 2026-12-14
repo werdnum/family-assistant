@@ -1505,12 +1505,36 @@ struct ChatConfirmationDetail: Decodable, Equatable {
     }
 }
 
+struct ChatPendingSteerInfo: Decodable, Equatable, Sendable {
+    let content: String
+    let inputID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case content
+        case inputID = "input_id"
+    }
+}
+
+/// A steering message currently queued in the composer tray, awaiting
+/// injection into the active turn or dispatch as the next follow-up turn.
+struct ChatPendingSteer: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case queued
+        case followUp
+    }
+
+    let id: String
+    let prompt: String
+    let kind: Kind
+}
+
 struct ChatActiveTurnInfo: Decodable, Equatable {
     let turnID: String
     let startedAt: Date
     let firstSeq: Int?
     let latestSeq: Int
     let status: String
+    let pendingSteers: [ChatPendingSteerInfo]
 
     enum CodingKeys: String, CodingKey {
         case turnID = "turn_id"
@@ -1518,6 +1542,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         case firstSeq = "first_seq"
         case latestSeq = "latest_seq"
         case status
+        case pendingSteers = "pending_steers"
     }
 
     init(
@@ -1525,13 +1550,15 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         startedAt: Date,
         firstSeq: Int? = nil,
         latestSeq: Int,
-        status: String
+        status: String,
+        pendingSteers: [ChatPendingSteerInfo] = []
     ) {
         self.turnID = turnID
         self.startedAt = startedAt
         self.firstSeq = firstSeq
         self.latestSeq = latestSeq
         self.status = status
+        self.pendingSteers = pendingSteers
     }
 
     init(from decoder: Decoder) throws {
@@ -1541,6 +1568,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         firstSeq = try container.decodeIfPresent(Int.self, forKey: .firstSeq)
         latestSeq = try container.decode(Int.self, forKey: .latestSeq)
         status = try container.decode(String.self, forKey: .status)
+        pendingSteers = try container.decodeIfPresent([ChatPendingSteerInfo].self, forKey: .pendingSteers) ?? []
     }
 }
 

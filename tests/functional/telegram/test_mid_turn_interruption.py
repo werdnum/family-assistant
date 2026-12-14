@@ -3,7 +3,8 @@ import json
 from typing import Any, cast
 
 import pytest
-from telegram import Update
+from telegram import ReactionTypeEmoji, Update
+from telegram.constants import ReactionEmoji
 
 from family_assistant.llm import ToolCallFunction, ToolCallItem
 from family_assistant.llm.messages import ImageUrlContentPart, LLMMessage
@@ -320,3 +321,82 @@ async def test_forwarded_mid_turn_message_steers_with_its_origin(
     await assert_bot_sent_message(
         fix.telegram_client, "Noted Bob's dinner time", timeout=5
     )
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_steer_sets_queued_then_seen_reactions(
+    telegram_handler_fixture: TelegramHandlerTestFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-turn Telegram steers get a queued reaction on arrival and flip to seen when drained."""
+    fix = telegram_handler_fixture
+    mock_llm = cast("RuleBasedMockLLMClient", fix.mock_llm)
+    original_execute_tool = fix.tools_provider.execute_tool
+    tool_started, release_tool = _install_slow_tool(fix)
+
+    recorded_reactions: list[tuple[int, list[str]]] = []
+
+    async def fake_set_message_reaction(
+        self: Any,  # noqa: ANN401
+        *,
+        chat_id: int | str,
+        message_id: int,
+        reaction: list[ReactionTypeEmoji] | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> bool:
+        del self, chat_id, kwargs
+        emojis = [r.emoji for r in (reaction or [])]
+        recorded_reactions.append((message_id, emojis))
+        return True
+
+    monkeypatch.setattr(
+        type(fix.application.bot), "set_message_reaction", fake_set_message_reaction
+    )
+
+    def first_call(kwargs: MatcherArgs) -> bool:
+        return not any(msg.role == "tool" for msg in kwargs["messages"])
+
+    def second_call(kwargs: MatcherArgs) -> bool:
+        return "Actually make it urgent" in get_last_message_text(kwargs["messages"])
+
+    mock_llm.rules = [
+        (first_call, LLMOutput(tool_calls=[_tool_call()])),
+        (second_call, LLMOutput(content="Urgent it is.")),
+    ]
+
+    try:
+        context = create_mock_context(fix.application)
+        first_result = await fix.telegram_client.send_message("Start the note")
+        first_update = Update.de_json(first_result.get("result", {}), fix.bot)
+        active_task = asyncio.create_task(
+            fix.handler.message_handler(first_update, context)
+        )
+        await wait_for_condition(
+            tool_started.is_set,
+            timeout=5,
+            description="slow tool execution to start",
+        )
+
+        follow_up_result = await fix.telegram_client.send_message(
+            "Actually make it urgent"
+        )
+        follow_up_update = Update.de_json(follow_up_result.get("result", {}), fix.bot)
+        assert follow_up_update.message is not None
+        steer_message_id = follow_up_update.message.message_id
+        await fix.handler.message_handler(follow_up_update, context)
+
+        assert recorded_reactions == [
+            (steer_message_id, [ReactionEmoji.WRITING_HAND]),
+        ]
+
+        release_tool.set()
+        await asyncio.wait_for(active_task, timeout=10)
+    finally:
+        release_tool.set()
+        fix.tools_provider.execute_tool = original_execute_tool  # type: ignore[method-assign]
+
+    assert recorded_reactions == [
+        (steer_message_id, [ReactionEmoji.WRITING_HAND]),
+        (steer_message_id, [ReactionEmoji.EYES]),
+    ]
+    await assert_bot_sent_message(fix.telegram_client, "Urgent it is", timeout=5)

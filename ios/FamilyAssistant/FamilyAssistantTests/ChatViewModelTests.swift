@@ -4260,6 +4260,8 @@ final class ChatViewModelTests: XCTestCase {
         model.draftText = "second steer"
         await model.sendSteerDraft()
         XCTAssertEqual(privateStringArray("awaitingEchoSteers", in: model), ["first steer", "second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.prompt), ["first steer", "second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.kind), [.queued, .queued])
 
         firstStream.finish(
             appending:
@@ -4268,7 +4270,10 @@ final class ChatViewModelTests: XCTestCase {
         try await waitUntil { turnStarts.value == 2 }
 
         XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), ["second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.prompt), ["second steer"])
+        XCTAssertEqual(model.pendingSteers.map(\.kind), [.followUp])
         model.cancelStream()
+        XCTAssertTrue(model.pendingSteers.isEmpty)
         secondStream.finish()
     }
 
@@ -5817,6 +5822,84 @@ final class ChatViewModelTests: XCTestCase {
             model?.messages.map(\.text) == ["Earlier", "focus on tomorrow", "Working"]
         }
         XCTAssertEqual(model?.messages.map(\.text), ["Earlier", "focus on tomorrow", "Working"])
+
+        holdStream.finish()
+        model = nil
+    }
+
+    func testPendingSteersHydrateFromActiveTurnsAndClearOnUserInput() async throws {
+        let holdStream = HangingStream()
+        let streamConnects = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_pending_steers",
+                      "messages":[
+                        {"internal_id":1,"role":"user","content":"Earlier","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":1,
+                      "total_messages":1,
+                      "has_more_before":false,
+                      "has_more_after":false,
+                      "active_turns":[
+                        {
+                          "turn_id":"turn-pending-1",
+                          "started_at":"2026-06-08T12:00:00Z",
+                          "latest_seq":1,
+                          "status":"running",
+                          "pending_steers":[
+                            {"content":"hydrated steer","input_id":"in-hydrated"}
+                          ]
+                        }
+                      ]
+                    }
+                    """
+                )
+            }
+            if request.httpMethod == "GET", path == "/api/v1/chat/conversations" {
+                return .json(#"{"conversations":[],"count":0}"#)
+            }
+            if request.httpMethod == "GET", path.hasSuffix("/stream") {
+                switch streamConnects.increment() {
+                case 1:
+                    return .text(
+                        """
+                        event: steer_queued
+                        data: {"turn_id":"turn-pending-1","prompt":"live remote steer","input_id":"in-live","seq":2}
+
+                        """
+                    )
+                case 2:
+                    return .text(
+                        """
+                        event: user_input
+                        data: {"turn_id":"turn-pending-1","content":"hydrated steer","input_id":"in-hydrated","seq":3}
+
+                        """
+                    )
+                default:
+                    return .hangingStream("", controller: holdStream)
+                }
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        var model: ChatViewModel? = makeViewModel(
+            conversationID: "web_conv_pending_steers",
+            liveReconnectInitialDelaySeconds: 0.01,
+            liveReconnectMaxDelaySeconds: 0.01
+        )
+        await model?.selectConversation("web_conv_pending_steers")
+
+        try await waitUntil {
+            model?.pendingSteers.map(\.prompt) == ["live remote steer"]
+        }
+        XCTAssertEqual(model?.pendingSteers.map(\.prompt), ["live remote steer"])
+        XCTAssertEqual(model?.pendingSteers.map(\.kind), [.queued])
+        XCTAssertTrue(model?.messages.contains(where: { $0.text == "hydrated steer" && $0.role == .user }) == true)
 
         holdStream.finish()
         model = nil

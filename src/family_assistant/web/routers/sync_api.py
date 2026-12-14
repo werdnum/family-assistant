@@ -46,6 +46,7 @@ from family_assistant.web.dependencies import (
 from family_assistant.web.routers.chat_api import (
     ConversationMessage,
     PendingDelegation,
+    PendingSteerInfo,
     PendingToolConfirmation,
     ThreadSummaryResponse,
     UserQuestionResponse,
@@ -54,6 +55,7 @@ from family_assistant.web.routers.chat_api import (
     get_stream_hub,
     pending_confirmation_response,
     pending_delegation_response,
+    pending_steers_for_turn,
     serialize_conversation_messages,
     thread_summary_response,
     turn_running_in,
@@ -93,6 +95,10 @@ class TurnProgress(BaseModel):
             "The turn's events in order, each with a 'type' and its payload; "
             "consecutive text deltas are merged into one"
         ),
+    )
+    pending_steers: list[PendingSteerInfo] = Field(
+        default_factory=list,
+        description="Steering messages queued on this turn and not yet drained into the model loop",
     )
 
 
@@ -441,6 +447,7 @@ def _turn_progress(
                 started_at=turn.started_at,
                 progress_seq=turn.latest_seq,
                 parts=list(turn.progress),
+                pending_steers=pending_steers_for_turn(turn),
             )
             for turn in ctx.hub.active_turns(conversation_id)
             if turn.status == "running" and turn.user_id == ctx.user_id

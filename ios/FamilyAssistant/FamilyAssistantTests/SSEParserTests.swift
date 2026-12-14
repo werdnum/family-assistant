@@ -75,14 +75,32 @@ final class SSEParserTests: XCTestCase {
         let decoded = parser.decode(
             ServerSentEvent(
                 event: "user_input",
-                data: #"{"turn_id":"turn-1","content":"focus on tomorrow","seq":4}"#
+                data: #"{"turn_id":"turn-1","content":"focus on tomorrow","input_id":"in-1","seq":4}"#
             )
         )
 
         XCTAssertEqual(decoded.type, .userInput)
         XCTAssertEqual(decoded.turnID, "turn-1")
         XCTAssertEqual(decoded.text, "focus on tomorrow")
+        XCTAssertEqual(decoded.inputID, "in-1")
         XCTAssertEqual(decoded.seq, 4)
+    }
+
+    func testDecodesSteerQueuedEvent() {
+        let parser = SSEParser()
+
+        let decoded = parser.decode(
+            ServerSentEvent(
+                event: "steer_queued",
+                data: #"{"turn_id":"turn-1","prompt":"focus on tomorrow","input_id":"in-1","seq":3}"#
+            )
+        )
+
+        XCTAssertEqual(decoded.type, .steerQueued)
+        XCTAssertEqual(decoded.turnID, "turn-1")
+        XCTAssertEqual(decoded.text, "focus on tomorrow")
+        XCTAssertEqual(decoded.inputID, "in-1")
+        XCTAssertEqual(decoded.seq, 3)
     }
 
     func testFailedTurnEndedDispatchesOnEventNameNotErrorPayload() {

@@ -1389,6 +1389,9 @@ struct ChatComposerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("chat-steer-error")
             }
+            if !viewModel.pendingSteers.isEmpty {
+                PendingSteersStrip(steers: viewModel.pendingSteers)
+            }
             if let replyTarget = viewModel.homeReplyTarget, !viewModel.isStreaming {
                 HomeReplyTargetBar(thread: replyTarget) {
                     viewModel.cancelHomeReply()
@@ -3872,6 +3875,43 @@ struct ReviewRejectionCardView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("review-rejection-card")
+    }
+}
+
+/// Queued steering messages shown above the composer until the active turn
+/// drains them (`user_input`) or dispatches them as follow-up turns.
+private struct PendingSteersStrip: View {
+    let steers: [ChatPendingSteer]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(steers) { steer in
+                HStack(alignment: .top, spacing: 8) {
+                    Label(
+                        steer.kind == .followUp ? "Next" : "Queued",
+                        systemImage: "clock"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
+                    Text(steer.prompt)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.accentColor.opacity(0.2), lineWidth: 0.5)
+                )
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("chat-pending-steer")
+            }
+        }
+        .accessibilityIdentifier("chat-pending-steers")
     }
 }
 

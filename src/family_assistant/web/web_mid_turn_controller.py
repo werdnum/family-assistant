@@ -74,6 +74,14 @@ class WebMidTurnController:
             self._pending.append(user_input)
             return True
 
+    def pending_inputs(self) -> list[MidTurnUserInput]:
+        """Return a snapshot of queued mid-turn inputs not yet drained."""
+        return list(self._pending)
+
+    def is_pending(self, user_input: MidTurnUserInput) -> bool:
+        """Return whether ``user_input`` is still queued and undrained."""
+        return any(item is user_input for item in self._pending)
+
     async def drain_pending_mid_turn_inputs(self) -> list[MidTurnUserInput]:
         """Return and consume any queued mid-turn user inputs."""
         async with self._lock:

@@ -73,6 +73,7 @@ export const streamResumeTuning = {
  * @param {Function} [options.onSuggestedResponses] - Callback when suggested response chips arrive over SSE
  * @param {Function} [options.onError] - Callback when an error occurs (receives Error object)
  * @param {Function} [options.onComplete] - Callback when stream completes (receives { content, toolCalls, completed, turnId, streamedTurnId, reasoningInfo }). `reasoningInfo` is what the turn reported about the LLM call that served it (model, resolved model tier and who chose it). `turnId` is the id this send was kicked off with, so caller-side bookkeeping keyed at send time still matches; `streamedTurnId` is the turn actually followed, which differs only when a refused send adopted the conversation's running turn.
+ * @param {Function} [options.onSteerQueued] - Callback when a steering message is queued on the running turn (receives the prompt text and optional `input_id`).
  * @param {Function} [options.onUserInput] - Callback when a mid-turn steering message is injected into the running turn (receives the message content and the submitting client's `input_id`, or null when it sent none). Lets the UI render the steering message as a user bubble while the turn continues, and tells a sender that this turn consumed its own submission.
  * @param {Function} [options.onCancelled] - Callback when the turn ends because the user stopped it (no payload). Distinct from onError: a stop is not a failure, so the UI should mark the bubble "stopped" without an error toast.
  * @param {Function} [options.onReloadHistory] - Callback to reload persisted history (receives conversationId, options). Used when the reply is durably complete but not replayable from the live stream (already_complete/410) or when a bounded resume gives up. Pass `{ errorIfNoReply: true }` on a give-up with no durable completion signal so the caller surfaces an error if the reconciled turn has no terminal reply.
@@ -90,6 +91,7 @@ export const useStreamingResponse = ({
   onSuggestedResponses = () => {},
   onError = () => {},
   onComplete = () => {},
+  onSteerQueued = () => {},
   onUserInput = () => {},
   onCancelled = () => {},
   onReloadHistory = () => {},
@@ -701,6 +703,21 @@ export const useStreamingResponse = ({
                 continue;
               }
 
+              // A steering message was queued on the running turn (either from
+              // this client or another tab/device). Surface it in the pending
+              // queue until the turn drains it and emits `user_input`.
+              if (eventType === 'steer_queued' || payload.type === 'steer_queued') {
+                if (typeof payload.prompt === 'string' && payload.prompt) {
+                  const isOurAdoptedSteer =
+                    pendingAdoptedEcho !== null &&
+                    Boolean(payload.input_id && payload.input_id === pendingAdoptedEcho.inputId);
+                  if (!isOurAdoptedSteer) {
+                    onSteerQueued(payload.prompt, payload.input_id ?? null);
+                  }
+                }
+                continue;
+              }
+
               // A mid-turn steering message the user sent while this turn was
               // running. Render it as a user bubble; the turn continues. Handled
               // before the generic `payload.content` text branch below so it
@@ -1060,6 +1077,7 @@ export const useStreamingResponse = ({
       onSuggestedResponses,
       onError,
       onComplete,
+      onSteerQueued,
       onUserInput,
       onCancelled,
       onReloadHistory,

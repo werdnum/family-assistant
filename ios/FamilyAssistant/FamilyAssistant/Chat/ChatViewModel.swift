@@ -239,6 +239,9 @@ final class ChatViewModel {
     var errorMessage: String?
     var mobileShowsConversationList = false
     var steerErrorMessage: String?
+    /// Steers queued on the running turn or waiting to send as follow-ups, shown
+    /// right above the composer until the turn drains them (`user_input`) or ends.
+    private(set) var pendingSteers: [ChatPendingSteer] = []
     /// Inline, non-modal feedback shown on the active thread when a user-initiated
     /// read fails, a conversation's access changed (403), or a user action was
     /// rate-limited (429). Distinct from the modal `errorMessage`: this never
@@ -444,9 +447,18 @@ final class ChatViewModel {
     @ObservationIgnored private var stopAfterRegistrationByTurnID: [String: String] = [:]
     @ObservationIgnored private var stopRequestedTurnIDs: Set<String> = []
     @ObservationIgnored private var pendingSteersByTurnID: [String: [String]] = [:]
-    @ObservationIgnored private var inFlightSteers: [String] = []
-    @ObservationIgnored private var awaitingEchoSteers: [String] = []
-    @ObservationIgnored private var queuedFollowUpSteers: [String] = []
+    @ObservationIgnored private var inFlightSteers: [String] = [] {
+        didSet { syncPendingSteers() }
+    }
+    @ObservationIgnored private var awaitingEchoSteers: [String] = [] {
+        didSet { syncPendingSteers() }
+    }
+    @ObservationIgnored private var queuedFollowUpSteers: [String] = [] {
+        didSet { syncPendingSteers() }
+    }
+    @ObservationIgnored private var remotePendingSteers: [ChatPendingSteerInfo] = [] {
+        didSet { syncPendingSteers() }
+    }
     @ObservationIgnored private var localUserInputConversationIDByMessageID: [String: String] = [:]
     @ObservationIgnored private var representedPersistedUserInputEchoCounts: [UserInputEchoKey: Int] = [:]
     @ObservationIgnored private var importedDraftFileURLByAttachmentID: [String: URL] = [:]
@@ -1440,6 +1452,7 @@ final class ChatViewModel {
         inFlightSteers.removeAll()
         awaitingEchoSteers.removeAll()
         queuedFollowUpSteers.removeAll()
+        remotePendingSteers.removeAll()
         localUserInputConversationIDByMessageID.removeAll()
         representedPersistedUserInputEchoCounts.removeAll()
         steerErrorMessage = nil
@@ -1722,6 +1735,11 @@ final class ChatViewModel {
             }
             _ = makeLiveFollowBubble(for: turn.turnID)
         }
+        // Hydrate any steering messages queued server-side on running turns so
+        // foreground resync or opening a conversation mid-turn shows them.
+        remotePendingSteers = activeTurns
+            .filter { $0.status == "running" }
+            .flatMap(\.pendingSteers)
     }
 
     /// Reconcile a SUSPENDED send session (transport gone, `isStreaming` false, but
@@ -1859,6 +1877,7 @@ final class ChatViewModel {
             pendingSteersByTurnID[turnID] = nil
         }
         activeTurnSession = nil
+        remotePendingSteers.removeAll()
         // Leaving streaming mode: drain any follow-up steer queued against this
         // (reattached) turn, mirroring `finishStreaming`. A steer that resolved
         // `.finished` before the follow-stream `turn_ended` is queued but its
@@ -3837,6 +3856,7 @@ final class ChatViewModel {
                 pendingSteersByTurnID[turnID] = nil
             }
             activeTurnSession = nil
+            remotePendingSteers.removeAll()
             Task { [weak self] in
                 await self?.sendNextQueuedFollowUpSteerIfReady()
             }
@@ -4219,6 +4239,7 @@ final class ChatViewModel {
         inFlightSteers.removeAll()
         awaitingEchoSteers.removeAll()
         queuedFollowUpSteers.removeAll()
+        remotePendingSteers.removeAll()
     }
 
     private func dropAcceptedSteersAwaitingEcho() {
@@ -4340,6 +4361,85 @@ final class ChatViewModel {
     private func removeAwaitingEchoSteer(_ prompt: String) {
         if let index = awaitingEchoSteers.firstIndex(of: prompt) {
             awaitingEchoSteers.remove(at: index)
+        }
+    }
+
+    private func recordRemotePendingSteer(_ event: ChatStreamEvent) {
+        guard let text = event.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty
+        else {
+            return
+        }
+        if let inputID = event.inputID,
+           remotePendingSteers.contains(where: { $0.inputID == inputID }) {
+            return
+        }
+        remotePendingSteers.append(ChatPendingSteerInfo(content: text, inputID: event.inputID))
+    }
+
+    private func removeRemotePendingSteer(inputID: String?, text: String) {
+        if let inputID,
+           let index = remotePendingSteers.firstIndex(where: { $0.inputID == inputID }) {
+            remotePendingSteers.remove(at: index)
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let index = remotePendingSteers.firstIndex(where: {
+            $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        }) {
+            remotePendingSteers.remove(at: index)
+        }
+    }
+
+    private func syncPendingSteers() {
+        var next: [ChatPendingSteer] = []
+        var localCounts: [String: Int] = [:]
+        for (index, prompt) in awaitingEchoSteers.enumerated() {
+            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            localCounts[trimmed, default: 0] += 1
+            next.append(
+                ChatPendingSteer(
+                    id: "awaiting_\(index)_\(trimmed.prefix(24))",
+                    prompt: trimmed,
+                    kind: .queued
+                )
+            )
+        }
+        for prompt in inFlightSteers {
+            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                localCounts[trimmed, default: 0] += 1
+            }
+        }
+        for (index, steer) in remotePendingSteers.enumerated() {
+            let trimmed = steer.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let remaining = localCounts[trimmed], remaining > 0 {
+                localCounts[trimmed] = remaining - 1
+                continue
+            }
+            next.append(
+                ChatPendingSteer(
+                    id: steer.inputID ?? "remote_\(index)_\(trimmed.prefix(24))",
+                    prompt: trimmed,
+                    kind: .queued
+                )
+            )
+        }
+        for (index, prompt) in queuedFollowUpSteers.enumerated() {
+            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            next.append(
+                ChatPendingSteer(
+                    id: "followup_\(index)_\(trimmed.prefix(24))",
+                    prompt: trimmed,
+                    kind: .followUp
+                )
+            )
+        }
+        if pendingSteers != next {
+            pendingSteers = next
         }
     }
 
@@ -5203,6 +5303,9 @@ final class ChatViewModel {
             // `local_` bubble it can drop and replace with the persisted reply.
             if event.type == .turnEnded, let turnID = event.turnID {
                 knownRunningTurnIDs.remove(turnID)
+                if knownRunningTurnIDs.isEmpty {
+                    remotePendingSteers.removeAll()
+                }
                 finalizeLiveFollowBubble(turnID: turnID, status: event.status)
                 // A turn reattached on foreground has no send transport, so its end
                 // is observed HERE on the follow stream rather than by
@@ -5245,6 +5348,13 @@ final class ChatViewModel {
                let idx = messages.lastIndex(where: { $0.turnID == turnID && $0.role == .assistant })
             {
                 messages[idx].suggestedResponses = suggestions
+            }
+        case .steerQueued:
+            if let turnID = event.turnID, !endedTurnIDs.contains(turnID) {
+                if !isSendActivelyStreaming, let seq = event.seq {
+                    recordAppliedSeq(seq)
+                }
+                recordRemotePendingSteer(event)
             }
         case .userInput:
             // Skip a late follow-stream echo for a turn that has already ended
@@ -5849,6 +5959,10 @@ final class ChatViewModel {
             }
             return
         }
+        if event.type == .steerQueued {
+            recordRemotePendingSteer(event)
+            return
+        }
         if event.type == .userInput {
             appendUserInput(event)
             return
@@ -5943,7 +6057,7 @@ final class ChatViewModel {
             if let suggestions = event.suggestedResponses, !suggestions.isEmpty {
                 messages[index].suggestedResponses = suggestions
             }
-        case .turnStarted, .connected, .message, .heartbeat, .streamDropped, .userInput, .browserFrame:
+        case .turnStarted, .connected, .message, .heartbeat, .streamDropped, .steerQueued, .userInput, .browserFrame:
             break
         }
     }
@@ -5961,6 +6075,7 @@ final class ChatViewModel {
         if shouldRepresentWithPersistedUserInputEcho(turnID: event.turnID, text: text) {
             removeInFlightSteer(text)
             removeAwaitingEchoSteer(text)
+            removeRemotePendingSteer(inputID: event.inputID, text: text)
             clearComposerIfMatching(text)
             steerErrorMessage = nil
             return
@@ -5990,6 +6105,7 @@ final class ChatViewModel {
         }
         removeInFlightSteer(text)
         removeAwaitingEchoSteer(text)
+        removeRemotePendingSteer(inputID: event.inputID, text: text)
         clearComposerIfMatching(text)
         steerErrorMessage = nil
     }

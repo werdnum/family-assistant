@@ -358,7 +358,7 @@ final class SubconversationPeekViewModel {
 
     private func handle(event: ChatStreamEvent, generation: Int) async -> Bool {
         switch event.type {
-        case .heartbeat, .connected, .userInput, .userQuestionRequest, .userQuestionAnswered, .suggestedResponses:
+        case .heartbeat, .connected, .steerQueued, .userInput, .userQuestionRequest, .userQuestionAnswered, .suggestedResponses:
             return true
         case .browserFrame:
             if let frame = event.browserFrame {

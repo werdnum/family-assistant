@@ -1089,6 +1089,16 @@ class ConversationShareStatusResponse(BaseModel):
     active: bool
 
 
+class PendingSteerInfo(BaseModel):
+    """A steering message queued on a running turn, awaiting injection into the LLM loop."""
+
+    content: str = Field(..., description="The queued steering prompt text")
+    input_id: str | None = Field(
+        default=None,
+        description="Client-supplied submission id, when provided on /steer",
+    )
+
+
 class ActiveTurnInfo(BaseModel):
     """Snapshot of retained turn state surfaced via /messages and 410 responses."""
 
@@ -1100,6 +1110,10 @@ class ActiveTurnInfo(BaseModel):
     status: str = Field(
         ...,
         description="Turn status: 'running', 'complete', 'failed', or 'cancelled'",
+    )
+    pending_steers: list[PendingSteerInfo] = Field(
+        default_factory=list,
+        description="Steering messages queued on this turn and not yet drained into the model loop",
     )
 
 
@@ -1590,12 +1604,27 @@ def _notify_heartbeat_observer(request: Request) -> None:
         observer()
 
 
+def pending_steers_for_turn(turn: TurnRecord) -> list[PendingSteerInfo]:
+    """Snapshot undrained steering messages queued on a running turn."""
+    controller = turn.mid_turn_controller
+    if turn.status != "running" or not isinstance(controller, WebMidTurnController):
+        return []
+    return [
+        PendingSteerInfo(
+            content=user_input.content,
+            input_id=user_input.interface_message_id,
+        )
+        for user_input in controller.pending_inputs()
+    ]
+
+
 def _serialize_active_turn(turn: TurnRecord) -> ActiveTurnInfo:
     return ActiveTurnInfo(
         turn_id=turn.turn_id,
         started_at=turn.started_at,
         latest_seq=turn.latest_seq,
         status=turn.status,
+        pending_steers=pending_steers_for_turn(turn),
     )
 
 
@@ -1608,6 +1637,7 @@ def _serialize_subconversation_active_turn(
         first_seq=turn.first_seq,
         latest_seq=turn.latest_seq,
         status=turn.status,
+        pending_steers=pending_steers_for_turn(turn),
     )
 
 
@@ -2835,6 +2865,35 @@ async def _reject_pending_confirmations_for_turn(
         )
 
 
+async def _publish_steer_queued_if_pending(
+    hub: ConversationStreamHub,
+    conversation_id: str,
+    turn: TurnRecord,
+    controller: WebMidTurnController,
+    user_input: MidTurnUserInput,
+) -> int | None:
+    """Publish a ``steer_queued`` event if ``user_input`` is still queued on a running turn.
+
+    Uses the ``prompt`` field (not ``content``) so clients that predate
+    ``steer_queued`` never mistake it for assistant reply text.
+    """
+    if turn.status != "running" or not controller.is_pending(user_input):
+        return None
+    event_payload: dict[str, str] = {
+        "type": "steer_queued",
+        "prompt": user_input.content,
+    }
+    if user_input.interface_message_id is not None:
+        event_payload["input_id"] = user_input.interface_message_id
+    event = await hub.publish(
+        conversation_id,
+        "steer_queued",
+        turn_id=turn.turn_id,
+        payload=event_payload,
+    )
+    return event.seq
+
+
 @chat_api_router.post("/v1/chat/turns/{turn_id}/steer")
 async def api_chat_steer_turn(
     turn_id: str,
@@ -2880,13 +2939,18 @@ async def api_chat_steer_turn(
     # echo of this message is published strictly after it, while every event
     # already on the stream sits at or below it.
     queued_after_seq = hub.latest_seq(payload.conversation_id)
-    queued = await controller.add_input(
-        MidTurnUserInput(
-            content=payload.prompt,
-            user_name=user_display_name(current_user),
-            interface_message_id=payload.input_id,
-        )
+    user_input = MidTurnUserInput(
+        content=payload.prompt,
+        user_name=user_display_name(current_user),
+        interface_message_id=payload.input_id,
     )
+    queued = await controller.add_input(user_input)
+    if queued and turn.status == "running":
+        published_seq = await _publish_steer_queued_if_pending(
+            hub, payload.conversation_id, turn, controller, user_input
+        )
+        if published_seq is not None:
+            queued_after_seq = published_seq
     if payload.input_id is not None and turn.status == "running":
         # Recorded on the turn, which outlives the controller, so a retry that
         # arrives after the turn ends is still recognised as already delivered.
@@ -5032,12 +5096,18 @@ async def answer_user_question(
                     if running is not None and isinstance(
                         running.mid_turn_controller, WebMidTurnController
                     ):
-                        await running.mid_turn_controller.add_input(
-                            MidTurnUserInput(
-                                content=answer_prompt,
-                                user_name=user_display_name(current_user),
-                            )
+                        answer_steer = MidTurnUserInput(
+                            content=answer_prompt,
+                            user_name=user_display_name(current_user),
                         )
+                        if await running.mid_turn_controller.add_input(answer_steer):
+                            await _publish_steer_queued_if_pending(
+                                hub,
+                                conversation_id,
+                                running,
+                                running.mid_turn_controller,
+                                answer_steer,
+                            )
                         turn_id = running.turn_id
                 else:
                     raise

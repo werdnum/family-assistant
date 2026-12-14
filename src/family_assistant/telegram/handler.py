@@ -9,7 +9,7 @@ import logging
 import os
 import traceback
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -24,9 +24,10 @@ from telegram import (
     MessageOriginChat,
     MessageOriginHiddenUser,
     MessageOriginUser,
+    ReactionTypeEmoji,
     Update,
 )
-from telegram.constants import ChatAction, ParseMode
+from telegram.constants import ChatAction, ParseMode, ReactionEmoji
 from telegram.error import BadRequest, Conflict, TelegramError
 from telegram.ext import (
     CallbackContext,
@@ -131,6 +132,10 @@ class _SlashCommandInvocation:
     resolved_user: ResolvedUserIdentity
 
 
+_QUEUED_STEER_REACTION = ReactionEmoji.WRITING_HAND
+_SEEN_STEER_REACTION = ReactionEmoji.EYES
+
+
 @dataclass
 class _QueuedMidTurnUpdate:
     """A live update held for the running turn.
@@ -144,6 +149,7 @@ class _QueuedMidTurnUpdate:
     attachments: list[AttachmentData] | None
     user_input: MidTurnUserInput | None
     user_input_consumed: bool = False
+    discarded: bool = False
 
 
 def _forward_context(message: Message) -> str:
@@ -194,11 +200,24 @@ def _resumed_trigger_content_parts(
 class TelegramMidTurnController:
     """Tracks live user updates for one active Telegram turn."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_queued: Callable[[int], Awaitable[None]] | None = None,
+        on_seen: Callable[[list[int]], Awaitable[None]] | None = None,
+        on_discarded: Callable[[list[int]], Awaitable[None]] | None = None,
+    ) -> None:
         self._lock = asyncio.Lock()
+        # Serializes reaction transitions (queued -> seen/discarded) so an
+        # in-flight "queued" reaction cannot race ahead of or overwrite a
+        # subsequent "seen" or clear call.
+        self._reaction_lock = asyncio.Lock()
         self._queued_updates: list[_QueuedMidTurnUpdate] = []
         self._interrupted = False
         self._suspend_requested = False
+        self._on_queued = on_queued
+        self._on_seen = on_seen
+        self._on_discarded = on_discarded
 
     def request_interrupt(self) -> None:
         self._interrupted = True
@@ -220,26 +239,33 @@ class TelegramMidTurnController:
         attachments: list[AttachmentData] | None,
         user_input: MidTurnUserInput | None,
     ) -> None:
+        entry = _QueuedMidTurnUpdate(
+            update=update,
+            attachments=attachments,
+            user_input=user_input,
+        )
         async with self._lock:
-            self._queued_updates.append(
-                _QueuedMidTurnUpdate(
-                    update=update,
-                    attachments=attachments,
-                    user_input=user_input,
-                )
-            )
+            self._queued_updates.append(entry)
+        if self._on_queued is not None and update.message is not None:
+            message_id = update.message.message_id
+            async with self._reaction_lock:
+                if not entry.user_input_consumed and not entry.discarded:
+                    await self._on_queued(message_id)
 
     async def drain_pending_mid_turn_inputs(self) -> list[MidTurnUserInput]:
+        seen_message_ids: list[int] = []
         async with self._lock:
-            pending = [
-                item.user_input
-                for item in self._queued_updates
-                if item.user_input is not None and not item.user_input_consumed
-            ]
+            pending: list[MidTurnUserInput] = []
             for item in self._queued_updates:
-                if item.user_input is not None:
+                if item.user_input is not None and not item.user_input_consumed:
+                    pending.append(item.user_input)
                     item.user_input_consumed = True
-            return pending
+                    if item.update.message is not None:
+                        seen_message_ids.append(item.update.message.message_id)
+        if seen_message_ids and self._on_seen is not None:
+            async with self._reaction_lock:
+                await self._on_seen(seen_message_ids)
+        return pending
 
     async def pop_unconsumed_batch(
         self,
@@ -248,8 +274,36 @@ class TelegramMidTurnController:
             pending = [
                 item for item in self._queued_updates if not item.user_input_consumed
             ]
+            for item in pending:
+                item.user_input_consumed = True
             self._queued_updates = []
-            return [(item.update, item.attachments) for item in pending]
+        seen_message_ids = [
+            item.update.message.message_id
+            for item in pending
+            if item.update.message is not None
+        ]
+        if seen_message_ids and self._on_seen is not None:
+            async with self._reaction_lock:
+                await self._on_seen(seen_message_ids)
+        return [(item.update, item.attachments) for item in pending]
+
+    async def discard_unconsumed(self) -> None:
+        """Drop unconsumed queued updates (e.g. when a turn is interrupted)."""
+        async with self._lock:
+            pending = [
+                item for item in self._queued_updates if not item.user_input_consumed
+            ]
+            for item in pending:
+                item.discarded = True
+            self._queued_updates = []
+        discarded_message_ids = [
+            item.update.message.message_id
+            for item in pending
+            if item.update.message is not None
+        ]
+        if discarded_message_ids and self._on_discarded is not None:
+            async with self._reaction_lock:
+                await self._on_discarded(discarded_message_ids)
 
 
 class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
@@ -377,6 +431,32 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
             user_name=user_name,
         )
 
+    async def _set_message_reaction(
+        self,
+        chat_id: int,
+        message_id: int,
+        emoji: ReactionEmoji | None,
+    ) -> None:
+        """Best-effort emoji reaction update on a Telegram message."""
+        application = self.telegram_service.application
+        if application is None:
+            return
+        reaction = [ReactionTypeEmoji(emoji=emoji)] if emoji is not None else []
+        try:
+            await application.bot.set_message_reaction(
+                chat_id=chat_id,
+                message_id=message_id,
+                reaction=reaction,
+            )
+        except TelegramError as exc:
+            logger.debug(
+                "Could not set reaction %r on message %s in chat %s: %s",
+                emoji,
+                message_id,
+                chat_id,
+                exc,
+            )
+
     def _reserve_turn_slot(self, chat_id: int) -> TelegramMidTurnController:
         """Claim this chat's turn slot synchronously, ahead of running the turn.
 
@@ -384,7 +464,27 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
         means a message arriving in between steers this turn instead of
         starting a rival one. Hand the controller to ``_active_turn``.
         """
-        controller = TelegramMidTurnController()
+
+        async def _mark_queued(message_id: int) -> None:
+            await self._set_message_reaction(
+                chat_id, message_id, _QUEUED_STEER_REACTION
+            )
+
+        async def _mark_seen(message_ids: list[int]) -> None:
+            for message_id in message_ids:
+                await self._set_message_reaction(
+                    chat_id, message_id, _SEEN_STEER_REACTION
+                )
+
+        async def _clear_discarded(message_ids: list[int]) -> None:
+            for message_id in message_ids:
+                await self._set_message_reaction(chat_id, message_id, None)
+
+        controller = TelegramMidTurnController(
+            on_queued=_mark_queued,
+            on_seen=_mark_seen,
+            on_discarded=_clear_discarded,
+        )
         self._active_mid_turns[chat_id] = controller
         return controller
 
@@ -425,6 +525,9 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                 and self._active_processing_tasks.get(chat_id) is current_task
             ):
                 self._active_processing_tasks.pop(chat_id, None)
+            if controller.should_interrupt():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await controller.discard_unconsumed()
 
     async def _route_mid_turn_update_if_active(
         self,
