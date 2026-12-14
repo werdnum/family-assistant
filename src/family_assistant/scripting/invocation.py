@@ -71,6 +71,43 @@ class ScriptReviewContext:
     review_id: str | None = None
     approval_active: bool = False
 
+    def tool_names(self) -> frozenset[str]:
+        """Names of every tool the program was offered."""
+        return frozenset(
+            str(tool["function"]["name"])
+            for tool in self.tools
+            if isinstance(tool.get("function"), dict)
+        )
+
+    def reaches_every_tool(self) -> bool:
+        """Whether the program may call any offered tool, chosen at runtime.
+
+        True when the source or a bound child dispatches tools by name, or
+        when one of them does not parse, so the names it calls are unknown.
+        """
+        referenced = _referenced_names(self._sources())
+        return referenced is None or bool(referenced & DYNAMIC_TOOL_FUNCTIONS)
+
+    def reachable_capabilities(self) -> frozenset[str]:
+        """Tools and external functions the program can call, conservatively.
+
+        Any name the source or a bound child mentions counts, called or not,
+        and a program that dispatches tools by name can reach every tool it
+        was offered.
+        """
+        tools = self.tool_names()
+        referenced = _referenced_names(self._sources())
+        if referenced is None:
+            return frozenset(tools | set(self.external_functions))
+        reachable = tools if referenced & DYNAMIC_TOOL_FUNCTIONS else referenced & tools
+        return frozenset(reachable | (referenced & set(self.external_functions)))
+
+    def _sources(self) -> tuple[str, ...]:
+        return (
+            self.source,
+            *(str(binding.get("script_code", "")) for binding in self.script_bindings),
+        )
+
 
 def _copy_globals(values: dict[str, object]) -> dict[str, object]:
     """Pin data inputs while preserving Python callers' external function bindings."""
@@ -99,29 +136,8 @@ class PreparedScriptInvocation:
     """Tools whose every call the approving review asked to see on its own."""
 
     def reachable_capabilities(self) -> frozenset[str]:
-        """Tools and external functions the program can call, conservatively.
-
-        Any name the source or a bound child mentions counts, called or not,
-        and a program that dispatches tools by name can reach every tool it
-        was offered.
-        """
-        sources = (
-            self.review.source,
-            *(
-                str(binding.get("script_code", ""))
-                for binding in self.review.script_bindings
-            ),
-        )
-        tools = {
-            str(tool["function"]["name"])
-            for tool in self.review.tools
-            if isinstance(tool.get("function"), dict)
-        }
-        referenced = _referenced_names(sources)
-        if referenced is None:
-            return frozenset(tools | set(self.review.external_functions))
-        reachable = tools if referenced & DYNAMIC_TOOL_FUNCTIONS else referenced & tools
-        return frozenset(reachable | (referenced & set(self.review.external_functions)))
+        """Tools and external functions the program can call, conservatively."""
+        return self.review.reachable_capabilities()
 
     def arguments(self) -> dict[str, object]:
         """Return the inline payload used for review, confirmation and execution."""

@@ -403,6 +403,51 @@ async def test_program_reaching_a_gate_is_reviewed_before_it_runs(
     }
 
 
+@pytest.mark.asyncio
+async def test_program_review_carries_only_policy_rules_for_reachable_tools(
+    db_engine: AsyncEngine,
+) -> None:
+    async def ordinary_effect(value: str) -> str:
+        return value
+
+    async def unrelated_tool() -> str:
+        return "unused"
+
+    reviewer = _RecordingReviewer(ToolCallReviewVerdict.ALLOW)
+    provider = _provider(
+        [
+            _real_registration("execute_script"),
+            _registration(
+                "ordinary_effect",
+                cast("ToolImplementation", ordinary_effect),
+                tags=(ToolTag.STATE_CHANGING, ToolTag.OUTPUT_TRUSTED),
+                properties={"value": {"type": "string"}},
+            ),
+            _registration(
+                "unrelated_tool",
+                cast("ToolImplementation", unrelated_tool),
+                tags=(ToolTag.READ_ONLY, ToolTag.OUTPUT_TRUSTED),
+            ),
+        ],
+        reviewer=reviewer,
+        rules=[
+            _review_rule("ordinary_effect", ToolPolicyDecision.REVIEW),
+            _review_rule("unrelated_tool", ToolPolicyDecision.REVIEW),
+        ],
+    )
+    context = _context(db_engine, provider)
+
+    await _execute_script(provider, context, script='ordinary_effect(value="x")')
+
+    script = reviewer.calls[0].review_input.script
+    assert script is not None
+    rules = cast(
+        "list[dict[str, dict[str, dict[str, list[str]]]]]", script.policy["rules"]
+    )
+    assert [rule["rule"]["match"]["names"] for rule in rules] == [["ordinary_effect"]]
+    assert script.policy["default_decision"] == "allow"
+
+
 @pytest.mark.parametrize(
     ("output_tag", "expected_tier"),
     [

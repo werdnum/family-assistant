@@ -213,8 +213,7 @@ def test_script_boundary_context_reaches_review_prompt(
         assert "<script_execution_context>" in prompt
         assert '"source":' in prompt
         assert '"inputs": {}' in prompt
-        assert '"start_date"' in prompt
-        assert '"list_notes"' in prompt
+        assert '"search_calendar_events"' in prompt
 
 
 def test_script_context_preserves_effective_inputs(

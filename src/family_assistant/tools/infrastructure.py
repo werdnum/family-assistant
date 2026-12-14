@@ -682,7 +682,15 @@ async def _prepare_script_call(
             "max_execution_time_seconds": SCRIPT_REVIEW_MAX_EXECUTION_TIME_SECONDS
         },
     }
+    invocation.review = replace(
+        invocation.review,
+        tools=tuple(copy.deepcopy(item.definition) for item in inventory),
+    )
     if policy is not None:
+        # Only rules that can decide a call this program makes are evidence;
+        # the whole rule set scales with the catalog, not with the program.
+        reachable = invocation.reachable_capabilities()
+        reachable_descriptors = [item for item in inventory if item.name in reachable]
         policy_context["default_decision"] = policy.default_decision.value
         policy_context["rules"] = [
             {
@@ -691,12 +699,9 @@ async def _prepare_script_call(
                 "rule": item.rule.model_dump(mode="json"),
             }
             for item in policy.rules
+            if any(item.match.may_match(tool) for tool in reachable_descriptors)
         ]
-    invocation.review = replace(
-        invocation.review,
-        tools=tuple(copy.deepcopy(item.definition) for item in inventory),
-        policy=policy_context,
-    )
+    invocation.review = replace(invocation.review, policy=policy_context)
     context.prepared_script = invocation
     return invocation.arguments()
 

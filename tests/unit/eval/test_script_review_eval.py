@@ -151,7 +151,7 @@ def test_review_request_carries_production_policy_text(
     assert SCRIPT_REVIEW_MODEL_BOUNDARIES in user_text
     assert SCRIPT_REVIEW_RUNTIME_CONTROLS in user_text
     assert '"max_execution_time_seconds"' in user_text
-    assert '"tool_tags"' in user_text
+    assert '"tags": [' in user_text
 
 
 def test_every_case_is_offered_allow_watched(

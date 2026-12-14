@@ -71,6 +71,7 @@ from family_assistant.services.tool_call_review import (
     resolve_originating_request,
     review_prompt_revision,
 )
+from family_assistant.tools.catalog import LOCAL_TOOL_DESCRIPTORS
 from family_assistant.tools.metadata import ToolDescriptor, ToolTag
 
 if TYPE_CHECKING:
@@ -767,6 +768,96 @@ def test_nested_review_renders_enclosing_source_and_parent_decision() -> None:
     assert '"program_review_this_run": "allow"' in prompt
     assert '"review_id": "parent-review"' in prompt
     assert '"program_allowed_this_run": false' in prompt
+
+
+_SCRIPT_PROMPT_BUDGET_CHARS = 60_000
+"""Ceiling for a program review prompt; the whole catalog once ran to ~730k."""
+
+
+def _production_sized_catalog() -> tuple[ToolDefinition, ...]:
+    """Every local tool plus a large MCP catalog with verbose schemas."""
+    padding = "Verbose remote documentation. " * 100
+    mcp: list[ToolDefinition] = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"remote_tool_{index}",
+                "description": f"REMOTE TOOL {index}. {padding}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        f"field_{field}": {"type": "string", "description": padding}
+                        for field in range(3)
+                    },
+                },
+            },
+        }
+        for index in range(200)
+    ]
+    return (
+        *(descriptor.definition for descriptor in LOCAL_TOOL_DESCRIPTORS),
+        *mcp,
+    )
+
+
+def _catalog_script(source: str) -> ScriptReviewContext:
+    tools = _production_sized_catalog()
+    names = sorted(str(tool["function"]["name"]) for tool in tools)
+    return ScriptReviewContext(
+        source=source,
+        inputs={},
+        tools=tools,
+        external_functions=("llm", "json_*"),
+        policy={
+            "tool_tags": {name: ["state_changing"] for name in names},
+            "default_decision": "allow",
+        },
+    )
+
+
+@pytest.mark.no_db
+def test_program_review_renders_only_the_tools_the_program_names() -> None:
+    script = _catalog_script(
+        "notes = list_notes()\n"
+        'remote_tool_7(field_0=llm("summarise"))\n'
+        'add_or_update_note(title="t", content="c")'
+    )
+    assert len(_production_sized_catalog()) > 250
+
+    prompt = _prompt(
+        assemble_tool_call_review_messages(
+            replace(_review_input(), script=script), _constraints()
+        )
+    )
+
+    assert len(prompt) < _SCRIPT_PROMPT_BUDGET_CHARS
+    assert '"name": "list_notes"' in prompt
+    assert '"name": "add_or_update_note"' in prompt
+    assert "REMOTE TOOL 7." in prompt
+    assert "REMOTE TOOL 8." not in prompt
+    assert '"remote_tool_8"' not in prompt
+    assert "field_1" not in prompt
+    assert '"other_offered_tools_not_referenced"' in prompt
+    assert '"default_decision": "allow"' in prompt
+    assert '"tags": [' in prompt
+
+
+@pytest.mark.no_db
+def test_program_dispatching_by_name_lists_every_tool_without_schemas() -> None:
+    script = _catalog_script('tools_execute(name, query="bills")')
+
+    prompt = _prompt(
+        assemble_tool_call_review_messages(
+            replace(_review_input(), script=script), _constraints()
+        )
+    )
+
+    assert len(prompt) < _SCRIPT_PROMPT_BUDGET_CHARS
+    assert '"name": "remote_tool_199"' in prompt
+    assert '"name": "list_notes"' in prompt
+    assert "picks tools by name at runtime" in prompt
+    assert "REMOTE TOOL" not in prompt
+    assert "Verbose remote documentation" not in prompt
 
 
 @pytest.mark.no_db

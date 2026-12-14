@@ -757,6 +757,19 @@ def test_may_gate_falls_back_to_the_default() -> None:
     assert not _engine().may_gate(read)
 
 
+def test_may_match_treats_an_argument_pin_as_satisfiable() -> None:
+    send = make_descriptor(name="send_email", tags={ToolTag.EXTERNAL_COMM})
+    read = make_descriptor(name="read_notes", tags={ToolTag.READ_ONLY})
+    pinned = ToolMatcher(names=["send_*"], argument_equals={"to": "a@example.test"})
+    pin_only = ToolMatcher(argument_equals={"to": "a@example.test"})
+
+    assert not pinned.matches(send)
+    assert pinned.may_match(send)
+    assert not pinned.may_match(read)
+    assert pin_only.may_match(read)
+    assert not ToolMatcher(tags_any=[ToolTag.EXTERNAL_COMM]).may_match(read)
+
+
 def _tuit_descriptor() -> ToolDescriptor:
     return make_descriptor(name="tuit_create_task", tags={ToolTag.STATE_CHANGING})
 

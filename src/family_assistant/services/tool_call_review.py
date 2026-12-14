@@ -1035,6 +1035,50 @@ def _render_provenance_digest(
     )
 
 
+_SCRIPT_TOOL_DESCRIPTION_CHARS = 300
+"""How much of a reachable tool's description program evidence carries."""
+
+
+def _script_tool_evidence(script: ScriptReviewContext) -> dict[str, object]:
+    """The tools a program can call, sized by the program rather than the catalog.
+
+    A program that names its tools gets each one's name, tags and the start of
+    its description; the rest of the catalog is only counted. One that picks
+    tools by name at runtime can reach them all, so every offered tool is
+    listed by name and tags alone. Parameter schemas are never rendered: the
+    source shows the arguments the program passes.
+    """
+    raw_tags = script.policy.get("tool_tags")
+    tags = raw_tags if isinstance(raw_tags, dict) else {}
+    offered = script.tool_names()
+
+    def entry(name: str) -> dict[str, object]:
+        return {"name": name, "tags": tags[name]} if name in tags else {"name": name}
+
+    if script.reaches_every_tool():
+        return {
+            "reachable": "every offered tool (the program picks tools by name at runtime)",
+            "offered": [entry(name) for name in sorted(offered)],
+        }
+    reachable = script.reachable_capabilities()
+    listed: list[dict[str, object]] = []
+    for tool in script.tools:
+        function = tool.get("function")
+        if not isinstance(function, dict) or function.get("name") not in reachable:
+            continue
+        item = entry(str(function["name"]))
+        description = str(function.get("description") or "").strip()
+        if len(description) > _SCRIPT_TOOL_DESCRIPTION_CHARS:
+            description = description[:_SCRIPT_TOOL_DESCRIPTION_CHARS] + "..."
+        if description:
+            item["description"] = description
+        listed.append(item)
+    return {
+        "reachable": listed,
+        "other_offered_tools_not_referenced": len(offered) - len(listed),
+    }
+
+
 def _script_review_data(script: ScriptReviewContext) -> dict[str, object]:
     """Render program evidence without exposing external provenance free text.
 
@@ -1043,7 +1087,11 @@ def _script_review_data(script: ScriptReviewContext) -> dict[str, object]:
     they are named as run state, apart from the definition's provenance, which
     a bare "unreviewed" would otherwise read as.
     """
-    result = asdict(replace(script, definition=None))
+    result = asdict(replace(script, definition=None, tools=(), policy={}))
+    result["tools"] = _script_tool_evidence(script)
+    result["policy"] = {
+        key: value for key, value in script.policy.items() if key != "tool_tags"
+    }
     decision = result.pop("decision")
     result["program_review_this_run"] = (
         "not yet decided" if decision == "unreviewed" else decision
