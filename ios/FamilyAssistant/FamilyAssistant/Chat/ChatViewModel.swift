@@ -456,7 +456,7 @@ final class ChatViewModel {
     @ObservationIgnored private var queuedFollowUpSteers: [String] = [] {
         didSet { syncPendingSteers() }
     }
-    @ObservationIgnored private var remotePendingSteers: [ChatPendingSteerInfo] = [] {
+    @ObservationIgnored private var remotePendingSteers: [RemotePendingSteer] = [] {
         didSet { syncPendingSteers() }
     }
     @ObservationIgnored private var localUserInputConversationIDByMessageID: [String: String] = [:]
@@ -501,6 +501,13 @@ final class ChatViewModel {
     private struct UserInputEchoKey: Hashable {
         let turnID: String
         let text: String
+    }
+
+    private struct RemotePendingSteer: Equatable {
+        let content: String
+        let inputID: String?
+        let turnID: String?
+        let seq: Int?
     }
 
     enum ResyncStreamEstablishment<Stream> {
@@ -1739,7 +1746,16 @@ final class ChatViewModel {
         // foreground resync or opening a conversation mid-turn shows them.
         remotePendingSteers = activeTurns
             .filter { $0.status == "running" }
-            .flatMap(\.pendingSteers)
+            .flatMap { turn in
+                turn.pendingSteers.map { steer in
+                    RemotePendingSteer(
+                        content: steer.content,
+                        inputID: steer.inputID,
+                        turnID: turn.turnID,
+                        seq: nil
+                    )
+                }
+            }
     }
 
     /// Reconcile a SUSPENDED send session (transport gone, `isStreaming` false, but
@@ -4374,7 +4390,18 @@ final class ChatViewModel {
            remotePendingSteers.contains(where: { $0.inputID == inputID }) {
             return
         }
-        remotePendingSteers.append(ChatPendingSteerInfo(content: text, inputID: event.inputID))
+        if let seq = event.seq,
+           remotePendingSteers.contains(where: { $0.turnID == event.turnID && $0.seq == seq }) {
+            return
+        }
+        remotePendingSteers.append(
+            RemotePendingSteer(
+                content: text,
+                inputID: event.inputID,
+                turnID: event.turnID,
+                seq: event.seq
+            )
+        )
     }
 
     private func removeRemotePendingSteer(inputID: String?, text: String) {
@@ -5350,8 +5377,11 @@ final class ChatViewModel {
                 messages[idx].suggestedResponses = suggestions
             }
         case .steerQueued:
-            if let turnID = event.turnID, !endedTurnIDs.contains(turnID) {
-                if !isSendActivelyStreaming, let seq = event.seq {
+            // Only process on the follow stream when the send stream does not
+            // own the active turn (mirroring `.userInput` below), so a steer
+            // without an `input_id` is never recorded twice across both streams.
+            if !isSendActivelyStreaming, let turnID = event.turnID, !endedTurnIDs.contains(turnID) {
+                if let seq = event.seq {
                     recordAppliedSeq(seq)
                 }
                 recordRemotePendingSteer(event)
