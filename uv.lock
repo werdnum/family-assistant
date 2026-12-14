@@ -488,7 +488,7 @@ wheels = [
 [[package]]
 name = "browser-handoff-service"
 version = "0.1.0"
-source = { git = "https://github.com/werdnum/browser-server.git?rev=f6f957e5709a6e9d7252b39925ac3d3c90873f57#f6f957e5709a6e9d7252b39925ac3d3c90873f57" }
+source = { git = "https://github.com/werdnum/browser-server.git?rev=f621a4ba1ae5c015c64cdea822fdf246baf18776#f621a4ba1ae5c015c64cdea822fdf246baf18776" }
 dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
@@ -1085,7 +1085,7 @@ requires-dist = [
     { name = "backoff", specifier = ">=2.2.1" },
     { name = "basedpyright", marker = "extra == 'dev'" },
     { name = "bcrypt", specifier = ">=4.0.0,<5.0.0" },
-    { name = "browser-handoff-service", marker = "extra == 'dev'", git = "https://github.com/werdnum/browser-server.git?rev=f6f957e5709a6e9d7252b39925ac3d3c90873f57" },
+    { name = "browser-handoff-service", marker = "extra == 'dev'", git = "https://github.com/werdnum/browser-server.git?rev=f621a4ba1ae5c015c64cdea822fdf246baf18776" },
     { name = "caldav", specifier = ">=1.2.0" },
     { name = "claude-agent-sdk", specifier = ">=0.2.182" },
     { name = "cloudcoil-models-kubernetes", specifier = ">=1.32" },
