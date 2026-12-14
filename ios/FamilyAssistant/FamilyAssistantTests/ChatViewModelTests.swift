@@ -5829,7 +5829,6 @@ final class ChatViewModelTests: XCTestCase {
 
     func testPendingSteersHydrateFromActiveTurnsAndClearOnUserInput() async throws {
         let holdStream = HangingStream()
-        let streamConnects = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             if request.httpMethod == "GET", path.hasSuffix("/messages") {
@@ -5863,35 +5862,22 @@ final class ChatViewModelTests: XCTestCase {
                 return .json(#"{"conversations":[],"count":0}"#)
             }
             if request.httpMethod == "GET", path.hasSuffix("/stream") {
-                switch streamConnects.increment() {
-                case 1:
-                    return .text(
-                        """
-                        event: steer_queued
-                        data: {"turn_id":"turn-pending-1","prompt":"live remote steer","input_id":"in-live","seq":2}
+                return .hangingStream(
+                    """
+                    event: steer_queued
+                    data: {"turn_id":"turn-pending-1","prompt":"live remote steer","input_id":"in-live","seq":2}
 
-                        """
-                    )
-                case 2:
-                    return .text(
-                        """
-                        event: user_input
-                        data: {"turn_id":"turn-pending-1","content":"hydrated steer","input_id":"in-hydrated","seq":3}
+                    event: user_input
+                    data: {"turn_id":"turn-pending-1","content":"hydrated steer","input_id":"in-hydrated","seq":3}
 
-                        """
-                    )
-                default:
-                    return .hangingStream("", controller: holdStream)
-                }
+                    """,
+                    controller: holdStream
+                )
             }
             return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
         }
 
-        var model: ChatViewModel? = makeViewModel(
-            conversationID: "web_conv_pending_steers",
-            liveReconnectInitialDelaySeconds: 0.01,
-            liveReconnectMaxDelaySeconds: 0.01
-        )
+        var model: ChatViewModel? = makeViewModel(conversationID: "web_conv_pending_steers")
         await model?.selectConversation("web_conv_pending_steers")
 
         try await waitUntil {
