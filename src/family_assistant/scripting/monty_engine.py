@@ -190,11 +190,18 @@ def _safe_json_decode(value: Any) -> Any:  # noqa: ANN401 - JSON decode returns 
 
     Tool results may return structured data (dicts, lists) directly
     rather than JSON strings. This wrapper makes json_decode safe to
-    call on any tool result.
+    call on any tool result. A decode error quotes the start of the input.
     """
-    if isinstance(value, (str, bytes, bytearray)):
+    if not isinstance(value, (str, bytes, bytearray)):
+        return value
+    try:
         return json.loads(value)
-    return value
+    except json.JSONDecodeError as e:
+        # A tool that failed often returns an "Error: ..." string where its JSON
+        # would have been, and the bare decoder message does not show that.
+        raise json.JSONDecodeError(
+            f"{e.msg} (input starts {value[:80]!r})", e.doc, e.pos
+        ) from None
 
 
 def _base64_encode(data: str | bytes) -> str:

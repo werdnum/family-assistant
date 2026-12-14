@@ -8450,6 +8450,7 @@ async def handle_script_execution(
     config = payload.get("config", {})
     listener_id = payload.get("listener_id")
     conversation_id = payload.get("conversation_id")
+    script_source = script_source_label(payload)
 
     # Resolve script_name to script_code from the scripts repository
     stored_script: ScriptRow | None = None
@@ -8676,8 +8677,8 @@ async def handle_script_execution(
             refusal = await authorizer.review_firing_program(exec_context)
             if refusal is not None:
                 logger.warning(
-                    "Script for listener %s (script %s) was not run: %s",
-                    listener_id,
+                    "Script for %s (script %s) was not run: %s",
+                    script_source,
                     script_name or "inline",
                     refusal,
                 )
@@ -8705,7 +8706,7 @@ async def handle_script_execution(
     # Execute the script
     async def execute_script() -> str | None:
         logger.debug(
-            f"Executing script for listener {listener_id} with event data: {event_data}"
+            f"Executing script for {script_source} with event data: {event_data}"
         )
 
         result = await engine.evaluate_async(
@@ -8715,7 +8716,7 @@ async def handle_script_execution(
         )
 
         logger.info(
-            f"Script execution completed successfully for listener {listener_id}. "
+            f"Script execution completed successfully for {script_source}. "
             f"Result type: {type(result).__name__}"
         )
 
@@ -8750,7 +8751,7 @@ async def handle_script_execution(
             return None
         note = tool_errors.summary()
         logger.warning(
-            f"Script for listener {listener_id} (script {script_name or 'inline'}) {note}"
+            f"Script for {script_source} (script {script_name or 'inline'}) {note}"
         )
         return note
 
@@ -8758,13 +8759,13 @@ async def handle_script_execution(
         return await execute_script()
     except ScriptTimeoutError as e:
         logger.error(
-            f"Script timeout for listener {listener_id} after {e.timeout_seconds} seconds: {e}"
+            f"Script timeout for {script_source} after {e.timeout_seconds} seconds: {e}"
         )
         # Re-raise to trigger task retry with exponential backoff
         raise
 
     except ScriptError as e:
-        logger.exception(f"Script error for listener {listener_id}: {e}")
+        logger.exception(f"Script error for {script_source}: {e}")
         # Re-raise to trigger task retry
         raise
 
@@ -8774,12 +8775,24 @@ async def handle_script_execution(
     except Exception as e:
         # Catch any unexpected errors
         logger.exception(
-            f"Unexpected error during script execution for listener {listener_id}: {e}"
+            f"Unexpected error during script execution for {script_source}: {e}"
         )
         # Wrap in ScriptError for consistent handling
         raise ScriptError(f"Unexpected error: {e}") from e
     finally:
         scope.active = False
+
+
+def script_source_label(payload: Mapping[str, object]) -> str:
+    """Name what fired a script_execution task, for its log lines."""
+    if listener_id := payload.get("listener_id"):
+        return f"listener {listener_id}"
+    automation_id = payload.get("automation_id")
+    if automation_id is not None:
+        return (
+            f"{payload.get('automation_type') or 'unknown'} automation {automation_id}"
+        )
+    return "an unattributed script run"
 
 
 def _tool_result_text(result: str | ToolResult) -> str:
