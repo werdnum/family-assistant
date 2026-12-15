@@ -164,6 +164,7 @@ dependencies = [
     "claude-agent-sdk>=0.2.182",
     "httpx2>=2.16.2",
     "stripe-link-sdk>=0.2.0",
+    "niquests>=3.21.2",
 ]
 
 [project.optional-dependencies]

@@ -5,13 +5,16 @@ Test Home Assistant event source reconnection and health checking.
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import janus
 import pytest
+from aiohttp import web
+from homeassistant_api.errors import ReceivingError
+from niquests import ReadTimeout, Session
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.events.processor import EventProcessor
@@ -27,9 +30,10 @@ from tests.mocks.home_assistant_client import (
 class _SilentWebsocketClient:
     """Stands in for homeassistant_api's WebsocketClient: connects, then fires no events."""
 
-    def __init__(self, api_url: str, token: str) -> None:
+    def __init__(self, api_url: str, token: str, session: Session) -> None:
         self.api_url = api_url
         self.token = token
+        self.session = session
 
     def __enter__(self) -> "_SilentWebsocketClient":
         return self
@@ -138,8 +142,8 @@ async def test_successful_reconnection_resets_attempts() -> None:
 
     connected: list[_SilentWebsocketClient] = []
 
-    def connect(api_url: str, token: str) -> _SilentWebsocketClient:
-        client = _SilentWebsocketClient(api_url, token)
+    def connect(api_url: str, token: str, session: Session) -> _SilentWebsocketClient:
+        client = _SilentWebsocketClient(api_url, token, session)
         connected.append(client)
         return client
 
@@ -228,3 +232,92 @@ async def test_event_processor_exits_quietly_when_queue_shuts_down(
 
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     await source._event_queue.wait_closed()
+
+
+@contextlib.asynccontextmanager
+async def _quiet_home_assistant(
+    heartbeat: float | None, quiet_for: float
+) -> AsyncGenerator[str]:
+    """Serve Home Assistant's websocket handshake, stay silent, then fire one event and close.
+
+    `heartbeat` is the interval at which the server pings the client, as Home
+    Assistant itself does every 55 seconds; None sends no pings at all.
+    """
+
+    async def websocket(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=heartbeat)
+        await ws.prepare(request)
+        await ws.send_json({"type": "auth_required", "ha_version": "2026.12.0"})
+        await ws.receive_json()
+        await ws.send_json({"type": "auth_ok", "ha_version": "2026.12.0"})
+        for _ in range(2):  # supported_features, then subscribe_events
+            command = await ws.receive_json()
+            await ws.send_json({
+                "id": command["id"],
+                "type": "result",
+                "success": True,
+                "result": None,
+            })
+        # ast-grep-ignore: no-asyncio-sleep-in-tests - Home Assistant staying quiet for longer than the client's read timeout is the scenario under test
+        await asyncio.sleep(quiet_for)
+        await ws.send_json({
+            "id": command["id"],
+            "type": "event",
+            "event": {
+                "event_type": "state_changed",
+                "data": {
+                    "entity_id": "binary_sensor.front_door",
+                    "old_state": {"state": "off"},
+                    "new_state": {"state": "on"},
+                },
+                "origin": "LOCAL",
+                "time_fired": "2026-12-14T00:00:00+00:00",
+                "context": None,
+            },
+        })
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/api/websocket", websocket)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        host, port = runner.addresses[0][:2]
+        yield f"http://{host}:{port}/api"
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_quiet_home_assistant_keeps_the_subscription() -> None:
+    """Server pings keep a quiet subscription open past the read timeout, so a later event arrives on it."""
+    async with _quiet_home_assistant(heartbeat=0.2, quiet_for=1.5) as api_url:
+        source = HomeAssistantSource(make_home_assistant_client(api_url).wrapper)
+        source._websocket_read_timeout = 0.6
+        source._running = True
+        source._event_queue = janus.Queue()
+
+        with pytest.raises(ReceivingError, match="closed"):
+            await asyncio.to_thread(source._connect_and_listen)
+
+        event = source._event_queue.async_q.get_nowait()
+        assert event["entity_id"] == "binary_sensor.front_door"
+        assert event["new_state"]["state"] == "on"
+
+
+@pytest.mark.asyncio
+async def test_silent_dead_connection_times_out() -> None:
+    """A connection that carries no frames at all, not even pings, is given up after the read timeout."""
+    async with _quiet_home_assistant(heartbeat=None, quiet_for=1.5) as api_url:
+        source = HomeAssistantSource(make_home_assistant_client(api_url).wrapper)
+        source._websocket_read_timeout = 0.6
+        source._running = True
+        source._event_queue = janus.Queue()
+
+        with pytest.raises(ReadTimeout):
+            await asyncio.to_thread(source._connect_and_listen)
+
+        assert source._event_queue.async_q.empty()

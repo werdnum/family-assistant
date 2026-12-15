@@ -10,6 +10,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from niquests import Session
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -67,7 +68,13 @@ class MockState:
 class FakeWebsocketClient:
     """Stands in for homeassistant_api's WebsocketClient, firing a fixed set of events."""
 
-    def __init__(self, api_url: str, token: str, events: list[MockFiredEvent]) -> None:
+    def __init__(
+        self,
+        api_url: str,
+        token: str,
+        events: list[MockFiredEvent],
+        session: Session | None = None,
+    ) -> None:
         self.api_url = api_url
         self.token = token
         self.events = events
