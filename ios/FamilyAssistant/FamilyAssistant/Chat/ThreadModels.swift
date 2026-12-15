@@ -433,12 +433,12 @@ struct ThreadSwitcherSections: Equatable {
     static let recentTitle = "Recent"
 
     /// Threads are grouped with what is moving first and what has settled last.
-    /// Quiet and done threads share Recent, with unread threads first and
-    /// everything else sorted by `updatedAt` (newest first); other groups keep
-    /// the server's order (newest first). Earlier holds only conversations
-    /// that are neither Home nor one of its threads. A settled one-shot goes
-    /// under Quick questions, except `openConversationID`, the one open now,
-    /// which stays where it is.
+    /// Quiet and done threads share Recent, interleaved strictly by `updatedAt`
+    /// (newest first) regardless of unread count; other groups keep the
+    /// server's order (newest first). Earlier holds only conversations that are
+    /// neither Home nor one of its threads. A settled one-shot goes under Quick
+    /// questions, except `openConversationID`, the one open now, which stays
+    /// where it is.
     init(
         threads: [ChatThreadSummary],
         conversations: [ChatConversationSummary],
@@ -463,11 +463,6 @@ struct ThreadSwitcherSections: Equatable {
             }
         }
         let sortedRecent = recent.enumerated().sorted { lhs, rhs in
-            let lhsUnread = lhs.element.unreadCount > 0
-            let rhsUnread = rhs.element.unreadCount > 0
-            if lhsUnread != rhsUnread {
-                return lhsUnread
-            }
             if lhs.element.updatedAt != rhs.element.updatedAt {
                 return lhs.element.updatedAt > rhs.element.updatedAt
             }
