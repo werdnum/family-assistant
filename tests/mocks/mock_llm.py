@@ -306,6 +306,8 @@ class RuleBasedMockLLMClient(BaseLLMClient, LLMInterface):
                 done_metadata["reasoning_info"] = response.reasoning_info
             if response.resolved_model:
                 done_metadata["resolved_model"] = response.resolved_model
+            if response.provider_metadata:
+                done_metadata["provider_metadata"] = response.provider_metadata
             yield LLMStreamEvent(type="done", metadata=done_metadata)
 
         return _stream()

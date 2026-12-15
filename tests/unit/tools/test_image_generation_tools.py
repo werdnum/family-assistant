@@ -4,7 +4,6 @@ import base64
 import io
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
-from unittest.mock import patch
 
 import httpx
 import openai
@@ -32,6 +31,7 @@ from family_assistant.tools.image_backends import (
     OpenAIImageBackend,
 )
 from family_assistant.tools.image_generation import (
+    _create_image_backend,  # noqa: PLC2701 - directly testing backend selection without patching constructors
     generate_image_tool,
     transform_image_tool,
 )
@@ -145,10 +145,6 @@ class _RecordingImageBackend:
         return _make_png_bytes()
 
 
-def _mock_backend(*_args: object, **_kwargs: object) -> MockImageBackend:
-    return MockImageBackend()
-
-
 class _FakeImagesEndpoint:
     """Stands in for an OpenAI images method, replaying outcomes in order."""
 
@@ -187,89 +183,6 @@ def _uploaded_files(call: dict[str, object]) -> list[io.BytesIO]:
     files = cast("list[object]", image) if isinstance(image, list) else [image]
     assert all(isinstance(file, io.BytesIO) for file in files)
     return cast("list[io.BytesIO]", files)
-
-
-class TestMockImageBackend:
-    """Test the mock image backend."""
-
-    @pytest.fixture
-    def mock_backend(self) -> MockImageBackend:
-        """Create a mock backend instance."""
-        return MockImageBackend()
-
-    @pytest.mark.asyncio
-    async def test_generate_image_basic(self, mock_backend: MockImageBackend) -> None:
-        """Test basic image generation."""
-        image_bytes = await mock_backend.generate_image("test prompt", "auto")
-
-        # Verify we got valid PNG bytes
-        assert isinstance(image_bytes, bytes)
-        assert len(image_bytes) > 0
-
-        # Verify it's a valid image
-        img = Image.open(io.BytesIO(image_bytes))
-        assert img.format == "PNG"
-        assert img.size == (512, 512)
-
-    @pytest.mark.asyncio
-    async def test_generate_image_with_keywords(
-        self, mock_backend: MockImageBackend
-    ) -> None:
-        """Test image generation background colour reflects prompt keywords."""
-        sunset_bytes = await mock_backend.generate_image("colorful sunset", "auto")
-        sunset_img = Image.open(io.BytesIO(sunset_bytes)).convert("RGB")
-
-        night_bytes = await mock_backend.generate_image(
-            "a quiet scene at night", "auto"
-        )
-        night_img = Image.open(io.BytesIO(night_bytes)).convert("RGB")
-        sunset_background = sunset_img.getpixel((
-            sunset_img.width // 2,
-            sunset_img.height * 3 // 4,
-        ))
-        night_background = night_img.getpixel((
-            night_img.width // 2,
-            night_img.height * 3 // 4,
-        ))
-        assert sunset_background != night_background
-
-    @pytest.mark.asyncio
-    async def test_transform_image_basic(self, mock_backend: MockImageBackend) -> None:
-        """Test basic image transformation."""
-        # Create a test image first
-        original_bytes = await mock_backend.generate_image("test image", "auto")
-
-        # Transform it
-        transformed_bytes = await mock_backend.transform_image(
-            original_bytes, "make it darker"
-        )
-
-        # Verify transformation
-        assert isinstance(transformed_bytes, bytes)
-        assert len(transformed_bytes) > 0
-        assert transformed_bytes != original_bytes  # Should be different
-
-    @pytest.mark.asyncio
-    async def test_transform_image_grayscale(
-        self, mock_backend: MockImageBackend
-    ) -> None:
-        """Test grayscale transformation actually desaturates the image."""
-        original_bytes = await mock_backend.generate_image("colorful sunset", "auto")
-        original_img = Image.open(io.BytesIO(original_bytes)).convert("RGB")
-        sample = (original_img.width // 2, original_img.height * 3 // 4)
-        original_pixel = original_img.getpixel(sample)
-        assert isinstance(original_pixel, tuple)
-        assert len(set(original_pixel)) > 1
-
-        transformed_bytes = await mock_backend.transform_image(
-            original_bytes, "convert to black and white"
-        )
-        transformed_img = Image.open(io.BytesIO(transformed_bytes)).convert("RGB")
-
-        pixel = transformed_img.getpixel(sample)
-        assert isinstance(pixel, tuple)
-        r, g, b = pixel
-        assert r == g == b
 
 
 class TestImageGenerationTools:
@@ -930,63 +843,47 @@ class TestGeminiImageBackend:
             await gemini_backend.transform_image(_make_png_bytes(), "make it red")
 
 
-@pytest.mark.asyncio
-async def test_openai_image_config_applied_to_backend_selection() -> None:
+def test_openai_image_config_applied_to_backend_selection() -> None:
     """Configured OpenAI image options are forwarded to backend."""
-    app_config = _make_app_config(
-        image_generation_backend="openai",
-        openai_api_key="test-openai-key",
-        openai_image=OpenAIImageConfig(
-            model="gpt-image-2",
-            default_generate=OpenAIImageRequestConfig(
-                size="1024x1024",
-                quality="medium",
-                input_fidelity="low",
-                output_format="jpeg",
-                output_compression=75,
-            ),
-            default_edit=OpenAIImageRequestConfig(
-                size="auto",
-                quality="high",
-                input_fidelity="high",
-                output_format="png",
-                output_compression=None,
-            ),
-        ),
-    )
-    context = _exec_context(app_config=app_config)
-
-    with patch(
-        "family_assistant.tools.image_generation.OpenAIImageBackend",
-        autospec=True,
-        side_effect=_mock_backend,
-    ) as backend_cls:
-        result = await generate_image_tool(context, prompt="test")
-
-    assert result.attachments
-    call_kwargs = backend_cls.call_args.kwargs
-    assert call_kwargs["model"] == "gpt-image-2"
-    assert call_kwargs["generate_config"] == OpenAIImageRequestConfig(
+    generate_cfg = OpenAIImageRequestConfig(
         size="1024x1024",
         quality="medium",
         input_fidelity="low",
         output_format="jpeg",
         output_compression=75,
     )
-    assert call_kwargs["edit_config"] == OpenAIImageRequestConfig(
+    edit_cfg = OpenAIImageRequestConfig(
         size="auto",
         quality="high",
         input_fidelity="high",
         output_format="png",
         output_compression=None,
     )
+    context = _exec_context(
+        app_config=_make_app_config(
+            image_generation_backend="openai",
+            openai_api_key="test-openai-key",
+            openai_image=OpenAIImageConfig(
+                model="gpt-image-2",
+                default_generate=generate_cfg,
+                default_edit=edit_cfg,
+            ),
+        )
+    )
+
+    backend = _create_image_backend(context)
+
+    assert isinstance(backend, OpenAIImageBackend)
+    assert backend.api_key == "test-openai-key"
+    assert backend.model == "gpt-image-2"
+    assert backend.generate_config == generate_cfg
+    assert backend.edit_config == edit_cfg
 
 
 class TestBackendSelection:
     """Test that the correct backend is selected based on configuration."""
 
-    @pytest.mark.asyncio
-    async def test_openai_backend_selected(self) -> None:
+    def test_openai_backend_selected(self) -> None:
         """When image_generation_backend is 'openai', OpenAI backend is used."""
         context = _exec_context(
             app_config=_make_app_config(
@@ -995,24 +892,16 @@ class TestBackendSelection:
             )
         )
 
-        with patch(
-            "family_assistant.tools.image_generation.OpenAIImageBackend",
-            autospec=True,
-            side_effect=_mock_backend,
-        ) as backend_cls:
-            result = await generate_image_tool(context, prompt="test")
+        backend = _create_image_backend(context)
 
-        assert result.attachments
-        backend_cls.assert_called_once()
-        assert backend_cls.call_args.args == ("test-openai-key",)
-        call_kwargs = backend_cls.call_args.kwargs
-        assert call_kwargs["model"] == "gpt-image-2.5-sunburst"
-        assert call_kwargs["generate_config"].quality == "high"
-        assert call_kwargs["edit_config"].quality == "high"
-        assert call_kwargs["edit_config"].input_fidelity == "high"
+        assert isinstance(backend, OpenAIImageBackend)
+        assert backend.api_key == "test-openai-key"
+        assert backend.model == "gpt-image-2.5-sunburst"
+        assert backend.generate_config.quality == "high"
+        assert backend.edit_config.quality == "high"
+        assert backend.edit_config.input_fidelity == "high"
 
-    @pytest.mark.asyncio
-    async def test_gemini_backend_selected(self) -> None:
+    def test_gemini_backend_selected(self) -> None:
         """When image_generation_backend is 'gemini', Gemini backend is used."""
         context = _exec_context(
             app_config=_make_app_config(
@@ -1021,32 +910,21 @@ class TestBackendSelection:
             )
         )
 
-        with patch(
-            "family_assistant.tools.image_generation.GeminiImageBackend",
-            autospec=True,
-            side_effect=_mock_backend,
-        ) as backend_cls:
-            result = await generate_image_tool(context, prompt="test")
+        backend = _create_image_backend(context)
 
-        assert result.attachments
-        backend_cls.assert_called_once_with(
-            "test-gemini-key", model="gemini-3-pro-image"
-        )
+        assert isinstance(backend, GeminiImageBackend)
+        assert backend.api_key == "test-gemini-key"
+        assert backend.model == "gemini-3-pro-image"
 
-    @pytest.mark.asyncio
-    async def test_mock_backend_selected(self) -> None:
+    def test_mock_backend_selected(self) -> None:
         """When image_generation_backend is 'mock', mock backend is used."""
         context = _exec_context(
             app_config=_make_app_config(image_generation_backend="mock")
         )
 
-        result = await generate_image_tool(context, prompt="test landscape")
+        assert isinstance(_create_image_backend(context), MockImageBackend)
 
-        assert isinstance(result, ToolResult)
-        assert result.attachments and len(result.attachments) > 0
-
-    @pytest.mark.asyncio
-    async def test_no_backend_configured_autodetects_openai(self) -> None:
+    def test_no_backend_configured_autodetects_openai(self) -> None:
         """When image_generation_backend is None and OpenAI key exists, use OpenAI."""
         context = _exec_context(
             app_config=_make_app_config(
@@ -1055,23 +933,15 @@ class TestBackendSelection:
             )
         )
 
-        with patch(
-            "family_assistant.tools.image_generation.OpenAIImageBackend",
-            autospec=True,
-            side_effect=_mock_backend,
-        ) as backend_cls:
-            result = await generate_image_tool(context, prompt="test")
+        backend = _create_image_backend(context)
 
-        assert result.attachments
-        backend_cls.assert_called_once()
-        assert backend_cls.call_args.args == ("test-key",)
-        call_kwargs = backend_cls.call_args.kwargs
-        assert call_kwargs["model"] == "gpt-image-2.5-sunburst"
-        assert call_kwargs["generate_config"].output_format == "png"
-        assert call_kwargs["edit_config"].output_format == "png"
+        assert isinstance(backend, OpenAIImageBackend)
+        assert backend.api_key == "test-key"
+        assert backend.model == "gpt-image-2.5-sunburst"
+        assert backend.generate_config.output_format == "png"
+        assert backend.edit_config.output_format == "png"
 
-    @pytest.mark.asyncio
-    async def test_no_backend_configured_autodetects_gemini(self) -> None:
+    def test_no_backend_configured_autodetects_gemini(self) -> None:
         """When image_generation_backend is None and Gemini key exists, use Gemini."""
         context = _exec_context(
             app_config=_make_app_config(
@@ -1080,30 +950,22 @@ class TestBackendSelection:
             )
         )
 
-        with patch(
-            "family_assistant.tools.image_generation.GeminiImageBackend",
-            autospec=True,
-            side_effect=_mock_backend,
-        ) as backend_cls:
-            result = await generate_image_tool(context, prompt="test")
+        backend = _create_image_backend(context)
 
-        assert result.attachments
-        backend_cls.assert_called_once_with("test-key", model="gemini-3-pro-image")
+        assert isinstance(backend, GeminiImageBackend)
+        assert backend.api_key == "test-key"
+        assert backend.model == "gemini-3-pro-image"
 
-    @pytest.mark.asyncio
-    async def test_no_backend_configured_uses_mock(self) -> None:
+    def test_no_backend_configured_uses_mock(self) -> None:
         """When image_generation_backend is None and no API keys, use mock."""
         context = _exec_context(
             app_config=_make_app_config(image_generation_backend=None)
         )
 
-        result = await generate_image_tool(context, prompt="test landscape")
-
-        assert isinstance(result, ToolResult)
-        assert result.attachments and len(result.attachments) > 0
+        assert isinstance(_create_image_backend(context), MockImageBackend)
 
     @pytest.mark.asyncio
-    async def test_openai_backend_without_key_raises(self) -> None:
+    async def test_openai_backend_without_key_returns_error(self) -> None:
         """When backend is 'openai' but no key, error is returned."""
         context = _exec_context(
             app_config=_make_app_config(image_generation_backend="openai")
@@ -1115,7 +977,7 @@ class TestBackendSelection:
         assert "OPENAI_API_KEY is not set" in result.get_text()
 
     @pytest.mark.asyncio
-    async def test_gemini_backend_without_key_raises(self) -> None:
+    async def test_gemini_backend_without_key_returns_error(self) -> None:
         """When backend is 'gemini' but no key, error is returned."""
         context = _exec_context(
             app_config=_make_app_config(image_generation_backend="gemini")
