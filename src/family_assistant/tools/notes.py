@@ -6,7 +6,6 @@ that can be included in the assistant's context.
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -830,20 +829,7 @@ async def get_note_tool(
         if read_taint is not None:
             merge_taint_state_into_tracker(exec_context.taint_tracker, read_taint)
 
-    # Parse attachment_ids from the note
-    attachment_ids_raw = note.attachment_ids
-    attachment_ids: list[str] = []
-    if attachment_ids_raw:
-        if isinstance(attachment_ids_raw, str):
-            # Parse JSON string
-            try:
-                attachment_ids = json.loads(attachment_ids_raw)
-            except json.JSONDecodeError:
-                logger.warning(
-                    f"Failed to parse attachment_ids for note '{title}': {attachment_ids_raw}"
-                )
-        elif isinstance(attachment_ids_raw, list):
-            attachment_ids = attachment_ids_raw
+    attachment_ids = note.attachment_ids
 
     # Prepare result data
     result_data = {

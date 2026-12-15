@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+import openai
+from google.genai import types as genai_types
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from family_assistant.llm.genai_sdk import new_genai_client
@@ -30,21 +32,6 @@ if TYPE_CHECKING:
     from google.genai.client import DebugConfig
 
     from family_assistant.config_models import OpenAIImageRequestConfig
-
-# Optional imports for production use
-try:
-    from google.genai import types as genai_types
-
-    GENAI_AVAILABLE = True
-except ImportError:
-    GENAI_AVAILABLE = False
-
-try:
-    import openai
-
-    OPENAI_AVAILABLE = True
-except ImportError:
-    OPENAI_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -508,11 +495,6 @@ class GeminiImageBackend:
         ``debug_config`` enables the SDK's record/replay mode for integration
         tests (see tests/integration/test_gemini_image_generation.py).
         """
-        if not GENAI_AVAILABLE:
-            raise ImportError(
-                "google-genai library required for Gemini image generation"
-            )
-
         self.api_key = api_key
         self.model = model or self.DEFAULT_MODEL
         self.client = new_genai_client(api_key=api_key, debug_config=debug_config)
@@ -733,9 +715,6 @@ class OpenAIImageBackend:
         model: str = "gpt-image-2.5-sunburst",
     ) -> None:
         """Initialize the OpenAI backend with API key."""
-        if not OPENAI_AVAILABLE:
-            raise ImportError("openai library required for OpenAI image generation")
-
         self.api_key = api_key
         self.client = openai.AsyncOpenAI(api_key=api_key)
         self.model = model
@@ -872,53 +851,3 @@ class OpenAIImageBackend:
                 f"Focus on creative style, composition, and visual flair."
             )
         return prompt
-
-
-class FallbackImageBackend:
-    """
-    Fallback backend that tries Gemini API first, then falls back to mock.
-
-    This is useful for production deployments where you want to use the real API
-    when available but gracefully degrade to mock when there are issues.
-    """
-
-    def __init__(self, api_key: str | None = None) -> None:
-        """Initialize with optional API key."""
-        self.api_key = api_key
-        self.gemini_backend = None
-        self.mock_backend = MockImageBackend()
-        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
-
-        if api_key and GENAI_AVAILABLE:
-            try:
-                self.gemini_backend = GeminiImageBackend(api_key)
-            except Exception as e:
-                self.logger.warning(f"Failed to initialize Gemini backend: {e}")
-
-    async def generate_image(self, prompt: str, style: str = "auto") -> bytes:
-        """Generate image with fallback from Gemini to mock."""
-        if self.gemini_backend:
-            try:
-                self.logger.debug("Attempting Gemini API generation")
-                return await self.gemini_backend.generate_image(prompt, style)
-            except Exception as e:
-                self.logger.warning(f"Gemini API failed: {e}, falling back to mock")
-
-        self.logger.debug("Using mock backend for generation")
-        return await self.mock_backend.generate_image(prompt, style)
-
-    async def transform_image(
-        self, image_bytes: ImageReferenceInputs, instruction: str
-    ) -> bytes:
-        """Transform image with fallback from Gemini to mock."""
-        if self.gemini_backend:
-            try:
-                self.logger.debug("Attempting Gemini API transformation")
-                return await self.gemini_backend.transform_image(
-                    image_bytes, instruction
-                )
-            except Exception as e:
-                self.logger.warning(f"Gemini API failed: {e}, falling back to mock")
-
-        self.logger.debug("Using mock backend for transformation")
-        return await self.mock_backend.transform_image(image_bytes, instruction)

@@ -33,7 +33,6 @@ from family_assistant.security.taint import (
 from family_assistant.tools.infrastructure import (
     TaintTrackingToolsProvider,
     ToolPolicyDeniedError,
-    collect_system_prompt_addition,
     find_provider_by_type,
     get_tool_definitions_for_advertisement,
 )
@@ -656,19 +655,11 @@ class LLMStreamingLoop:
                     tools_provider,
                     can_confirm=can_confirm,
                 )
-            additions: list[str] = []
-            chain_addition = await collect_system_prompt_addition(
-                tools_provider, can_confirm=can_confirm
-            )
-            if chain_addition:
-                additions.append(chain_addition)
-            if on_demand_view is not None:
-                view_addition = await on_demand_view.get_system_prompt_addition(
-                    can_confirm=can_confirm
-                )
-                if view_addition:
-                    additions.append(view_addition)
-            addition = "\n\n".join(additions) if additions else None
+            addition = (
+                await on_demand_view.get_system_prompt_addition(can_confirm=can_confirm)
+                if on_demand_view is not None
+                else None
+            ) or None
             defs = await without_unavailable_thread_tools(
                 defs,
                 db_context=db_context,

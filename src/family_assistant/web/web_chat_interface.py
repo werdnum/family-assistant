@@ -113,14 +113,13 @@ class WebChatInterface(HistoryBackedChatInterface):
             processing_profile_id=processing_profile_id,
         )
 
-        if saved_message is not None:
-            await self._push_notify(
-                db_context,
-                conversation_id,
-                text,
-                notification_title,
-                notification_metadata,
-            )
+        await self._push_notify(
+            db_context,
+            conversation_id,
+            text,
+            notification_title,
+            notification_metadata,
+        )
 
         return saved_message, owner_ids
 

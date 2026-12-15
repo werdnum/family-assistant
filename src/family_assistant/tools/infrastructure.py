@@ -485,27 +485,6 @@ def confirmation_outcome_to_tool_result(
     return f"{ACTION_DECLINED_PREFIX} for tool '{name}'."
 
 
-class ToolConfirmationRequired(Exception):
-    """Raised when a tool requires user confirmation but it wasn't provided.
-
-    This exception is used to signal that a tool action cannot proceed
-    without explicit user confirmation, typically for destructive operations.
-    """
-
-    def __init__(self, tool_name: str, message: str | None = None) -> None:
-        self.tool_name = tool_name
-        super().__init__(message or f"Tool '{tool_name}' requires user confirmation")
-
-
-class ToolConfirmationFailed(Exception):
-    """Raised when user confirmation for a tool action fails or times out."""
-
-    def __init__(self, tool_name: str, reason: str) -> None:
-        self.tool_name = tool_name
-        self.reason = reason
-        super().__init__(f"Confirmation failed for tool '{tool_name}': {reason}")
-
-
 @runtime_checkable
 class ToolProviderWrapper(Protocol):
     """Protocol for providers that wrap another provider."""
@@ -528,63 +507,6 @@ class ToolDescriptorProvider(Protocol):
     async def get_tool_descriptors(self) -> list[ToolDescriptor]: ...
 
     async def get_tool_descriptor(self, name: str) -> ToolDescriptor | None: ...
-
-
-@runtime_checkable
-class SystemPromptContributingProvider(Protocol):
-    """Protocol for providers that contribute text to the LLM system prompt.
-
-    Used by providers that need to inject context (e.g. an on-demand tool catalog)
-    without the LLM loop having to know about their concrete type.
-
-    ``activated`` carries any turn-local activation state the caller wants to
-    convey to contributors that need it (currently the on-demand provider).
-    Contributors that do not care about activation may simply ignore it.
-    """
-
-    async def get_system_prompt_addition(
-        self,
-        *,
-        can_confirm: bool = True,
-        activated: Iterable[str] | None = None,
-    ) -> str | None: ...
-
-
-async def collect_system_prompt_addition(
-    provider: ToolsProvider,
-    *,
-    can_confirm: bool = True,
-    activated: Iterable[str] | None = None,
-) -> str | None:
-    """Walk the provider chain and join system prompt additions from contributors.
-
-    ``can_confirm`` and ``activated`` are forwarded to contributors so the
-    catalog they emit matches the policy filtering and turn-local activation
-    state of the current interaction. Returns ``None`` when no provider in the
-    chain contributes anything.
-    """
-    additions: list[str] = []
-    activated_frozen: frozenset[str] | None = (
-        None if activated is None else frozenset(activated)
-    )
-
-    async def _walk(current: ToolsProvider) -> None:
-        if isinstance(current, SystemPromptContributingProvider):
-            text = await current.get_system_prompt_addition(
-                can_confirm=can_confirm, activated=activated_frozen
-            )
-            if text:
-                additions.append(text)
-        if isinstance(current, ToolProviderWrapper):
-            await _walk(current.wrapped_provider)
-        elif isinstance(current, ToolProviderComposite):
-            for sub_provider in current.get_providers():
-                await _walk(sub_provider)
-
-    await _walk(provider)
-    if not additions:
-        return None
-    return "\n\n".join(additions)
 
 
 class ToolsProvider(Protocol):
@@ -1144,7 +1066,7 @@ class LocalToolsProvider:
             if isinstance(result, ToolResult):
                 # Return ToolResult as-is to preserve multimodal content
                 logger.info(
-                    f"Local tool '{name}' returned ToolResult with attachments: {result.attachments is not None and len(result.attachments) > 0 if result.attachments else False}"
+                    f"Local tool '{name}' returned ToolResult with attachments: {bool(result.attachments)}"
                 )
                 return result
             elif result is None:  # Handle None case explicitly
@@ -3238,13 +3160,12 @@ class TaintTrackingToolsProvider(ToolsProvider):
         try:
             result = await execute_authorized()
         except Exception:
-            if descriptor is not None:
-                await self._record_result_taint_and_audit(
-                    descriptor=descriptor,
-                    context=context,
-                    call_id=call_id,
-                    state_before_execution=state_before_execution,
-                )
+            await self._record_result_taint_and_audit(
+                descriptor=descriptor,
+                context=context,
+                call_id=call_id,
+                state_before_execution=state_before_execution,
+            )
             raise
         finally:
             sensitive_read_exempted = context.sensitive_read_exempted
@@ -3257,20 +3178,19 @@ class TaintTrackingToolsProvider(ToolsProvider):
                     previous_confirmation_authorization
                 )
 
-        if descriptor is not None:
-            self._record_generic_sensitive_read(
-                descriptor=descriptor,
-                context=context,
-                state_before_execution=state_before_execution,
-                exempted=sensitive_read_exempted,
-            )
-            await self._record_result_taint_and_audit(
-                descriptor=descriptor,
-                context=context,
-                call_id=call_id,
-                state_before_execution=state_before_execution,
-                result=result,
-            )
+        self._record_generic_sensitive_read(
+            descriptor=descriptor,
+            context=context,
+            state_before_execution=state_before_execution,
+            exempted=sensitive_read_exempted,
+        )
+        await self._record_result_taint_and_audit(
+            descriptor=descriptor,
+            context=context,
+            call_id=call_id,
+            state_before_execution=state_before_execution,
+            result=result,
+        )
         return result
 
     _NON_UNCHECKED_BROWSER_TOOLS = frozenset({

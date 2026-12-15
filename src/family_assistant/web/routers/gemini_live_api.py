@@ -529,12 +529,6 @@ async def create_ephemeral_token(
             voice_session_id=voice_session_id,
             api_version=payload.api_version,
         )
-    except ImportError as e:
-        logger.error(f"google-genai SDK not available: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail="Voice mode dependencies not installed. Please install google-genai.",
-        ) from e
     except Exception as e:
         logger.exception(f"Error creating ephemeral token: {e}")
         raise HTTPException(

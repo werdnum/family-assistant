@@ -16,7 +16,6 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from family_assistant.config_models import GeminiLiveConfig
 from family_assistant.tools.infrastructure import (
     get_tool_definitions_for_advertisement,
 )
@@ -85,11 +84,7 @@ async def execute_live_tool(
     A name in ``gemini_live_config.tools.excluded_tools`` is refused here, so
     the refusal covers every voice entry point and no other caller.
     """
-    live_config = (
-        service.app_config.gemini_live_config
-        if service.app_config is not None
-        else GeminiLiveConfig()
-    )
+    live_config = service.app_config.gemini_live_config
     # A Live client runs whatever name the model emits, declared or not.
     if name in live_config.tools.excluded_tools:
         return ToolResult(text=f"Tool '{name}' is not available in voice sessions.")

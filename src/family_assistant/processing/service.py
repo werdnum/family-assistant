@@ -1642,10 +1642,7 @@ class ProcessingService:
         self, *, user_name: str, user_id: str | None
     ) -> str:
         """List only sites this caller may ask this profile to use."""
-        if (
-            self.app_config is None
-            or not self.app_config.browser_handoff_config.enabled
-        ):
+        if not self.app_config.browser_handoff_config.enabled:
             return ""
         sites = [
             f"- `{site_id}`: {site.display_name}"

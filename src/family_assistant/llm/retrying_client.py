@@ -309,14 +309,7 @@ class RetryingLLMClient:
                         f"Fallback model '{self.fallback_model}' is the same as the primary model '{self.primary_model}'. "
                         f"Skipping fallback."
                     )
-                    if last_exception:
-                        raise last_exception
-                    # This case should ideally not happen
-                    raise LLMProviderError(
-                        message="All attempts failed without a specific error to raise.",
-                        provider="unknown",
-                        model=self.primary_model,
-                    )
+                    raise last_exception
 
                 attempts += 1
                 _note_attempt(
@@ -344,21 +337,10 @@ class RetryingLLMClient:
                     raise last_exception from e
 
             # If all attempts failed, raise the last exception
-            if last_exception:
-                logger.error(
-                    f"All LLM attempts failed. Raising last recorded exception: {last_exception}"
-                )
-                raise last_exception
-            else:
-                # Should not be reached if logic is correct, but as a safeguard:
-                logger.error(
-                    "All LLM attempts failed without a specific exception captured."
-                )
-                raise LLMProviderError(
-                    message="All LLM attempts failed without a specific exception.",
-                    provider="unknown",
-                    model=self.primary_model,
-                )
+            logger.error(
+                f"All LLM attempts failed. Raising last recorded exception: {last_exception}"
+            )
+            raise last_exception
 
     async def generate_response_stream(
         self,
@@ -682,18 +664,11 @@ class RetryingLLMClient:
                     )
                     raise last_exception from e
 
-            if last_exception:
-                logger.error(
-                    f"All {operation_name.lower()} attempts failed. "
-                    f"Raising last recorded exception: {last_exception}"
-                )
-                raise last_exception
-
-            raise LLMProviderError(
-                message=f"All {operation_name.lower()} attempts failed without a specific exception.",
-                provider="unknown",
-                model=self.primary_model,
+            logger.error(
+                f"All {operation_name.lower()} attempts failed. "
+                f"Raising last recorded exception: {last_exception}"
             )
+            raise last_exception
 
     async def generate_structured(
         self,

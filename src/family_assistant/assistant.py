@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import functools
 import logging
 import os
@@ -300,18 +299,6 @@ def _profile_calendar_config(
     return _calendar_config_to_dict(profile_calendar_config or app_calendar_config)
 
 
-# Helper function (can be moved to utils if used elsewhere)
-def deep_merge_dicts(base_dict: dict, merge_dict: dict) -> dict:
-    """Deeply merges merge_dict into base_dict."""
-    result = copy.deepcopy(base_dict)
-    for key, value in merge_dict.items():
-        if isinstance(value, dict) and key in result and isinstance(result[key], dict):
-            result[key] = deep_merge_dicts(result[key], value)
-        else:
-            result[key] = value
-    return result
-
-
 def _build_profile_policy_engine(
     profile_id: str,
     profile_tools_policy: ToolPolicyConfig | None,
@@ -545,13 +532,8 @@ async def task_wrapper_handle_log_message(
 ) -> None:
     """
     Wrapper for the original handle_log_message to match TaskWorker's expected handler signature.
-    It extracts db_context from ToolExecutionContext and ensures payload is a dict.
+    It extracts db_context from ToolExecutionContext.
     """
-    if not isinstance(payload, dict):
-        logger.error(
-            f"Payload for handle_log_message task is not a dict: {type(payload)}. Content: {payload}"
-        )
-        return
     await original_handle_log_message(exec_context.db_context, payload)
 
 
@@ -2454,8 +2436,7 @@ class Assistant:
                 for service in self.processing_services_registry.values():
                     if isinstance(service, ProcessingService):
                         service.event_sources = self.event_processor.sources
-                if self.fastapi_app is not None:
-                    self.fastapi_app.state.event_sources = self.event_processor.sources
+                self.fastapi_app.state.event_sources = self.event_processor.sources
             else:
                 logger.info("Event system enabled but no event sources configured")
 

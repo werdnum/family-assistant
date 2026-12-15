@@ -527,11 +527,7 @@ def _get_tools_provider(exec_context: ToolExecutionContext) -> ToolsProvider | N
     """Return the current tools provider from the execution context or processing service."""
     if exec_context.tools_provider is not None:
         return exec_context.tools_provider
-    if (
-        exec_context.processing_service is not None
-        and hasattr(exec_context.processing_service, "tools_provider")
-        and exec_context.processing_service.tools_provider is not None
-    ):
+    if exec_context.processing_service is not None:
         return exec_context.processing_service.tools_provider
     return None
 

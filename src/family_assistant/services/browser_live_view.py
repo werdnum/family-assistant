@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from typing import Literal, Protocol, TypedDict, runtime_checkable
 from urllib.parse import quote
 
+from PIL import Image
+
 logger = logging.getLogger(__name__)
 
 BrowserBackendKind = Literal["local", "remote"]
@@ -99,10 +101,6 @@ def _optimize_frame_image(image_bytes: bytes, mime_type: str) -> tuple[bytes, st
     if mime_type != "image/png" or len(image_bytes) <= _JPEG_TRANSCODE_THRESHOLD_BYTES:
         return image_bytes, mime_type
     try:
-        from PIL import Image  # noqa: PLC0415 - optional transcoding dependency
-    except ImportError:
-        return image_bytes, mime_type
-    try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
             out = io.BytesIO()
@@ -176,14 +174,6 @@ class BrowserLiveViewStore:
         if frame is not None:
             self._frames.move_to_end(key)
         return frame
-
-    def clear_frame(
-        self,
-        conversation_id: str,
-        subconversation_id: str | None = None,
-    ) -> None:
-        """Remove any stored frame for the target."""
-        self._frames.pop((conversation_id, subconversation_id), None)
 
 
 @runtime_checkable

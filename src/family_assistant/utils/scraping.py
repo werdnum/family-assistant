@@ -7,80 +7,25 @@ import asyncio
 import io
 import logging
 import os
-from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
+from markitdown import MarkItDown
+from rebrowser_playwright.async_api import Error as PlaywrightError
+from rebrowser_playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from rebrowser_playwright.async_api import async_playwright
+
+from family_assistant.utils.stealth_browser import (
+    create_stealth_context,
+    get_random_user_agent,
+    launch_stealth_browser,
+)
 
 if TYPE_CHECKING:
     from rebrowser_playwright.async_api import Page, Playwright, Response
-    from rebrowser_playwright.async_api._context_manager import (
-        PlaywrightContextManager,
-    )
-
-# --- Scraping Imports ---
-# Define types for Playwright specific objects that might not be imported
-PlaywrightError: type[Exception]
-PlaywrightTimeoutError: type[Exception]
-async_playwright: Callable[[], "PlaywrightContextManager"] | None
-
-
-try:
-    # Use Async API imports from rebrowser-playwright (patched for reduced detection)
-    from rebrowser_playwright.async_api import Error as PlaywrightErrorImport
-    from rebrowser_playwright.async_api import (
-        TimeoutError as PlaywrightTimeoutErrorImport,
-    )
-    from rebrowser_playwright.async_api import (
-        async_playwright as async_playwright_import,
-    )
-
-    from family_assistant.utils.stealth_browser import (
-        create_stealth_context,
-        get_random_user_agent,
-        launch_stealth_browser,
-    )
-
-except ImportError:
-    _playwright_installed = False
-
-    # Define fallback exception classes to maintain hierarchy for linters/type checkers
-    class _PlaywrightErrorBaseFallback(
-        Exception
-    ):  # Base for our Playwright error fallbacks
-        pass
-
-    class _PlaywrightTimeoutErrorSpecificFallback(
-        _PlaywrightErrorBaseFallback
-    ):  # Timeout is more specific
-        pass
-
-    PlaywrightError = _PlaywrightErrorBaseFallback
-    PlaywrightTimeoutError = _PlaywrightTimeoutErrorSpecificFallback
-    async_playwright = None  # Define for checks
-else:
-    PlaywrightError = PlaywrightErrorImport
-    PlaywrightTimeoutError = PlaywrightTimeoutErrorImport
-    async_playwright = async_playwright_import
-    _playwright_installed = True
-
-# Conditionally import MarkItDown and define a type for it
-MarkItDownType: type["ActualMarkItDownClass"] | None = None
-try:
-    from markitdown import MarkItDown as ActualMarkItDownClass
-
-    MarkItDownType = ActualMarkItDownClass
-except ImportError:
-    # This should ideally not happen if dependencies are managed correctly,
-    # but good to have a fallback for the library itself.
-    # The calling code (processor/tool) should handle this more gracefully.
-    logging.getLogger(__name__).error(
-        "markitdown library is not installed. Please install it. HTML to Markdown conversion will be skipped."
-    )
-    # MarkItDownType remains None
 
 
 # --- Constants ---
@@ -179,27 +124,19 @@ class PlaywrightScraper:
         self.verify_ssl = verify_ssl
         if user_agent is not None:
             self.user_agent = user_agent
-        elif use_stealth_user_agent and _playwright_installed:
+        elif use_stealth_user_agent:
             # Use a stealth user agent for consistency between httpx and Playwright
             self.user_agent = get_random_user_agent()
         else:
             self.user_agent = DEFAULT_USER_AGENT
-        self.playwright_available = _playwright_installed
-        if MarkItDownType is not None:
-            self.md_converter: ActualMarkItDownClass | None = MarkItDownType()
-        else:
-            self.md_converter = None
-            # The error is already logged at import time if MarkItDownType is None
+        self.playwright_available = True
+        self.md_converter = MarkItDown()
 
     async def _convert_bytes_to_markdown(
         self, content_bytes: bytes, filename: str | None
     ) -> str | None:
         """Helper to convert bytes to Markdown using MarkItDown in a thread."""
-        if not content_bytes or self.md_converter is None:
-            if self.md_converter is None:  # Check instance, not type
-                logger.warning(
-                    "MarkItDown converter not initialized (likely due to import failure), cannot convert to markdown."
-                )
+        if not content_bytes:
             return None
 
         def convert_sync() -> str | None:
@@ -210,7 +147,6 @@ class PlaywrightScraper:
                 logger.debug(
                     f"MarkItDown: Attempting conversion for {effective_filename}"
                 )
-                assert self.md_converter is not None
                 result = self.md_converter.convert_stream(
                     stream, filename=effective_filename
                 )
@@ -417,10 +353,9 @@ class PlaywrightScraper:
         Internal: Scrapes using Playwright Async API.
         Returns (html_content_str, final_mime_type, page_title_str).
         """
-        if async_playwright is None or not self.playwright_available:
-            self.playwright_available = False
+        if not self.playwright_available:
             logger.warning(
-                "Playwright library or browser not available for _fetch_with_playwright."
+                "Playwright browser not available for _fetch_with_playwright."
             )
             return None, None, None
 
@@ -583,14 +518,10 @@ async def convert_html_bytes_to_markdown(
     Returns ``None`` if MarkItDown is unavailable or the conversion produces
     empty output.
     """
-    if not content_bytes or MarkItDownType is None:
-        if MarkItDownType is None:
-            logger.warning(
-                "markitdown library not installed; cannot convert to markdown."
-            )
+    if not content_bytes:
         return None
 
-    converter = MarkItDownType()
+    converter = MarkItDown()
     effective_filename = filename or "unknown_file"
 
     def _convert_sync() -> str | None:
@@ -609,10 +540,6 @@ async def convert_html_bytes_to_markdown(
 
 async def check_playwright_is_functional() -> bool:
     """Checks if Playwright async API and browser are functional."""
-    if not _playwright_installed or async_playwright is None:
-        logger.warning("Playwright library not installed, skipping browser check.")
-        return False
-
     browser = None
     try:
         async with async_playwright() as p:

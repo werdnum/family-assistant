@@ -6,10 +6,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, cast
 
-try:
-    from markitdown import MarkItDown
-except ImportError:
-    MarkItDown = None  # type: ignore[assignment,misc] # misc for MarkItDown potentially not being a type
+from markitdown import MarkItDown
 
 from family_assistant.indexing.pipeline import IndexableContent
 
@@ -55,12 +52,6 @@ class PDFTextExtractor:
         Returns:
             A list of new IndexableContent items containing extracted Markdown.
         """
-        if MarkItDown is None:  # Check for the class
-            logger.warning(
-                "markitdown library is not installed. PDFTextExtractor will not process PDFs. Passing through all items."
-            )
-            return current_items  # Pass through all items
-
         output_items: list[IndexableContent] = []
         # Instantiate the converter. If it's stateless, doing it per call is fine.
         # If it has significant setup cost and is stateless, consider instantiating it once per processor instance.

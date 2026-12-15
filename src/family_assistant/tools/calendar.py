@@ -250,14 +250,11 @@ def _event_sort_key(event: CalendarSearchResult, local_tz: ZoneInfo) -> datetime
     s_str = event.get("start", "")
     try:
         parsed = isoparse(s_str)
-        if isinstance(parsed, datetime):
-            return (
-                parsed.replace(tzinfo=local_tz)
-                if parsed.tzinfo is None
-                else parsed.astimezone(local_tz)
-            )
-        if isinstance(parsed, date):
-            return datetime.combine(parsed, time.min, tzinfo=local_tz)
+        return (
+            parsed.replace(tzinfo=local_tz)
+            if parsed.tzinfo is None
+            else parsed.astimezone(local_tz)
+        )
     except Exception:
         pass
     return datetime.min.replace(tzinfo=local_tz)
@@ -354,9 +351,6 @@ def _search_single_caldav_source(
     )
     try:
         calendar_obj: Calendar = client.calendar(url=src.url)
-        if not calendar_obj:
-            logger.warning(f"Could not access calendar at {src.url}")
-            return []
         events = sync_result(
             calendar_obj.search(
                 start=start_arg,
@@ -1069,9 +1063,6 @@ async def add_calendar_event_tool(
             )
             return "Error: CalDAV base_url missing and could not be inferred. Cannot add event."
 
-    if not client_url_to_use:  # Should be caught above, but defensive
-        return "Error: CalDAV client URL could not be determined."
-
     logger.info(
         f"Targeting CalDAV server '{client_url_to_use}' and calendar collection '{target_calendar_url}'"
     )
@@ -1148,10 +1139,6 @@ async def add_calendar_event_tool(
                 target_calendar_obj: Calendar = client.calendar(
                     url=target_calendar_url  # Use full collection URL here
                 )
-                if not target_calendar_obj:
-                    raise ConnectionError(
-                        f"Failed to obtain calendar object for URL: {target_calendar_url} on server {client_url_to_use}"
-                    )
 
                 logger.info(f"Saving event to calendar: {target_calendar_obj.url}")
                 # no_overwrite=True sends If-None-Match: *, so the server refuses
@@ -2045,9 +2032,6 @@ async def modify_calendar_event_tool(
             )
             return "Error: CalDAV base_url missing and could not be inferred."
 
-    if not client_url_to_use:
-        return "Error: CalDAV client URL could not be determined."
-
     provenance_marker = new_event_marker()
 
     async def modify_event() -> str:
@@ -2062,10 +2046,6 @@ async def modify_calendar_event_tool(
             ) as client:
                 # Get the specific calendar
                 calendar_obj: Calendar = client.calendar(url=target_cal_url)
-                if not calendar_obj:
-                    raise ConnectionError(
-                        f"Failed to obtain calendar object for URL: {target_cal_url}"
-                    )
 
                 # Search for the event by UID
                 # Note: calendar.search(uid=uid) doesn't work reliably with all CalDAV servers
@@ -2163,18 +2143,12 @@ async def modify_calendar_event_tool(
                     # Parse new times if provided
                     if new_start_time:
                         current_start = isoparse(new_start_time)
-                        if (
-                            isinstance(current_start, datetime)
-                            and current_start.tzinfo is None
-                        ):
+                        if current_start.tzinfo is None:
                             current_start = current_start.replace(tzinfo=local_tz)
 
                     if new_end_time:
                         current_end = isoparse(new_end_time)
-                        if (
-                            isinstance(current_end, datetime)
-                            and current_end.tzinfo is None
-                        ):
+                        if current_end.tzinfo is None:
                             current_end = current_end.replace(tzinfo=local_tz)
 
                     # Get existing or new recurrence rule
@@ -2361,9 +2335,6 @@ async def delete_calendar_event_tool(
             )
             return "Error: CalDAV base_url missing and could not be inferred."
 
-    if not client_url_to_use:
-        return "Error: CalDAV client URL could not be determined."
-
     async def delete_event() -> str:
         # Delete event (synchronous, run in executor)
         def delete_event_sync() -> tuple[str, CalendarSearchResult | None]:
@@ -2376,10 +2347,6 @@ async def delete_calendar_event_tool(
             ) as client:
                 # Get the specific calendar
                 calendar_obj: Calendar = client.calendar(url=target_cal_url)
-                if not calendar_obj:
-                    raise ConnectionError(
-                        f"Failed to obtain calendar object for URL: {target_cal_url}"
-                    )
 
                 # Search for the event by UID
                 # Note: calendar.search(uid=uid) doesn't work reliably with all CalDAV servers
