@@ -538,6 +538,32 @@ async def convert_html_bytes_to_markdown(
     return await asyncio.to_thread(_convert_sync)
 
 
+async def check_playwright_is_functional() -> bool:
+    """Checks if Playwright async API and browser are functional."""
+    browser = None
+    try:
+        async with async_playwright() as p:
+            logger.debug("Launching stealth Chromium browser for check...")
+            browser = await launch_stealth_browser(p, headless=True)
+            logger.info("Stealth Chromium browser check successful.")
+        return True
+    except Exception as e:
+        logger.warning("Playwright Chromium browser check failed.")
+        if "Executable doesn't exist" in str(e) or "Browser process exited" in str(e):
+            logger.warning(
+                "Playwright browser executable not found or failed to launch. "
+                "Run: python -m rebrowser_playwright install --with-deps chromium. "
+                "Scraping will fall back to basic HTTP GET for HTML if Playwright is needed."
+            )
+        else:
+            logger.warning(f"Playwright check error: {e}", exc_info=True)
+        return False
+    finally:
+        if browser:
+            await browser.close()
+            logger.debug("Playwright browser closed after check.")
+
+
 class MockScraper:
     """
     A mock implementation of the Scraper protocol that returns predefined
