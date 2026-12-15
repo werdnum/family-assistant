@@ -109,6 +109,18 @@ class ToolMatcher(BaseModel):
 
         return True
 
+    def may_match(self, descriptor: ToolDescriptor) -> bool:
+        """Whether some call to this tool could match, its arguments unknown.
+
+        An argument pin is assumed satisfiable, so a matcher that pins
+        arguments and names nothing else may match any tool.
+        """
+        if not self.argument_equals:
+            return self.matches(descriptor)
+        bare = self.model_copy(update={"argument_equals": None})
+        criteria = (bare.names, bare.tags_all, bare.tags_any, bare.mcp_server_ids)
+        return not any(criteria) or bare.matches(descriptor)
+
 
 class PolicyRule(BaseModel):
     """A single policy rule mapping tool matches to access decisions."""
@@ -273,11 +285,7 @@ class PolicyEngine:
                 if matcher.matches(descriptor):
                     return resolved_rule.decision in gated
                 continue
-            bare = matcher.model_copy(update={"argument_equals": None})
-            criteria = (bare.names, bare.tags_all, bare.tags_any, bare.mcp_server_ids)
-            if (not any(criteria) or bare.matches(descriptor)) and (
-                resolved_rule.decision in gated
-            ):
+            if matcher.may_match(descriptor) and resolved_rule.decision in gated:
                 return True
         return self._policy.default_decision in gated
 
