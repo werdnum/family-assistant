@@ -3,24 +3,16 @@ Handles storage and retrieval of received emails.
 """
 
 import logging
-import uuid  # Add uuid import
-from datetime import datetime  # Added for Pydantic models
+from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import JSON  # Import generic JSON type
-from sqlalchemy.dialects.postgresql import JSONB  # Import PostgreSQL specific JSONB
-from sqlalchemy.exc import SQLAlchemyError  # Use broader exception
-from sqlalchemy.sql import functions, insert, update  # Consolidate and add update
+from sqlalchemy import JSON
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.sql import functions
 
-# Import storage facade for enqueue_task
-# Import metadata and engine using absolute package path
-from family_assistant.storage.base import metadata  # Keep metadata
-
-# Remove get_engine import
-from family_assistant.storage.database import DatabaseExecutor
-from family_assistant.storage.tasks import TaskPriority
+from family_assistant.storage.base import metadata
 
 
 # --- Pydantic Models for Parsed Email Data ---
@@ -193,120 +185,9 @@ received_emails_table = sa.Table(
 )
 
 
-# --- Database Operations ---
-
-
-async def store_incoming_email(
-    db_context: DatabaseExecutor,
-    parsed_email: ParsedEmailData,  # Changed from form_data
-) -> None:
-    """
-    Stores parsed email data in the `received_emails` table and enqueues an indexing task.
-
-    Args:
-        db_context: The Database to use for the operation.
-        parsed_email: A Pydantic model instance containing the parsed email data.
-        notify_event: An optional asyncio.Event to notify upon task enqueueing.
-    """
-    logger.info(
-        f"Storing parsed email data for Message-ID: {parsed_email.message_id_header}"
-    )
-
-    # Convert Pydantic model to dict for database insertion.
-    # Use `exclude_unset=True` if you only want to insert fields that were explicitly set,
-    # or `exclude_none=True` to avoid inserting None values for nullable fields if DB handles defaults.
-    # Here, we'll use by_alias=True to ensure DB columns match model field names if they differ.
-    email_data_for_db = parsed_email.model_dump(
-        by_alias=False, exclude_none=True
-    )  # Use model_dump for Pydantic v2
-
-    # Ensure message_id_header is present (it's non-nullable in Pydantic model and DB)
-    if not email_data_for_db.get("message_id_header"):
-        # This should ideally be caught by Pydantic validation if alias "Message-Id" is not found
-        logger.error(
-            "Cannot store email: 'message_id_header' (aliased as 'Message-Id') is missing after Pydantic parsing."
-        )
-        raise ValueError(
-            "Cannot store email: 'message_id_header' is missing after Pydantic parsing."
-        )
-
-    # attachment_info needs to be JSON serializable if it's a list of Pydantic models
-    if (
-        "attachment_info" in email_data_for_db
-        and email_data_for_db["attachment_info"] is not None
-    ):
-        email_data_for_db["attachment_info"] = [
-            att.model_dump()
-            for att in parsed_email.attachment_info  # type: ignore
-        ]
-
-    logger.debug(f"Attempting to store email data: {email_data_for_db}")
-
-    # --- Actual Database Insertion and Task Enqueueing ---
-    email_db_id: int | None = None
-    task_id: str | None = None
-    insert_stmt = (
-        insert(received_emails_table)
-        .values(**email_data_for_db)
-        .returning(received_emails_table.c.id)
-    )
-    try:
-        result = await db_context.execute(insert_stmt)
-        email_db_id = result.scalar_one_or_none()
-    except SQLAlchemyError as e:
-        failed_stage = "inserting email"
-        if email_db_id and not task_id:
-            failed_stage = "enqueueing task"
-        elif email_db_id and task_id:
-            failed_stage = "updating email with task_id"
-
-        logger.exception(
-            f"Database error during {failed_stage} for email Message-ID {parsed_email.message_id_header} (DB ID: {email_db_id}, Task ID: {task_id}): {e}"
-        )
-        raise
-
-    if not email_db_id:
-        raise RuntimeError(
-            f"Failed to retrieve DB ID after inserting email with Message-ID: {parsed_email.message_id_header}"
-        )
-    logger.info(
-        f"Stored email with Message-ID: {parsed_email.message_id_header}, DB ID: {email_db_id}"
-    )
-
-    task_id = f"index_email_{email_db_id}_{uuid.uuid4()}"
-    try:
-        await db_context.tasks.enqueue(
-            task_id=task_id,
-            task_type="index_email",
-            payload={"email_db_id": email_db_id},
-            priority=TaskPriority.INTERACTIVE,
-        )
-    except SQLAlchemyError as e:
-        logger.exception(
-            f"Database error during updating email with task_id for email Message-ID {parsed_email.message_id_header} (DB ID: {email_db_id}, Task ID: {task_id}): {e}"
-        )
-        raise
-    logger.info(f"Enqueued indexing task {task_id} for email DB ID {email_db_id}")
-
-    update_stmt = (
-        update(received_emails_table)
-        .where(received_emails_table.c.id == email_db_id)
-        .values(indexing_task_id=task_id)
-    )
-    try:
-        await db_context.execute(update_stmt)
-    except SQLAlchemyError as e:
-        logger.exception(
-            f"Database error during updating email with task_id for email Message-ID {parsed_email.message_id_header} (DB ID: {email_db_id}, Task ID: {task_id}): {e}"
-        )
-        raise
-    logger.info(f"Updated email {email_db_id} with indexing task ID {task_id}")
-
-
 # Export symbols for use elsewhere
 __all__ = [
     "AttachmentData",
     "ParsedEmailData",
     "received_emails_table",
-    "store_incoming_email",
 ]

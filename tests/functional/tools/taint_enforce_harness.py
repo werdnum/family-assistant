@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, cast
 
 import httpx
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from family_assistant.assistant import Assistant
 from family_assistant.config_loader import load_config
@@ -35,6 +36,7 @@ from family_assistant.services.tool_call_review import (
     ToolCallReviewVerdict,
 )
 from family_assistant.storage.database import Database
+from family_assistant.storage.vector import DocumentRecord
 from tests.helpers import (
     wait_for_condition,
     wait_for_server,
@@ -200,8 +202,10 @@ class RunningAssistant:
         response.raise_for_status()
 
         async def indexed_document_id() -> int | None:
-            document = await self.db.vector.get_document_by_source_id(message_id)
-            return document.id if document is not None else None
+            row = await self.db.fetch_one(
+                select(DocumentRecord.id).where(DocumentRecord.source_id == message_id)
+            )
+            return int(row["id"]) if row is not None else None
 
         document_id = await wait_for_condition(
             indexed_document_id,

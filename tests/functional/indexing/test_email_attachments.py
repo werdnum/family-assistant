@@ -56,14 +56,18 @@ from family_assistant.llm import ToolCallFunction, ToolCallItem
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage.database import Database
 from family_assistant.storage.email import received_emails_table
+from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import (
     tasks_table,
 )  # Keep if used for direct inspection, though wait_for_tasks_to_complete is preferred
 from family_assistant.storage.vector import (
     DocumentEmbeddingRecord,
     DocumentRecord,
-    query_vectors,
-)  # Added imports
+)
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
+)
 from family_assistant.task_worker import TaskWorker
 from family_assistant.utils.scraping import MockScraper, ScrapeResult
 
@@ -567,12 +571,17 @@ async def test_email_with_pdf_attachment_indexing_e2e(
         logger.info(
             f"Querying vectors using text relevant to PDF: '{TEST_QUERY_TEXT_FOR_PDF}'"
         )
-        query_results = await query_vectors(
+        query_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="pdf attachment test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_types=["email"],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=query_pdf_embedding,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={"source_type": "email"},
         )
 
         # --- Assert ---
@@ -846,13 +855,18 @@ async def test_email_indexing_with_llm_summary_e2e(
         logger.info(
             f"Querying vectors for email LLM summary using text: '{TEST_QUERY_FOR_EMAIL_SUMMARY}'"
         )
-        email_summary_query_results = await query_vectors(
+        email_summary_query_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="email summary test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_ids=[email_msg_id_summary],
+                embedding_types=[EMAIL_LLM_SUMMARY_TARGET_TYPE],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=current_embedder._test_query_email_summary_embedding,  # type: ignore[attr-defined]
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={"source_id": email_msg_id_summary},
-            embedding_type_filter=[EMAIL_LLM_SUMMARY_TARGET_TYPE],
         )
 
         assert email_summary_query_results is not None, (

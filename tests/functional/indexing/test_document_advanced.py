@@ -18,15 +18,20 @@ import numpy as np
 import pytest
 import pytest_asyncio
 import sqlalchemy
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.embeddings import MockEmbeddingGenerator
 from family_assistant.indexing.document_indexer import DocumentIndexer
 from family_assistant.llm import ToolCallFunction, ToolCallItem
 from family_assistant.storage.database import Database
+from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import tasks_table
-from family_assistant.storage.vector import query_vectors
+from family_assistant.storage.vector import DocumentEmbeddingRecord, DocumentRecord
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
+)
 from family_assistant.task_worker import TaskWorker
 from family_assistant.tools.types import ToolExecutionContext
 from family_assistant.utils.scraping import MockScraper, ScrapeResult
@@ -501,13 +506,18 @@ async def test_document_indexing_with_llm_summary_e2e(
         logger.info(
             f"Querying vectors for LLM summary using text: '{TEST_QUERY_FOR_SUMMARY}'"
         )
-        summary_query_results = await query_vectors(
+        summary_query_results = await query_vector_store(
             db,
-            query_embedding=query_summary_embedding,  # Use local variable
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={"source_id": doc_source_id_summary},
-            embedding_type_filter=[LLM_SUMMARY_TARGET_TYPE],
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="summary test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_ids=[doc_source_id_summary],
+                embedding_types=[LLM_SUMMARY_TARGET_TYPE],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
+            query_embedding=query_summary_embedding,
         )
 
         assert summary_query_results is not None, (
@@ -554,7 +564,9 @@ async def test_document_indexing_with_llm_summary_e2e(
         if document_db_id:
             try:
                 db_cleanup = Database(engine=pg_vector_db_engine)
-                await db_cleanup.vector.delete_document(document_db_id)
+                await db_cleanup.execute(
+                    delete(DocumentRecord).where(DocumentRecord.id == document_db_id)
+                )
             except Exception as e:
                 logger.warning(f"Cleanup error for document {document_db_id}: {e}")
         if indexing_task_id:
@@ -765,17 +777,18 @@ async def test_url_indexing_e2e(
         logger.info(
             f"Querying vectors for URL content using text: '{TEST_QUERY_FOR_URL_CONTENT}'"
         )
-        url_content_query_results = await query_vectors(
+        url_content_query_results = await query_vector_store(
             db,
-            query_embedding=query_url_content_embedding,  # Use local variable
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={
-                "source_id": url_doc_source_id
-            },  # Filter by the document's source_id
-            embedding_type_filter=[
-                "content_chunk"
-            ],  # Expecting chunks from TextChunker
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="url content test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_ids=[url_doc_source_id],
+                embedding_types=["content_chunk"],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
+            query_embedding=query_url_content_embedding,
         )
 
         assert url_content_query_results is not None, (
@@ -799,7 +812,14 @@ async def test_url_indexing_e2e(
             assert result.get("embedding_type") == "content_chunk"
             assert "distance" in result
             # Check metadata from WebFetcherProcessor
-            embedding_meta = result.get("embedding_metadata", {})
+            emb_meta_row = await db.fetch_one(
+                select(DocumentEmbeddingRecord.embedding_metadata).where(
+                    DocumentEmbeddingRecord.id == result["embedding_id"]
+                )
+            )
+            embedding_meta = (
+                (emb_meta_row["embedding_metadata"] or {}) if emb_meta_row else {}
+            )
             assert (
                 embedding_meta.get("original_url") == TEST_URL_TO_SCRAPE
             )  # Corrected key
@@ -851,7 +871,9 @@ async def test_url_indexing_e2e(
         if document_db_id:
             try:
                 db_cleanup = Database(engine=pg_vector_db_engine)
-                await db_cleanup.vector.delete_document(document_db_id)
+                await db_cleanup.execute(
+                    delete(DocumentRecord).where(DocumentRecord.id == document_db_id)
+                )
                 logger.info(f"Cleaned up test URL document DB ID {document_db_id}")
             except Exception as cleanup_err:
                 logger.warning(f"Error during test URL document cleanup: {cleanup_err}")
@@ -1051,13 +1073,18 @@ async def test_url_indexing_auto_title_e2e(
         # --- Assert: Query for the fetched URL content ---
         url_content_query_results = None
         db = Database(engine=pg_vector_db_engine)
-        url_content_query_results = await query_vectors(
+        url_content_query_results = await query_vector_store(
             db,
-            query_embedding=query_url_content_embedding,  # Use local variable
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={"source_id": url_doc_source_id},
-            embedding_type_filter=["content_chunk"],
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="url content test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_ids=[url_doc_source_id],
+                embedding_types=["content_chunk"],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
+            query_embedding=query_url_content_embedding,
         )
 
         assert url_content_query_results is not None
@@ -1102,7 +1129,9 @@ async def test_url_indexing_auto_title_e2e(
         if document_db_id:
             try:
                 db_cleanup = Database(engine=pg_vector_db_engine)
-                await db_cleanup.vector.delete_document(document_db_id)
+                await db_cleanup.execute(
+                    delete(DocumentRecord).where(DocumentRecord.id == document_db_id)
+                )
             except Exception as e:
                 logger.warning(
                     f"Cleanup error for auto-title document {document_db_id}: {e}"

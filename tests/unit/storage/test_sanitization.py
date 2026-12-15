@@ -1,4 +1,4 @@
-"""Tests for PostgreSQL text sanitization and replay-safety classification."""
+"""Tests for database transaction replay-safety classification."""
 
 import sqlite3
 
@@ -6,67 +6,7 @@ from sqlalchemy.exc import DBAPIError
 
 from family_assistant.storage.database import (
     _is_retryable,  # noqa: PLC2701 - testing private function behavior
-    sanitize_text_for_postgres,
 )
-
-
-class TestSanitizeTextForPostgres:
-    """Tests for sanitize_text_for_postgres function."""
-
-    def test_none_input_returns_none(self) -> None:
-        """None input should return None."""
-        assert sanitize_text_for_postgres(None) is None
-
-    def test_empty_string_returns_empty(self) -> None:
-        """Empty string should return empty string."""
-        assert sanitize_text_for_postgres("") == ""  # noqa: PLC1901 - explicitly testing empty string return
-
-    def test_normal_text_unchanged(self) -> None:
-        """Normal text should pass through unchanged."""
-        text = "Hello, World! This is normal text."
-        assert sanitize_text_for_postgres(text) == text
-
-    def test_removes_null_bytes(self) -> None:
-        """Null bytes should be removed."""
-        text = "Hello\x00World"
-        assert sanitize_text_for_postgres(text) == "HelloWorld"
-
-    def test_removes_multiple_null_bytes(self) -> None:
-        """Multiple null bytes should be removed."""
-        text = "\x00Hello\x00\x00World\x00"
-        assert sanitize_text_for_postgres(text) == "HelloWorld"
-
-    def test_preserves_newlines_and_tabs(self) -> None:
-        """Newlines and tabs should be preserved."""
-        text = "Line1\nLine2\tTabbed"
-        assert sanitize_text_for_postgres(text) == text
-
-    def test_preserves_unicode(self) -> None:
-        """Unicode characters should be preserved."""
-        text = "Hello 世界 🌍 émoji"
-        assert sanitize_text_for_postgres(text) == text
-
-    def test_handles_surrogate_characters(self) -> None:
-        """Surrogate characters should be replaced."""
-        # Create a string with a lone surrogate (invalid UTF-8)
-        text = "Hello\ud800World"
-        result = sanitize_text_for_postgres(text)
-        assert result is not None
-        # Should replace the surrogate with replacement character
-        assert "\ud800" not in result
-        assert "Hello" in result
-        assert "World" in result
-
-    def test_handles_ansi_escape_sequences(self) -> None:
-        """ANSI escape sequences should be preserved."""
-        text = "\x1b[31mRed text\x1b[0m"
-        assert sanitize_text_for_postgres(text) == text
-
-    def test_mixed_problematic_content(self) -> None:
-        """A single pass should strip null bytes, replace a lone surrogate, and preserve everything else."""
-        text = "Line1\x00\tLine2\ud800\nRed:\x1b[31mtext\x1b[0m"
-        result = sanitize_text_for_postgres(text)
-        assert result == "Line1\tLine2���\nRed:\x1b[31mtext\x1b[0m"
 
 
 class TestIsRetryable:

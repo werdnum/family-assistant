@@ -13,6 +13,7 @@ import httpx
 import numpy as np
 import pytest
 import pytest_asyncio
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.config_models import AppConfig
@@ -20,6 +21,7 @@ from family_assistant.embeddings import MockEmbeddingGenerator
 from family_assistant.indexing.document_indexer import DocumentIndexer
 from family_assistant.indexing.tasks import handle_embed_and_store_batch
 from family_assistant.storage.database import Database
+from family_assistant.storage.vector import DocumentRecord
 from family_assistant.task_worker import TaskWorker, handle_reindex_document
 from family_assistant.utils.scraping import MockScraper, ScrapeResult
 from family_assistant.web.app_creator import app as fastapi_app
@@ -301,4 +303,6 @@ async def test_reindex_document_e2e(
 
         if document_id:
             db = Database(engine=pg_vector_db_engine)
-            await db.vector.delete_document(document_id)
+            await db.execute(
+                delete(DocumentRecord).where(DocumentRecord.id == document_id)
+            )

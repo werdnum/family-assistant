@@ -21,7 +21,6 @@ from family_assistant.plugins.home_assistant.events import HomeAssistantSource
 from family_assistant.storage import Database
 from family_assistant.storage.events import (
     EventSourceType,
-    cleanup_old_events,
     event_listeners_table,
     recent_events_table,
 )
@@ -545,7 +544,7 @@ async def test_cleanup_old_events(db_engine: AsyncEngine) -> None:
 
     # Act - run cleanup with 48 hour retention
     db_ctx = Database(db_engine)
-    deleted_count = await cleanup_old_events(db_ctx, retention_hours=48)
+    deleted_count = await db_ctx.events.cleanup_old_events(retention_hours=48)
 
     # Assert
     assert deleted_count == 1

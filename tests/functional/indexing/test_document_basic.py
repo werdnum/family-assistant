@@ -17,14 +17,19 @@ import numpy as np
 import pytest
 import pytest_asyncio
 import sqlalchemy
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.embeddings import MockEmbeddingGenerator
 from family_assistant.indexing.document_indexer import DocumentIndexer
 from family_assistant.storage.database import Database
+from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import tasks_table
-from family_assistant.storage.vector import query_vectors
+from family_assistant.storage.vector import DocumentRecord
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
+)
 from family_assistant.task_worker import TaskWorker
 from family_assistant.tools.types import ToolExecutionContext
 from family_assistant.utils.scraping import MockScraper
@@ -391,12 +396,17 @@ async def test_document_indexing_and_query_e2e(
         logger.info(
             f"Querying vectors using semantic text: '{TEST_QUERY_TEXT_SEMANTIC}'"
         )
-        semantic_query_results = await query_vectors(
+        semantic_query_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="semantic test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_types=[TEST_DOC_SOURCE_TYPE],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=query_semantic_embedding,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={"source_type": TEST_DOC_SOURCE_TYPE},  # Filter by source type
         )
 
         assert semantic_query_results is not None, (
@@ -437,13 +447,18 @@ async def test_document_indexing_and_query_e2e(
         keyword_query_results = None
         db = Database(engine=pg_vector_db_engine)
         logger.info(f"Querying vectors using keyword text: '{TEST_QUERY_TEXT_KEYWORD}'")
-        keyword_query_results = await query_vectors(
+        keyword_query_results = await query_vector_store(
             db,
-            query_embedding=query_keyword_embedding,  # Use keyword-related embedding
-            embedding_model=TEST_EMBEDDING_MODEL,
-            keywords=TEST_QUERY_TEXT_KEYWORD,  # Add keywords for FTS
-            limit=5,
-            filters={"source_type": TEST_DOC_SOURCE_TYPE},
+            VectorSearchQuery(
+                search_type="hybrid",
+                semantic_query=TEST_QUERY_TEXT_KEYWORD,
+                keywords=TEST_QUERY_TEXT_KEYWORD,
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_types=[TEST_DOC_SOURCE_TYPE],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
+            query_embedding=query_keyword_embedding,
         )
 
         assert keyword_query_results is not None, "Keyword query_vectors returned None"
@@ -501,7 +516,9 @@ async def test_document_indexing_and_query_e2e(
         if document_db_id:
             try:
                 db_cleanup = Database(engine=pg_vector_db_engine)
-                await db_cleanup.vector.delete_document(document_db_id)
+                await db_cleanup.execute(
+                    delete(DocumentRecord).where(DocumentRecord.id == document_db_id)
+                )
                 logger.info(f"Cleaned up test document DB ID {document_db_id}")
             except Exception as cleanup_err:
                 logger.warning(f"Error during test document cleanup: {cleanup_err}")

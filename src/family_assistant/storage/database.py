@@ -257,46 +257,6 @@ async def dispose_engine(engine: AsyncEngine) -> None:
         await engine.dispose()
 
 
-def sanitize_text_for_postgres(text: str | None) -> str | None:
-    """
-    Sanitize text content for storage in PostgreSQL TEXT columns.
-
-    PostgreSQL TEXT columns don't allow null bytes (\\x00) which can appear in:
-    - Browser console output from Playwright
-    - Binary data accidentally treated as text
-    - External API responses with embedded null bytes
-
-    This function:
-    1. Removes null bytes (PostgreSQL doesn't allow them in TEXT)
-    2. Handles invalid UTF-8 surrogate characters by replacing them
-    3. Preserves valid control characters (tabs, newlines, ANSI escapes)
-
-    Args:
-        text: The text to sanitize, or None
-
-    Returns:
-        Sanitized text safe for PostgreSQL, or None if input was None
-    """
-    if text is None:
-        return None
-
-    # Remove null bytes - PostgreSQL doesn't allow them in TEXT columns
-    text = text.replace("\x00", "")
-
-    # Handle potential surrogate characters or other encoding issues
-    # by round-tripping through UTF-8 with error replacement
-    # This catches lone surrogates (U+D800-U+DFFF) and replaces them
-    try:
-        text = text.encode("utf-8", errors="surrogatepass").decode(
-            "utf-8", errors="replace"
-        )
-    except UnicodeDecodeError, UnicodeEncodeError:
-        # If encoding fails completely, replace all problematic chars
-        text = text.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
-
-    return text
-
-
 def _is_sqlite_lock_error(orig: BaseException | None) -> bool:
     """Whether SQLite refused the write because something else held the lock.
 

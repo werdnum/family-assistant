@@ -614,46 +614,6 @@ class ScheduleAutomationsRepository(BaseRepository):
             self._logger.exception(f"Database error in create_schedule_automation: {e}")
             raise
 
-    async def create_full(
-        self,
-        name: str,
-        recurrence_rule: str,
-        action_type: str,
-        action_config: ActionConfig,
-        conversation_id: str,
-        interface_type: str = "telegram",
-        description: str | None = None,
-        *,
-        timezone: ZoneInfo,
-    ) -> ScheduleAutomationDict:
-        """
-        Create automation and return full entity (avoids extra query).
-
-        Args:
-            Same as create()
-
-        Returns:
-            Full automation dictionary
-        """
-        automation_id = await self.create(
-            name=name,
-            recurrence_rule=recurrence_rule,
-            action_type=action_type,
-            action_config=action_config,
-            conversation_id=conversation_id,
-            interface_type=interface_type,
-            description=description,
-            timezone=timezone,
-        )
-
-        # Fetch and return the full entity
-        automation = await self.get_by_id(automation_id)
-        if automation is None:
-            raise RuntimeError(
-                f"Failed to retrieve newly created automation {automation_id}"
-            )
-        return automation
-
     async def get_by_id(
         self, automation_id: int, conversation_id: str | None = None
     ) -> ScheduleAutomationDict | None:

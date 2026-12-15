@@ -3521,47 +3521,6 @@ async def test_source_wake_can_request_durable_confirmation(
     assert pending[0]["origin_conversation_id"] == TEST_CONVERSATION_ID
 
 
-@pytest.mark.asyncio
-async def test_get_messages_after_defaults_to_main_conversation_only(
-    db_engine: AsyncEngine,
-) -> None:
-    clock = SystemClock()
-    after = clock.now()
-
-    db_context = Database(engine=db_engine)
-    await db_context.message_history.add_message(
-        AssistantMessage(content="main message"),
-        interface_type=TEST_INTERFACE_TYPE,
-        conversation_id=TEST_CONVERSATION_ID,
-        timestamp=clock.now(),
-    )
-    await db_context.message_history.add_message(
-        AssistantMessage(content="delegated scratch message"),
-        interface_type=TEST_INTERFACE_TYPE,
-        conversation_id=TEST_CONVERSATION_ID,
-        timestamp=clock.now(),
-        subconversation_id="delegated-subconversation",
-    )
-
-    main_messages = await db_context.message_history.get_messages_after_as_dict(
-        conversation_id=TEST_CONVERSATION_ID,
-        after=after,
-        interface_type=TEST_INTERFACE_TYPE,
-    )
-    all_messages = await db_context.message_history.get_messages_after_as_dict(
-        conversation_id=TEST_CONVERSATION_ID,
-        after=after,
-        interface_type=TEST_INTERFACE_TYPE,
-        subconversation_id="*",
-    )
-
-    assert [message["content"] for message in main_messages] == ["main message"]
-    assert [message["content"] for message in all_messages] == [
-        "main message",
-        "delegated scratch message",
-    ]
-
-
 class FakePollableService:
     """Minimal pollable (remote) target for submit-then-poll worker tests.
 

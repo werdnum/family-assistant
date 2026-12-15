@@ -1715,89 +1715,6 @@ class MessageHistoryRepository(BaseRepository):
         rows = await self._db.fetch_all(stmt)
         return [cast("MessageHistoryRow", dict(row)) for row in rows]
 
-    async def get_recent_with_typed_metadata(
-        self,
-        interface_type: str,
-        conversation_id: str,
-        limit: int | None = None,
-        max_age: timedelta | None = None,
-        processing_profile_id: str | None = None,
-        subconversation_id: str | None = None,
-        thread_root_id: int | None = None,
-    ) -> list[MessageWithMetadata]:
-        """
-        Retrieves recent messages with both typed content and database metadata.
-
-        Use this when you need to filter by metadata fields (interface_message_id, timestamp)
-        while maintaining type safety. For LLM context, use get_recent() instead.
-
-        Args:
-            interface_type: Type of interface
-            conversation_id: Conversation identifier
-            limit: Maximum number of messages to return
-            max_age: Maximum age of messages to return
-            processing_profile_id: Filter by processing profile
-            subconversation_id: Filter by subconversation ID
-            thread_root_id: Filter by thread root ID
-
-        Returns:
-            List of MessageWithMetadata objects in chronological order
-        """
-        cutoff = datetime.now(UTC) - max_age if max_age else None
-
-        query = select(message_history_table).where(
-            message_history_table.c.interface_type == interface_type,
-            message_history_table.c.conversation_id == conversation_id,
-        )
-
-        if cutoff:
-            query = query.where(message_history_table.c.timestamp >= cutoff)
-        if processing_profile_id is not None:
-            query = query.where(
-                message_history_table.c.processing_profile_id == processing_profile_id
-            )
-        if subconversation_id is not None:
-            query = query.where(
-                message_history_table.c.subconversation_id == subconversation_id
-            )
-        if thread_root_id is not None:
-            query = query.where(
-                or_(
-                    message_history_table.c.thread_root_id == thread_root_id,
-                    message_history_table.c.internal_id == thread_root_id,
-                )
-            )
-            self._logger.debug(
-                f"Querying thread history for root {thread_root_id} with profile {processing_profile_id}"
-            )
-
-        query = query.order_by(
-            message_history_table.c.timestamp.desc(),
-            message_history_table.c.internal_id.desc(),
-        )
-        if limit:
-            query = query.limit(limit)
-
-        rows = await self._db.fetch_all(query)
-        self._logger.debug(f"Fetched {len(rows)} rows for thread history query")
-        rows = list(reversed(rows))  # Chronological order
-
-        # Convert rows to MessageWithMetadata objects
-        return [
-            MessageWithMetadata(
-                message=self._process_message_row(row),  # Returns typed LLMMessage
-                internal_id=str(row["internal_id"]),
-                interface_message_id=row["interface_message_id"],
-                timestamp=row["timestamp"],
-                conversation_id=row["conversation_id"],
-                interface_type=row["interface_type"],
-                user_id=row["user_id"],
-                turn_id=row["turn_id"],
-                thread_root_id=row["thread_root_id"],
-            )
-            for row in rows
-        ]
-
     def _row_with_metadata(self, row: Mapping[str, Any]) -> MessageWithMetadata:
         timestamp = _aware_timestamp(row["timestamp"])
         if timestamp is None:
@@ -2196,29 +2113,6 @@ class MessageHistoryRepository(BaseRepository):
                 return None
 
         return None
-
-    async def get_by_interface_id(
-        self,
-        interface_type: str,
-        interface_message_id: str,
-    ) -> LLMMessage | None:
-        """
-        Retrieves a message by its interface-specific ID.
-
-        Args:
-            interface_type: Type of interface
-            interface_message_id: Interface-specific message ID
-
-        Returns:
-            Typed LLMMessage or None if not found
-        """
-        stmt = select(message_history_table).where(
-            message_history_table.c.interface_type == interface_type,
-            message_history_table.c.interface_message_id == interface_message_id,
-        )
-
-        row = await self._db.fetch_one(stmt)
-        return self._process_message_row(row) if row else None
 
     async def get_row_by_interface_id(
         self,
@@ -3251,26 +3145,6 @@ class MessageHistoryRepository(BaseRepository):
         rows = await self._db.fetch_all(stmt)
         return [self._process_message_row_as_dict(row) for row in rows]
 
-    async def get_by_internal_ids(
-        self,
-        internal_ids: tuple[int, ...],
-    ) -> list[LLMMessage]:
-        """Retrieve typed messages by internal IDs in chronological order."""
-        if not internal_ids:
-            return []
-
-        stmt = (
-            select(message_history_table)
-            .where(message_history_table.c.internal_id.in_(internal_ids))
-            .order_by(
-                message_history_table.c.timestamp.asc(),
-                message_history_table.c.internal_id.asc(),
-            )
-        )
-
-        rows = await self._db.fetch_all(stmt)
-        return [self._process_message_row(row) for row in rows]
-
     async def get_contents_by_internal_ids(
         self, internal_ids: Collection[int]
     ) -> dict[int, str | None]:
@@ -3385,56 +3259,6 @@ class MessageHistoryRepository(BaseRepository):
             for row in rows
         }
 
-    async def get_by_thread_id(
-        self,
-        thread_root_id: int,
-        processing_profile_id: str | None = None,
-        subconversation_id: str | None = None,
-    ) -> list[LLMMessage]:
-        """
-        Retrieves all messages in a thread.
-
-        Args:
-            thread_root_id: The root message ID of the thread
-            processing_profile_id: Filter by processing profile
-
-        Returns:
-            List of typed LLMMessage objects in the thread, including the root message
-        """
-        # Include both the root message itself (where internal_id = thread_root_id)
-        # and all child messages (where thread_root_id = thread_root_id)
-        conditions = [
-            or_(
-                message_history_table.c.internal_id == thread_root_id,
-                message_history_table.c.thread_root_id == thread_root_id,
-            )
-        ]
-
-        if processing_profile_id:
-            conditions.append(
-                message_history_table.c.processing_profile_id == processing_profile_id
-            )
-
-        # Filter by subconversation_id to maintain isolation
-        if subconversation_id is None:
-            conditions.append(message_history_table.c.subconversation_id.is_(None))
-        else:
-            conditions.append(
-                message_history_table.c.subconversation_id == subconversation_id
-            )
-
-        stmt = (
-            select(message_history_table)
-            .where(*conditions)
-            .order_by(
-                message_history_table.c.timestamp.asc(),
-                message_history_table.c.internal_id.asc(),
-            )
-        )
-
-        rows = await self._db.fetch_all(stmt)
-        return [self._process_message_row(row) for row in rows]
-
     async def update_interface_id(
         self, internal_id: int, interface_message_id: str
     ) -> None:
@@ -3479,28 +3303,6 @@ class MessageHistoryRepository(BaseRepository):
         if result.rowcount == 0:  # type: ignore[attr-defined]  # SQLAlchemy runtime API.
             self._logger.warning(
                 f"No message found with internal_id {internal_id} to update attachments"
-            )
-
-    async def update_error_traceback(
-        self, internal_id: int, error_traceback: str
-    ) -> None:
-        """
-        Updates the error traceback for a message.
-
-        Args:
-            internal_id: Internal database ID
-            error_traceback: Error traceback to store
-        """
-        stmt = (
-            update(message_history_table)
-            .where(message_history_table.c.internal_id == internal_id)
-            .values(error_traceback=error_traceback)
-        )
-
-        result = await self._db.execute(stmt)
-        if result.rowcount == 0:
-            self._logger.warning(
-                f"No message found with internal_id {internal_id} to update error traceback"
             )
 
     async def get_conversation_messages_paginated(
@@ -3743,104 +3545,6 @@ class MessageHistoryRepository(BaseRepository):
         row = await self._db.fetch_one(stmt)
         return row["processing_profile_id"] if row else None
 
-    async def get_messages_after(
-        self,
-        conversation_id: str,
-        after: datetime,
-        interface_type: str | None = None,
-        limit: int = 100,
-        subconversation_id: str | None = None,
-    ) -> list[LLMMessage]:
-        """
-        Get messages created after a specific timestamp.
-
-        Used for incremental sync in SSE and catch-up scenarios.
-
-        Args:
-            conversation_id: The conversation identifier
-            after: Get messages created after this timestamp
-            interface_type: Optional filter by interface type
-            limit: Maximum number of messages to return (default 100)
-            subconversation_id: Filter by subconversation. None means main conversation
-                only; "*" includes all subconversations.
-
-        Returns:
-            List of typed LLMMessage objects in chronological order (oldest first)
-        """
-        conditions = [
-            message_history_table.c.conversation_id == conversation_id,
-            message_history_table.c.timestamp > after,
-            _visible_message_condition(),
-        ]
-
-        if interface_type:
-            conditions.append(message_history_table.c.interface_type == interface_type)
-        subconversation_condition = _subconversation_filter(subconversation_id)
-        if subconversation_condition is not None:
-            conditions.append(subconversation_condition)
-
-        stmt = (
-            select(message_history_table)
-            .where(*conditions)
-            .order_by(
-                message_history_table.c.timestamp.asc(),
-                message_history_table.c.internal_id.asc(),
-            )
-            .limit(limit)
-        )
-
-        rows = await self._db.fetch_all(stmt)
-        return [self._process_message_row(row) for row in rows]
-
-    async def get_messages_after_as_dict(
-        self,
-        conversation_id: str,
-        after: datetime,
-        interface_type: str | None = None,
-        limit: int = 100,
-        subconversation_id: str | None = None,
-    ) -> list[MessageHistoryRow]:
-        """
-        Get messages created after a specific timestamp as dicts with database fields.
-
-        Used for SSE endpoints that need to send database metadata to the frontend.
-
-        Args:
-            conversation_id: The conversation identifier
-            after: Get messages created after this timestamp
-            interface_type: Optional filter by interface type
-            limit: Maximum number of messages to return (default 100)
-            subconversation_id: Filter by subconversation. None means main conversation
-                only; "*" includes all subconversations.
-
-        Returns:
-            List of MessageHistoryRow in chronological order (oldest first)
-        """
-        conditions = [
-            message_history_table.c.conversation_id == conversation_id,
-            message_history_table.c.timestamp > after,
-            _visible_message_condition(),
-        ]
-
-        if interface_type:
-            conditions.append(message_history_table.c.interface_type == interface_type)
-        subconversation_condition = _subconversation_filter(subconversation_id)
-        if subconversation_condition is not None:
-            conditions.append(subconversation_condition)
-
-        stmt = (
-            select(message_history_table)
-            .where(*conditions)
-            .order_by(
-                message_history_table.c.timestamp.asc(),
-                message_history_table.c.internal_id.asc(),
-            )
-            .limit(limit)
-        )
-
-        rows = await self._db.fetch_all(stmt)
-        return [self._process_message_row_as_dict(row) for row in rows]
-
     def _process_message_row(self, row: Mapping[str, Any]) -> LLMMessage:
         """
         Process a message row from the database with proper type deserialization.
@@ -3857,16 +3561,6 @@ class MessageHistoryRepository(BaseRepository):
         """
         # ast-grep-ignore: no-dict-any - intermediate dict from raw SQLAlchemy row, progressively deserialized to typed LLMMessage
         msg: dict[str, Any] = dict(row)
-
-        # Handle tool_calls deserialization: JSON columns return dicts/lists directly
-        if isinstance(msg.get("tool_calls"), str):
-            try:
-                msg["tool_calls"] = json.loads(cast("str", msg["tool_calls"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse tool_calls JSON for message {msg.get('internal_id')}"
-                )
-                msg["tool_calls"] = None
 
         # Deserialize provider_metadata within each tool call to typed objects
         if msg.get("tool_calls") and isinstance(msg["tool_calls"], list):
@@ -3887,59 +3581,15 @@ class MessageHistoryRepository(BaseRepository):
                     )
             msg["tool_calls"] = tool_call_items
 
-        # Handle reasoning_info deserialization
-        if isinstance(msg.get("reasoning_info"), str):
-            try:
-                msg["reasoning_info"] = json.loads(cast("str", msg["reasoning_info"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse reasoning_info JSON for message {msg.get('internal_id')}"
-                )
-                msg["reasoning_info"] = None
-
-        # Handle attachments deserialization
-        if isinstance(msg.get("attachments"), str):
-            try:
-                msg["attachments"] = json.loads(cast("str", msg["attachments"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse attachments JSON for message {msg.get('internal_id')}"
-                )
-                msg["attachments"] = None
-
-        # Handle provider_metadata deserialization at message level
+        # Convert Google provider metadata to typed object for in-app use
         provider_metadata = msg.get("provider_metadata")
-        if provider_metadata:
-            if isinstance(provider_metadata, str):
-                # String case: parse JSON first
-                try:
-                    provider_metadata = json.loads(provider_metadata)
-                except json.JSONDecodeError:
-                    self._logger.warning(
-                        f"Failed to parse provider_metadata JSON for message {msg.get('internal_id')}"
-                    )
-                    provider_metadata = None
-
-            # Convert Google provider metadata to typed object for in-app use
-            if (
-                isinstance(provider_metadata, dict)
-                and provider_metadata.get("provider") == "google"
-            ):
-                provider_metadata = GeminiProviderMetadata.from_dict(provider_metadata)
-
-            msg["provider_metadata"] = provider_metadata
-
-        # Handle suggested_responses deserialization
-        if isinstance(msg.get("suggested_responses"), str):
-            try:
-                msg["suggested_responses"] = json.loads(
-                    cast("str", msg["suggested_responses"])
-                )
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
-                )
-                msg["suggested_responses"] = None
+        if (
+            isinstance(provider_metadata, dict)
+            and provider_metadata.get("provider") == "google"
+        ):
+            msg["provider_metadata"] = GeminiProviderMetadata.from_dict(
+                provider_metadata
+            )
 
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
@@ -4026,16 +3676,6 @@ class MessageHistoryRepository(BaseRepository):
         # ast-grep-ignore: no-dict-any - intermediate dict from raw SQLAlchemy row before casting to MessageHistoryRow
         msg: dict[str, Any] = dict(row)
 
-        # Handle tool_calls deserialization: JSON columns return dicts/lists directly
-        if isinstance(msg.get("tool_calls"), str):
-            try:
-                msg["tool_calls"] = json.loads(cast("str", msg["tool_calls"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse tool_calls JSON for message {msg.get('internal_id')}"
-                )
-                msg["tool_calls"] = None
-
         # Deserialize provider_metadata within each tool call to typed objects
         if msg.get("tool_calls") and isinstance(msg["tool_calls"], list):
             tool_call_items = []
@@ -4054,55 +3694,6 @@ class MessageHistoryRepository(BaseRepository):
                         f"Unexpected tool_call type: {type(tc_dict)}, skipping"
                     )
             msg["tool_calls"] = tool_call_items
-
-        # Handle reasoning_info deserialization
-        if isinstance(msg.get("reasoning_info"), str):
-            try:
-                msg["reasoning_info"] = json.loads(cast("str", msg["reasoning_info"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse reasoning_info JSON for message {msg.get('internal_id')}"
-                )
-                msg["reasoning_info"] = None
-
-        # Handle attachments deserialization
-        if isinstance(msg.get("attachments"), str):
-            try:
-                msg["attachments"] = json.loads(cast("str", msg["attachments"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse attachments JSON for message {msg.get('internal_id')}"
-                )
-                msg["attachments"] = None
-
-        # Handle provider_metadata deserialization at message level
-        provider_metadata = msg.get("provider_metadata")
-        if provider_metadata:
-            if isinstance(provider_metadata, str):
-                # String case: parse JSON first
-                try:
-                    provider_metadata = json.loads(provider_metadata)
-                except json.JSONDecodeError:
-                    self._logger.warning(
-                        f"Failed to parse provider_metadata JSON for message {msg.get('internal_id')}"
-                    )
-                    provider_metadata = None
-
-            # Keep message-level provider_metadata as dict for now
-            # (it has a different structure than tool-call-level provider_metadata)
-            msg["provider_metadata"] = provider_metadata
-
-        # Handle suggested_responses deserialization
-        if isinstance(msg.get("suggested_responses"), str):
-            try:
-                msg["suggested_responses"] = json.loads(
-                    cast("str", msg["suggested_responses"])
-                )
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
-                )
-                msg["suggested_responses"] = None
 
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch

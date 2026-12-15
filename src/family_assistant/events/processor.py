@@ -28,7 +28,6 @@ from family_assistant.storage.database import (
 )
 from family_assistant.storage.events import (
     EventSourceType,
-    check_and_update_rate_limit,
     event_listeners_table,
 )
 from family_assistant.storage.types import (
@@ -231,8 +230,8 @@ class EventProcessor:
             """
             triggered: list[int] = []
             for listener in matched:
-                allowed, reason = await check_and_update_rate_limit(
-                    txn, listener["id"], listener["conversation_id"]
+                allowed, reason = await txn.events.check_and_update_rate_limit(
+                    listener["id"], listener["conversation_id"]
                 )
                 if not allowed:
                     logger.warning(f"Listener {listener['id']} rate limited: {reason}")

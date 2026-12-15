@@ -37,11 +37,15 @@ from family_assistant.indexing.tasks import handle_embed_and_store_batch
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage.database import Database
 from family_assistant.storage.email import received_emails_table
+from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import tasks_table
 from family_assistant.storage.vector import (
     DocumentEmbeddingRecord,
     DocumentRecord,
-    query_vectors,
+)
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
 )
 from family_assistant.task_worker import TaskWorker
 from family_assistant.web.app_creator import app as fastapi_app
@@ -463,12 +467,17 @@ async def test_email_indexing_and_query_e2e(
         if isinstance(visibility_labels, str):
             visibility_labels = json.loads(visibility_labels)
         assert visibility_labels == []
-        query_results = await query_vectors(
+        query_results = await query_vector_store(
             db,
-            query_embedding=query_embedding,  # Use the mock query embedding
-            embedding_model=TEST_EMBEDDING_MODEL,  # Must match the mock model name
-            limit=5,
-            filters={"source_type": "email"},  # Example filter
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="email test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_types=["email"],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
+            query_embedding=query_embedding,
         )
 
         # --- Assert ---

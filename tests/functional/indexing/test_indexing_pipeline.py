@@ -29,6 +29,7 @@ from family_assistant.indexing.processors.metadata_processors import TitleExtrac
 from family_assistant.indexing.processors.text_processors import TextChunker
 from family_assistant.indexing.tasks import handle_embed_and_store_batch
 from family_assistant.storage.database import Database
+from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import TaskPriority, tasks_table
 from family_assistant.storage.vector import (
     Document as DocumentProtocol,
@@ -36,8 +37,11 @@ from family_assistant.storage.vector import (
 from family_assistant.storage.vector import (
     DocumentEmbeddingRecord,
     add_document,
-    get_document_by_source_id,
-    query_vectors,
+    get_document_by_id,
+)
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
 )
 from family_assistant.task_worker import TaskWorker  # For running the task worker
 from family_assistant.tools.types import ToolExecutionContext
@@ -243,8 +247,8 @@ async def test_indexing_pipeline_e2e(
         # Set the ID on the protocol object so the pipeline can use it
         test_document_protocol._id = doc_db_id
 
-        original_doc_record = await get_document_by_source_id(
-            db_context_for_pipeline, doc_source_id
+        original_doc_record = await get_document_by_id(
+            db_context_for_pipeline, doc_db_id
         )
         assert_that(original_doc_record).is_not_none()
         assert original_doc_record is not None  # For type checker
@@ -339,11 +343,16 @@ async def test_indexing_pipeline_e2e(
         )
         query_embedding = query_vector_result.embeddings[0]
 
-        search_results = await query_vectors(
+        search_results = await query_vector_store(
             db_context_for_asserts,
-            query_embedding,
-            TEST_EMBEDDING_MODEL_NAME,
-            limit=1,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query=query_text_for_chunk,
+                embedding_model=TEST_EMBEDDING_MODEL_NAME,
+                limit=1,
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
+            query_embedding=query_embedding,
         )
         assert_that([
             (res["document_id"], res["embedding_source_content"])
@@ -435,8 +444,8 @@ async def test_indexing_pipeline_pdf_processing(
         # Set the ID on the protocol object so the pipeline can use it
         test_document_protocol._id = doc_db_id
 
-        original_doc_record = await get_document_by_source_id(
-            db_context_for_pipeline, doc_source_id
+        original_doc_record = await get_document_by_id(
+            db_context_for_pipeline, doc_db_id
         )
         assert_that(original_doc_record).is_not_none()
         assert original_doc_record is not None  # For type checker
