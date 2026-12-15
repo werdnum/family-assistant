@@ -291,3 +291,7 @@ def test_tool_call_reviewer_always_renders_ask_user_question_and_human_answers()
     assert "ios_notification" in prompt
     assert "Yes, send to bob@example.com" in prompt
     assert "structured questions the assistant asked the user" in prompt
+    assert "previously refused or flagged for confirmation" in prompt
+    assert "previously refused or flagged for confirmation" in str(
+        review_messages[0].content
+    )

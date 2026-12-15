@@ -6,7 +6,7 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
-from sqlalchemy import and_, insert, select, update
+from sqlalchemy import and_, insert, or_, select, update
 
 from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.repositories.base import BaseRepository
@@ -153,6 +153,7 @@ class UserQuestionsRepository(BaseRepository):
         conversation_id: str,
         *,
         subconversation_id: str | None = None,
+        include_root_conversation: bool = False,
         limit: int = 20,
     ) -> list[UserQuestionRow]:
         """List human-answered (or directly replied) questions in a conversation, oldest first."""
@@ -163,6 +164,13 @@ class UserQuestionsRepository(BaseRepository):
         ]
         if subconversation_id is None:
             conditions.append(user_questions_table.c.subconversation_id.is_(None))
+        elif include_root_conversation:
+            conditions.append(
+                or_(
+                    user_questions_table.c.subconversation_id == subconversation_id,
+                    user_questions_table.c.subconversation_id.is_(None),
+                )
+            )
         else:
             conditions.append(
                 user_questions_table.c.subconversation_id == subconversation_id

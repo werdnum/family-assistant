@@ -82,6 +82,7 @@ from family_assistant.services.review_rejection_notice import (
 from family_assistant.services.tool_call_review import (
     ACTION_REVIEW_VERDICTS,
     GATED_EXTERNAL_FUNCTIONS,
+    MAX_EARLIER_REQUEST_AGE,
     DelegatingPolicyContext,
     HumanConfirmationDecision,
     HumanQuestionAnswer,
@@ -2341,6 +2342,23 @@ class TaintTrackingToolsProvider(ToolsProvider):
                     )
                 elif review_result.verdict is ToolCallReviewVerdict.DENY:
                     decision = withheld(review_result.reason)
+                elif (
+                    enforce
+                    and not review_result.used_fallback
+                    and ToolCallReviewVerdict.ALLOW
+                    in self._review_constraints(
+                        taint_evaluation=evaluation,
+                        static_evaluation=None,
+                        include_observe_taint_constraints=True,
+                    ).available_verdicts
+                    and not self._is_unattended_review_run(context)
+                ):
+                    decision = withheld(
+                        await self._steer_to_ask_instruction(
+                            context=context,
+                            reason=review_result.reason,
+                        )
+                    )
                 else:
                     decision = await confirmed(review_result.reason)
         elif requested is TaintPolicyOutcome.CONFIRM:
@@ -3085,6 +3103,40 @@ class TaintTrackingToolsProvider(ToolsProvider):
                     if context.taint_tracker is not None
                     else None
                 )
+                if self._should_steer_confirm_to_ask(
+                    context=context,
+                    constraints=constraints,
+                    review_result=review_result,
+                ):
+                    await self._record_taint_audit_event(
+                        context=context,
+                        event_type="tool_call_review_confirmation",
+                        tool_name=name,
+                        tool_call_id=call_id,
+                        sink_class=sink_class.value,
+                        state=state,
+                        requested_outcome=ToolCallReviewVerdict.CONFIRM.value,
+                        effective_outcome="confirm_steered_to_ask",
+                        mode=evaluation.mode.value if evaluation is not None else None,
+                        reason=review_result.reason,
+                        arguments_summary=_summarize_tool_arguments(
+                            arguments,
+                            safe_keys=_descriptor_argument_keys(descriptor),
+                        ),
+                        review_verdict=ToolCallReviewVerdict.CONFIRM.value,
+                        review_status="confirm_steered_to_ask",
+                        review_latency_ms=None,
+                    )
+                    if context.taint_tracker is not None:
+                        context.tool_result_taint_metadata[
+                            call_id or descriptor.name
+                        ] = context.taint_tracker.snapshot().to_metadata()
+                    return await self._review_steer_to_ask_result(
+                        descriptor=descriptor,
+                        arguments=arguments,
+                        context=context,
+                        result=review_result,
+                    )
                 confirmation_result = await self._request_review_confirmation(
                     descriptor=descriptor,
                     arguments=arguments,
@@ -3903,6 +3955,8 @@ class TaintTrackingToolsProvider(ToolsProvider):
             result=result,
             mode=taint_evaluation.mode if taint_evaluation is not None else None,
             enforce_constraints=enforce_constraints,
+            human_decision_count=len(human_decisions),
+            human_question_answer_count=len(human_question_answers),
         )
         result = result.model_copy(update={"audit_event_id": audit_event_id})
         review_state = context.tool_call_review_state
@@ -3917,12 +3971,20 @@ class TaintTrackingToolsProvider(ToolsProvider):
             and not result.used_fallback
             and not (
                 result.verdict is ToolCallReviewVerdict.CONFIRM
-                and self._review_confirmation_unavailable(descriptor, context)
+                and (
+                    self._review_confirmation_unavailable(descriptor, context)
+                    or self._should_steer_confirm_to_ask(
+                        context=context,
+                        constraints=constraints,
+                        review_result=result,
+                    )
+                )
             )
         ):
             # A non-escalatable deny, a fallback verdict (for example a timeout
-            # falling back to confirm), or an undeliverable confirm neither
-            # increments nor resets the denial streak.
+            # falling back to confirm), a steer-to-ask confirm, or an
+            # undeliverable confirm neither increments nor resets the denial
+            # streak.
             review_state.forecast_consecutive_denials = 0
             if not forecast:
                 review_state.consecutive_denials = 0
@@ -3936,20 +3998,27 @@ class TaintTrackingToolsProvider(ToolsProvider):
     ) -> tuple[HumanConfirmationDecision, ...]:
         """Human decisions on confirmations for the tool calls the reviewer can see.
 
-        Keyed by the tool call ids in the reviewed history, so the window is
-        exactly the one the reviewer already reads.
+        Keyed by the tool call ids in the reviewed history, plus sibling
+        subconversation decisions in the same conversation within the history
+        window when running inside a delegated subconversation.
         """
         tool_call_ids = [
             tool_call.id
             for message in messages
             for tool_call in getattr(message, "tool_calls", None) or ()
         ]
-        if not tool_call_ids:
+        include_subconversations_since = (
+            (context.clock or SystemClock()).now() - MAX_EARLIER_REQUEST_AGE
+            if context.subconversation_id is not None
+            else None
+        )
+        if not tool_call_ids and include_subconversations_since is None:
             return ()
         rows = await context.db_context.confirmation_requests.list_human_decisions_for_tool_calls(
             tool_call_ids=tool_call_ids,
             interface_type=context.interface_type,
             conversation_id=context.conversation_id,
+            include_subconversations_since=include_subconversations_since,
         )
         decisions: list[HumanConfirmationDecision] = []
         for row in rows:
@@ -3984,6 +4053,7 @@ class TaintTrackingToolsProvider(ToolsProvider):
         rows = await context.db_context.user_questions.list_answered_for_conversation(
             conversation_id=context.conversation_id,
             subconversation_id=context.subconversation_id,
+            include_root_conversation=context.subconversation_id is not None,
         )
         recorded: list[HumanQuestionAnswer] = []
         for row in rows:
@@ -4450,6 +4520,8 @@ class TaintTrackingToolsProvider(ToolsProvider):
         result: ToolCallReviewResult,
         mode: TaintPolicyMode | None,
         enforce_constraints: ToolCallReviewConstraints | None,
+        human_decision_count: int = 0,
+        human_question_answer_count: int = 0,
     ) -> str:
         review_context: TaintAuditReviewContext = {
             "delegating_contexts": [
@@ -4461,6 +4533,9 @@ class TaintTrackingToolsProvider(ToolsProvider):
             "fallback_verdict": constraints.fallback_verdict.value,
             "used_fallback": result.used_fallback,
             "destination_echo": destination_echo,
+            "reviewer_revision": self._reviewer_revision(),
+            "human_decision_count": human_decision_count,
+            "human_question_answer_count": human_question_answer_count,
         }
         if result.watched_tools:
             review_context["watched_tools"] = list(result.watched_tools)
@@ -4540,6 +4615,104 @@ class TaintTrackingToolsProvider(ToolsProvider):
             review_status=ToolCallReviewStatus.CONFINED_EXEMPTION.value,
             review_context=review_context,
         )
+
+    @staticmethod
+    def _is_unattended_review_run(context: ToolExecutionContext) -> bool:
+        trigger = context.tool_call_review_trigger
+        return (
+            trigger is not None and trigger.started_by == "stored_definition"
+        ) or context.interface_type == "email"
+
+    @classmethod
+    def _should_steer_confirm_to_ask(
+        cls,
+        *,
+        context: ToolExecutionContext,
+        constraints: ToolCallReviewConstraints,
+        review_result: ToolCallReviewResult,
+    ) -> bool:
+        """Whether a reviewer ``confirm`` steers to asking rather than Approve/Reject."""
+        return (
+            review_result.verdict is ToolCallReviewVerdict.CONFIRM
+            and not review_result.used_fallback
+            and ToolCallReviewVerdict.ALLOW in constraints.available_verdicts
+            and not cls._is_unattended_review_run(context)
+            and not context.in_script
+            and context.script_execution is None
+        )
+
+    async def _has_ask_user_question(self, context: ToolExecutionContext) -> bool:
+        if context.interface_type in {"voice", "telephone"}:
+            return False
+        ask_descriptor = await self._descriptor_provider.get_tool_descriptor(
+            "ask_user_question"
+        )
+        if ask_descriptor is None:
+            return True
+        policy = find_provider_by_type(
+            self.wrapped_provider, PolicyEnforcingToolsProvider
+        )
+        if policy is None:
+            return True
+        return (
+            policy.policy_engine.evaluate_for_advertisement(
+                ask_descriptor, can_confirm=True
+            ).decision
+            is not ToolPolicyDecision.DENY
+        )
+
+    async def _steer_to_ask_instruction(
+        self,
+        *,
+        context: ToolExecutionContext,
+        reason: str,
+    ) -> str:
+        if context.subconversation_id is not None:
+            return (
+                f"{reason} Do not retry this action in this delegated run. Stop and "
+                "report what decision or approval is needed back to the calling "
+                "conversation (including the concrete action, targets/recipients, "
+                "parameters, and risks) so the calling agent can decide or ask "
+                "the user and resume this delegation."
+            )
+        if await self._has_ask_user_question(context):
+            return (
+                f"{reason} Ask the user with `ask_user_question` before retrying "
+                "this action: explain in plain language what you want to do, why, "
+                "and any concrete details (recipients, targets, changes, or "
+                "amounts). Offer clear options such as 'Go ahead', 'Go ahead with "
+                "changes' (with free-text input enabled), and \"Don't do this\" "
+                "(plus 'Yes, for all of these' if the same action will repeat)."
+            )
+        return (
+            f"{reason} Ask the user clearly before retrying this action, stating "
+            "what you want to do, why, and any concrete details (recipients, "
+            "targets, changes, or amounts)."
+        )
+
+    async def _review_steer_to_ask_result(
+        self,
+        *,
+        descriptor: ToolDescriptor,
+        arguments: Mapping[str, object],
+        context: ToolExecutionContext,
+        result: ToolCallReviewResult,
+    ) -> ToolResult:
+        instruction = await self._steer_to_ask_instruction(
+            context=context,
+            reason=result.reason,
+        )
+        parts = [f"{ACTION_BLOCKED_PREFIX} for tool '{descriptor.name}': {instruction}"]
+        stored_change = await describe_stored_definition_change(
+            descriptor, context.db_context, arguments
+        )
+        if stored_change is not None and stored_change.field_diffs:
+            diff_text = "\n\n".join(stored_change.field_diffs)
+            parts.append(
+                f"System-rendered diff for {stored_change.subject} "
+                f"(include as detail when asking):\n```diff\n{diff_text}\n```"
+            )
+        return ToolResult(text="\n\n".join(parts), attachments=None)
 
     def _review_denial_result(
         self,

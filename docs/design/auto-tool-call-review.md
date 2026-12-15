@@ -26,8 +26,11 @@ deterministic floor lives* — and adds the static-policy and browser-action int
 
 Build one shared **tool-call reviewer**: a non-agentic, single-shot model invocation that examines a
 proposed tool call together with deterministically selected trusted context and returns a structured
-verdict — `allow`, `confirm` (escalate to the existing durable confirmation machinery), or `deny` (a
-structured refusal the agent can route around). It is invoked from three places:
+verdict — `allow`, `confirm`, or `deny`. In unattended runs and on policy floors where `allow` is
+excluded, `confirm` escalates to the existing durable Approve/Reject confirmation machinery; in
+interactive and delegated runs without a floor, a reviewer `confirm` returns a structured deny
+carrying the reason and telling the model to ask (`ask_user_question` at top level, or stop and
+report to the calling conversation when delegated). It is invoked from three places:
 
 1. **Runtime taint policy** — a new `adjudicate` matrix outcome, replacing most of the `confirm` and
    `deny` cells in the shipped default matrix.
@@ -301,14 +304,52 @@ It is an upgrade, not a prerequisite.
 ### Verdicts
 
 - `allow` — execute; the structured verdict and resolution status are written to the audit trail.
-- `confirm` — escalate to the existing durable confirmation machinery. The reviewer's reason is
-  included in the rendered confirmation so the human sees *why* — this is what turns a generic
-  "approve this tool call?" into "this message quotes your notes and goes to an address that appears
-  nowhere in your request". A live confirmation for a non-tool named sink (a profile or brokered
-  request) also renders the complete request payload; a payload that cannot be rendered faithfully
-  is refused, and one that merely does not fit the channel is routed to a channel that can show it,
-  rather than offering a truncated approval (see
-  [confirmation-prompt-capacity.md](confirmation-prompt-capacity.md)).
+- `confirm` — the reviewer found the call plausible but needing human judgment or clarification.
+  - **Interactive turns** (top-level user-facing runs where `ask_user_question` is available and
+    `allow` is in the verdict space): returns a structured deny carrying the reviewer's reason (and
+    any system-rendered diff/change detail) and instructing the model to ask the user with
+    `ask_user_question` (plain language, options go ahead / go ahead with changes via free text /
+    don't, plus "yes, for all of these" when the same action will repeat). No Approve/Reject prompt
+    is raised.
+  - **Delegated runs** (`subconversation_id` set, `allow` in the verdict space): returns a
+    structured deny telling the inner agent not to retry and to stop and report the decision needed
+    back to the calling conversation. The outer agent answers from trusted context if already
+    authorized, or asks the user via `ask_user_question` and resumes with `resume_delegation_id`.
+  - **Cases that keep hard Approve/Reject**:
+    1. **Static policy confirm floors and taint confirm floors** (`allow` excluded from
+       `available_verdicts`, e.g., static `confirm` rules, `operator_minimum: confirm`, or floored
+       `adjudicate` cells — because `ask_user_question` relies on a follow-up `allow` verdict, which
+       a floor forbids).
+    2. **`HUMAN_CONFIRMED` definition cures** when a floored or unattended executable-persistence
+       gate requires sighted human attestation (unfloored interactive and delegated definition
+       writes steer to `ask_user_question` / the calling conversation and cure via `judge_allowed`
+       on the follow-up `allow`).
+    3. **Unattended runs** (`started_by == "stored_definition"` — event listeners, scheduled
+       automations, reminders, scripts — and `email` intake), which have no interactive user to
+       answer `ask_user_question` and keep deferred Approve/Reject for eligible tools or
+       `confirm_undeliverable` otherwise.
+    4. **Reviewer fallbacks** (`used_fallback=True`: timeout, provider error, disabled, budget
+       exhausted, oversized >32k tokens, or malformed output), because re-asking via
+       `ask_user_question` would hit the same fallback (e.g., disabled, error, or oversized input)
+       on retry, whereas Approve/Reject runs directly once approved without a second reviewer pass.
+    5. **Denial escalation** (3 consecutive or 20 total hard model `deny` verdicts), which keeps a
+       single summarizing Approve/Reject confirmation (or terminates when unavailable).
+    6. **Non-tool named sinks and in-script watched calls** (`authorize_taint_sink`, e.g.,
+       `profile:<id>`, `keychute_http_request`), watched calls inside a running `allow_watched`
+       script, and interactive surfaces without `ask_user_question` (such as telephone/voice), where
+       no `ask_user_question` tool call can be issued mid-execution.
+  - **Follow-up after a human yes**: the reviewer prompt explicitly treats a human's direct yes (in
+    `trusted_conversation`, `trusted_originating_request`, or `human_question_answers`) that covers
+    a proposed action — including one previously refused or flagged for confirmation — as
+    authorizing `allow` within the scope the human agreed to (including any requested changes). A
+    vague question that omits the concrete action, target, or risk does not grant authority.
+  - **Hard prompt rendering**: where durable Approve/Reject remains, the reviewer's reason is
+    included in the prompt shown to the human (while stripped from `prompt_shown` when past human
+    decisions are fed back to the reviewer, so the reviewer does not treat its own prior concern as
+    precedent). A live confirmation for a non-tool named sink also renders the complete request
+    payload; a payload that cannot be rendered faithfully is refused, and one that merely does not
+    fit the channel is routed to a channel that can show it, rather than offering a truncated
+    approval (see [confirmation-prompt-capacity.md](confirmation-prompt-capacity.md)).
 - `deny` — a structured deny-and-continue tool result stating what was blocked, why, and what safer
   route exists. The model continues; hard errors are reserved for explicit floors.
 
@@ -333,11 +374,15 @@ intentionally the complete durable record.
 
 Adopted from the risk document: after 3 consecutive denied calls or a configured per-turn total, the
 pattern converts to a single summarizing human confirmation, or ends the turn with an explanation in
-unattended contexts. A per-turn review budget caps model spend; exceeding it resolves remaining
-gated calls at their fallback outcomes. In `observe` mode the threshold is forecast rather than
-acted on: taint-only denials count toward it, and crossing it records the escalation enforce would
-make without prompting or ending the turn. Those denials are counted apart from the live streak, so
-a verdict that binds nothing cannot trip a real escalation of a static `review` rule.
+unattended contexts. Only hard model `deny` verdicts count toward this streak: steer-to-ask
+`confirm` verdicts, `confirm_undeliverable`, and fallback verdicts neither increment nor reset the
+consecutive-denial counter, so parallel batches of calls needing `ask_user_question` can be bundled
+into one prompt without tripping the circuit breaker. A per-turn review budget caps model spend;
+exceeding it resolves remaining gated calls at their fallback outcomes (preserving hard
+Approve/Reject when the fallback is `confirm`). In `observe` mode the threshold is forecast rather
+than acted on: taint-only denials count toward it, and crossing it records the escalation enforce
+would make without prompting or ending the turn. Those denials are counted apart from the live
+streak, so a verdict that binds nothing cannot trip a real escalation of a static `review` rule.
 
 **Deliberate v1 simplification:** escalation counters are turn-local and in-memory. A delegated run
 restarts them, so repeated fan-out can duck the threshold until the serialized-taint-schema
@@ -481,10 +526,18 @@ integration's registration gate is one of the places floors are not optional.
 
 `TaintTrackingToolsProvider.execute_tool` and `authorize_taint_sink` handle the new outcome: on
 `adjudicate`, assemble the review input from the execution context and taint state, invoke the
-reviewer, then apply the verdict through the same paths that exist today — `confirm` enters
-`_request_taint_confirmation` with the reviewer's reason attached, `deny` returns the structured
-deny-and-continue result rather than raising, and `allow` proceeds with an audit row. The
-deny-and-continue result and its escalation counters follow the risk document's semantics.
+reviewer, then apply the verdict: in interactive and delegated runs without a floor or fallback,
+`confirm` returns a structured steer-to-ask deny result (`ask_user_question` at top level, or stop
+and report when delegated) rather than raising Approve/Reject; unattended runs, floored cells,
+fallbacks, and non-tool named sinks enter `_request_taint_confirmation` /
+`_request_named_sink_confirmation` with the reviewer's reason attached, `deny` returns the
+structured deny-and-continue result rather than raising, and `allow` proceeds with an audit row.
+When a delegated run resumes after the outer conversation answered `ask_user_question`, the inner
+reviewer sees both the joined `trusted_originating_request` and root-conversation
+`human_question_answers`; an untainted outer agent's `delegated_brief` renders as a trusted trigger
+definition, whereas a tainted outer agent's brief remains non-authoritative context so it must ask
+the user when existing human requests or answers do not cover the action. The deny-and-continue
+result and its escalation counters follow the risk document's semantics.
 
 ## Integration 2: static tool policy
 
@@ -507,10 +560,12 @@ Semantics:
   under `review` they remain usable and only genuinely suspicious calls fail there.
 
 - **Execution**: the reviewer is invoked with the same input contract, the matched rule as the
-  delegating context, and the static layer's guidance. A `confirm` verdict uses the ordinary
-  confirmation flow; in a context with no live confirmation channel it becomes a deferred durable
-  confirmation where the call is independent and terminal (the fire-and-forget sends and filings the
-  risk document's deferral rules already scope), and degrades to deny-and-continue otherwise.
+  delegating context, and the static layer's guidance. In interactive and delegated runs without a
+  floor or fallback, a `confirm` verdict steers to `ask_user_question` or reports to the calling
+  conversation; in unattended runs or fallbacks it uses the ordinary confirmation flow, becoming a
+  deferred durable confirmation where the call is independent and terminal (the fire-and-forget
+  sends and filings the risk document's deferral rules already scope) and degrading to
+  `confirm_undeliverable` otherwise.
 
 - **Layering**: `review` is an ordinary decision value in the existing priority system — profiles
   and operators place it with the same offsets and tie-breaking as today. No new lattice is needed

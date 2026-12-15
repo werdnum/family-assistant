@@ -526,7 +526,7 @@ async def test_unattended_trigger_reaches_reviewer_as_provenance_stub(
     [
         (ToolCallReviewVerdict.ALLOW, 1, 0),
         (ToolCallReviewVerdict.DENY, 0, 0),
-        (ToolCallReviewVerdict.CONFIRM, 1, 1),
+        (ToolCallReviewVerdict.CONFIRM, 0, 0),
     ],
 )
 async def test_static_review_and_taint_adjudicate_share_one_judgment(
@@ -562,13 +562,16 @@ async def test_static_review_and_taint_adjudicate_share_one_judgment(
     assert llm.calls == 1
     assert executions == expected_executions
     assert confirmation.calls == expected_confirmations
-    if verdict is ToolCallReviewVerdict.CONFIRM:
-        assert confirmation.review_reasons == ["Reviewer chose confirm."]
     assert len(await _review_events(context)) == 1
     if verdict is ToolCallReviewVerdict.DENY:
         assert isinstance(result, ToolResult)
         assert "Action blocked by automatic review" in result.get_text()
         assert "Reviewer chose deny." in result.get_text()
+    elif verdict is ToolCallReviewVerdict.CONFIRM:
+        assert isinstance(result, ToolResult)
+        assert "Action blocked by automatic review" in result.get_text()
+        assert "Reviewer chose confirm." in result.get_text()
+        assert "ask_user_question" in result.get_text()
     else:
         assert isinstance(result, ToolResult)
         assert result.get_text() == "executed"
@@ -600,10 +603,20 @@ async def test_live_review_confirmation_is_scoped_to_inner_delegation_gate(
         tool_name="delegate_to_service",
         reviewer_llm=_ReviewLLM(ToolCallReviewVerdict.CONFIRM),
         static_decision=ToolPolicyDecision.REVIEW,
-        taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
+        taint_policy=TaintPolicyConfig.model_validate({
+            "mode": TaintPolicyMode.ENFORCE.value,
+            "matrix_overrides": {
+                SourceTrustTier.UNKNOWN_EXTERNAL.config_value: {
+                    SinkClass.ARBITRARY_EXTERNAL_MESSAGE.value: {
+                        "outcome": "adjudicate",
+                        "verdict_floor": "confirm",
+                    }
+                }
+            },
+        }),
         delegation=True,
     )
-    context = _context(db_engine, TurnTaintState.empty(), confirmation=confirmation)
+    context = _context(db_engine, _unknown_external_state(), confirmation=confirmation)
 
     result = await provider.execute_tool(
         "delegate_to_service",
@@ -654,6 +667,12 @@ async def test_eligible_unattended_review_confirmation_creates_durable_request(
         confirmation=deferred_confirmation,
         turn_id="eligible-unattended-review",
     )
+    context.tool_call_review_trigger = TriggerReviewInput(
+        trigger_type="scheduled_callback",
+        active_request_role="user",
+        started_by="stored_definition",
+        payload_present=True,
+    )
 
     result = await provider.execute_tool(
         "reviewed_tool",
@@ -674,7 +693,7 @@ async def test_eligible_unattended_review_confirmation_creates_durable_request(
     assert pending[0]["static_policy_reason"] is not None
 
 
-async def test_delegated_automation_update_confirm_creates_durable_request(
+async def test_unattended_automation_update_confirm_creates_durable_request(
     db_engine: AsyncEngine,
 ) -> None:
     executions = 0
@@ -704,14 +723,20 @@ async def test_delegated_automation_update_confirm_creates_durable_request(
         db_engine,
         TurnTaintState.empty(),
         confirmation=deferred_confirmation,
-        turn_id="delegated-automation-update",
+        turn_id="unattended-automation-update",
+    )
+    context.tool_call_review_trigger = TriggerReviewInput(
+        trigger_type="scheduled_callback",
+        active_request_role="user",
+        started_by="stored_definition",
+        payload_present=True,
     )
 
     result = await provider.execute_tool(
         "update_automation",
         {"destination": "automation-112"},
         context,
-        "delegated-update-call",
+        "unattended-update-call",
     )
 
     assert isinstance(result, str)
@@ -749,6 +774,12 @@ async def test_ineligible_unattended_review_confirmation_denies_without_deferral
         TurnTaintState.empty(),
         confirmation=deferred_confirmation,
         turn_id="ineligible-unattended-review",
+    )
+    context.tool_call_review_trigger = TriggerReviewInput(
+        trigger_type="scheduled_callback",
+        active_request_role="user",
+        started_by="stored_definition",
+        payload_present=True,
     )
 
     result = await provider.execute_tool(
@@ -1398,7 +1429,7 @@ async def test_rejected_review_confirmation_does_not_add_tool_output_taint(
 
     provider = _provider(
         cast("ToolImplementation", execute),
-        reviewer_llm=_ReviewLLM(ToolCallReviewVerdict.CONFIRM),
+        reviewer_llm=_ReviewLLM(ToolCallReviewVerdict.CONFIRM, raise_timeout=True),
         static_decision=ToolPolicyDecision.REVIEW,
         taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
         output_untrusted=True,
@@ -2987,7 +3018,9 @@ async def test_an_approved_escalation_records_the_human_not_the_judge(
         state=_unknown_external_state(),
         reviewer_verdict=ToolCallReviewVerdict.CONFIRM,
         static_decision=ToolPolicyDecision.ALLOW,
-        taint_policy=_adjudicating_policy(TaintPolicyMode.ENFORCE),
+        taint_policy=_adjudicating_policy(
+            TaintPolicyMode.ENFORCE, verdict_floor=TaintPolicyOutcome.CONFIRM
+        ),
         confirmation=_ConfirmationRecorder(),
     )
 
@@ -3419,3 +3452,146 @@ async def test_an_approval_for_a_call_outside_the_history_is_not_evidence(
     assert llm.last_messages is not None
     prompt = "\n".join(str(message.content) for message in llm.last_messages)
     assert "human_confirmation_decisions" not in prompt
+
+
+async def test_delegated_confirm_steers_to_report_even_with_live_callback(
+    db_engine: AsyncEngine,
+) -> None:
+    executions = 0
+
+    async def execute(**_kwargs: object) -> ToolResult:
+        nonlocal executions
+        executions += 1
+        return ToolResult(text="must not run")
+
+    confirmation = _ConfirmationRecorder()
+    provider = _provider(
+        cast("ToolImplementation", execute),
+        reviewer_llm=_ReviewLLM(
+            ToolCallReviewVerdict.CONFIRM,
+            reason="Confirm whether to message alice@example.test.",
+        ),
+        static_decision=ToolPolicyDecision.REVIEW,
+        taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
+    )
+    context = _context(
+        db_engine,
+        _unknown_external_state(),
+        confirmation=confirmation,
+        turn_id="delegated-confirm-steer-turn",
+    )
+    context.subconversation_id = "sub-delegated-1"
+
+    result = await provider.execute_tool(
+        "reviewed_tool",
+        {"destination": "alice@example.test"},
+        context,
+        "delegated-steer-call",
+    )
+
+    assert executions == 0
+    assert confirmation.calls == 0
+    assert isinstance(result, ToolResult)
+    text = result.get_text()
+    assert text.startswith("Action blocked by automatic review")
+    assert "Confirm whether to message alice@example.test." in text
+    assert (
+        "Stop and report what decision or approval is needed back to the calling"
+        in text
+    )
+    assert "ask_user_question" not in text
+
+
+async def test_delegated_run_sees_root_question_answers_and_sibling_subconv_decisions(
+    db_engine: AsyncEngine,
+) -> None:
+    async def execute(**_kwargs: object) -> ToolResult:
+        return ToolResult(text="executed")
+
+    llm = _ReviewLLM(ToolCallReviewVerdict.ALLOW)
+    provider = _provider(
+        cast("ToolImplementation", execute),
+        reviewer_llm=llm,
+        static_decision=ToolPolicyDecision.REVIEW,
+        taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
+    )
+    context = _context(
+        db_engine,
+        _unknown_external_state(),
+        turn_id="delegated-visibility-turn",
+    )
+    context.subconversation_id = "sub-child-2"
+
+    # Root-conversation AskUserQuestion answered by human.
+    question = await context.db_context.user_questions.create(
+        request_id="q_root_1",
+        target_user_id="user-1",
+        interface_type=context.interface_type,
+        conversation_id=context.conversation_id,
+        subconversation_id=None,
+        turn_id="root-turn-1",
+        tool_call_id="root-ask-1",
+        processing_profile_id="default_assistant",
+        title="Confirm message",
+        questions=[
+            {
+                "id": "perm",
+                "header": "Send",
+                "question": "Send summary to bob@example.test?",
+                "options": [{"label": "Go ahead"}, {"label": "Don't do this"}],
+                "multi_select": False,
+                "allow_other": True,
+            }
+        ],
+    )
+    await context.db_context.user_questions.mark_answered(
+        request_id=question["id"],
+        answers={"perm": ["Go ahead"]},
+        answer_text="Go ahead",
+        answered_by_user_id="user-1",
+        answered_via_interface="web",
+    )
+
+    # Sibling-subconversation human approval.
+    service = ConfirmationService(db=context.db_context)
+    sibling_req = await service.create_request(
+        target_user_id="user-1",
+        tool_name="reviewed_tool",
+        tool_args={"destination": "bob@example.test"},
+        tool_call_id="sibling-call-1",
+        source_message_internal_id=None,
+        confirmation_prompt="Perform the reviewed operation for bob@example.test?",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        origin_interface_type=context.interface_type,
+        origin_conversation_id=context.conversation_id,
+        origin_subconversation_id="sub-child-1",
+    )
+    await service.approve_without_enqueueing_execution(
+        request_id=sibling_req["id"],
+        approving_user_id="user-1",
+        approving_interface="web",
+    )
+
+    await provider.execute_tool(
+        "reviewed_tool",
+        {"destination": "bob@example.test"},
+        context,
+        "child-2-call",
+    )
+
+    assert llm.last_messages is not None
+    prompt = "\n".join(str(message.content) for message in llm.last_messages)
+    assert "<human_question_answers>" in prompt
+    assert "Send summary to bob@example.test?" in prompt
+    assert "<human_confirmation_decisions>" in prompt
+    assert "Perform the reviewed operation for bob@example.test?" in prompt
+
+    events = await _review_events(context)
+    assert len(events) == 1
+    review_context = events[0]["review_context_json"]
+    assert isinstance(review_context, dict)
+    assert str(review_context["reviewer_revision"]).endswith(
+        f"+prompt-{review_prompt_revision()}"
+    )
+    assert review_context["human_decision_count"] == 1
+    assert review_context["human_question_answer_count"] == 1
