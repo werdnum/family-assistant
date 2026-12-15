@@ -14,7 +14,17 @@ import pytest
 
 from family_assistant.config_models import AppConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
-from family_assistant.llm import LLMOutput, ToolCallFunction, ToolCallItem
+from family_assistant.llm import (
+    LLMOutput,
+    ToolCallFunction,
+    ToolCallItem,
+)
+from family_assistant.llm.messages import (
+    AssistantMessage,
+    ImageUrlContentPart,
+    TextContentPart,
+    UserMessage,
+)
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.processing.attachments import AttachmentSelectionError
 from family_assistant.security.taint import TurnTaintState
@@ -23,6 +33,11 @@ from family_assistant.services.attachment_registry import (
     AttachmentRegistry,
 )
 from family_assistant.storage.database import Database
+from family_assistant.tools.infrastructure import LocalToolsProvider, ToolsProvider
+from family_assistant.tools.types import (
+    ToolAttachment,
+    ToolResult,
+)
 from tests.mocks.mock_llm import (  # pylint: disable=no-name-in-module
     MatcherArgs,
     RuleBasedMockLLMClient,
@@ -118,6 +133,7 @@ class TestSelectAttachmentsForResponse:
         llm_client: RuleBasedMockLLMClient,
         app_config: AppConfig,
         attachment_registry: AttachmentRegistry | None,
+        tools_provider: ToolsProvider | None = None,
     ) -> ProcessingService:
         service_config = ProcessingServiceConfig(
             id="test_profile",
@@ -131,11 +147,12 @@ class TestSelectAttachmentsForResponse:
 
         service = ProcessingService(
             llm_client=llm_client,
-            tools_provider=MockToolsProvider(),
+            tools_provider=tools_provider or MockToolsProvider(),
             service_config=service_config,
             context_providers=[],
             server_url=None,
             app_config=app_config,
+            attachment_registry=attachment_registry,
         )
         service.attachment_processor.attachment_registry = attachment_registry
         return service
@@ -402,3 +419,190 @@ class TestSelectAttachmentsForResponse:
                 acting_user_id=None,
                 llm_client=service.llm_client,
             )
+
+    @pytest.mark.asyncio
+    async def test_multimodal_user_message_triggers_attachment_selection(
+        self,
+        app_config: AppConfig,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """Multimodal UserMessage content (ImageUrlContentPart + TextContentPart)
+        must extract original_query and run select_for_response when pending
+        attachments exceed attachment_selection_threshold."""
+        app_config.attachment_selection_threshold = 2
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
+        selected_id = pending_ids[1]
+
+        async def _fetch_receipts() -> ToolResult:
+            return ToolResult(
+                text="Found 4 candidate receipts",
+                attachments=[
+                    ToolAttachment(
+                        mime_type="image/jpeg",
+                        attachment_id=aid,
+                        description=f"Receipt {idx}",
+                    )
+                    for idx, aid in enumerate(pending_ids, start=1)
+                ],
+            )
+
+        receipt_tools = LocalToolsProvider(
+            definitions=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "fetch_receipts",
+                        "description": "Fetch candidate receipt images.",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            implementations={"fetch_receipts": _fetch_receipts},
+        )
+
+        def _is_selection_call(kwargs: MatcherArgs) -> bool:
+            tools = kwargs.get("tools") or []
+            return any(
+                t.get("function", {}).get("name") == "attach_to_response" for t in tools
+            )
+
+        def _has_tool_result(kwargs: MatcherArgs) -> bool:
+            return any(m.role == "tool" for m in kwargs.get("messages", []))
+
+        llm_client = RuleBasedMockLLMClient(
+            rules=[
+                (_is_selection_call, _attach_call({"attachment_ids": [selected_id]})),
+                (
+                    _has_tool_result,
+                    LLMOutput(content="Here is the matching receipt."),
+                ),
+                (
+                    lambda _kwargs: True,
+                    LLMOutput(
+                        content="Let me look up your receipts.",
+                        tool_calls=[
+                            ToolCallItem(
+                                id="call_fetch_1",
+                                type="function",
+                                function=ToolCallFunction(
+                                    name="fetch_receipts", arguments={}
+                                ),
+                            )
+                        ],
+                    ),
+                ),
+            ]
+        )
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            tools_provider=receipt_tools,
+        )
+
+        db_context = Database(engine=db_engine)
+        result = await service.handle_chat_interaction(
+            db_context=db_context,
+            interface_type="web",
+            conversation_id="multimodal-attachment-selection",
+            trigger_content_parts=[
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+                },
+                {
+                    "type": "text",
+                    "text": "Find the receipt matching this photo",
+                },
+            ],
+            trigger_interface_message_id=None,
+            user_name="Test User",
+        )
+
+        assert result.attachment_ids == [selected_id]
+        selection_calls = [
+            call
+            for call in llm_client.get_calls()
+            if _is_selection_call(call["kwargs"])
+        ]
+        assert len(selection_calls) == 1
+        selection_messages = selection_calls[0]["kwargs"]["messages"]
+        selection_prompt = "\n".join(
+            msg.content for msg in selection_messages if isinstance(msg.content, str)
+        )
+        assert "Find the receipt matching this photo" in selection_prompt
+
+    @pytest.mark.asyncio
+    async def test_build_done_metadata_multimodal_multiple_parts_and_image_only_fallback(
+        self,
+        app_config: AppConfig,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """Joining multiple TextContentParts skips blank parts and falls back to an
+        earlier UserMessage when the newest UserMessage contains only images."""
+        app_config.attachment_selection_threshold = 2
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
+        selected = [pending_ids[0]]
+        llm_client = _respond_with(_attach_call({"attachment_ids": selected}))
+        service = self._make_service(llm_client, app_config, attachment_registry)
+        db_context = Database(engine=db_engine)
+
+        # Multiple TextContentParts interleaved with an image and whitespace-only part
+        _, returned_ids = await service.llm_loop.build_done_metadata(
+            AssistantMessage(content="Done."),
+            None,
+            pending_attachment_ids=list(pending_ids),
+            messages=[
+                UserMessage(
+                    content=[
+                        ImageUrlContentPart(
+                            type="image_url",
+                            image_url={"url": "data:image/png;base64,iVBORw0KGgo="},
+                        ),
+                        TextContentPart(type="text", text="   "),
+                        TextContentPart(type="text", text="First part"),
+                        TextContentPart(type="text", text="Second part"),
+                    ]
+                )
+            ],
+            db_context=db_context,
+            user_id=None,
+            llm_client=llm_client,
+        )
+        assert returned_ids == selected
+        first_prompt = "\n".join(
+            msg.content
+            for msg in llm_client.get_calls()[-1]["kwargs"]["messages"]
+            if isinstance(msg.content, str)
+        )
+        assert "First part Second part" in first_prompt
+
+        # Image-only newest UserMessage falls back to the earlier text UserMessage
+        _, fallback_ids = await service.llm_loop.build_done_metadata(
+            AssistantMessage(content="Done."),
+            None,
+            pending_attachment_ids=list(pending_ids),
+            messages=[
+                UserMessage(content="Earlier text request"),
+                UserMessage(
+                    content=[
+                        ImageUrlContentPart(
+                            type="image_url",
+                            image_url={"url": "data:image/png;base64,iVBORw0KGgo="},
+                        )
+                    ]
+                ),
+            ],
+            db_context=db_context,
+            user_id=None,
+            llm_client=llm_client,
+        )
+        assert fallback_ids == selected
+        second_prompt = "\n".join(
+            msg.content
+            for msg in llm_client.get_calls()[-1]["kwargs"]["messages"]
+            if isinstance(msg.content, str)
+        )
+        assert "Earlier text request" in second_prompt

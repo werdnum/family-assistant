@@ -15,6 +15,7 @@ from family_assistant.llm.messages import (
     LLMMessage,
     MessageReasoningInfo,
     SystemMessage,
+    TextContentPart,
     ToolMessage,
     UserMessage,
     is_turn_scaffolding,
@@ -261,11 +262,12 @@ class LLMStreamingLoop:
                 if isinstance(msg, UserMessage):
                     if isinstance(msg.content, str):
                         original_query = msg.content
-                    elif isinstance(msg.content, list) and msg.content:
-                        for part in msg.content:
-                            if isinstance(part, dict) and part.get("type") == "text":
-                                original_query = part.get("text", "")
-                                break
+                    else:
+                        original_query = " ".join(
+                            part.text
+                            for part in msg.content
+                            if isinstance(part, TextContentPart) and part.text.strip()
+                        )
                     if original_query:
                         break
 
