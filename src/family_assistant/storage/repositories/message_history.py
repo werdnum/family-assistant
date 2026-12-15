@@ -33,6 +33,7 @@ from family_assistant.llm.messages import (
     TextContentPart,
     ToolMessage,
     UserMessage,
+    full_prompt_tokens,
 )
 from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.security.taint import (
@@ -2895,6 +2896,52 @@ class MessageHistoryRepository(BaseRepository):
             if isinstance(value, dict):
                 infos.append(cast("MessageReasoningInfo", value))
         return infos
+
+    async def get_latest_prompt_tokens(
+        self,
+        *,
+        interface_type: str,
+        conversation_id: str,
+        processing_profile_id: str,
+        subconversation_id: str | None,
+        exclude_turn_id: str | None = None,
+    ) -> int | None:
+        """How large the profile's latest prompt here was, as the provider counted.
+
+        Read off the newest assistant row that recorded usage, outside
+        ``exclude_turn_id`` (the turn now starting, whose own calls have not
+        happened yet). The scan is bounded like the model-selection read: a
+        conversation whose recent replies recorded none reads as unknown.
+        """
+        conditions = [
+            message_history_table.c.interface_type == interface_type,
+            message_history_table.c.conversation_id == conversation_id,
+            _exact_subconversation_condition(subconversation_id),
+            message_history_table.c.processing_profile_id == processing_profile_id,
+            message_history_table.c.role == "assistant",
+        ]
+        if exclude_turn_id is not None:
+            conditions.append(
+                or_(
+                    message_history_table.c.turn_id.is_(None),
+                    message_history_table.c.turn_id != exclude_turn_id,
+                )
+            )
+        stmt = (
+            select(message_history_table.c.reasoning_info)
+            .where(*conditions)
+            .order_by(message_history_table.c.internal_id.desc())
+            .limit(_LATEST_MODEL_SELECTION_SCAN_ROWS)
+        )
+        for row in await self._db.fetch_all(stmt):
+            value = row["reasoning_info"]
+            if isinstance(value, str):
+                value = json.loads(value)
+            if isinstance(value, dict):
+                tokens = full_prompt_tokens(cast("MessageReasoningInfo", value))
+                if tokens is not None:
+                    return tokens
+        return None
 
     async def get_latest_model_selection_reasoning(
         self,

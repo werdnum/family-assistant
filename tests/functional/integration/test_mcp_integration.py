@@ -308,7 +308,7 @@ async def test_mcp_time_conversion_stdio(db_engine: AsyncEngine) -> None:
     test_service_config_obj_stdio = ProcessingServiceConfig(
         prompts=dummy_prompts,
         timezone=ZoneInfo(dummy_timezone_str),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=dummy_history_age,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,  # Added
@@ -504,7 +504,7 @@ async def test_mcp_time_conversion_sse(
     test_service_config_obj_sse = ProcessingServiceConfig(
         prompts=dummy_prompts,
         timezone=ZoneInfo(dummy_timezone_str),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=dummy_history_age,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,  # Added

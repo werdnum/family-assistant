@@ -68,7 +68,7 @@ async def test_message_history_includes_most_recent_when_limited(
     fixture = telegram_handler_fixture
 
     # Configure the processing service to have a very small history limit
-    fixture.processing_service.service_config.history_budget_chars = 0
+    fixture.processing_service.service_config.history_compact_at_tokens = 0
     fixture.processing_service.service_config.history_min_turns = 1
 
     # Simulate a conversation with multiple back-and-forth messages
@@ -196,7 +196,7 @@ async def test_reminder_after_completed_conversation(
     fixture = telegram_handler_fixture
 
     # Configure small history limit
-    fixture.processing_service.service_config.history_budget_chars = 0
+    fixture.processing_service.service_config.history_compact_at_tokens = 0
     fixture.processing_service.service_config.history_min_turns = 1
 
     chat_id = 123

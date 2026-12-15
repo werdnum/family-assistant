@@ -57,37 +57,43 @@ class ContextPreparer:
     def get_history_limits(self, interface_type: str) -> HistoryLimits:
         """The history window's limits on this interface.
 
-        The web interface uses its ``web_`` settings where they are set.
+        The web interface uses its ``web_`` settings where they are set. An
+        unset compaction target is half the trigger.
         """
         config = self.config
-        if interface_type == "web":
-            return HistoryLimits(
-                budget_chars=(
-                    config.web_history_budget_chars
-                    if config.web_history_budget_chars is not None
-                    else config.history_budget_chars
-                ),
-                min_turns=(
-                    config.web_history_min_turns
-                    if config.web_history_min_turns is not None
-                    else config.history_min_turns
-                ),
-                max_age=timedelta(
-                    hours=config.web_history_max_age_hours
-                    if config.web_history_max_age_hours is not None
-                    else config.history_max_age_hours
-                ),
-                idle_gap=_idle_gap(
-                    config.web_history_idle_gap_minutes
-                    if config.web_history_idle_gap_minutes is not None
-                    else config.history_idle_gap_minutes
-                ),
-            )
+        web = interface_type == "web"
+
+        def pick[T](web_value: T | None, value: T) -> T:
+            return web_value if web and web_value is not None else value
+
+        compact_at = pick(
+            config.web_history_compact_at_tokens, config.history_compact_at_tokens
+        )
+        compact_to: int | None
+        if web and config.web_history_compact_to_tokens is not None:
+            compact_to = config.web_history_compact_to_tokens
+        elif web and config.web_history_compact_at_tokens is not None:
+            # The plain target was set against the plain trigger.
+            compact_to = None
+        else:
+            compact_to = config.history_compact_to_tokens
+        if compact_to is None:
+            compact_to = compact_at // 2
         return HistoryLimits(
-            budget_chars=config.history_budget_chars,
-            min_turns=config.history_min_turns,
-            max_age=timedelta(hours=config.history_max_age_hours),
-            idle_gap=_idle_gap(config.history_idle_gap_minutes),
+            compact_at_tokens=compact_at,
+            compact_to_tokens=min(compact_to, compact_at),
+            min_turns=pick(config.web_history_min_turns, config.history_min_turns),
+            max_age=timedelta(
+                hours=pick(
+                    config.web_history_max_age_hours, config.history_max_age_hours
+                )
+            ),
+            idle_gap=_idle_gap(
+                pick(
+                    config.web_history_idle_gap_minutes,
+                    config.history_idle_gap_minutes,
+                )
+            ),
         )
 
     def prepend_profile_preamble(self, system_prompt: str) -> str:

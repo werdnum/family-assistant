@@ -84,7 +84,7 @@ def processing_service() -> ProcessingService:
     mock_service_config = ProcessingServiceConfig(
         prompts={},  # Not used by _format_history_for_llm
         timezone=ZoneInfo("UTC"),  # Not used
-        history_budget_chars=100_000,  # Not used
+        history_compact_at_tokens=100_000,  # Not used
         history_max_age_hours=1,  # Not used
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,  # Added
@@ -176,7 +176,7 @@ async def test_handle_chat_interaction_persists_system_trigger(
         service_config=ProcessingServiceConfig(
             prompts={},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -471,7 +471,7 @@ async def test_delegated_attachments_are_named_to_the_model(
         service_config=ProcessingServiceConfig(
             prompts={},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -543,9 +543,9 @@ def test_web_specific_history_configuration() -> None:
     mock_service_config = ProcessingServiceConfig(
         prompts={},
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=24,
-        web_history_budget_chars=100_000,
+        web_history_compact_at_tokens=100_000,
         web_history_min_turns=4,
         web_history_max_age_hours=720,
         tools_config=ToolsConfig(),
@@ -564,10 +564,20 @@ def test_web_specific_history_configuration() -> None:
 
     assert processing_service.context_preparer.get_history_limits(
         "telegram"
-    ) == HistoryLimits(budget_chars=100_000, min_turns=2, max_age=timedelta(hours=24))
+    ) == HistoryLimits(
+        compact_at_tokens=100_000,
+        compact_to_tokens=50_000,
+        min_turns=2,
+        max_age=timedelta(hours=24),
+    )
     assert processing_service.context_preparer.get_history_limits(
         "web"
-    ) == HistoryLimits(budget_chars=100_000, min_turns=4, max_age=timedelta(hours=720))
+    ) == HistoryLimits(
+        compact_at_tokens=100_000,
+        compact_to_tokens=50_000,
+        min_turns=4,
+        max_age=timedelta(hours=720),
+    )
 
 
 def test_web_history_configuration_fallback() -> None:
@@ -575,9 +585,9 @@ def test_web_history_configuration_fallback() -> None:
     mock_service_config = ProcessingServiceConfig(
         prompts={},
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=48,
-        web_history_budget_chars=None,
+        web_history_compact_at_tokens=None,
         web_history_max_age_hours=None,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -595,7 +605,10 @@ def test_web_history_configuration_fallback() -> None:
 
     web_limits = processing_service.context_preparer.get_history_limits("web")
     assert web_limits == HistoryLimits(
-        budget_chars=100_000, min_turns=2, max_age=timedelta(hours=48)
+        compact_at_tokens=100_000,
+        compact_to_tokens=50_000,
+        min_turns=2,
+        max_age=timedelta(hours=48),
     )
     assert web_limits == processing_service.context_preparer.get_history_limits(
         "telegram"
@@ -607,9 +620,9 @@ def test_web_history_configuration_with_zero_values() -> None:
     mock_service_config = ProcessingServiceConfig(
         prompts={},
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=48,
-        web_history_budget_chars=0,
+        web_history_compact_at_tokens=0,
         web_history_min_turns=0,
         web_history_max_age_hours=0,
         tools_config=ToolsConfig(),
@@ -628,7 +641,12 @@ def test_web_history_configuration_with_zero_values() -> None:
 
     assert processing_service.context_preparer.get_history_limits(
         "web"
-    ) == HistoryLimits(budget_chars=0, min_turns=0, max_age=timedelta(hours=0))
+    ) == HistoryLimits(
+        compact_at_tokens=0,
+        compact_to_tokens=0,
+        min_turns=0,
+        max_age=timedelta(hours=0),
+    )
 
 
 def _limits_for(
@@ -642,7 +660,7 @@ def _limits_for(
         service_config=ProcessingServiceConfig(
             prompts={},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=24,
             history_idle_gap_minutes=history_idle_gap_minutes,
             web_history_idle_gap_minutes=web_history_idle_gap_minutes,
@@ -677,3 +695,33 @@ def test_history_idle_gap(
 ) -> None:
     """The web idle gap falls back to the general one, and 0 turns it off."""
     assert _limits_for(interface_type, general, web).idle_gap == expected
+
+
+def test_compaction_target_defaults_to_half_of_each_interfaces_trigger() -> None:
+    processing_service = ProcessingService(
+        llm_client=RuleBasedMockLLMClient(rules=[]),
+        tools_provider=MockToolsProvider(),
+        service_config=ProcessingServiceConfig(
+            prompts={},
+            timezone=ZoneInfo("UTC"),
+            history_compact_at_tokens=100_000,
+            history_compact_to_tokens=30_000,
+            history_max_age_hours=24,
+            web_history_compact_at_tokens=150_000,
+            tools_config=ToolsConfig(),
+            delegation_security_level=DelegationSecurityLevel.CONFIRM,
+            id="test_compaction_targets",
+        ),
+        context_providers=[],
+        server_url="http://test.com",
+        app_config=AppConfig(),
+    )
+
+    telegram = processing_service.context_preparer.get_history_limits("telegram")
+    web = processing_service.context_preparer.get_history_limits("web")
+
+    assert (telegram.compact_at_tokens, telegram.compact_to_tokens) == (
+        100_000,
+        30_000,
+    )
+    assert (web.compact_at_tokens, web.compact_to_tokens) == (150_000, 75_000)

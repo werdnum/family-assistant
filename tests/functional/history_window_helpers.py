@@ -17,6 +17,7 @@ from family_assistant.llm.messages import (
 )
 from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
+from family_assistant.processing.history_window import CHARS_PER_TOKEN
 from family_assistant.security.taint import TurnTaintState
 from family_assistant.tools.infrastructure import LocalToolsProvider
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
@@ -74,7 +75,8 @@ def make_service(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a test assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=budget_chars,
+            # The tests size windows in characters; the trigger is in tokens.
+            history_compact_at_tokens=budget_chars // CHARS_PER_TOKEN,
             history_min_turns=min_turns,
             history_max_age_hours=max_age_hours,
             history_idle_gap_minutes=idle_gap_minutes,

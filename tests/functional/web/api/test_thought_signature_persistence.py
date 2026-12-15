@@ -179,7 +179,7 @@ def _processing_service(
     config = ProcessingServiceConfig(
         prompts={"system_prompt": "You are a helpful assistant."},
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=72,
         delegation_security_level=DelegationSecurityLevel.CONFIRM,
         tools_config=ToolsConfig(),

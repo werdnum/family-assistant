@@ -201,7 +201,7 @@ async def test_schedule_and_execute_callback(
     test_service_config_obj_callback = ProcessingServiceConfig(
         prompts=dummy_prompts,
         timezone=ZoneInfo(dummy_timezone_str),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=dummy_history_age,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,  # Added
@@ -452,7 +452,7 @@ async def test_modify_pending_callback(
     test_service_config_obj_modify = ProcessingServiceConfig(
         prompts=dummy_prompts,
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=24,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -762,7 +762,7 @@ async def test_cancel_pending_callback(
     test_service_config_obj_cancel = ProcessingServiceConfig(
         prompts=dummy_prompts,
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=24,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -1079,7 +1079,7 @@ async def test_schedule_reminder_with_follow_up(
     test_service_config = ProcessingServiceConfig(
         prompts={"system_prompt": "Test system prompt for reminders."},
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=24,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -1355,7 +1355,7 @@ async def test_list_pending_callbacks(db_engine: AsyncEngine) -> None:
     test_service_config = ProcessingServiceConfig(
         prompts={"system_prompt": "Test system prompt for list callbacks."},
         timezone=ZoneInfo("UTC"),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=24,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,

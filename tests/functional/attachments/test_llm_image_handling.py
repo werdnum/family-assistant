@@ -116,7 +116,7 @@ async def test_image_handling_with_real_db(
                 "system_prompt": "You are a test assistant."
             },  # Corrected quote escaping
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=24,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,

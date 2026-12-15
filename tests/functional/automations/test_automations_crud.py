@@ -437,7 +437,7 @@ async def test_create_automation_accepts_configured_keychute_api(
             id="default_assistant",
             prompts={"system_prompt": "Test profile"},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=0,
+            history_compact_at_tokens=0,
             history_min_turns=0,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),

@@ -70,10 +70,12 @@ class ContextPreparerConfig(Protocol):
     id: str
     description: str
     timezone: ZoneInfo
-    history_budget_chars: int
+    history_compact_at_tokens: int
+    history_compact_to_tokens: int | None
     history_min_turns: int
     history_max_age_hours: float
-    web_history_budget_chars: int | None
+    web_history_compact_at_tokens: int | None
+    web_history_compact_to_tokens: int | None
     web_history_min_turns: int | None
     web_history_max_age_hours: float | None
     history_idle_gap_minutes: float | None
@@ -272,7 +274,7 @@ class ProcessingServiceConfig:
 
     prompts: dict[str, str]
     timezone: ZoneInfo
-    history_budget_chars: int
+    history_compact_at_tokens: int
     history_max_age_hours: float  # Can be fractional (e.g., 0.5 hours)
     tools_config: ToolsConfig
     delegation_security_level: DelegationSecurityLevel
@@ -290,7 +292,11 @@ class ProcessingServiceConfig:
     )
     # Web-specific history settings
     history_min_turns: int = 2
-    web_history_budget_chars: int | None = None  # If None, uses history_budget_chars
+    # If None, half of history_compact_at_tokens.
+    history_compact_to_tokens: int | None = None
+    # If None, the plain settings apply.
+    web_history_compact_at_tokens: int | None = None
+    web_history_compact_to_tokens: int | None = None
     web_history_min_turns: int | None = None  # If None, uses history_min_turns
     web_history_max_age_hours: float | None = None  # Can be fractional
     history_idle_gap_minutes: float | None = None

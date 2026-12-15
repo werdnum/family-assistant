@@ -45,7 +45,7 @@ class TestEventSourceDeduplication:
                     "processing_config": {
                         "prompts": {},
                         "timezone": "UTC",
-                        "history_budget_chars": 100_000,
+                        "history_compact_at_tokens": 100_000,
                         "history_max_age_hours": 24,
                     },
                     "tools_config": {},

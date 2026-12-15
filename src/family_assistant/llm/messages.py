@@ -210,6 +210,26 @@ class MessageReasoningInfo(TypedDict, total=False):
     """The experiment arm this row ran on: the tier the experiment chose."""
 
 
+# Providers that report cache reads and writes as buckets apart from
+# ``prompt_tokens`` (see MessageReasoningInfo): Anthropic's API, and Claude
+# Code, which reports Anthropic's usage.
+_DISJOINT_CACHE_BUCKET_PROVIDERS = frozenset({"anthropic", "claude_agent_sdk"})
+
+
+def full_prompt_tokens(info: MessageReasoningInfo) -> int | None:
+    """The whole prompt a call sent, in the provider's tokens, if it said."""
+    if "prompt_tokens" not in info:
+        return None
+    prompt = info["prompt_tokens"]
+    if info.get("provider") in _DISJOINT_CACHE_BUCKET_PROVIDERS:
+        return (
+            prompt
+            + info.get("cached_prompt_tokens", 0)
+            + info.get("cache_write_tokens", 0)
+        )
+    return prompt
+
+
 # Re-export content part types and helpers for backward compatibility
 __all__ = [
     "AttachmentContentPartDict",

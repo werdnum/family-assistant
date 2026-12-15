@@ -203,7 +203,7 @@ async def test_add_and_retrieve_note_rule_mock(
     test_service_config_obj_notes = ProcessingServiceConfig(
         prompts=dummy_prompts,
         timezone=ZoneInfo(dummy_timezone_str),
-        history_budget_chars=100_000,
+        history_compact_at_tokens=100_000,
         history_max_age_hours=dummy_history_age,
         tools_config=ToolsConfig(),
         delegation_security_level=DelegationSecurityLevel.CONFIRM,  # Added

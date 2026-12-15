@@ -111,14 +111,14 @@ async def test_active_relevance_keeps_older_turn_verbatim(
     assert "older-detail " * 300 in text
     assert "newer-detail " * 300 not in text
     assert "Newer request" in text
-    assert "[Called lookup" in text
+    assert "lookup result hidden" in text
     event = await db.history_compaction.latest(SCOPE)
     assert event is not None
     assert event.reason == "budget"
     assert relevance.older_key is not None
     assert relevance.newer_key is not None
     assert event.decisions[relevance.older_key].mode is TurnMode.VERBATIM
-    assert event.decisions[relevance.newer_key].mode is TurnMode.COMPACTED
+    assert event.decisions[relevance.newer_key].mode is TurnMode.MASKED
 
 
 async def test_shadow_relevance_records_alternative_but_compacts_oldest_first(
@@ -146,7 +146,7 @@ async def test_shadow_relevance_records_alternative_but_compacts_oldest_first(
     assert event.reason == "budget"
     assert relevance.older_key is not None
     assert relevance.newer_key is not None
-    assert event.decisions[relevance.older_key].mode is TurnMode.COMPACTED
+    assert event.decisions[relevance.older_key].mode is TurnMode.MASKED
     assert event.decisions[relevance.newer_key].mode is TurnMode.VERBATIM
     table = history_compaction_events_table
     row = await db.fetch_one(select(table.c.details).where(table.c.id == event.id))
@@ -159,7 +159,7 @@ async def test_shadow_relevance_records_alternative_but_compacts_oldest_first(
         relevance.newer_key: 0.1,
     }
     assert details["relevance_would_decide"][relevance.older_key] == "verbatim"
-    assert details["relevance_would_decide"][relevance.newer_key] == "compacted"
+    assert details["relevance_would_decide"][relevance.newer_key] == "masked"
 
 
 async def test_relevance_failure_falls_back_to_oldest_first(
@@ -186,7 +186,7 @@ async def test_relevance_failure_falls_back_to_oldest_first(
     assert event is not None
     assert relevance.older_key is not None
     assert relevance.newer_key is not None
-    assert event.decisions[relevance.older_key].mode is TurnMode.COMPACTED
+    assert event.decisions[relevance.older_key].mode is TurnMode.MASKED
     assert event.decisions[relevance.newer_key].mode is TurnMode.VERBATIM
     table = history_compaction_events_table
     row = await db.fetch_one(select(table.c.details).where(table.c.id == event.id))

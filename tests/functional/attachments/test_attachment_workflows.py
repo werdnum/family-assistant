@@ -367,7 +367,7 @@ wake_llm({
                 id="event_handler",
                 prompts={"system_prompt": "Security event handler"},
                 timezone=ZoneInfo("UTC"),
-                history_budget_chars=0,
+                history_compact_at_tokens=0,
                 history_min_turns=0,
                 history_max_age_hours=1,
                 tools_config=ToolsConfig(),

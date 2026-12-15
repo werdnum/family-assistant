@@ -72,7 +72,7 @@ def _processing_service(
     *,
     threads: bool = True,
     profile_id: str = "default_assistant",
-    web_history_budget_chars: int | None = None,
+    web_history_compact_at_tokens: int | None = None,
     llm_client: RuleBasedMockLLMClient | None = None,
 ) -> ProcessingService:
     tools_provider = CompositeToolsProvider(
@@ -86,10 +86,10 @@ def _processing_service(
             id=profile_id,
             prompts={"system_prompt": "Assistant"},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=0,
+            history_compact_at_tokens=0,
             history_min_turns=0,
             history_max_age_hours=1,
-            web_history_budget_chars=web_history_budget_chars,
+            web_history_compact_at_tokens=web_history_compact_at_tokens,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.BLOCKED,
         ),
@@ -436,7 +436,7 @@ def _llm_input_text(llm_client: RuleBasedMockLLMClient) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "web_history_budget_chars",
+    "web_history_compact_at_tokens",
     [
         # As shipped: event_handler keeps no history, except what the web
         # settings it inherits allow.
@@ -447,16 +447,16 @@ def _llm_input_text(llm_client: RuleBasedMockLLMClient) -> str:
 async def test_a_reply_in_an_event_thread_sees_the_event(
     db_engine: AsyncEngine,
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
-    web_history_budget_chars: int | None,
+    web_history_compact_at_tokens: int | None,
 ) -> None:
     db = Database(engine=db_engine)
-    service = _processing_service(web_history_budget_chars=120_000)
+    service = _processing_service(web_history_compact_at_tokens=120_000)
     event_llm = RuleBasedMockLLMClient(
         rules=[], default_response=LLMOutput(content="The garage is open.")
     )
     event_service = _processing_service(
         profile_id="event_handler",
-        web_history_budget_chars=web_history_budget_chars,
+        web_history_compact_at_tokens=web_history_compact_at_tokens,
         llm_client=event_llm,
     )
     registry = {"default_assistant": service, "event_handler": event_service}

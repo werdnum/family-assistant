@@ -192,7 +192,7 @@ def _engineer_service(
             id="engineer",
             prompts={"system_prompt": "Engineer triage test"},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.BLOCKED,
