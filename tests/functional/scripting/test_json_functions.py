@@ -74,6 +74,35 @@ json_decode("not valid json")
             await engine.evaluate_async(script)
 
     @pytest.mark.asyncio
+    async def test_json_decode_error_quotes_the_input(self, engine_class: type) -> None:
+        """A decode error shows what the script was given, such as a tool's error string."""
+        engine = engine_class()
+
+        script = """
+json_decode("Error: Home Assistant API error - 502 Bad Gateway")
+"""
+        with pytest.raises(
+            ScriptExecutionError,
+            match=r"input starts 'Error: Home Assistant API error - 502 Bad Gateway'",
+        ):
+            await engine.evaluate_async(script)
+
+    @pytest.mark.asyncio
+    async def test_json_decode_error_is_catchable(self, engine_class: type) -> None:
+        """Scripts can still catch a failed decode as a ValueError."""
+        engine = engine_class()
+
+        script = """
+try:
+    json_decode("Error: Home Assistant API error")
+    outcome = "decoded"
+except ValueError:
+    outcome = "caught"
+outcome
+"""
+        assert await engine.evaluate_async(script) == "caught"
+
+    @pytest.mark.asyncio
     async def test_json_decode_already_decoded_dict(self, engine_class: type) -> None:
         """Test that json_decode passes through dicts unchanged."""
         engine = engine_class()
