@@ -301,14 +301,6 @@ class AuthService:
         else:
             logger.info("OIDC Authentication is DISABLED in AuthService.")
 
-    async def get_current_user_optional(self, request: Request) -> User | None:
-        """FastAPI dependency to get the current user from session, if any."""
-        try:
-            return request.session.get("user")
-        except AssertionError:
-            # Session middleware not installed
-            return None
-
     def get_user_from_request(self, request: Request) -> User | None:
         """
         Safely get user from request, handling cases where SessionMiddleware is not installed.
@@ -968,14 +960,6 @@ def create_auth_router(auth_service: AuthService) -> APIRouter:
 
 
 # Backward compatibility exports for easier migration
-def get_current_user_optional(request: Request) -> User | None:
-    """Legacy function for backward compatibility."""
-    auth_service = getattr(request.app.state, "auth_service", None)
-    if auth_service:
-        return auth_service.get_user_from_request(request)
-    return None
-
-
 def get_user_from_request(request: Request) -> User | None:
     """Legacy function for backward compatibility."""
     auth_service = getattr(request.app.state, "auth_service", None)

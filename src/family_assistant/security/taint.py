@@ -22,7 +22,7 @@ from pydantic import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from family_assistant.tools.metadata import ToolDescriptor
 
@@ -476,7 +476,6 @@ DEFAULT_MAX_SOURCES: int = 12
 DEFAULT_MAX_SEEN_KEYS: int = 128
 
 TaintSourceKey = tuple[str, str | None, str, tuple[str, ...], str]
-TaintSourceSortKey = tuple[int, str, str, tuple[str, ...], str]
 
 
 def taint_source_semantic_key(source: TaintSource) -> TaintSourceKey:
@@ -488,27 +487,6 @@ def taint_source_semantic_key(source: TaintSource) -> TaintSourceKey:
         tuple(sorted(source.labels)),
         source.reason,
     )
-
-
-def taint_source_sort_key(source: TaintSource) -> TaintSourceSortKey:
-    """Deterministic sort key for taint sources.
-
-    Orders lower trust tiers to higher trust tiers so the highest-tier taint
-    escalation remains at the tail of the retained sequence, followed by
-    source type, source id, labels, and reason for complete stability.
-    """
-    return (
-        int(source.tier),
-        source.source_type.value,
-        source.source_id or "",
-        tuple(sorted(source.labels)),
-        source.reason,
-    )
-
-
-def order_taint_sources(sources: Iterable[TaintSource]) -> tuple[TaintSource, ...]:
-    """Order taint sources deterministically."""
-    return tuple(sorted(sources, key=taint_source_sort_key))
 
 
 def retain_taint_sources(
@@ -532,22 +510,6 @@ def retain_taint_sources(
         ]
     )
     return tuple(source for index, source in enumerate(sources) if index not in evicted)
-
-
-def canonicalize_taint_sources(
-    sources: Iterable[TaintSource],
-    *,
-    max_sources: int = DEFAULT_MAX_SOURCES,
-) -> tuple[TaintSource, ...]:
-    """Deduplicate sources by semantic key and sort deterministically."""
-    seen_keys: set[TaintSourceKey] = set()
-    distinct: list[TaintSource] = []
-    for source in sources:
-        key = taint_source_semantic_key(source)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            distinct.append(source)
-    return order_taint_sources(retain_taint_sources(distinct, max_sources))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1669,22 +1631,6 @@ class TaintPolicyEvaluator:
         ):
             fallback_outcome = verdict_floor
         return verdict_floor, fallback_outcome
-
-    def evaluate_tool(
-        self,
-        *,
-        descriptor: ToolDescriptor,
-        state: TurnTaintState,
-        arguments: Mapping[str, object] | None = None,
-        delegation_sink_classes: Mapping[str, SinkClass] | None = None,
-    ) -> TaintPolicyEvaluation:
-        """Resolve a tool sink class from metadata and evaluate it."""
-        return self.evaluate(
-            state=state,
-            sink_class=resolve_tool_sink_class(
-                descriptor, arguments, delegation_sink_classes
-            ),
-        )
 
     def _configured_cell(
         self,

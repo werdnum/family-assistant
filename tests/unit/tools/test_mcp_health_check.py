@@ -206,30 +206,6 @@ async def test_health_check_never_refreshes_tools_when_interval_is_none() -> Non
     assert {d.name for d in provider._descriptors} == {"initial_tool"}
 
 
-@pytest.mark.asyncio
-async def test_on_demand_refresh_server_tools() -> None:
-    """Calling refresh_server_tools fetches tools immediately regardless of interval."""
-    provider = _provider(tool_refresh_interval_seconds=1800.0)
-    _register(provider, SERVER_ID, [_tool("initial_tool")])
-    session = FakeMcpSession([_tool("on_demand_tool")])
-    provider._sessions[SERVER_ID] = session.as_client_session()
-    provider._last_tool_refresh_at[SERVER_ID] = time.monotonic()  # Just refreshed
-
-    success = await provider.refresh_server_tools(SERVER_ID)
-
-    assert success is True
-    assert session.list_tools_calls == 1
-    assert {d.name for d in provider._descriptors} == {"on_demand_tool"}
-
-
-@pytest.mark.asyncio
-async def test_on_demand_refresh_fails_for_unknown_server() -> None:
-    """refresh_server_tools returns False if the server has no active session."""
-    provider = _provider()
-    success = await provider.refresh_server_tools("unknown_server")
-    assert success is False
-
-
 def test_tools_config_defaults() -> None:
     """Verify ToolsConfig default values for MCP polling and health check intervals."""
     config = ToolsConfig()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -14,7 +15,6 @@ from family_assistant.services.notifier import (
     QUESTION_CATEGORY,
     NotificationMetadata,
 )
-from family_assistant.services.user_question_service import UserQuestionService
 from family_assistant.storage.database import Database
 from family_assistant.task_worker import (
     _deliver_llm_callback_reply,  # noqa: PLC2701
@@ -34,30 +34,31 @@ async def _seed_pending_question(
     turn_id: str = "turn_ask_1",
     multi_select: bool = False,
 ) -> str:
-    service = UserQuestionService(db=Database(db_engine))
-    row = await service.create_question(
-        target_user_id=user_id,
-        interface_type="web",
-        conversation_id=conversation_id,
-        turn_id=turn_id,
-        tool_call_id="call_ask_1",
-        processing_profile_id="default_assistant",
-        title="Pick a day",
-        questions=[
-            {
-                "id": "day",
-                "header": "Day",
-                "question": "Which day works best?",
-                "options": [
-                    {"label": "Saturday", "description": "Morning"},
-                    {"label": "Sunday", "description": "Afternoon"},
-                ],
-                "multi_select": multi_select,
-                "allow_other": True,
-            }
-        ],
-    )
     db = Database(db_engine)
+    async with db.transaction() as tx:
+        row = await tx.user_questions.create(
+            request_id=f"q_{uuid.uuid4().hex[:16]}",
+            target_user_id=user_id,
+            interface_type="web",
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            tool_call_id="call_ask_1",
+            processing_profile_id="default_assistant",
+            title="Pick a day",
+            questions=[
+                {
+                    "id": "day",
+                    "header": "Day",
+                    "question": "Which day works best?",
+                    "options": [
+                        {"label": "Saturday", "description": "Morning"},
+                        {"label": "Sunday", "description": "Afternoon"},
+                    ],
+                    "multi_select": multi_select,
+                    "allow_other": True,
+                }
+            ],
+        )
     now = datetime.now(UTC)
     await db.message_history.add_message(
         UserMessage(
@@ -424,34 +425,36 @@ async def test_multi_question_structured_answer_requires_every_question(
     api_test_client: AsyncClient,
     db_engine: AsyncEngine,
 ) -> None:
-    service = UserQuestionService(db=Database(db_engine))
-    row = await service.create_question(
-        target_user_id="test_user",
-        interface_type="web",
-        conversation_id="web_conv_multi_complete",
-        turn_id="turn_multi_complete",
-        tool_call_id="call_multi_complete",
-        processing_profile_id="default_assistant",
-        title="Plan dinner",
-        questions=[
-            {
-                "id": "day",
-                "header": "Day",
-                "question": "Which day?",
-                "options": [{"label": "Saturday"}, {"label": "Sunday"}],
-                "multi_select": False,
-                "allow_other": True,
-            },
-            {
-                "id": "time",
-                "header": "Time",
-                "question": "Which time?",
-                "options": [{"label": "6pm"}, {"label": "7pm"}],
-                "multi_select": False,
-                "allow_other": True,
-            },
-        ],
-    )
+    db = Database(db_engine)
+    async with db.transaction() as tx:
+        row = await tx.user_questions.create(
+            request_id=f"q_{uuid.uuid4().hex[:16]}",
+            target_user_id="test_user",
+            interface_type="web",
+            conversation_id="web_conv_multi_complete",
+            turn_id="turn_multi_complete",
+            tool_call_id="call_multi_complete",
+            processing_profile_id="default_assistant",
+            title="Plan dinner",
+            questions=[
+                {
+                    "id": "day",
+                    "header": "Day",
+                    "question": "Which day?",
+                    "options": [{"label": "Saturday"}, {"label": "Sunday"}],
+                    "multi_select": False,
+                    "allow_other": True,
+                },
+                {
+                    "id": "time",
+                    "header": "Time",
+                    "question": "Which time?",
+                    "options": [{"label": "6pm"}, {"label": "7pm"}],
+                    "multi_select": False,
+                    "allow_other": True,
+                },
+            ],
+        )
     question_id = row["id"]
 
     # Partial submission must be rejected with 400 and keep the request pending.

@@ -14,7 +14,6 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from family_assistant.config_models import AppConfig
-from family_assistant.plugins.reolink.fake import FakeCameraBackend
 from family_assistant.plugins.reolink.instance import ReolinkInstance
 from family_assistant.plugins.reolink.protocol import CameraEvent, Recording
 from family_assistant.plugins.reolink.tools import (
@@ -30,6 +29,7 @@ from family_assistant.tools.automations import (
 from family_assistant.tools.events import _format_event_timestamp  # noqa: PLC2701
 from family_assistant.tools.types import ToolExecutionContext, ToolResult
 from family_assistant.tools.workspace_files import workspace_glob_tool
+from tests.mocks.fake_camera import FakeCameraBackend
 from tests.mocks.idle_processing_service import make_idle_processing_service
 from tests.mocks.unconnected_database import unconnected_database
 

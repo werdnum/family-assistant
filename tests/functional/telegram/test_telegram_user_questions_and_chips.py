@@ -12,7 +12,6 @@ from telegram import Bot, CallbackQuery, Chat, Message, Update, User
 from family_assistant import task_worker
 from family_assistant.llm import ToolCallFunction, ToolCallItem
 from family_assistant.llm.messages import AssistantMessage
-from family_assistant.services.user_question_service import UserQuestionService
 from family_assistant.storage.user_questions import UserQuestionItemDict
 from tests.functional.telegram.helpers import (
     assert_bot_sent_message,
@@ -545,22 +544,23 @@ async def test_telegram_unauthorized_callback_is_rejected(
 ) -> None:
     """An unauthorized Telegram user cannot answer a pending question via callback."""
     fixture = telegram_handler_fixture
-    question_service = UserQuestionService(db=fixture.database)
-    created = await question_service.create_question(
-        target_user_id=str(USER_ID),
-        interface_type="telegram",
-        conversation_id=str(USER_CHAT_ID),
-        questions=[
-            UserQuestionItemDict(
-                id="q1",
-                header="Auth",
-                question="Allow action?",
-                options=[{"label": "Allow"}, {"label": "Deny"}],
-                multi_select=False,
-                allow_other=False,
-            )
-        ],
-    )
+    async with fixture.database.transaction() as tx:
+        created = await tx.user_questions.create(
+            request_id=f"q_{uuid.uuid4().hex[:16]}",
+            target_user_id=str(USER_ID),
+            interface_type="telegram",
+            conversation_id=str(USER_CHAT_ID),
+            questions=[
+                UserQuestionItemDict(
+                    id="q1",
+                    header="Auth",
+                    question="Allow action?",
+                    options=[{"label": "Allow"}, {"label": "Deny"}],
+                    multi_select=False,
+                    allow_other=False,
+                )
+            ],
+        )
 
     await _dispatch_callback_update(
         fixture,
@@ -584,23 +584,24 @@ async def test_scheduled_callback_delivery_to_telegram_attaches_question_keyboar
     assert fixture.assistant.telegram_service is not None
     chat_interface = fixture.assistant.telegram_service.chat_interface
 
-    question_service = UserQuestionService(db=fixture.database)
-    created = await question_service.create_question(
-        target_user_id=str(USER_ID),
-        interface_type="telegram",
-        conversation_id=str(USER_CHAT_ID),
-        turn_id="sched-turn-1",
-        questions=[
-            UserQuestionItemDict(
-                id="remind",
-                header="Reminder",
-                question="Did you take your meds?",
-                options=[{"label": "Yes"}, {"label": "Snooze 30m"}],
-                multi_select=False,
-                allow_other=True,
-            )
-        ],
-    )
+    async with fixture.database.transaction() as tx:
+        created = await tx.user_questions.create(
+            request_id=f"q_{uuid.uuid4().hex[:16]}",
+            target_user_id=str(USER_ID),
+            interface_type="telegram",
+            conversation_id=str(USER_CHAT_ID),
+            turn_id="sched-turn-1",
+            questions=[
+                UserQuestionItemDict(
+                    id="remind",
+                    header="Reminder",
+                    question="Did you take your meds?",
+                    options=[{"label": "Yes"}, {"label": "Snooze 30m"}],
+                    multi_select=False,
+                    allow_other=True,
+                )
+            ],
+        )
     saved_internal_id = await fixture.database.message_history.add_message(
         AssistantMessage(
             content="Did you take your meds?",
@@ -657,23 +658,24 @@ async def test_telegram_multichunk_question_callback_preserves_thread_root(
         turn_id="root-turn-1",
     )
 
-    question_service = UserQuestionService(db=fixture.database)
-    created = await question_service.create_question(
-        target_user_id=str(USER_ID),
-        interface_type="telegram",
-        conversation_id=str(USER_CHAT_ID),
-        turn_id="multi-chunk-turn-1",
-        questions=[
-            UserQuestionItemDict(
-                id="confirm",
-                header="Confirm",
-                question="Long multi-chunk question?",
-                options=[{"label": "Proceed now"}, {"label": "Hold off"}],
-                multi_select=False,
-                allow_other=True,
-            )
-        ],
-    )
+    async with fixture.database.transaction() as tx:
+        created = await tx.user_questions.create(
+            request_id=f"q_{uuid.uuid4().hex[:16]}",
+            target_user_id=str(USER_ID),
+            interface_type="telegram",
+            conversation_id=str(USER_CHAT_ID),
+            turn_id="multi-chunk-turn-1",
+            questions=[
+                UserQuestionItemDict(
+                    id="confirm",
+                    header="Confirm",
+                    question="Long multi-chunk question?",
+                    options=[{"label": "Proceed now"}, {"label": "Hold off"}],
+                    multi_select=False,
+                    allow_other=True,
+                )
+            ],
+        )
     await fixture.database.message_history.add_message(
         AssistantMessage(
             content="Long multi-chunk question?",

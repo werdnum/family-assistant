@@ -6,7 +6,6 @@ full end-to-end testing of the worker tool chain without Kubernetes or Docker.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -65,8 +64,6 @@ class MockBackend:
     def __init__(self) -> None:
         self._tasks: dict[str, MockTask] = {}
         self._job_counter = 0
-        self._auto_complete = False
-        self._auto_complete_delay = 0.0
 
     async def spawn_task(
         self,
@@ -101,18 +98,7 @@ class MockBackend:
 
         logger.info(f"MockBackend: Created task {task_id} with job_id {job_id}")
 
-        if self._auto_complete:
-            asyncio.create_task(self._auto_complete_task(job_id))
-
         return job_id
-
-    async def _auto_complete_task(self, job_id: str) -> None:
-        """Auto-complete a task after delay (for testing async flows)."""
-        if self._auto_complete_delay > 0:
-            await asyncio.sleep(self._auto_complete_delay)
-        self.complete_task(
-            job_id, success=True, output="Auto-completed by mock backend"
-        )
 
     async def get_task_status(self, job_id: str) -> WorkerTaskResult:
         """Get the status of a mock task."""
@@ -203,74 +189,9 @@ class MockBackend:
         logger.info(f"MockBackend: Failed task {job_id}: {error}")
         return True
 
-    def timeout_task(self, job_id: str) -> bool:
-        """Mark a task as timed out (for use in tests).
-
-        Args:
-            job_id: The job ID to timeout
-
-        Returns:
-            True if task was found and timed out, False otherwise
-        """
-        task = self._tasks.get(job_id)
-        if not task:
-            return False
-
-        if task.status in _TERMINAL_STATUSES:
-            return False
-
-        task.status = WorkerStatus.TIMEOUT
-        task.completed_at = datetime.now(UTC)
-        task.error_message = f"Task exceeded timeout of {task.timeout_minutes} minutes"
-
-        logger.info(f"MockBackend: Timed out task {job_id}")
-        return True
-
-    def set_running(self, job_id: str) -> bool:
-        """Mark a task as running (for use in tests).
-
-        Args:
-            job_id: The job ID to mark as running
-
-        Returns:
-            True if task was found and updated, False otherwise
-        """
-        task = self._tasks.get(job_id)
-        if not task:
-            return False
-
-        if task.status != WorkerStatus.SUBMITTED:
-            return False
-
-        task.status = WorkerStatus.RUNNING
-        task.started_at = datetime.now(UTC)
-
-        logger.info(f"MockBackend: Task {job_id} is now running")
-        return True
-
     def get_task(self, job_id: str) -> MockTask | None:
         """Get a task by job ID (for inspection in tests)."""
         return self._tasks.get(job_id)
-
-    def get_task_by_task_id(self, task_id: str) -> MockTask | None:
-        """Get a task by its task ID (for inspection in tests)."""
-        for task in self._tasks.values():
-            if task.task_id == task_id:
-                return task
-        return None
-
-    def enable_auto_complete(self, delay: float = 0.0) -> None:
-        """Enable auto-completion of tasks (for testing async flows).
-
-        Args:
-            delay: Delay in seconds before auto-completing tasks
-        """
-        self._auto_complete = True
-        self._auto_complete_delay = delay
-
-    def disable_auto_complete(self) -> None:
-        """Disable auto-completion of tasks."""
-        self._auto_complete = False
 
     def clear(self) -> None:
         """Clear all tasks (for test cleanup)."""

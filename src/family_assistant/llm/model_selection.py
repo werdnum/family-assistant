@@ -560,12 +560,3 @@ def _refusal_message(
         f"Profile '{profile_id}' cannot be run on model tier "
         f"'{request.tier}'. Tiers it accepts: {eligible_text}."
     )
-
-
-PINNED_ELIGIBILITY: ModelTierEligibility = ModelTierEligibility()
-"""Shared eligibility for a profile that names an inline model.
-
-A module-level constant so ``ProcessingServiceConfig`` and its remote
-counterpart can default to it without each spelling the pinned case for
-themselves.
-"""

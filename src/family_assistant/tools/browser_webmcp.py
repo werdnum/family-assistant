@@ -25,19 +25,11 @@ WEBMCP_MAX_SCHEMA_BYTES = 4096
 WEBMCP_MAX_TOTAL_TOOLS_BYTES = 32 * 1024
 WEBMCP_MAX_ARGS_BYTES = 32 * 1024
 WEBMCP_MAX_RESULT_BYTES = 64 * 1024
-WEBMCP_MAX_DETAIL_CHARS = 1000
 
 WEBMCP_LIST_TIMEOUT_SECONDS = 2.0
 WEBMCP_CALL_DEFAULT_TIMEOUT_SECONDS = 15.0
 WEBMCP_CALL_MIN_TIMEOUT_SECONDS = 1.0
 WEBMCP_CALL_MAX_TIMEOUT_SECONDS = 30.0
-
-_ANNOTATION_KEYS = (
-    "readOnlyHint",
-    "consequentialHint",
-    "untrustedContentHint",
-    "debugging",
-)
 
 # ``() => list[dict]``: reads same-origin WebMCP tools from ``document.modelContext``.
 # Handles both Chromium 151 (JSON-string ``inputSchema``) and Chrome 155+ (object).

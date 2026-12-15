@@ -231,27 +231,6 @@ class GeminiLiveConfig(BaseModel):
         return base_config
 
 
-# --- Pydantic model for search results (optional but good practice) ---
-class SearchResultItem(BaseModel):
-    embedding_id: int
-    document_id: int
-    title: str | None
-    source_type: str
-    source_id: str | None = None
-    source_uri: str | None = None
-    created_at: datetime | None
-    embedding_type: str
-    embedding_source_content: str | None
-    chunk_index: int | None = None
-    # ast-grep-ignore: no-dict-any - Document metadata has dynamic structure varying by source type
-    doc_metadata: dict[str, Any] | None = None
-    distance: float | None = None
-    fts_score: float | None = None
-    rrf_score: float | None = None
-
-    model_config = ConfigDict(from_attributes=True)
-
-
 # --- Pydantic model for API response ---
 class DocumentUploadResponse(BaseModel):
     message: str

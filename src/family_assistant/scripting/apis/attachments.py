@@ -7,7 +7,6 @@ user and tool attachments within conversations.
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -21,7 +20,6 @@ from family_assistant.storage.database import Database
 from family_assistant.tools.taint_helpers import is_own_public_browser_snapshot
 
 if TYPE_CHECKING:
-    import builtins
     from collections.abc import Callable
 
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -109,10 +107,6 @@ class ScriptAttachment:
     def get_size(self) -> int:
         """Get the size of the attachment in bytes."""
         return self._metadata.size
-
-    def get_source_type(self) -> str:
-        """Get the source type (user, tool, script)."""
-        return self._metadata.source_type
 
     def get_filename(self) -> str | None:
         """Get the original filename if available."""
@@ -202,17 +196,6 @@ class ScriptAttachment:
             self._content_cache = content
 
         return self._content_cache
-
-    def get_content_stream(self) -> io.BytesIO:
-        """
-        Get the attachment content as a BytesIO stream.
-
-        This is useful for memory-efficient processing of large attachments.
-
-        Returns:
-            A BytesIO stream containing the attachment content
-        """
-        return io.BytesIO(self.get_content())
 
     def to_dict(self) -> AttachmentMetadataDict:
         """
@@ -445,72 +428,6 @@ class AttachmentAPI:
         # Fallback: create new context (for standalone use cases)
         db_context = Database(engine=self._require_db_engine())
         return await _do_get(db_context)
-
-    async def _list_async(
-        self,
-        source_type: str | None = None,
-        limit: int = 20,
-    ) -> builtins.list[AttachmentInfoDict]:
-        """List attachments in the current conversation."""
-
-        async def _do_list(
-            db_ctx: Database,
-        ) -> builtins.list[AttachmentInfoDict]:
-            attachments = await self.attachment_registry.list_attachments(
-                db_ctx,
-                acting_user_id=self._acting_user_id,
-                conversation_id=self.conversation_id,
-                source_type=source_type,
-                limit=limit,
-            )
-
-            for att in attachments:
-                await self._record_attachment_access(
-                    att.attachment_id,
-                    att,
-                    qualifier=f"script_list:{att.attachment_id}",
-                )
-                self._merge_provenance(att)
-            return [
-                AttachmentInfoDict(
-                    attachment_id=att.attachment_id,
-                    source_type=att.source_type,
-                    source_id=att.source_id,
-                    mime_type=att.mime_type,
-                    description=att.description,
-                    size=att.size,
-                    content_url=att.content_url,
-                    created_at=att.created_at.isoformat(),
-                    conversation_id=att.conversation_id,
-                    message_id=att.message_id,
-                )
-                for att in attachments
-            ]
-
-        # Use existing db_context if available (allows seeing uncommitted attachments)
-        if self.db_context:
-            return await _do_list(self.db_context)
-
-        # Fallback: create new context (for standalone use cases)
-        db_context = Database(engine=self._require_db_engine())
-        return await _do_list(db_context)
-
-    async def _send_async(self, attachment_id: str, message: str | None = None) -> str:
-        """Send an attachment to the user."""
-
-        db_context = Database(engine=self._require_db_engine())
-        # Verify attachment exists and is accessible
-        attachment = await self.attachment_registry.get_attachment(
-            db_context, attachment_id, acting_user_id=self._acting_user_id
-        )
-
-        if not attachment:
-            return f"Attachment {attachment_id} not found"
-
-        if message:
-            return f"Sent attachment {attachment_id} with message: {message}"
-        else:
-            return f"Sent attachment {attachment_id}"
 
     async def _create_async(
         self,

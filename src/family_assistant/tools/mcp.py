@@ -1483,27 +1483,6 @@ class MCPToolsProvider:
             self._reset_reconnect_backoff(server_id)
         return reconnected
 
-    async def refresh_server_tools(self, server_id: str) -> bool:
-        """Public method to fetch and refresh tools on-demand for a single server.
-
-        Returns True if the refresh succeeded and the server remains connected.
-        """
-        if server_id in self._user_connections:
-            await self._user_connections[server_id].check_health(
-                force_tool_refresh=True
-            )
-            self._sync_user_tools()
-            return (
-                MCP_SERVER_STATUS_CONNECTED
-                in self._user_connections[server_id].statuses().values()
-            )
-        session = self._sessions.get(server_id)
-        if not session:
-            logger.warning(f"Cannot refresh tools for '{server_id}': no active session")
-            return False
-        await self._refresh_server_tools_from_session(server_id, session)
-        return self._server_statuses.get(server_id) == MCP_SERVER_STATUS_CONNECTED
-
     def _registered_descriptors(self, server_id: str) -> list[ToolDescriptor]:
         """Return the descriptors currently registered on behalf of a server."""
         return [
@@ -1892,15 +1871,6 @@ class MCPToolsProvider:
         if connection is not None:
             await self._stop_connection(connection)
             logger.debug(f"Closed connection for server '{server_id}'")
-
-    def get_tool_to_server_mapping(self) -> dict[str, str]:
-        """Returns a mapping of tool names to their server IDs.
-
-        Returns:
-            Dictionary mapping tool name to server ID
-        """
-        self._sync_user_tools()
-        return self._tool_map.copy()
 
     async def close(self) -> None:
         """Closes all managed MCP connections and cleans up resources."""

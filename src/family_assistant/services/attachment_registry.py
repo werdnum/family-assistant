@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import aiofiles
 import sqlalchemy as sa
-from fastapi import HTTPException, UploadFile
 from sqlalchemy import and_, delete, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -1140,48 +1139,6 @@ class AttachmentRegistry:
             .distinct()
         )
 
-    async def update_attachment_conversation(
-        self,
-        db_context: DatabaseExecutor,
-        attachment_id: str,
-        conversation_id: str,
-        *,
-        acting_user_id: str | None,
-    ) -> bool:
-        """
-        Update an attachment's conversation_id for security linking.
-
-        Args:
-            db_context: DatabaseExecutor context
-            attachment_id: Attachment identifier
-            conversation_id: New conversation ID to link to
-            acting_user_id: Canonical id of the acting user, or ``None`` for no
-                user context. An owned row is relinked only by a matching actor.
-
-        Returns:
-            True if updated successfully, False if attachment not found
-        """
-        update_stmt = (
-            update(attachment_metadata_table)
-            .where(
-                and_(
-                    attachment_metadata_table.c.attachment_id == attachment_id,
-                    self._owner_visibility_clause(acting_user_id),
-                )
-            )
-            .values(conversation_id=conversation_id)
-        )
-
-        result = await db_context.execute(update_stmt)
-        success = result.rowcount > 0
-
-        if success:
-            logger.info(
-                f"Linked attachment {attachment_id} to conversation {conversation_id}"
-            )
-
-        return success
-
     async def claim_unlinked_attachment(
         self,
         db_context: DatabaseExecutor,
@@ -1431,33 +1388,6 @@ class AttachmentRegistry:
         file_ext = Path(filename).suffix.lower()
         return hash_dir / f"{attachment_id}{file_ext}"
 
-    def _validate_file(self, file: UploadFile) -> None:
-        """
-        Validate uploaded file for size restrictions.
-
-        Args:
-            file: The uploaded file to validate
-
-        Raises:
-            HTTPException: If file validation fails
-        """
-        # Check file size
-        if hasattr(file.file, "seek") and hasattr(file.file, "tell"):
-            # Get current position
-            current_pos = file.file.tell()
-            # Seek to end to get size
-            file.file.seek(0, 2)
-            file_size = file.file.tell()
-            # Seek back to original position
-            file.file.seek(current_pos)
-
-            size_limit = self.size_limit_for_mime(file.content_type)
-            if file_size > size_limit:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File size {file_size} bytes exceeds maximum allowed size of {size_limit} bytes",
-                )
-
     def _sanitize_filename(self, filename: str) -> str:
         """
         Sanitize filename to prevent path traversal and other security issues.
@@ -1563,70 +1493,6 @@ class AttachmentRegistry:
         except Exception as e:
             logger.error(f"Failed to store attachment: {e}")
             raise ValueError(f"Failed to store attachment: {e}") from e
-
-        logger.info(
-            f"Successfully stored attachment {attachment_id}: {safe_filename} ({len(file_content)} bytes)"
-        )
-        return attachment_metadata
-
-    async def store_attachment(self, file: UploadFile) -> AttachmentMetadata:
-        """
-        Store an uploaded attachment file.
-
-        Args:
-            file: The uploaded file
-
-        Returns:
-            AttachmentMetadata object
-
-        Raises:
-            HTTPException: If file validation or storage fails
-        """
-        # Validate the file
-        self._validate_file(file)
-
-        # Generate unique attachment ID
-        attachment_id = str(uuid.uuid4())
-
-        # Sanitize filename
-        safe_filename = self._sanitize_filename(file.filename or "attachment")
-
-        try:
-            # Read file content
-            file_content = await file.read()
-
-            # Calculate content hash for potential future deduplication
-
-            # Get storage path
-            file_path = self._get_file_path(attachment_id, safe_filename)
-
-            # Write file to disk asynchronously
-            async with aiofiles.open(file_path, "wb") as f:
-                await f.write(file_content)
-        except Exception as e:
-            logger.error(f"Failed to store attachment: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Failed to store attachment: {e!s}"
-            ) from e
-
-        try:
-            # Create attachment metadata
-            attachment_metadata = AttachmentMetadata(
-                attachment_id=attachment_id,
-                source_type="user",
-                source_id="api_user",
-                mime_type=file.content_type or "application/octet-stream",
-                description=f"User uploaded: {safe_filename}",
-                size=len(file_content),
-                content_url=f"/api/attachments/{attachment_id}",
-                storage_path=str(file_path.relative_to(self.storage_path)),
-                metadata={"original_filename": safe_filename, "upload_method": "api"},
-            )
-        except Exception as e:
-            logger.error(f"Failed to store attachment: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Failed to store attachment: {e!s}"
-            ) from e
 
         logger.info(
             f"Successfully stored attachment {attachment_id}: {safe_filename} ({len(file_content)} bytes)"

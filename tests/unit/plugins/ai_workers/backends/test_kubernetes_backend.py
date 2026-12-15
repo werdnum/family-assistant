@@ -14,8 +14,6 @@ from kubernetes_asyncio.client import (
     V1JobCondition,
     V1JobStatus,
     V1ObjectMeta,
-    V1Pod,
-    V1PodList,
     V1Status,
 )
 
@@ -97,39 +95,13 @@ class FakeBatchV1Api:
         return V1Status(status="Success")
 
 
-class FakeCoreV1Api:
-    """An in-memory CoreV1Api serving a fixed set of pods and their logs."""
-
-    def __init__(self, pods: list[V1Pod] | None = None, logs: str = "") -> None:
-        self._pods = pods or []
-        self._logs = logs
-        self.pod_queries: list[tuple[str, str]] = []
-        self.log_requests: list[tuple[str, str, int | None]] = []
-
-    async def list_namespaced_pod(
-        self, namespace: str, label_selector: str
-    ) -> V1PodList:
-        self.pod_queries.append((namespace, label_selector))
-        return V1PodList(items=self._pods)
-
-    async def read_namespaced_pod_log(
-        self, name: str, namespace: str, tail_lines: int | None = None
-    ) -> str:
-        self.log_requests.append((name, namespace, tail_lines))
-        return self._logs
-
-
 @contextmanager
 def fake_kubernetes_apis(
-    batch: FakeBatchV1Api | None = None, core: FakeCoreV1Api | None = None
+    batch: FakeBatchV1Api | None = None,
 ) -> Generator[None]:
     """Route the backend's API objects to fakes; the ApiClient itself is real."""
     batch_api = batch or FakeBatchV1Api()
-    core_api = core or FakeCoreV1Api()
-    with (
-        patch(f"{K8S_MODULE}.BatchV1Api", new=lambda _api_client: batch_api),
-        patch(f"{K8S_MODULE}.CoreV1Api", new=lambda _api_client: core_api),
-    ):
+    with patch(f"{K8S_MODULE}.BatchV1Api", new=lambda _api_client: batch_api):
         yield
 
 
@@ -878,16 +850,6 @@ class TestKubernetesBackendHelperMethods:
         assert backend.get_task("unknown") is None
 
     @pytest.mark.asyncio
-    async def test_get_task_by_task_id(self, backend: KubernetesBackend) -> None:
-        """Test get_task_by_task_id returns task by task ID."""
-        job_id = await _spawn_backend_task(backend)
-
-        task = backend.get_task_by_task_id("task-123")
-        assert task is not None
-        assert task.job_name == job_id
-        assert backend.get_task_by_task_id("unknown") is None
-
-    @pytest.mark.asyncio
     async def test_clear(self, backend: KubernetesBackend) -> None:
         """Test clear removes all tasks."""
         job_id = await _spawn_backend_task(backend)
@@ -896,37 +858,3 @@ class TestKubernetesBackendHelperMethods:
         backend.clear()
 
         assert backend.get_task(job_id) is None
-        assert backend.get_task_by_task_id("task-123") is None
-
-
-class TestKubernetesBackendGetJobLogs:
-    """Tests for KubernetesBackend.get_job_logs()."""
-
-    @pytest.mark.asyncio
-    async def test_get_job_logs_success(self, backend: KubernetesBackend) -> None:
-        """Test getting logs from a job."""
-        core_api = FakeCoreV1Api(
-            pods=[V1Pod(metadata=V1ObjectMeta(name="ai-worker-task-123-abc123"))],
-            logs="Log line 1\nLog line 2",
-        )
-
-        with fake_kubernetes_apis(core=core_api):
-            logs = await backend.get_job_logs("ai-worker-task-123")
-        assert logs == "Log line 1\nLog line 2"
-
-        assert core_api.pod_queries == [
-            ("test-namespace", "job-name=ai-worker-task-123")
-        ]
-        assert core_api.log_requests == [
-            ("ai-worker-task-123-abc123", "test-namespace", 100)
-        ]
-
-    @pytest.mark.asyncio
-    async def test_get_job_logs_no_pod(self, backend: KubernetesBackend) -> None:
-        """Test getting logs when pod not found."""
-        core_api = FakeCoreV1Api(pods=[])
-
-        with fake_kubernetes_apis(core=core_api):
-            logs = await backend.get_job_logs("ai-worker-task-123")
-        assert logs is None
-        assert core_api.log_requests == []

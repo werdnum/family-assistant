@@ -35,7 +35,6 @@ class UserIdentityResolver:
         self._oidc_email_to_user_id: dict[str, str] = {}
         self._oidc_subject_to_user_id: dict[str, str] = {}
         self._telegram_user_id_to_user_id: dict[int, str] = {}
-        self._developer_telegram_user_ids: set[int] = set()
         self._email_sender_to_user_id: dict[str, str] = {}
         self._email_recipient_to_user_id: dict[str, str] = {}
         self._user_id_to_label: dict[str, str] = {}
@@ -49,16 +48,10 @@ class UserIdentityResolver:
                 self._oidc_subject_to_user_id[subject] = user.id
             for telegram_user_id in user.telegram.user_ids:
                 self._telegram_user_id_to_user_id[telegram_user_id] = user.id
-                if user.telegram.developer:
-                    self._developer_telegram_user_ids.add(telegram_user_id)
             for sender in user.email_intake.sender_addresses:
                 self._email_sender_to_user_id[sender] = user.id
             for recipient in user.email_intake.recipient_addresses:
                 self._email_recipient_to_user_id[recipient] = user.id
-
-    @property
-    def users_configured(self) -> bool:
-        return self._users_configured
 
     def get_user_label(self, user_id: str) -> str | None:
         """Return the configured human-friendly label for a canonical user, if any."""
@@ -251,11 +244,6 @@ class UserIdentityResolver:
         except UserIdentityResolutionError:
             return False
         return True
-
-    def is_developer_telegram_user(self, telegram_user_id: int) -> bool:
-        if self._users_configured:
-            return telegram_user_id in self._developer_telegram_user_ids
-        return self._config.developer_chat_id == telegram_user_id
 
     def get_primary_telegram_user_id(self, user_id: str) -> int | None:
         """Return the primary Telegram user id for a canonical user, if configured."""

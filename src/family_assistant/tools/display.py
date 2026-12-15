@@ -426,8 +426,3 @@ def describe_tool_call(
         "done": _join(phrase.done, detail),
         "changes": phrase.changes,
     }
-
-
-def has_phrase(name: str) -> bool:
-    """Whether ``name`` has a written phrase rather than the generic fallback."""
-    return name in _PHRASES

@@ -6,7 +6,7 @@ import pytest
 
 from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.tools.catalog import TOOLS_DEFINITION
-from family_assistant.tools.display import describe_tool_call, has_phrase
+from family_assistant.tools.display import describe_tool_call
 from family_assistant.web.tool_call_serialization import serialize_tool_call
 
 
@@ -93,7 +93,11 @@ def test_household_tools_have_written_phrases() -> None:
     }
 
     assert household <= names
-    assert all(has_phrase(name) for name in household)
+    for name in household:
+        display = describe_tool_call(name, {})
+        assert display["active"] != display["done"], (
+            f"{name} fell back to generic humanized label: {display}"
+        )
 
 
 def test_serialized_tool_call_carries_display() -> None:

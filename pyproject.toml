@@ -34,8 +34,6 @@ dependencies = [
     # Async driver for PostgreSQL (optional)
     "pgvector>=0.2.0",
     # For vector storage in PostgreSQL (optional)
-    "json-schema-for-humans>=0.53.10",
-    # For rendering JSON schemas as HTML
     # "apscheduler>=3.10.0", # APScheduler seems unused now? Remove if not needed.
     "PyYAML>=6.0",
     # For loading prompts.yaml
@@ -69,14 +67,8 @@ dependencies = [
     # For converting Markdown to Telegram MarkdownV2
     "python-dateutil>=2.9.0",
     # For robust datetime parsing (version updated)
-    "markdown-it-py>=3.0.0",
-    # For rendering Markdown in web server
     "markdownify>=1.1.0",
     # For converting HTML email bodies to Markdown
-    "mdit-py-plugins>=0.4.0",
-    # Common plugins for markdown-it-py
-    "linkify-it-py>=2.0.0",
-    # Required by markdown-it-py for linkify feature
     "markitdown[all]>=0.1.1",
     # For converting PDF to Markdown
     "pytz>=2024.1",

@@ -523,18 +523,6 @@ class ConversationStreamHub:
             return None
         return state.turns.get(turn_id)
 
-    def get_mid_turn_controller(
-        self, conversation_id: str, turn_id: str
-    ) -> "MidTurnInputProvider | None":
-        """Return the cooperative interrupt/steer controller for a turn.
-
-        ``None`` if the turn is unknown or already finished (the producer's
-        done-callback clears the controller). The cancel/steer endpoints use
-        this to request an interrupt or inject a mid-turn user message.
-        """
-        turn = self.get_turn(conversation_id, turn_id)
-        return turn.mid_turn_controller if turn is not None else None
-
     def active_turns(self, conversation_id: str) -> list[TurnRecord]:
         """Return turns currently in the hub for a conversation (running or
         recently completed). Used by the messages endpoint to surface

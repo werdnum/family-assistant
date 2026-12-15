@@ -210,30 +210,6 @@ def set_nested_value(
     current[keys[-1]] = value
 
 
-def get_nested_value(
-    data: dict[str, Any],
-    path: str,
-    default: Any = None,  # noqa: ANN401
-) -> Any:  # noqa: ANN401
-    """Get a value at a nested path in a dictionary.
-
-    Args:
-        data: The dictionary to read from
-        path: Dot-separated path (e.g., "pwa_config.vapid_public_key")
-        default: Default value if path doesn't exist
-
-    Returns:
-        The value at the path, or default if not found
-    """
-    keys = path.split(".")
-    current = data
-    for key in keys:
-        if not isinstance(current, dict) or key not in current:
-            return default
-        current = current[key]
-    return current
-
-
 def merge_profile_tools_config(
     default_tools_config: dict[str, Any],
     profile_tools_config: dict[str, Any],

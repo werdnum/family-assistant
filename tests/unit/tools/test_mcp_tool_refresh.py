@@ -87,6 +87,13 @@ async def _tool_names(provider: MCPToolsProvider) -> set[str]:
     return {descriptor.name for descriptor in await provider.get_tool_descriptors()}
 
 
+async def _tool_servers(provider: MCPToolsProvider) -> dict[str, str | None]:
+    return {
+        descriptor.name: descriptor.mcp_server_id
+        for descriptor in await provider.get_tool_descriptors()
+    }
+
+
 @pytest.mark.asyncio
 async def test_tools_appear_when_a_server_starts_reporting_them() -> None:
     """A server that came up empty is not written off for the process's lifespan."""
@@ -96,7 +103,7 @@ async def test_tools_appear_when_a_server_starts_reporting_them() -> None:
     await provider._run_health_checks()
 
     assert await _tool_names(provider) == {"search"}
-    assert provider.get_tool_to_server_mapping() == {"search": SERVER_ID}
+    assert await _tool_servers(provider) == {"search": SERVER_ID}
 
 
 @pytest.mark.asyncio
@@ -144,7 +151,7 @@ async def test_tools_that_vanish_from_the_server_are_dropped() -> None:
     await provider._run_health_checks()
 
     assert await _tool_names(provider) == {"search"}
-    assert provider.get_tool_to_server_mapping() == {"search": SERVER_ID}
+    assert await _tool_servers(provider) == {"search": SERVER_ID}
 
 
 @pytest.mark.asyncio
@@ -217,7 +224,7 @@ async def test_refresh_does_not_steal_a_tool_name_from_another_server() -> None:
 
     await provider._run_health_checks()
 
-    assert provider.get_tool_to_server_mapping() == {
+    assert await _tool_servers(provider) == {
         "search": OTHER_SERVER_ID,
         "fetch": SERVER_ID,
     }

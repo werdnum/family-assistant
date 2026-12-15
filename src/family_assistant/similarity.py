@@ -152,38 +152,6 @@ def load_embedding_strategy(
     return EmbeddingSimilarityStrategy(model_name=model_name, device=device)
 
 
-def create_similarity_strategy(
-    strategy_type: str = "embedding",
-    model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
-    device: str = "cpu",
-) -> SimilarityStrategy:
-    """Factory function to create a similarity strategy from configuration.
-
-    Args:
-        strategy_type: Type of strategy ("fuzzy" or "embedding")
-        model_name: Model name for embedding strategy (ignored for fuzzy)
-        device: Device for embedding strategy (ignored for fuzzy)
-
-    Returns:
-        SimilarityStrategy: Configured similarity strategy
-
-    Raises:
-        ValueError: If strategy_type is not recognized
-        ImportError: If embedding strategy is requested but dependencies missing
-    """
-    if strategy_type == "fuzzy":
-        logger.info("Using fuzzy string similarity strategy")
-        return FuzzySimilarityStrategy()
-    elif strategy_type == "embedding":
-        logger.info(f"Using embedding similarity strategy with model: {model_name}")
-        return load_embedding_strategy(model_name, device)
-    else:
-        raise ValueError(
-            f"Unknown similarity strategy: {strategy_type}. "
-            f"Valid options: 'fuzzy', 'embedding'"
-        )
-
-
 def create_similarity_strategy_from_config(
     calendar_config: CalendarConfig,
 ) -> SimilarityStrategy:

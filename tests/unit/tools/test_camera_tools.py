@@ -17,7 +17,6 @@ from family_assistant.llm.typesafe import (
     JevImage,
     NoulQuestion,
 )
-from family_assistant.plugins.reolink.fake import FakeCameraBackend
 from family_assistant.plugins.reolink.instance import ReolinkInstance
 from family_assistant.plugins.reolink.protocol import (
     CameraEvent,
@@ -34,6 +33,7 @@ from family_assistant.plugins.reolink.tools import (
 )
 from family_assistant.plugins.runtime import ProfilePlugins
 from family_assistant.tools.types import ToolExecutionContext, ToolResult
+from tests.mocks.fake_camera import FakeCameraBackend
 from tests.mocks.fake_jev import FakeJevClient
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
 from tests.mocks.unconnected_database import unconnected_database

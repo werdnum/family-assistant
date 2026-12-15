@@ -207,20 +207,6 @@ def resolve_calendar_sources(
 # --- Helper Functions ---
 
 
-def event_sort_key(event: "CalendarEvent", timezone: ZoneInfo) -> datetime:
-    """Chronological sort key for an event: its start as an aware datetime.
-
-    All-day events sort at local midnight of their day; naive datetimes are read
-    in ``timezone``.
-    """
-    start_val = event["start"]
-    if isinstance(start_val, datetime):
-        if start_val.tzinfo is None:
-            return start_val.replace(tzinfo=timezone)
-        return start_val.astimezone(timezone)
-    return datetime.combine(start_val, time.min, tzinfo=timezone)
-
-
 def format_datetime_or_date(
     dt_obj: datetime | date,
     timezone: ZoneInfo,
@@ -266,32 +252,17 @@ def format_datetime_or_date(
         else:
             day_str = date_str  # e.g., Apr 21
 
-        # For end times exactly at midnight, display as end of previous day if makes sense
-        if is_end and dt_obj.time() == time(0, 0):
-            # Check if it's the day after the start date (common for multi-day events ending at midnight)
-            # This logic might need refinement based on how start_date is passed or stored
-            # For simplicity now, just format as is.
-            pass  # No specific end-of-day adjustment needed here currently
-
         return f"{day_str} {dt_local.strftime('%H:%M')}"
 
-    else:  # dt_obj is a date
-        # For all-day events, treat the date as starting at midnight in the local timezone
-        # This ensures correct comparison against today_local and tomorrow_local
+    # dt_obj is a date: adjust end date for display since CalDAV stores end date as the day after.
+    display_date = dt_obj - timedelta(days=1) if is_end else dt_obj
 
-        # Adjust end date for display: CalDAV often stores end date as the day *after*
-        display_date = dt_obj - timedelta(days=1) if is_end else dt_obj
-
-        date_str = display_date.strftime("%b %d")
-        if display_date == today_local:
-            return f"Today ({date_str})"
-        if display_date == tomorrow_local:
-            return f"Tomorrow ({date_str})"
-        return date_str  # e.g., Apr 21
-    # Fallback for other types, though dt_obj should only be datetime or date
-    # Based on type hints, this path should not be reached if input is correct.
-    # However, to satisfy linters about all paths returning, and for robustness:
-    return str(dt_obj)
+    date_str = display_date.strftime("%b %d")
+    if display_date == today_local:
+        return f"Today ({date_str})"
+    if display_date == tomorrow_local:
+        return f"Tomorrow ({date_str})"
+    return date_str  # e.g., Apr 21
 
 
 def parse_event(
@@ -511,10 +482,6 @@ async def fetch_ical_events_async(
     return all_events
 
 
-# Backward compatibility alias
-_fetch_ical_events_async = fetch_ical_events_async
-
-
 def _parse_ical_response(
     ical_data: str,
     url: str,
@@ -573,327 +540,6 @@ def _parse_ical_response(
             parsed_events.append(parsed)
     logger.info(f"Parsed {len(parsed_events)} events from iCal URL: {url}")
     return parsed_events
-
-
-def _fetch_caldav_events_sync(
-    username: str,
-    password: str,
-    caldav_sources: Sequence[CalendarSource | str],
-    timezone: ZoneInfo,
-    base_url: str | None = None,
-) -> list["CalendarEvent"]:
-    """Synchronous function to connect to CalDAV servers using specific calendar URLs and fetch events."""
-    logger.debug("Executing synchronous CalDAV fetch using direct calendar URLs.")
-    all_events: list[CalendarEvent] = []
-
-    if not caldav_sources:
-        logger.error("No calendar sources provided to _fetch_caldav_events_sync.")
-        return []
-
-    normalized_sources: list[CalendarSource] = []
-    for item in caldav_sources:
-        if isinstance(item, CalendarSource):
-            normalized_sources.append(item)
-        else:
-            url_str = str(item)
-            slug = _derive_slug_from_url(url_str) or "caldav"
-            normalized_sources.append(
-                CalendarSource(
-                    source_id=slug,
-                    name=_format_slug_as_name(slug),
-                    kind="caldav",
-                    url=url_str,
-                    writable=True,
-                    is_default=(len(normalized_sources) == 0),
-                )
-            )
-
-    client_url = base_url
-    if not client_url and normalized_sources:
-        try:
-            parsed_first_cal_url = httpx.URL(normalized_sources[0].url)
-            client_url = f"{parsed_first_cal_url.scheme}://{parsed_first_cal_url.host}:{parsed_first_cal_url.port}"
-            if parsed_first_cal_url.port is None:
-                client_url = (
-                    f"{parsed_first_cal_url.scheme}://{parsed_first_cal_url.host}"
-                )
-            logger.warning(
-                f"CalDAV base_url not provided, inferred '{client_url}' from first calendar URL. "
-                "It's recommended to configure 'base_url' explicitly in caldav_config."
-            )
-        except Exception as e:
-            logger.error(
-                f"Could not infer CalDAV base_url from '{normalized_sources[0].url}': {e}. Cannot proceed with CalDAV fetch."
-            )
-            return []
-    elif not client_url and not normalized_sources:
-        logger.error(
-            "No CalDAV base_url provided and no calendar sources to infer from."
-        )
-        return []
-
-    local_tz = timezone
-    start_date = datetime.now(local_tz).date()
-    end_date = start_date + timedelta(days=16)
-
-    if not client_url:
-        logger.error(
-            "CalDAV client URL could not be determined. Cannot proceed with CalDAV fetch."
-        )
-        return []
-
-    try:
-        client = DAVClient(
-            url=client_url,
-            username=username,
-            password=password,
-            timeout=30,
-        )
-    except Exception as e_client:
-        logger.error(
-            f"Failed to initialize CalDAV client for server URL '{client_url}': {e_client}"
-        )
-        return []
-
-    for src in normalized_sources:
-        logger.info(f"Attempting to fetch from calendar collection: {src.url}")
-        try:
-            _fetch_caldav_calendar(
-                client,
-                src.url,
-                start_date,
-                end_date,
-                timezone,
-                all_events,
-                source=src,
-            )
-        except NotFoundError:
-            logger.error(f"Calendar collection not found at URL {src.url}. Skipping.")
-        except DAVError as e:
-            logger.exception(f"CalDAV error while processing calendar {src.url}: {e}")
-        except Exception as e:
-            logger.exception(
-                f"Unexpected error during CalDAV fetch for calendar {src.url}: {e}"
-            )
-
-    # Sort events by start time
-    def get_sort_key_caldav(event: "CalendarEvent") -> datetime:
-        """Converts date/datetime to timezone-aware datetime in the local timezone for sorting."""
-        start_val = event["start"]
-        sort_tz = timezone
-
-        if isinstance(start_val, date) and not isinstance(start_val, datetime):
-            # Convert date to datetime at midnight *in the local timezone*
-            return datetime.combine(start_val, time.min, tzinfo=sort_tz)
-        elif isinstance(start_val, datetime):
-            # If it's a datetime, ensure it's timezone-aware and in the correct local timezone
-            if start_val.tzinfo is None:
-                logger.warning(
-                    f"Found naive datetime {start_val} during sorting for event '{event['summary']}'. Applying local timezone {timezone}."
-                )
-                return start_val.replace(tzinfo=sort_tz)  # Make aware assuming local TZ
-            else:
-                return start_val.astimezone(sort_tz)  # Convert to local TZ
-        # Fallback for unexpected types (shouldn't happen with proper parsing)
-        logger.error(
-            f"Unexpected type for event start time: {type(start_val)}. Returning epoch."
-        )
-        return datetime.fromtimestamp(0, tz=sort_tz)
-
-    try:
-        all_events.sort(key=get_sort_key_caldav)
-    except TypeError as sort_err:
-        logger.error(
-            f"Error sorting events, possibly due to mixed date/datetime types without tzinfo: {sort_err}"
-        )
-
-    logger.info(f"Synchronously fetched and parsed {len(all_events)} events.")
-    return all_events
-
-
-def _fetch_caldav_calendar(
-    client: DAVClient,
-    calendar_url: str,
-    start_date: date,
-    end_date: date,
-    timezone: ZoneInfo,
-    all_events: list["CalendarEvent"],
-    source: CalendarSource | None = None,
-) -> None:
-    target_calendar: Calendar = client.calendar(url=calendar_url)
-    logger.info(
-        f"Searching for events between {start_date} and {end_date} in calendar {target_calendar.url}"
-    )
-    caldav_results = sync_result(
-        target_calendar.search(
-            start=start_date,
-            end=end_date,
-            event=True,
-            expand=True,
-        )
-    )
-    logger.debug(
-        f"Found {len(caldav_results)} potential events in calendar {target_calendar.url}"
-    )
-    for event_resource in caldav_results:
-        try:
-            _append_caldav_event(
-                event_resource,
-                calendar_url,
-                timezone,
-                all_events,
-                source=source,
-            )
-        except (DAVError, NotFoundError, Exception) as event_error:
-            logger.exception(
-                f"Error processing individual event {getattr(event_resource, 'url', 'N/A')} in {calendar_url}: {event_error}"
-            )
-
-
-def _append_caldav_event(
-    event_resource: object,
-    calendar_url: str,
-    timezone: ZoneInfo,
-    all_events: list["CalendarEvent"],
-    source: CalendarSource | None = None,
-) -> None:
-    raw_resource = cast("Any", event_resource)
-    event_url = getattr(raw_resource, "url", "N/A")
-    event_data: str = raw_resource.data
-    parsed = parse_event(event_data, timezone=timezone)
-    if parsed:
-        parsed["calendar_url"] = calendar_url
-        if source:
-            parsed["source_id"] = source.source_id
-            parsed["source_name"] = source.name
-            parsed["source_kind"] = "caldav"
-            parsed["writable"] = True
-        all_events.append(parsed)
-    else:
-        logger.warning(
-            f"Failed to parse event data for event {event_url} in {calendar_url}. Skipping."
-        )
-
-
-# --- Main Orchestration Function ---
-
-
-async def fetch_upcoming_events(
-    calendar_config: "CalendarConfig",
-    timezone: ZoneInfo,
-    clock: Clock | None = None,
-) -> list["CalendarEvent"]:
-    """Fetches events from configured CalDAV and iCal sources and merges them."""
-    logger.debug("Entering fetch_upcoming_events orchestrator.")
-    all_events: list[CalendarEvent] = []
-    # Allow tasks list to hold both Futures (from run_in_executor) and Tasks
-    tasks: list[asyncio.Future[Any] | asyncio.Task[Any]] = []
-
-    resolved_sources = resolve_calendar_sources(calendar_config)
-    caldav_sources = [s for s in resolved_sources if s.kind == "caldav"]
-    ical_sources = [s for s in resolved_sources if s.kind == "ical"]
-
-    # --- Schedule CalDAV Fetch (if configured) ---
-    caldav_config = calendar_config.get("caldav")
-    if caldav_config and caldav_sources:
-        username = caldav_config.get("username")
-        password = caldav_config.get("password")
-        base_url = caldav_config.get("base_url")
-
-        if username and password:
-            loop = asyncio.get_running_loop()
-            logger.debug("Scheduling synchronous CalDAV fetch in executor.")
-            caldav_task = loop.run_in_executor(
-                None,  # Use default executor
-                _fetch_caldav_events_sync,
-                username,
-                password,
-                caldav_sources,
-                timezone,
-                base_url,
-            )
-            tasks.append(caldav_task)
-        else:
-            logger.warning(
-                "CalDAV config present (%r) but incomplete (missing username or password). Skipping CalDAV fetch.",
-                caldav_config,
-            )
-
-    # --- Schedule iCal Fetch (if configured) ---
-    if ical_sources:
-        logger.debug("Scheduling asynchronous iCal fetch.")
-        ical_task = asyncio.create_task(
-            _fetch_ical_events_async(ical_sources, timezone, clock=clock)
-        )
-        tasks.append(ical_task)
-
-    # --- Gather Results ---
-    if not tasks:
-        logger.info("No calendar sources to fetch from.")
-        return []
-
-    logger.info(f"Fetching events from {len(tasks)} source(s) concurrently...")
-    # Explicitly type results, as gather with return_exceptions=True can return exceptions
-    results: list[Any | BaseException] = await asyncio.gather(
-        *tasks, return_exceptions=True
-    )
-
-    # --- Process Results ---
-    for result in results:
-        if isinstance(result, Exception):
-            # Errors within the fetch functions should already be logged
-            logger.error(
-                f"Caught exception during asyncio.gather: {result}", exc_info=result
-            )
-        elif isinstance(result, list):
-            all_events.extend(result)
-        else:
-            logger.warning(f"Unexpected result type from gather: {type(result)}")
-
-    logger.info(
-        f"Total events fetched from all sources before sorting: {len(all_events)}"
-    )
-
-    # --- Sort Combined Events ---
-    def get_sort_key(event: "CalendarEvent") -> datetime:
-        """Converts date/datetime to timezone-aware datetime in the local timezone for sorting."""
-        start_val = event["start"]
-        local_tz = timezone
-
-        if isinstance(start_val, date) and not isinstance(start_val, datetime):
-            # Convert date to datetime at midnight *in the local timezone*
-            return datetime.combine(start_val, time.min, tzinfo=local_tz)
-        elif isinstance(start_val, datetime):
-            # If it's a datetime, ensure it's timezone-aware and in the correct local timezone
-            if start_val.tzinfo is None:
-                logger.warning(
-                    f"Found naive datetime {start_val} during sorting for event '{event['summary']}'. Applying local timezone {timezone}."
-                )
-                return start_val.replace(
-                    tzinfo=local_tz
-                )  # Make aware assuming local TZ
-            else:
-                return start_val.astimezone(local_tz)  # Convert to local TZ
-        # Fallback for unexpected types (shouldn't happen with proper parsing)
-        logger.error(
-            f"Unexpected type for event start time: {type(start_val)}. Returning epoch."
-        )
-        return datetime.fromtimestamp(0, tz=local_tz)
-
-    try:
-        # Ensure start times are comparable using the helper function
-        all_events.sort(key=get_sort_key)
-        logger.debug("Sorted combined events by start time.")
-    except TypeError as sort_err:
-        # This error might still occur if there are timezone-aware and naive datetimes mixed
-        logger.error(
-            f"Error sorting combined events, possibly due to mixed date/datetime types without tzinfo: {sort_err}"
-        )
-
-    logger.info(f"Total unique events after potential sorting: {len(all_events)}")
-    # Note: This doesn't explicitly handle duplicates between CalDAV and iCal sources
-    # if they represent the same event. Sorting helps group them.
-    return all_events
 
 
 # --- Event Detail Fetching for Confirmations ---
@@ -969,9 +615,6 @@ async def fetch_event_details_for_confirmation(
             timeout=30,
         ) as client:
             target_calendar_obj: Calendar = client.calendar(url=calendar_url)
-            if not target_calendar_obj:
-                logger.error(f"Could not get calendar object for {calendar_url}")
-                return None
             logger.debug(
                 f"Fetching event with UID {uid} from {target_calendar_obj.url}"
             )
@@ -1007,6 +650,3 @@ async def fetch_event_details_for_confirmation(
             f"Unexpected error in fetch_event_details_for_confirmation: {e}"
         )
         return None
-
-
-# Removed unused function _fetch_event_details_sync

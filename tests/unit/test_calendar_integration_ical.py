@@ -7,7 +7,11 @@ import httpx
 import pytest
 
 from family_assistant import calendar_integration
-from family_assistant.calendar_integration import fetch_upcoming_events, parse_event
+from family_assistant.calendar_integration import (
+    fetch_ical_events_async,
+    parse_event,
+    resolve_calendar_sources,
+)
 from family_assistant.utils.clock import MockClock
 
 if TYPE_CHECKING:
@@ -53,7 +57,9 @@ async def test_fetch_ical_events_parses_vevents_from_vcalendar(
         "ical": {"urls": ["https://example.com/calendar.ics"]}
     }
 
-    events = await fetch_upcoming_events(calendar_config, ZoneInfo("UTC"))
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config), ZoneInfo("UTC")
+    )
 
     assert len(events) == 1
     assert events[0]["uid"] == "test-vcalendar-event-1"
@@ -92,7 +98,9 @@ async def test_fetch_ical_events_expands_recurring_events(
         "ical": {"urls": ["https://example.com/recurring.ics"]}
     }
 
-    events = await fetch_upcoming_events(calendar_config, ZoneInfo("UTC"))
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config), ZoneInfo("UTC")
+    )
 
     recurring_events = [event for event in events if event["uid"] == "test-rrule-1"]
     assert len(recurring_events) == 3
@@ -117,8 +125,8 @@ async def test_fetch_real_world_nsw_school_calendar_end_to_end(
         initial_time=datetime(2026, 3, 10, 9, 0, 0, tzinfo=ZoneInfo("Australia/Sydney"))
     )
 
-    events = await fetch_upcoming_events(
-        calendar_config,
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config),
         ZoneInfo("Australia/Sydney"),
         clock=mock_clock,
     )
@@ -150,8 +158,8 @@ async def test_fetch_real_world_australia_holidays_calendar_end_to_end(
         )
     )
 
-    events = await fetch_upcoming_events(
-        calendar_config,
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config),
         ZoneInfo("Australia/Sydney"),
         clock=mock_clock,
     )
@@ -195,8 +203,8 @@ async def test_fetch_ical_events_follows_redirects(
 
     mock_clock = MockClock(initial_time=datetime(2026, 1, 10, 8, 0, 0, tzinfo=UTC))
 
-    events = await fetch_upcoming_events(
-        calendar_config, ZoneInfo("UTC"), clock=mock_clock
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config), ZoneInfo("UTC"), clock=mock_clock
     )
 
     assert len(events) == 1
@@ -255,8 +263,8 @@ async def test_fetch_ical_events_continues_when_individual_event_parse_fails(
 
     mock_clock = MockClock(initial_time=datetime(2026, 1, 10, 8, 0, 0, tzinfo=UTC))
 
-    events = await fetch_upcoming_events(
-        calendar_config, ZoneInfo("UTC"), clock=mock_clock
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config), ZoneInfo("UTC"), clock=mock_clock
     )
 
     assert len(events) == 1
@@ -313,7 +321,9 @@ async def test_fetch_ical_events_enriches_source_attribution_and_x_wr_calname(
         "ical": {"urls": ["https://example.com/tripit.ics?token=bearer_secret"]}
     }
 
-    events = await fetch_upcoming_events(calendar_config, ZoneInfo("UTC"))
+    events = await fetch_ical_events_async(
+        resolve_calendar_sources(calendar_config), ZoneInfo("UTC")
+    )
 
     assert len(events) == 1
     event = events[0]

@@ -8,7 +8,6 @@ exposes typed methods in v23.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,13 +24,6 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
-
-# Matches GitHub Flavored Markdown / standard Markdown table structures:
-# A header row followed by a delimiter row of hyphens, pipes, and optional alignment colons.
-_MARKDOWN_TABLE_REGEX = re.compile(
-    r"^[ \t]*\|?.+\|.+\|?[ \t]*\r?\n[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$",
-    re.MULTILINE,
-)
 
 
 @dataclass(frozen=True)
@@ -68,11 +60,6 @@ class InputRichMessage:
         if self.skip_entity_detection is not None:
             data["skip_entity_detection"] = self.skip_entity_detection
         return data
-
-
-def has_markdown_table(text: str) -> bool:
-    """Check if ``text`` contains a Markdown table."""
-    return bool(_MARKDOWN_TABLE_REGEX.search(text))
 
 
 class RichMessageUnsupportedError(TelegramError):

@@ -559,23 +559,3 @@ def _parse_typing_error(
         )
 
     return diagnostics
-
-
-def validate_script(
-    script: str,
-    tool_definitions: Sequence[Mapping[str, Any]] | None = None,
-    input_names: list[str] | None = None,
-    config: ScriptConfig | None = None,
-) -> ValidationResult:
-    """Convenience function to validate a script.
-
-    This is the primary entry point for script validation.
-    """
-    validator = ScriptValidator(
-        tool_definitions=tool_definitions,
-        config=config,
-    )
-    return validator.validate(
-        script,
-        input_names=input_names,
-    )

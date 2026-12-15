@@ -24,7 +24,6 @@ from family_assistant.telegram.interface import TelegramChatInterface
 from family_assistant.telegram.rich_messages import (
     InputRichMessage,
     RichMessageUnsupportedError,
-    has_markdown_table,
     is_rich_message_compatibility_error,
     send_rich_message,
     should_attempt_rich_message,
@@ -135,28 +134,6 @@ def test_input_rich_message_validation() -> None:
 
     with pytest.raises(ValueError, match="cannot have both 'markdown' and 'html'"):
         InputRichMessage(markdown="md", html="html")
-
-
-def test_has_markdown_table_detection() -> None:
-    table_sample = """Here is the schedule:
-| Day | Activity |
-| --- | --- |
-| Mon | Math |
-| Tue | Science |
-"""
-    assert has_markdown_table(table_sample) is True
-
-    compact_table = "Col1 | Col2\n---|---\nA | B"
-    assert has_markdown_table(compact_table) is True
-
-    aligned_table = "| Col1 | Col2 |\n|:---|---:|\n| A | B |"
-    assert has_markdown_table(aligned_table) is True
-
-    prose_with_pipe = "This is a sentence | with a pipe symbol."
-    assert has_markdown_table(prose_with_pipe) is False
-
-    plain_prose = "Simple text without any formatting."
-    assert has_markdown_table(plain_prose) is False
 
 
 def test_should_attempt_rich_message() -> None:
