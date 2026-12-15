@@ -3562,16 +3562,6 @@ class MessageHistoryRepository(BaseRepository):
         # ast-grep-ignore: no-dict-any - intermediate dict from raw SQLAlchemy row, progressively deserialized to typed LLMMessage
         msg: dict[str, Any] = dict(row)
 
-        # Handle tool_calls deserialization: JSON columns return dicts/lists directly
-        if isinstance(msg.get("tool_calls"), str):
-            try:
-                msg["tool_calls"] = json.loads(cast("str", msg["tool_calls"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse tool_calls JSON for message {msg.get('internal_id')}"
-                )
-                msg["tool_calls"] = None
-
         # Deserialize provider_metadata within each tool call to typed objects
         if msg.get("tool_calls") and isinstance(msg["tool_calls"], list):
             tool_call_items = []
@@ -3591,59 +3581,15 @@ class MessageHistoryRepository(BaseRepository):
                     )
             msg["tool_calls"] = tool_call_items
 
-        # Handle reasoning_info deserialization
-        if isinstance(msg.get("reasoning_info"), str):
-            try:
-                msg["reasoning_info"] = json.loads(cast("str", msg["reasoning_info"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse reasoning_info JSON for message {msg.get('internal_id')}"
-                )
-                msg["reasoning_info"] = None
-
-        # Handle attachments deserialization
-        if isinstance(msg.get("attachments"), str):
-            try:
-                msg["attachments"] = json.loads(cast("str", msg["attachments"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse attachments JSON for message {msg.get('internal_id')}"
-                )
-                msg["attachments"] = None
-
-        # Handle provider_metadata deserialization at message level
+        # Convert Google provider metadata to typed object for in-app use
         provider_metadata = msg.get("provider_metadata")
-        if provider_metadata:
-            if isinstance(provider_metadata, str):
-                # String case: parse JSON first
-                try:
-                    provider_metadata = json.loads(provider_metadata)
-                except json.JSONDecodeError:
-                    self._logger.warning(
-                        f"Failed to parse provider_metadata JSON for message {msg.get('internal_id')}"
-                    )
-                    provider_metadata = None
-
-            # Convert Google provider metadata to typed object for in-app use
-            if (
-                isinstance(provider_metadata, dict)
-                and provider_metadata.get("provider") == "google"
-            ):
-                provider_metadata = GeminiProviderMetadata.from_dict(provider_metadata)
-
-            msg["provider_metadata"] = provider_metadata
-
-        # Handle suggested_responses deserialization
-        if isinstance(msg.get("suggested_responses"), str):
-            try:
-                msg["suggested_responses"] = json.loads(
-                    cast("str", msg["suggested_responses"])
-                )
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
-                )
-                msg["suggested_responses"] = None
+        if (
+            isinstance(provider_metadata, dict)
+            and provider_metadata.get("provider") == "google"
+        ):
+            msg["provider_metadata"] = GeminiProviderMetadata.from_dict(
+                provider_metadata
+            )
 
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
@@ -3730,16 +3676,6 @@ class MessageHistoryRepository(BaseRepository):
         # ast-grep-ignore: no-dict-any - intermediate dict from raw SQLAlchemy row before casting to MessageHistoryRow
         msg: dict[str, Any] = dict(row)
 
-        # Handle tool_calls deserialization: JSON columns return dicts/lists directly
-        if isinstance(msg.get("tool_calls"), str):
-            try:
-                msg["tool_calls"] = json.loads(cast("str", msg["tool_calls"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse tool_calls JSON for message {msg.get('internal_id')}"
-                )
-                msg["tool_calls"] = None
-
         # Deserialize provider_metadata within each tool call to typed objects
         if msg.get("tool_calls") and isinstance(msg["tool_calls"], list):
             tool_call_items = []
@@ -3758,55 +3694,6 @@ class MessageHistoryRepository(BaseRepository):
                         f"Unexpected tool_call type: {type(tc_dict)}, skipping"
                     )
             msg["tool_calls"] = tool_call_items
-
-        # Handle reasoning_info deserialization
-        if isinstance(msg.get("reasoning_info"), str):
-            try:
-                msg["reasoning_info"] = json.loads(cast("str", msg["reasoning_info"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse reasoning_info JSON for message {msg.get('internal_id')}"
-                )
-                msg["reasoning_info"] = None
-
-        # Handle attachments deserialization
-        if isinstance(msg.get("attachments"), str):
-            try:
-                msg["attachments"] = json.loads(cast("str", msg["attachments"]))
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse attachments JSON for message {msg.get('internal_id')}"
-                )
-                msg["attachments"] = None
-
-        # Handle provider_metadata deserialization at message level
-        provider_metadata = msg.get("provider_metadata")
-        if provider_metadata:
-            if isinstance(provider_metadata, str):
-                # String case: parse JSON first
-                try:
-                    provider_metadata = json.loads(provider_metadata)
-                except json.JSONDecodeError:
-                    self._logger.warning(
-                        f"Failed to parse provider_metadata JSON for message {msg.get('internal_id')}"
-                    )
-                    provider_metadata = None
-
-            # Keep message-level provider_metadata as dict for now
-            # (it has a different structure than tool-call-level provider_metadata)
-            msg["provider_metadata"] = provider_metadata
-
-        # Handle suggested_responses deserialization
-        if isinstance(msg.get("suggested_responses"), str):
-            try:
-                msg["suggested_responses"] = json.loads(
-                    cast("str", msg["suggested_responses"])
-                )
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse suggested_responses JSON for message {msg.get('internal_id')}"
-                )
-                msg["suggested_responses"] = None
 
         msg["taint_metadata"] = _message_history_taint_metadata(
             msg, history_taint_epoch=self._db.history_taint_epoch
