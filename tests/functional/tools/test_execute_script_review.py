@@ -2351,8 +2351,24 @@ async def test_confirmed_program_covers_its_gated_calls(
         ],
         reviewer=reviewer,
         rules=[_review_rule("ordinary_effect", ToolPolicyDecision.REVIEW)],
+        taint_policy=TaintPolicyConfig.model_validate({
+            "mode": "enforce",
+            "matrix_overrides": {
+                "unknown_external": {
+                    "sandbox_network": {
+                        "outcome": "adjudicate",
+                        "verdict_floor": "confirm",
+                    }
+                }
+            },
+        }),
     )
-    context = _context(db_engine, provider, confirmation=confirmation)
+    context = _context(
+        db_engine,
+        provider,
+        state=_unknown_external_state(),
+        confirmation=confirmation,
+    )
 
     await _execute_script(provider, context, script=source)
 

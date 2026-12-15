@@ -47,6 +47,7 @@ from family_assistant.tools.catalog import (
     LOCAL_TOOL_REGISTRATIONS as local_tool_registrations,
 )
 from family_assistant.tools.infrastructure import (
+    ACTION_BLOCKED_PREFIX,
     CompositeToolsProvider,
     LocalToolsProvider,
     PolicyEnforcingToolsProvider,
@@ -334,8 +335,8 @@ async def test_reviewer_confirmation_for_ineligible_tool_is_not_deferred(
     ]
     assert delete_results
     assert all(
-        "human confirmation is required" in result.lower()
-        and "was not executed" in result.lower()
+        result.startswith(ACTION_BLOCKED_PREFIX)
+        and "ask_user_question" in result.lower()
         for result in delete_results
     )
     rows = await db.fetch_all(select(confirmation_requests_table.c.id))
@@ -347,3 +348,77 @@ async def test_reviewer_confirmation_for_ineligible_tool_is_not_deferred(
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+async def test_reviewer_fallback_confirmation_for_ineligible_tool_is_not_deferred(
+    test_client: AsyncClient,
+    mock_llm_client: RuleBasedMockLLMClient,
+    db_engine: AsyncEngine,
+) -> None:
+    db = Database(engine=db_engine)
+    await db.notes.add_or_update(
+        "Trip",
+        "Lands 6pm",
+        write_policy=NoteWritePolicy.UNCONSTRAINED,
+        provenance=NoteProvenanceStamp.user_edit(),
+    )
+
+    def calls_tool(args: MatcherArgs) -> bool:
+        messages = args.get("messages", [])
+        return not any(msg.role == "tool" for msg in messages)
+
+    def after_tool(args: MatcherArgs) -> bool:
+        messages = args.get("messages", [])
+        return any(msg.role == "tool" for msg in messages)
+
+    mock_llm_client.structured_rules.clear()
+    mock_llm_client.rules.append((
+        calls_tool,
+        LLMOutput(
+            content=None,
+            tool_calls=[
+                ToolCallItem(
+                    id="delete_note_call_fallback",
+                    type="function",
+                    function=ToolCallFunction(
+                        name="delete_note",
+                        arguments=json.dumps({"title": "Trip"}),
+                    ),
+                )
+            ],
+        ),
+    ))
+    mock_llm_client.rules.append((
+        after_tool,
+        LLMOutput(content="I couldn't delete that note without a live approval."),
+    ))
+
+    response = await test_client.post(
+        "/api/v1/chat/send_message",
+        json={"prompt": "Delete my trip note", "interface_type": "ios"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert (
+        response.json()["reply"]
+        == "I couldn't delete that note without a live approval."
+    )
+    note = await db.notes.get_by_title("Trip", read_policy=NoteReadPolicy.UNRESTRICTED)
+    assert note is not None
+    assert note.content == "Lands 6pm"
+    delete_results = [
+        msg.content
+        for call in mock_llm_client.get_calls()
+        if call["method_name"] == "generate_response"
+        for msg in call["kwargs"].get("messages", [])
+        if msg.role == "tool" and msg.tool_call_id == "delete_note_call_fallback"
+    ]
+    assert delete_results
+    assert all(
+        "human confirmation is required" in result.lower()
+        and "was not executed" in result.lower()
+        for result in delete_results
+    )
+    rows = await db.fetch_all(select(confirmation_requests_table.c.id))
+    assert rows == []

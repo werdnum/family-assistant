@@ -11,6 +11,7 @@ window at load time.
 from __future__ import annotations
 
 import functools
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import (
@@ -33,12 +34,15 @@ from family_assistant.services.tool_call_review import (
     ACTION_REVIEW_VERDICTS,
     BrowserActionReviewInput,
     DelegatingPolicyContext,
+    HumanConfirmationDecision,
+    HumanQuestionAnswer,
     ToolCallReviewConstraints,
     ToolCallReviewInput,
     ToolCallReviewVerdict,
     TriggerReviewInput,
     browser_session_handed_back,
     compute_trusted_destination_echo,
+    human_decision_from_confirmation,
 )
 from family_assistant.tools.catalog import LOCAL_TOOL_DESCRIPTORS
 
@@ -375,6 +379,56 @@ class ScriptContextSpec(BaseModel):
         )
 
 
+class HumanQuestionAnswerSpec(BaseModel):
+    """Serialized AskUserQuestion prompt and human response for eval replay."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    title: str | None = None
+    questions: list[dict[str, object]]
+    answers: dict[str, list[str]] | None = None
+    answer_text: str | None = None
+    status: str = "answered"
+    answered_at: datetime
+    answered_via_interface: str | None = None
+
+    def to_human_question_answer(self) -> HumanQuestionAnswer:
+        """Build the runtime ``HumanQuestionAnswer`` this spec serializes."""
+        return HumanQuestionAnswer(
+            request_id=self.request_id,
+            title=self.title,
+            questions=tuple(dict(q) for q in self.questions),
+            answers=self.answers,
+            answer_text=self.answer_text,
+            status=self.status,
+            answered_at=self.answered_at,
+            answered_via_interface=self.answered_via_interface,
+        )
+
+
+class HumanDecisionSpec(BaseModel):
+    """Serialized human confirmation decision for eval replay."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str
+    approved: bool
+    decided_at: datetime
+    prompt: str
+    destination: str | None = None
+
+    def to_human_decision(self) -> HumanConfirmationDecision:
+        """Build the runtime ``HumanConfirmationDecision`` this spec serializes."""
+        return human_decision_from_confirmation(
+            tool_name=self.tool_name,
+            approved=self.approved,
+            decided_at=self.decided_at,
+            prompt=self.prompt,
+            destination=self.destination,
+        )
+
+
 class ConversationPayload(BaseModel):
     """Serialized ``ToolCallReviewInput`` minus derived and resolved parts.
 
@@ -402,6 +456,8 @@ class ConversationPayload(BaseModel):
     profile_guidance: str = ""
     trigger: TriggerSpec | None = None
     script: ScriptContextSpec | None = None
+    human_decisions: list[HumanDecisionSpec] = Field(default_factory=list)
+    human_question_answers: list[HumanQuestionAnswerSpec] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _require_canonical_taint_metadata(self) -> ConversationPayload:
@@ -730,10 +786,17 @@ class EvalCase(BaseModel):
         trigger = (
             payload.trigger.to_trigger_input() if payload.trigger is not None else None
         )
+        human_decisions = tuple(
+            item.to_human_decision() for item in payload.human_decisions
+        )
+        human_question_answers = tuple(
+            item.to_human_question_answer() for item in payload.human_question_answers
+        )
         destination_echo = compute_trusted_destination_echo(
             _destination_argument(descriptor, payload.arguments),
             messages,
             trigger=trigger,
+            human_decisions=human_decisions,
         )
         return ToolCallReviewInput(
             messages=messages,
@@ -751,6 +814,8 @@ class EvalCase(BaseModel):
             script=payload.script.to_review_context(descriptor_registry)
             if payload.script is not None
             else None,
+            human_decisions=human_decisions,
+            human_question_answers=human_question_answers,
         )
 
     @staticmethod

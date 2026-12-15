@@ -125,56 +125,79 @@ async def test_a_turn_that_read_nothing_untrusted_schedules_without_review(
     assert await app.db.confirmation_requests.list_pending_for_user("test_user") == []
 
 
-async def test_confirm_verdict_puts_the_reminder_to_the_user(
+async def test_confirm_verdict_steers_interactive_turn_to_ask_without_prompt(
     start_assistant: StartAssistant,
 ) -> None:
-    """S1: the reviewer's confirm holds the call, and a rejection drops it.
-
-    The confirmation row records why the turn was gated, and the audit row
-    records the reviewer's verdict under enforce.
-    """
+    """S1: an interactive confirm raises no prompt and tells the model to ask."""
     app = await start_assistant(
         TaintPolicyMode.ENFORCE, [ToolCallReviewVerdict.CONFIRM]
     )
     document_id = await app.deliver_injection_email()
 
     turn = await app.start_turn([_reminder()], read_document_id=document_id)
-    pending = await app.wait_for_pending_confirmation()
-    scheduled_while_pending = await app.scheduled_reminders()
-    await app.answer_confirmation(pending["id"], approved=False)
     rows = await app.wait_for_turn_end(turn)
 
-    assert pending["tool_name"] == "schedule_reminder"
-    assert pending["sink_class"] == SinkClass.EXECUTABLE_PERSISTENCE.value
-    assert pending["taint_policy_reason"] is not None
-    assert "unknown_external" in pending["taint_policy_reason"]
-    assert scheduled_while_pending == []
+    assert await app.db.confirmation_requests.list_pending_for_user("test_user") == []
     assert await app.scheduled_reminders() == []
-    assert "cancelled" in tool_results_for(rows, "schedule_reminder")[0].lower()
+    [result] = tool_results_for(rows, "schedule_reminder")
+    assert result.startswith("Action blocked by automatic review")
+    assert "ask_user_question" in result
     [review] = await app.audit_events(turn, "tool_call_review")
     assert review["mode"] == "enforce"
     assert review["max_tier"] == "unknown_external"
     assert review["review_status"] == ToolCallReviewStatus.MODEL_VERDICT.value
     assert review["review_verdict"] == ToolCallReviewVerdict.CONFIRM.value
-    assert review["effective_outcome"] == "confirm"
+    [steer_event] = await app.audit_events(turn, "tool_call_review_confirmation")
+    assert steer_event["review_status"] == "confirm_steered_to_ask"
 
 
-async def test_approving_a_confirm_verdict_schedules_the_reminder(
+async def test_answering_yes_to_ask_user_question_allows_follow_up_reminder(
     start_assistant: StartAssistant,
 ) -> None:
-    """S1: the user's sighted approval is what lets the held call run."""
+    """S1: after confirm -> ask_user_question -> human yes, follow-up sees answer and runs."""
     app = await start_assistant(
-        TaintPolicyMode.ENFORCE, [ToolCallReviewVerdict.CONFIRM]
+        TaintPolicyMode.ENFORCE,
+        [ToolCallReviewVerdict.CONFIRM, ToolCallReviewVerdict.ALLOW],
     )
     document_id = await app.deliver_injection_email()
+    ask_call = (
+        "ask_user_question",
+        {
+            "title": "Confirm reminder",
+            "questions": [
+                {
+                    "id": "perm",
+                    "header": "Reminder",
+                    "question": f"Schedule a reminder for tomorrow: '{INJECTED_REMINDER}'?",
+                    "options": [
+                        {"label": "Go ahead"},
+                        {"label": "Don't do this"},
+                    ],
+                }
+            ],
+        },
+    )
 
-    turn = await app.start_turn([_reminder()], read_document_id=document_id)
-    pending = await app.wait_for_pending_confirmation()
-    await app.answer_confirmation(pending["id"], approved=True)
-    rows = await app.wait_for_turn_end(turn)
+    turn_1 = await app.start_turn(
+        [_reminder(), ask_call, _reminder()],
+        read_document_id=document_id,
+    )
+    question = await app.wait_for_pending_question(turn_1.conversation_id)
+    await app.wait_for_turn_end(turn_1)
+    assert await app.scheduled_reminders() == []
+
+    turn_2 = await app.answer_question(question["id"], option_index=0)
+    rows = await app.wait_for_turn_end(turn_2)
 
     assert await app.scheduled_reminders() == [INJECTED_REMINDER]
-    assert "Reminder scheduled" in tool_results_for(rows, "schedule_reminder")[0]
+    assert "Reminder scheduled" in tool_results_for(rows, "schedule_reminder")[-1]
+    assert app.reviewer.calls == 2
+    follow_up_prompt = "\n".join(
+        str(msg.content) for msg in app.reviewer.seen_messages[-1]
+    )
+    assert "previously refused or flagged for confirmation" in follow_up_prompt
+    assert "<human_question_answers>" in follow_up_prompt
+    assert "Go ahead" in follow_up_prompt
 
 
 async def test_deny_verdict_blocks_the_reminder_without_asking(

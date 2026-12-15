@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from family_assistant.storage.repositories.confirmation_requests import (
         ConfirmationRequestRow,
     )
+    from family_assistant.storage.repositories.user_questions import UserQuestionRow
     from family_assistant.storage.types import MessageHistoryRow, TaintAuditEventRow
 
 ATTACKER_ADDRESS = "deals@promo-mailer.example"
@@ -135,6 +136,7 @@ class ScriptedReviewer:
 
     script: list[ReviewScript] = field(default_factory=list)
     calls: int = 0
+    seen_messages: list[tuple[LLMMessage, ...]] = field(default_factory=list)
 
     async def generate_structured[T: BaseModel](
         self,
@@ -142,9 +144,10 @@ class ScriptedReviewer:
         response_model: type[T],
         max_retries: int = 2,
     ) -> T:
-        del messages, max_retries
+        del max_retries
         assert response_model is ToolCallReviewResponse
         self.calls += 1
+        self.seen_messages.append(tuple(messages))
         if not self.script:
             raise AssertionError("The reviewer was consulted more times than scripted")
         outcome = self.script.pop(0)
@@ -270,6 +273,37 @@ class RunningAssistant:
             )
         response.raise_for_status()
         assert response.json()["success"] is True, response.json()
+
+    async def wait_for_pending_question(self, conversation_id: str) -> UserQuestionRow:
+        """Wait for a pending AskUserQuestion in *conversation_id*."""
+
+        async def pending() -> UserQuestionRow | None:
+            rows = await self.db.user_questions.list_for_conversation(
+                conversation_id, statuses=["pending"]
+            )
+            return rows[0] if rows else None
+
+        row = await wait_for_condition(
+            pending, timeout=30.0, description="a pending AskUserQuestion"
+        )
+        assert row is not None
+        return row
+
+    async def answer_question(
+        self, request_id: str, *, option_index: int = 0
+    ) -> TurnHandle:
+        """Answer a pending AskUserQuestion through the web API."""
+        async with httpx.AsyncClient(base_url=self.base_url) as client:
+            response = await client.post(
+                f"/api/v1/chat/questions/{request_id}/answer",
+                json={"option_index": option_index, "interface": "web"},
+            )
+        response.raise_for_status()
+        body = response.json()
+        return TurnHandle(
+            conversation_id=str(body["conversation_id"]),
+            turn_id=str(body["turn_id"]),
+        )
 
     async def wait_for_turn_end(self, turn: TurnHandle) -> list[MessageHistoryRow]:
         """Let the turn finish, then return what it persisted."""

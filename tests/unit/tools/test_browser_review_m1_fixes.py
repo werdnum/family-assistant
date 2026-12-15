@@ -393,6 +393,12 @@ async def test_undeliverable_confirm_and_fallback_preserve_denial_streak(
         timezone=ZoneInfo("UTC"),
         taint_tracker=InMemoryTurnTaintTracker(_unknown_state()),
         tool_call_review_messages=[],
+        tool_call_review_trigger=TriggerReviewInput(
+            trigger_type="scheduled_callback",
+            active_request_role="user",
+            started_by="stored_definition",
+            payload_present=True,
+        ),
     )
 
     await provider.execute_tool("egress_tool", {}, context, "call-1")
@@ -427,6 +433,112 @@ async def test_undeliverable_confirm_and_fallback_preserve_denial_streak(
         event["review_status"] == "confirm_undeliverable"
         for event in confirm_undeliverable
     )
+
+
+@pytest.mark.asyncio
+async def test_steer_to_ask_confirm_preserves_denial_streak(
+    db_engine: AsyncEngine,
+) -> None:
+    """An interactive steer-to-ask confirm neither increments nor resets the streak."""
+    responses: list[ToolCallReviewResponse] = [
+        ToolCallReviewResponse(verdict=ToolCallReviewVerdict.DENY, reason="deny 1"),
+        ToolCallReviewResponse(verdict=ToolCallReviewVerdict.DENY, reason="deny 2"),
+        ToolCallReviewResponse(
+            verdict=ToolCallReviewVerdict.CONFIRM,
+            reason="Need user decision on room type.",
+        ),
+        ToolCallReviewResponse(verdict=ToolCallReviewVerdict.DENY, reason="deny 3"),
+    ]
+    call_index = 0
+
+    class _SequenceLLM(RuleBasedMockLLMClient):
+        async def generate_structured(
+            self, messages: object, response_model: object, **kwargs: object
+        ) -> object:
+            nonlocal call_index
+            del messages, response_model, kwargs
+            item = responses[call_index]
+            call_index += 1
+            return item
+
+    async def execute(**_kwargs: object) -> ToolResult:
+        return ToolResult(text="ran")
+
+    local = LocalToolsProvider(
+        registrations=[
+            ToolRegistration(
+                definition=cast(
+                    "ToolDefinition",
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "egress_tool",
+                            "description": "External action",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    },
+                ),
+                implementation=cast("ToolImplementation", execute),
+                metadata=LocalToolMetadata(
+                    tags=frozenset({ToolTag.STATE_CHANGING, ToolTag.EXTERNAL_COMM})
+                ),
+            )
+        ]
+    )
+    policy = PolicyEnforcingToolsProvider(
+        local,
+        PolicyEngine.from_policy_config(
+            ToolPolicyConfig(
+                default_decision=ToolPolicyDecision.ALLOW,
+                rules=[
+                    PolicyRule(
+                        match=ToolMatcher(names=["egress_tool"]),
+                        decision=ToolPolicyDecision.REVIEW,
+                        description="Review external action",
+                    )
+                ],
+            )
+        ),
+    )
+    review_config = ToolCallReviewConfig()
+    provider = TaintTrackingToolsProvider(
+        policy,
+        taint_policy=TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
+        tool_call_reviewer=ToolCallReviewer(_SequenceLLM(rules=[]), review_config),
+        review_config=review_config,
+    )
+    context = ToolExecutionContext(
+        interface_type="web",
+        conversation_id="steer-streak-conv",
+        user_name="User",
+        turn_id="steer-streak-turn",
+        db_context=Database(db_engine),
+        processing_service=None,
+        clock=None,
+        plugins=None,
+        event_sources=None,
+        attachment_registry=None,
+        credential_resolvers=None,
+        api_backend=None,
+        timezone=ZoneInfo("UTC"),
+        taint_tracker=InMemoryTurnTaintTracker(_unknown_state()),
+        tool_call_review_messages=[],
+    )
+
+    await provider.execute_tool("egress_tool", {}, context, "call-1")
+    await provider.execute_tool("egress_tool", {}, context, "call-2")
+    assert context.tool_call_review_state.consecutive_denials == 2
+
+    steer_result = await provider.execute_tool("egress_tool", {}, context, "call-3")
+    assert isinstance(steer_result, ToolResult)
+    assert steer_result.get_text().startswith("Action blocked by automatic review")
+    assert "ask_user_question" in steer_result.get_text()
+    assert "Need user decision on room type." in steer_result.get_text()
+    assert context.tool_call_review_state.consecutive_denials == 2
+
+    await provider.execute_tool("egress_tool", {}, context, "call-4")
+    assert context.tool_call_review_state.consecutive_denials == 3
+    assert context.tool_call_review_state.escalation_handled is True
 
 
 @pytest.mark.asyncio

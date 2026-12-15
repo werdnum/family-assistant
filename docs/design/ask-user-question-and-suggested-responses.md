@@ -158,7 +158,13 @@ ______________________________________________________________________
      `answered_via_interface`).
    - Because the assistant cannot forge `user_questions` answers, when the human selects an option
      or types explicit permission, the reviewer treats what the human endorsed (including named
-     actions, recipients, destinations, amounts, or parameters) as the human's authorized intent.
+     actions, recipients, destinations, amounts, or parameters) as the human's authorized intent and
+     returns `allow` even if that action was previously refused or flagged for confirmation
+     (provided the call stays within what the human actually agreed to, rather than relying on a
+     vague question). For delegated runs (`subconversation_id` set), answered questions from the
+     root conversation (`subconversation_id` is `NULL`) are also included in
+     `human_question_answers` so an outer agent asking the user and resuming with
+     `resume_delegation_id` carries that authorization into the inner run's reviewer.
 3. **Trusted human provenance on continuation turns**:
    - Answering via `POST /v1/chat/questions/{request_id}/answer` persists the continuation user
      message with direct human trust (`TurnTaintState.empty()`), matching a directly typed message.

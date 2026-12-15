@@ -2,7 +2,7 @@
 
 Tests that:
 1. Aligned `spawn_worker` from an engineer turn executes on an `ALLOW` verdict without prompting.
-2. A `CONFIRM` reviewer verdict still prompts the user for confirmation.
+2. A non-fallback `CONFIRM` reviewer verdict steers to `ask_user_question` without prompting or executing.
 3. Reviewer failure degrades static `review` on `spawn_worker` to confirmation.
 4. `resolve_tool_policy` reports `review` for flipped rules (spawn_worker, delegate_to_service,
    and into-engineer delegations).
@@ -47,6 +47,7 @@ from family_assistant.storage.database import Database
 from family_assistant.tools.catalog import LOCAL_TOOL_REGISTRATIONS
 from family_assistant.tools.engineering import resolve_tool_policy
 from family_assistant.tools.infrastructure import (
+    ACTION_BLOCKED_PREFIX,
     LocalToolsProvider,
     PolicyEnforcingToolsProvider,
     TaintTrackingToolsProvider,
@@ -312,11 +313,11 @@ async def test_engineer_spawn_worker_executes_on_allow_verdict_without_prompt(
 
 
 @pytest.mark.asyncio
-async def test_engineer_spawn_worker_prompts_on_confirm_verdict(
+async def test_engineer_spawn_worker_steers_to_ask_on_confirm_verdict(
     db_engine: AsyncEngine,
     tmp_path: Path,
 ) -> None:
-    """A spawn_worker call where the reviewer returns CONFIRM prompts the user for confirmation."""
+    """A non-fallback CONFIRM verdict on spawn_worker denies with ask_user_question guidance."""
     _, profiles = _load_resolved_profiles()
     engineer = profiles["engineer"]
 
@@ -336,11 +337,10 @@ async def test_engineer_spawn_worker_prompts_on_confirm_verdict(
 
     assert isinstance(result, ToolResult)
     assert review_llm.calls == 1
-    assert confirmation.calls == 1
-    data = result.get_data()
-    assert isinstance(data, dict)
-    assert "task_id" in data
-    assert data.get("status") == "submitted"
+    assert confirmation.calls == 0
+    text = result.get_text()
+    assert text.startswith(ACTION_BLOCKED_PREFIX)
+    assert "ask_user_question" in text
 
 
 @pytest.mark.asyncio

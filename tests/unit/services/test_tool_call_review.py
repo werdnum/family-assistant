@@ -2284,6 +2284,35 @@ def _tainted_turn() -> list[LLMMessage]:
 
 
 @pytest.mark.no_db
+def test_human_decision_strips_automatic_review_reason_and_documents_continuation() -> (
+    None
+):
+    decision = human_decision_from_confirmation(
+        tool_name="send_email",
+        approved=True,
+        decided_at=_DECIDED_AT,
+        prompt=(
+            "Send an email to bob@example.test?\n\n"
+            "Automatic review reason:\n> A person should confirm this recipient."
+        ),
+        destination="bob@example.test",
+    )
+    assert decision.prompt == "Send an email to bob@example.test?"
+    assert decision.approved_destination == "bob@example.test"
+
+    review_input = replace(
+        _review_input(messages=_tainted_turn()),
+        human_decisions=(decision,),
+    )
+    messages = assemble_tool_call_review_messages(review_input, _constraints())
+    prompt = _prompt(messages)
+    system = str(messages[0].content)
+    assert "Automatic review reason:" not in prompt
+    assert "same purpose and risk class with different parameters" in prompt
+    assert "previously refused or flagged for confirmation" in system
+
+
+@pytest.mark.no_db
 def test_human_decisions_render_in_order_inside_the_fence() -> None:
     review_input = replace(
         _review_input(messages=_tainted_turn()),

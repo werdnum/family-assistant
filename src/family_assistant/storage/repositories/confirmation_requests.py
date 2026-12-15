@@ -267,21 +267,38 @@ class ConfirmationRequestsRepository(BaseRepository):
         tool_call_ids: Collection[str],
         interface_type: str,
         conversation_id: str,
+        include_subconversations_since: datetime | None = None,
     ) -> list[ConfirmationRequestRow]:
         """List the decisions a human made on confirmations for these tool calls.
 
         Approvals and human rejections only, oldest decision first. Scoped to
         the conversation the requests were raised in, so a tool call id reused
         elsewhere never matches; a request with no recorded origin matches
-        nothing.
+        nothing. When ``include_subconversations_since`` is provided, decisions
+        made in delegated subconversations of the same conversation since that
+        timestamp are also included so sibling subagents share approvals.
         """
-        if not tool_call_ids:
+        distinct_ids = sorted(set(tool_call_ids))
+        if not distinct_ids and include_subconversations_since is None:
             return []
         table = confirmation_requests_table
+        scope_clauses = []
+        if distinct_ids:
+            scope_clauses.append(table.c.tool_call_id.in_(distinct_ids))
+        if include_subconversations_since is not None:
+            scope_clauses.append(
+                and_(
+                    table.c.origin_subconversation_id.is_not(None),
+                    table.c.resolved_at >= include_subconversations_since,
+                )
+            )
+        scope_condition = (
+            scope_clauses[0] if len(scope_clauses) == 1 else or_(*scope_clauses)
+        )
         stmt = (
             select(table)
             .where(
-                table.c.tool_call_id.in_(sorted(set(tool_call_ids))),
+                scope_condition,
                 table.c.origin_interface_type == interface_type,
                 table.c.origin_conversation_id == conversation_id,
                 or_(

@@ -181,6 +181,9 @@ class TaintAuditReviewContext(TypedDict, total=False):
     browser_scope: str
     is_resume: bool
     has_attachments: bool
+    reviewer_revision: str
+    human_decision_count: int
+    human_question_answer_count: int
 
 
 class TaintAuditEventRow(TypedDict):
