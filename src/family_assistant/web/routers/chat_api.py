@@ -2241,11 +2241,7 @@ async def start_chat_turn(
                         processing_profile_id=(
                             selected_processing_service.service_config.id
                         ),
-                        model_selection=(
-                            resolved_model_selection.to_json()
-                            if resolved_model_selection is not None
-                            else None
-                        ),
+                        model_selection=resolved_model_selection.to_json(),
                     ),
                 )
 
@@ -3498,15 +3494,6 @@ async def run_non_streaming_turn(
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error processing request: {result.error_traceback if getattr(request.app.state, 'debug_mode', False) else 'An internal error occurred.'}",
-            )
-
-        if result.text_reply is None:
-            logger.error(
-                f"No final assistant reply content found for API chat. Conversation ID: {conversation_id}"
-            )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Assistant did not provide a textual reply.",
             )
 
         tool_calls_response = None

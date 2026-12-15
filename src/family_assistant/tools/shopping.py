@@ -182,10 +182,7 @@ SHOPPING_TOOLS_DEFINITION: list[ToolDefinition] = [
 
 
 def _get_app_config(exec_context: ToolExecutionContext) -> AppConfig:
-    if (
-        exec_context.processing_service is not None
-        and exec_context.processing_service.app_config is not None
-    ):
+    if exec_context.processing_service is not None:
         return exec_context.processing_service.app_config
     msg = "UCP shopping tools require application configuration."
     raise ValueError(msg)

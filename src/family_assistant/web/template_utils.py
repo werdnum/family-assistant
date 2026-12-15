@@ -95,29 +95,10 @@ def get_static_asset(
                             if css_files:
                                 return f"/static/dist/{css_files[0]}"
 
-        # Fallback: look up the file directly in the manifest (for legacy structure)
-        entry_key = f"src/{filename}"
-        if entry_key in _manifest_cache:
-            return f"/static/dist/{_manifest_cache[entry_key]['file']}"
-
-        # Another fallback for CSS or other assets tied to an entry point (legacy structure)
-        entry_point_key = f"src/{entry_name}.js"
-        if entry_point_key in _manifest_cache:
-            entry = _manifest_cache[entry_point_key]
-            # Check for CSS files
-            if "css" in entry and filename.endswith(".css") and entry.get("css"):
-                return f"/static/dist/{entry['css'][0]}"
-            # Check for other assets if needed
-            if "assets" in entry:
-                for asset in entry.get("assets", []):
-                    if filename in asset:
-                        return f"/static/dist/{asset}"
-
     # Fallback to the original filename
     logger.warning(
-        "Asset not found in manifest, using original filename: %s (entry_key=%s, manifest has %d entries)",
+        "Asset not found in manifest, using original filename: %s (manifest has %d entries)",
         filename,
-        f"src/{filename}",
         len(_manifest_cache) if _manifest_cache else 0,
     )
     if _manifest_cache and logger.isEnabledFor(logging.DEBUG):

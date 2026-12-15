@@ -463,15 +463,6 @@ async def render_home_assistant_template_tool(
         return "Error: Home Assistant integration is not configured or available."
 
     try:
-        # Import homeassistant_api to check for the method
-        from homeassistant_api.errors import (  # noqa: PLC0415
-            HomeassistantAPIError,
-        )
-    except ImportError:
-        logger.error("homeassistant_api library is not installed")
-        return "Error: Home Assistant API library is not installed."
-
-    try:
         # Use the async method to render the template
         rendered_result = await ha_client.async_get_rendered_template(template=template)
 

@@ -283,14 +283,9 @@ def create_app() -> FastAPI:
     # Initialize tool_definitions for development mode
     # This will be populated by Assistant.setup_dependencies() in production
     # For development, we load them directly here
-    if not hasattr(new_app.state, "tool_definitions"):
-        try:
-            from family_assistant.tools.catalog import TOOLS_DEFINITION  # noqa: PLC0415
+    from family_assistant.tools.catalog import TOOLS_DEFINITION  # noqa: PLC0415
 
-            new_app.state.tool_definitions = TOOLS_DEFINITION
-        except ImportError as e:
-            new_app.state.tool_definitions = []
-            logger.warning(f"Could not import tool definitions for development: {e}")
+    new_app.state.tool_definitions = TOOLS_DEFINITION
 
     # --- Mount Static Files ---
     if static_dir.is_dir():

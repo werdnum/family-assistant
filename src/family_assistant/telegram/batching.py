@@ -222,13 +222,8 @@ class DefaultMessageBatcher(MessageBatcher):
                 f"Processing task for chat {chat_id} completed with an exception (handled elsewhere)."
             )
 
-        if hasattr(self, "processing_tasks"):
-            self.processing_tasks.pop(chat_id, None)
-            logger.debug(f"Task entry removed for chat {chat_id} via callback.")
-        else:
-            logger.warning(
-                f"Cannot remove task entry for chat {chat_id}: processing_tasks dict not found."
-            )
+        self.processing_tasks.pop(chat_id, None)
+        logger.debug(f"Task entry removed for chat {chat_id} via callback.")
 
 
 class NoBatchMessageBatcher(MessageBatcher):

@@ -276,17 +276,12 @@ async def execute_script_tool(
             deny_all_tools=False,  # Don't deny tools by default
         )
 
-        # Get the tools provider from the context if available
-        tools_provider = None
-
-        # First try to get it directly from the context (for API calls)
-        if hasattr(exec_context, "tools_provider") and exec_context.tools_provider:
-            tools_provider = exec_context.tools_provider
-        # Otherwise try to get it from processing_service (for normal calls)
-        elif exec_context.processing_service and hasattr(
-            exec_context.processing_service, "tools_provider"
-        ):
-            tools_provider = exec_context.processing_service.tools_provider
+        # Get the tools provider from the context (API calls) or processing service
+        tools_provider = exec_context.tools_provider or (
+            exec_context.processing_service.tools_provider
+            if exec_context.processing_service is not None
+            else None
+        )
 
         # Log whether tools are available
         if tools_provider:

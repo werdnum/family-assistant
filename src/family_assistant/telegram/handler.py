@@ -439,8 +439,6 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
     ) -> None:
         """Best-effort emoji reaction update on a Telegram message."""
         application = self.telegram_service.application
-        if application is None:
-            return
         reaction = [ReactionTypeEmoji(emoji=emoji)] if emoji is not None else []
         try:
             await application.bot.set_message_reaction(
@@ -1337,17 +1335,6 @@ class TelegramUpdateHandler:  # Renamed from TelegramBotHandler
                 pending_mid_turn_batch: list[
                     tuple[Update, list[AttachmentData] | None]
                 ] = []
-                selected_processing_service: ProcessingService = self.processing_service
-
-                if not selected_processing_service:
-                    logger.error(
-                        "Default ProcessingService not available in handler. Cannot generate response."
-                    )
-                    await context.bot.send_message(
-                        chat_id,
-                        "Internal error: Default processing service unavailable.",
-                    )
-                    return
 
                 db_context = self.database
                 (

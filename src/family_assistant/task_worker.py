@@ -2767,13 +2767,6 @@ class TaskWorker:
             f"Worker {self.worker_id}: Registered handler for task type: {task_type}"
         )
 
-    # Update return type hint
-    def get_task_handlers(
-        self,
-    ) -> dict[str, TaskHandler]:
-        """Return the current task handlers dictionary for this worker."""
-        return self.task_handlers
-
     def dequeued_task_types(self) -> list[str]:
         """The task types this worker claims from the queue right now.
 
@@ -3746,11 +3739,6 @@ class TaskWorker:
                     subconversation_id=run["subconversation_id"],
                     is_internal=True,
                 )
-                if data_id is None:
-                    raise RuntimeError(
-                        f"Failed to persist the result of delegation "
-                        f"{child['delegation_id']} for {run['delegation_id']}."
-                    )
                 await txn.delegation_runs.mark_notified(
                     delegation_id=child["delegation_id"],
                     result_message_internal_id=data_id,
@@ -6068,10 +6056,6 @@ class TaskWorker:
                 is_internal=True,
             )
         )
-        if data_message_internal_id is None:
-            raise DelegationNotificationError(
-                f"Failed to persist wakeup data for delegation {run['delegation_id']}."
-            )
         return data_message_internal_id
 
     async def _arm_wake_turn_lease(
@@ -6216,7 +6200,6 @@ class TaskWorker:
         )
         message_internal_id = result.assistant_message_internal_id
         delivery_text = result.text_reply or "Delegated task finished."
-        visible_message_internal_id = message_internal_id
 
         # Delivery rows repeat the wake turn's response, so reuse the taint
         # state persisted with the canonical assistant row when one exists;
@@ -6253,18 +6236,13 @@ class TaskWorker:
                 attachments=delivery_attachments,
                 subconversation_id=run["source_subconversation_id"],
             )
-            if message_internal_id is None:
-                raise DelegationNotificationError(
-                    f"Failed to persist source profile response for delegation "
-                    f"{run['delegation_id']}."
-                )
-            visible_message_internal_id = message_internal_id
-        elif message_internal_id is not None and delivery_attachments is not None:
+        elif delivery_attachments is not None:
             await db_context.message_history.update_attachments(
                 internal_id=message_internal_id,
                 attachments=delivery_attachments,
             )
 
+        visible_message_internal_id = message_internal_id
         if run["source_subconversation_id"] is not None:
             visible_message_internal_id = await db_context.message_history.add_message(
                 AssistantMessage(
@@ -6279,17 +6257,6 @@ class TaskWorker:
                 user_id=run["user_id"],
                 attachments=delivery_attachments,
                 subconversation_id=None,
-            )
-            if visible_message_internal_id is None:
-                raise DelegationNotificationError(
-                    f"Failed to persist visible source profile response for "
-                    f"delegation {run['delegation_id']}."
-                )
-
-        if visible_message_internal_id is None:
-            raise DelegationNotificationError(
-                f"Failed to identify source profile response row for delegation "
-                f"{run['delegation_id']}."
             )
 
         if sent_message_id is not None:
@@ -6907,19 +6874,6 @@ class TaskWorker:
             ):
                 flushed_count += 1
         return flushed_count
-
-    async def _handle_schedule_automation_task_terminal(
-        self,
-        db_context: Database,
-        task: TaskDict,
-    ) -> None:
-        """Persist retryable work to advance a terminal schedule automation task."""
-        request = self._schedule_automation_advance_request_for_task(task)
-        if request is None:
-            return
-        await self._enqueue_schedule_automation_advance(
-            db_context, request, TaskPriority(task["priority"])
-        )
 
     async def handle_schedule_automation_advance(
         self,
@@ -8725,26 +8679,25 @@ async def handle_script_execution(
             logger.debug(f"Script returned: {result}")
 
         # Check for any wake_llm calls made during script execution
-        if hasattr(engine, "get_pending_wake_contexts"):
-            wake_contexts = engine.get_pending_wake_contexts()
-            if wake_contexts:
-                logger.info(
-                    f"Script requested LLM wake with {len(wake_contexts)} context(s)"
-                )
+        wake_contexts = engine.get_pending_wake_contexts()
+        if wake_contexts:
+            logger.info(
+                f"Script requested LLM wake with {len(wake_contexts)} context(s)"
+            )
 
-                # Process accumulated wake contexts
-                await _process_script_wake_llm(
-                    exec_context=exec_context,
-                    wake_contexts=wake_contexts,
-                    event_data=event_data,
-                    listener_id=listener_id,
-                    home_owner_user_id=home_owner_for(
-                        payload.get("config") or {}, exec_context.user_id
-                    ),
-                    payload_trusted=bool(
-                        payload.get("tool_call_review_trigger_payload_trusted")
-                    ),
-                )
+            # Process accumulated wake contexts
+            await _process_script_wake_llm(
+                exec_context=exec_context,
+                wake_contexts=wake_contexts,
+                event_data=event_data,
+                listener_id=listener_id,
+                home_owner_user_id=home_owner_for(
+                    payload.get("config") or {}, exec_context.user_id
+                ),
+                payload_trusted=bool(
+                    payload.get("tool_call_review_trigger_payload_trusted")
+                ),
+            )
 
         tool_errors = engine.get_tool_errors()
         if not tool_errors.count:

@@ -37,7 +37,6 @@ from family_assistant.tool_inventory import (
 )
 from family_assistant.tools.infrastructure import (
     PolicyEnforcingToolsProvider,
-    ToolDescriptorProvider,
     find_provider_by_type,
 )
 from family_assistant.tools.mcp import MCPToolsProvider
@@ -1075,16 +1074,7 @@ async def resolve_tool_policy(
         # The pre-policy root provider: policy-DENIED tools are invisible on
         # the policy provider itself, so the descriptor must come from the
         # wrapped provider to explain a denial.
-        pre_policy_provider = policy_provider.wrapped_provider
-        if not isinstance(pre_policy_provider, ToolDescriptorProvider):
-            entries.append({
-                "profile_id": pid,
-                "error": (
-                    "The policy provider's wrapped provider does not expose "
-                    "tool descriptors."
-                ),
-            })
-            continue
+        pre_policy_provider = policy_provider.descriptor_provider
 
         descriptor = await pre_policy_provider.get_tool_descriptor(tool_name)
         if descriptor is None:

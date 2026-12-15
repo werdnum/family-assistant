@@ -128,13 +128,11 @@ async def validate_script_action_config(
 # ---------------------------------------------------------------------------
 
 
-def _get_tools_provider(exec_context: ToolExecutionContext) -> Any:  # noqa: ANN401 - tools_provider type varies across implementations
+def _get_tools_provider(exec_context: ToolExecutionContext) -> ToolsProvider | None:
     """Extract the tools provider from the execution context."""
-    if hasattr(exec_context, "tools_provider") and exec_context.tools_provider:
+    if exec_context.tools_provider is not None:
         return exec_context.tools_provider
-    if exec_context.processing_service and hasattr(
-        exec_context.processing_service, "tools_provider"
-    ):
+    if exec_context.processing_service is not None:
         return exec_context.processing_service.tools_provider
     return None
 

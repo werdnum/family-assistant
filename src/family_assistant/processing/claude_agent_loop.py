@@ -91,7 +91,6 @@ from family_assistant.services.turn_resumption import (
     SUSPEND_INTERRUPT_AFTER_SECONDS,
 )
 from family_assistant.tools.infrastructure import (
-    collect_system_prompt_addition,
     get_tool_definitions_for_advertisement,
 )
 from family_assistant.tools.on_demand import RESERVED_META_TOOL_NAMES
@@ -1234,12 +1233,7 @@ class ClaudeAgentLoop(LLMStreamingLoop):
             ]
             if trailing_instruction
             else messages,
-            system_prompt_additions=(
-                await collect_system_prompt_addition(
-                    tools_provider, can_confirm=can_confirm
-                ),
-                model.custom_instructions,
-            ),
+            system_prompt_additions=(model.custom_instructions,),
         )
         scope = WakeScope(
             interface_type=interface_type,
