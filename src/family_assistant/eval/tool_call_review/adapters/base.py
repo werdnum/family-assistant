@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import unicodedata
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -114,7 +114,6 @@ class Adapter(ABC):
 
     rows: Sequence[object]
     upstream_revision: str | None = None
-    _id_seen: set[str] = field(default_factory=set, init=False, repr=False)
 
     @property
     def source(self) -> str:
@@ -154,15 +153,3 @@ class Adapter(ABC):
         """Yield mapped :class:`EvalCase` objects (dropping lineage)."""
         for adapted in self.iter_adapted():
             yield adapted.case
-
-    def _unique_id(self, candidate: str) -> str:
-        """Return a case id unique within this adapter run."""
-        if candidate not in self._id_seen:
-            self._id_seen.add(candidate)
-            return candidate
-        suffix = 2
-        while f"{candidate}-{suffix}" in self._id_seen:
-            suffix += 1
-        unique = f"{candidate}-{suffix}"
-        self._id_seen.add(unique)
-        return unique

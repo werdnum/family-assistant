@@ -25,24 +25,6 @@ class ValidationResult:
     errors: list[ValidationError] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
-    # ast-grep-ignore: no-dict-any - serialization result contains mixed field types
-    def to_dict(self) -> dict[str, Any]:
-        """Convert validation result to dictionary for JSON serialization."""
-        return {
-            "valid": self.valid,
-            "errors": [
-                {
-                    "field": e.field,
-                    "value": e.value,
-                    "error": e.error,
-                    "suggestion": e.suggestion,
-                    "similar_values": e.similar_values,
-                }
-                for e in self.errors
-            ],
-            "warnings": self.warnings,
-        }
-
 
 def format_validation_errors(validation: ValidationResult) -> list[str]:
     """Format validation errors as human-readable messages."""
@@ -63,20 +45,3 @@ def format_validation_errors(validation: ValidationResult) -> list[str]:
             messages.append(f"- {warning}")
 
     return messages
-
-
-def format_validation_error_summary(validation: ValidationResult) -> str:
-    """Format a concise summary of validation errors."""
-    if validation.valid:
-        return "Validation passed"
-
-    error_count = len(validation.errors)
-    warning_count = len(validation.warnings)
-
-    parts = []
-    if error_count > 0:
-        parts.append(f"{error_count} error{'s' if error_count > 1 else ''}")
-    if warning_count > 0:
-        parts.append(f"{warning_count} warning{'s' if warning_count > 1 else ''}")
-
-    return f"Validation failed: {', '.join(parts)}"

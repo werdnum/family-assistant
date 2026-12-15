@@ -43,7 +43,6 @@ from family_assistant.security.taint import (
     TaintSourceType,
     TurnTaintState,
     amnestied_history_taint_metadata,
-    canonicalize_taint_sources,
     derive_tool_result_taint_source,
     merge_history_taint,
     merge_taint_policy_config,
@@ -2256,10 +2255,11 @@ def test_evaluate_tool_threads_arguments_into_sink_resolution() -> None:
         )
     )
 
-    evaluation = evaluator.evaluate_tool(
-        descriptor=descriptor,
+    evaluation = evaluator.evaluate(
         state=state,
-        arguments={"domain": "light", "action": "turn_on"},
+        sink_class=resolve_tool_sink_class(
+            descriptor, {"domain": "light", "action": "turn_on"}
+        ),
     )
 
     assert evaluation.sink_class is SinkClass.HOME_LOCAL
@@ -3492,8 +3492,8 @@ def test_many_distinct_sources_bounds_in_memory_and_tracks_omitted() -> None:
     assert metadata.get("omitted_source_count") == 18
 
 
-def test_taint_source_deterministic_ordering_and_output() -> None:
-    """Sources preserve FIFO acquisition order; canonicalize_taint_sources provides deterministic order."""
+def test_taint_source_fifo_ordering() -> None:
+    """Sources preserve FIFO acquisition order."""
     s1 = TaintSource(
         source_type=TaintSourceType.USER_MESSAGE,
         source_id="usr-1",
@@ -3542,17 +3542,6 @@ def test_taint_source_deterministic_ordering_and_output() -> None:
     assert state_order_1.sources == (s1, s2, s3)
     assert state_order_2.sources == (s3, s1, s2)
     assert state_order_3.sources == (s2, s3, s1)
-
-    # Canonical comparison function sorts deterministically across orders
-    canon_1 = canonicalize_taint_sources(state_order_1.sources)
-    canon_2 = canonicalize_taint_sources(state_order_2.sources)
-    canon_3 = canonicalize_taint_sources(state_order_3.sources)
-    assert canon_1 == canon_2 == canon_3
-
-    # The deterministic order sorts lower trust tiers first and highest tier last
-    assert canon_1[0].tier is SourceTrustTier.TRUSTED_USER
-    assert canon_1[1].tier is SourceTrustTier.KNOWN_CONTACT
-    assert canon_1[2].tier is SourceTrustTier.UNKNOWN_EXTERNAL
 
 
 def test_preservation_of_max_tier_and_flags_across_truncation() -> None:

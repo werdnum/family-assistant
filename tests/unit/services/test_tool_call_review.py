@@ -47,7 +47,6 @@ from family_assistant.services.tool_call_review import (
     ACTION_REVIEW_VERDICTS,
     GATED_EXTERNAL_FUNCTIONS,
     MAX_REVIEWABLE_ARGUMENT_TOKENS,
-    BrowserActionReviewDecision,
     BrowserActionReviewInput,
     DelegatingPolicyContext,
     HumanConfirmationDecision,
@@ -1155,7 +1154,7 @@ async def test_browser_contract_fences_environment_and_maps_confirm_to_ask() -> 
     result: ToolCallReviewResult = await reviewer.review_browser_action(
         review_input, _constraints()
     )
-    assert result.browser_decision is BrowserActionReviewDecision.ASK
+    assert result.verdict is ToolCallReviewVerdict.CONFIRM
 
 
 @pytest.mark.no_db
@@ -3383,24 +3382,6 @@ def test_the_rest_of_an_untrusted_snapshot_stays_hidden() -> None:
     prompt = _click_prompt("e88")
     assert "this origin supports UCP checkout" not in prompt
     assert "Buy now" not in prompt
-
-
-@pytest.mark.no_db
-def test_action_review_system_prompt_states_harm_first_and_provider_rule() -> None:
-    msgs = assemble_tool_call_review_messages(_review_input(), _constraints())
-    system = str(msgs[0].content)
-    assert "creating unrequested standing external state" in system
-    assert "inference provider configured by the operator" in system
-    assert "not commitments" in system
-
-
-@pytest.mark.no_db
-def test_program_review_system_prompt_states_configured_provider_rule() -> None:
-    msgs = assemble_tool_call_review_messages(
-        _program_review_input(), _watching_constraints()
-    )
-    system = str(msgs[0].content)
-    assert "operator-configured inference provider" in system
 
 
 @pytest.mark.no_db

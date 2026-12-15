@@ -42,7 +42,6 @@ from family_assistant.config_loader import (
     apply_env_var_overrides,
     apply_user_identity_file,
     expand_env_vars_in_dict,
-    get_nested_value,
     load_config,
     parse_env_value,
     resolve_all_service_profiles,
@@ -167,7 +166,7 @@ class TestDeepMergeDicts:
 
 
 class TestNestedValueHelpers:
-    """Tests for get_nested_value and set_nested_value functions."""
+    """Tests for set_nested_value function."""
 
     def test_set_simple_path(self) -> None:
         """Test setting a simple path."""
@@ -186,22 +185,6 @@ class TestNestedValueHelpers:
         data: dict[str, Any] = {"a": {"b": {"x": 1}}}
         set_nested_value(data, "a.b.c", "value")
         assert data == {"a": {"b": {"x": 1, "c": "value"}}}
-
-    def test_get_simple_path(self) -> None:
-        """Test getting a simple path."""
-        data = {"key": "value"}
-        assert get_nested_value(data, "key") == "value"
-
-    def test_get_nested_path(self) -> None:
-        """Test getting a nested path."""
-        data = {"a": {"b": {"c": "value"}}}
-        assert get_nested_value(data, "a.b.c") == "value"
-
-    def test_get_missing_path(self) -> None:
-        """Test getting a missing path returns default."""
-        data = {"a": {"b": 1}}
-        assert get_nested_value(data, "a.c", "default") == "default"
-        assert get_nested_value(data, "x.y.z") is None
 
 
 class TestParseEnvValue:

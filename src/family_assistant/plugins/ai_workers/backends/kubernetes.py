@@ -21,7 +21,6 @@ from kubernetes_asyncio.client import (
     ApiClient,
     BatchV1Api,
     Configuration,
-    CoreV1Api,
     V1Capabilities,
     V1Container,
     V1EnvFromSource,
@@ -646,109 +645,10 @@ except Exception as exc:
         logger.info(f"Cancelled Kubernetes Job {job_id}")
         return True
 
-    async def get_job_logs(self, job_id: str, tail: int = 100) -> str | None:
-        """Get logs from a job's pod.
-
-        Args:
-            job_id: The job name
-            tail: Number of lines to retrieve from the end
-
-        Returns:
-            Log output or None if not available
-        """
-        await self._ensure_config_loaded()
-        async with ApiClient(configuration=self._kube_config) as api_client:
-            core_api = CoreV1Api(api_client)
-            try:
-                # Find the pod for this job
-                pod_list = await core_api.list_namespaced_pod(
-                    namespace=self.namespace,
-                    label_selector=f"job-name={job_id}",
-                )
-
-                if not pod_list.items:
-                    return None
-
-                pod_name = pod_list.items[0].metadata.name
-                if not pod_name:
-                    return None
-
-                # Get logs from the pod
-                return await core_api.read_namespaced_pod_log(
-                    name=pod_name,
-                    namespace=self.namespace,
-                    tail_lines=tail,
-                )
-            except ApiException as e:
-                if e.status in {403, 500, 502, 503}:
-                    raise
-                logger.warning(f"Failed to fetch logs for job {job_id}", exc_info=True)
-                return None
-
-    async def wait_for_completion(
-        self,
-        job_id: str,
-        poll_interval: float = 5.0,
-        timeout: float | None = None,
-    ) -> WorkerTaskResult:
-        """Wait for a job to complete.
-
-        Args:
-            job_id: The job name to wait for
-            poll_interval: Seconds between status checks
-            timeout: Maximum seconds to wait (None for no limit)
-
-        Returns:
-            Final WorkerTaskResult
-        """
-        start_time = datetime.now(UTC)
-
-        while True:
-            result = await self.get_task_status(job_id)
-
-            if result.status not in {WorkerStatus.SUBMITTED, WorkerStatus.RUNNING}:
-                return result
-
-            if timeout:
-                elapsed = (datetime.now(UTC) - start_time).total_seconds()
-                if elapsed >= timeout:
-                    # Timeout reached - cancel and return
-                    await self.cancel_task(job_id)
-                    task = self._tasks.get(job_id)
-                    if task:
-                        task.status = WorkerStatus.TIMEOUT
-                        task.error_message = f"Task timed out after {timeout}s"
-                    return WorkerTaskResult(
-                        status=WorkerStatus.TIMEOUT,
-                        error_message=f"Task timed out after {timeout}s",
-                    )
-
-            await asyncio.sleep(poll_interval)
-
     def get_task(self, job_id: str) -> KubernetesTask | None:
         """Get a task by job name (for inspection in tests)."""
         return self._tasks.get(job_id)
 
-    def get_task_by_task_id(self, task_id: str) -> KubernetesTask | None:
-        """Get a task by its task ID (for inspection in tests)."""
-        for task in self._tasks.values():
-            if task.task_id == task_id:
-                return task
-        return None
-
     def clear(self) -> None:
         """Clear all tracked tasks (for test cleanup)."""
         self._tasks.clear()
-
-    async def cleanup_jobs(self) -> int:
-        """Delete all jobs created by this backend.
-
-        Returns:
-            Number of jobs cleaned up
-        """
-        count = 0
-        for job_name, task in list(self._tasks.items()):
-            if task.status in {WorkerStatus.SUBMITTED, WorkerStatus.RUNNING}:
-                await self.cancel_task(job_name)
-                count += 1
-        return count

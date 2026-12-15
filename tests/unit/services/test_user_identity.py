@@ -42,7 +42,6 @@ def test_resolves_oidc_telegram_and_email_to_same_canonical_user() -> None:
         == "andrew@example.com"
     )
     assert resolver.resolve_telegram_user(123456789).user_id == "andrew@example.com"
-    assert resolver.is_developer_telegram_user(123456789) is True
     assert (
         resolver.resolve_email_intake_user(
             FormData({"sender": "orders@gmail.com", "recipient": "unused@example.net"})

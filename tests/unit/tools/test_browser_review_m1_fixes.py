@@ -568,7 +568,6 @@ async def test_public_browser_snapshot_stamping_and_unified_reader_accounting(
         "jq_query",
         "script_read",
         "script_get",
-        "script_list",
     ):
         ctx = _make_context(subconversation_id="sub-public")
         if reader == "read_text_attachment":
@@ -586,10 +585,8 @@ async def test_public_browser_snapshot_stamping_and_unified_reader_accounting(
             api = create_attachment_api(ctx)
             if reader == "script_read":
                 await api._read_async(public_att_id)
-            elif reader == "script_get":
-                await api._get_async(public_att_id)
             else:
-                await api._list_async()
+                await api._get_async(public_att_id)
         assert ctx.taint_tracker is not None
         snap = ctx.taint_tracker.snapshot()
         assert snap.sensitive_reads == (), (
@@ -647,7 +644,6 @@ async def test_public_browser_snapshot_stamping_and_unified_reader_accounting(
         "jq_query",
         "script_read",
         "script_get",
-        "script_list",
     ):
         ctx = _make_context(subconversation_id="sub-public")
         if reader == "read_text_attachment":
@@ -665,10 +661,8 @@ async def test_public_browser_snapshot_stamping_and_unified_reader_accounting(
             api = create_attachment_api(ctx)
             if reader == "script_read":
                 await api._read_async(historical_id)
-            elif reader == "script_get":
-                await api._get_async(historical_id)
             else:
-                await api._list_async()
+                await api._get_async(historical_id)
         assert ctx.taint_tracker is not None
         assert ctx.taint_tracker.snapshot().sensitive_reads, (
             f"{reader} failed to record sensitive_read on historical attachment"

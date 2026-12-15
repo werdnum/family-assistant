@@ -78,68 +78,6 @@ class TestFormatValidationErrors:
         ]
 
 
-class TestValidationResult:
-    """Test ValidationResult dataclass."""
-
-    def test_to_dict_valid(self) -> None:
-        """Test converting valid result to dict."""
-        result = ValidationResult(valid=True)
-        data = result.to_dict()
-
-        assert data == {
-            "valid": True,
-            "errors": [],
-            "warnings": [],
-        }
-
-    def test_to_dict_with_errors(self) -> None:
-        """Test converting result with errors to dict."""
-        errors = [
-            ValidationError(
-                field="entity_id",
-                value="invalid.entity",
-                error="Entity does not exist",
-                suggestion="Check entity format",
-                similar_values=["valid.entity1", "valid.entity2"],
-            )
-        ]
-        warnings = ["Some warning"]
-
-        result = ValidationResult(valid=False, errors=errors, warnings=warnings)
-        data = result.to_dict()
-
-        assert data == {
-            "valid": False,
-            "errors": [
-                {
-                    "field": "entity_id",
-                    "value": "invalid.entity",
-                    "error": "Entity does not exist",
-                    "suggestion": "Check entity format",
-                    "similar_values": ["valid.entity1", "valid.entity2"],
-                }
-            ],
-            "warnings": ["Some warning"],
-        }
-
-    def test_to_dict_none_values(self) -> None:
-        """Test converting result with None values in errors."""
-        errors = [
-            ValidationError(
-                field="test_field",
-                value=None,
-                error="Value is None",
-            )
-        ]
-
-        result = ValidationResult(valid=False, errors=errors)
-        data = result.to_dict()
-
-        assert data["errors"][0]["value"] is None
-        assert data["errors"][0]["suggestion"] is None
-        assert data["errors"][0]["similar_values"] is None
-
-
 class TestBaseEventSourceValidation:
     """Test the default validation inherited by sources that do not override it."""
 

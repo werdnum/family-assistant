@@ -446,18 +446,6 @@ class TestDockerBackendHelperMethods:
         assert backend.get_task("unknown") is None
 
     @pytest.mark.asyncio
-    async def test_get_task_by_task_id(
-        self, backend: DockerBackend, tmp_path: Path
-    ) -> None:
-        """Test get_task_by_task_id returns task by task ID."""
-        container_id = await spawn_tracked_task(backend, tmp_path)
-
-        task = backend.get_task_by_task_id("task-123")
-        assert task is not None
-        assert task.container_id == container_id
-        assert backend.get_task_by_task_id("unknown") is None
-
-    @pytest.mark.asyncio
     async def test_clear(self, backend: DockerBackend, tmp_path: Path) -> None:
         """Test clear removes all tasks."""
         container_id = await spawn_tracked_task(backend, tmp_path)
@@ -465,4 +453,3 @@ class TestDockerBackendHelperMethods:
 
         backend.clear()
         assert backend.get_task(container_id) is None
-        assert backend.get_task_by_task_id("task-123") is None

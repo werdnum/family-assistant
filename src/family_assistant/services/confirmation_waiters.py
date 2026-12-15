@@ -73,14 +73,6 @@ class ConfirmationResultWaiterRegistry:
         """Resolve a live waiter as rejected."""
         return self._resolve(request_id, ConfirmationOutcome(kind="rejected"))
 
-    def resolve_timed_out(self, request_id: str) -> bool:
-        """Resolve a live waiter as timed out."""
-        return self._resolve(request_id, ConfirmationOutcome(kind="timed_out"))
-
-    def resolve_cancelled(self, request_id: str) -> bool:
-        """Resolve a live waiter as cancelled."""
-        return self._resolve(request_id, ConfirmationOutcome(kind="cancelled"))
-
     def resolve_failed(
         self,
         request_id: str,

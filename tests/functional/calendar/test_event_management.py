@@ -13,9 +13,6 @@ from caldav.davclient import DAVClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.caldav_sync import sync_result
-from family_assistant.calendar_integration import (
-    fetch_upcoming_events,  # Added import
-)
 from family_assistant.config_models import AppConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import (
@@ -1244,43 +1241,44 @@ END:VCALENDAR"""
         },
     )
 
-    # Import and test the fetch function
-
-    # Fetch events - this should not throw an error even with mixed date/datetime types
-    events = await fetch_upcoming_events(test_calendar_config, TEST_TIMEZONE)
-
-    # Verify events were fetched and sorted correctly
-    assert len(events) >= 2, "Should have fetched at least 2 events"
-
-    # Find our test events
-    found_timed = False
-    found_all_day = False
-    for event in events:
-        if event["summary"] == "Timed Event Test":
-            found_timed = True
-            assert isinstance(event["start"], datetime), (
-                "Timed event should have datetime start"
-            )
-        elif event["summary"] == "All Day Event Test":
-            found_all_day = True
-            assert isinstance(event["start"], date) and not isinstance(
-                event["start"], datetime
-            ), "All-day event should have date start"
-
-    assert found_timed, "Timed event not found in fetched events"
-    assert found_all_day, "All-day event not found in fetched events"
-
-    # Verify events are sorted (timed event comes before all-day event based on our dates)
-    event_summaries = [
-        e["summary"]
-        for e in events
-        if e["summary"] in {"Timed Event Test", "All Day Event Test"}
-    ]
-    timed_idx = event_summaries.index("Timed Event Test")
-    all_day_idx = event_summaries.index("All Day Event Test")
-    assert timed_idx < all_day_idx, (
-        "Events should be sorted with timed event before all-day event"
+    # Fetch events via live search tool - should handle mixed date/datetime types cleanly
+    db_ctx = Database(engine=pg_vector_db_engine)
+    search_result = await search_calendar_events_tool(
+        exec_context=ToolExecutionContext(
+            interface_type="test",
+            conversation_id="test-mixed-sorting",
+            user_name="TestUser",
+            turn_id="test-turn-mixed-sorting",
+            db_context=db_ctx,
+            processing_service=None,
+            clock=None,
+            plugins=None,
+            event_sources=None,
+            attachment_registry=None,
+            chat_interface=None,
+            timezone=TEST_TIMEZONE,
+            request_confirmation_callback=None,
+            credential_resolvers=None,
+            api_backend=None,
+        ),
+        calendar_config=test_calendar_config,
     )
+
+    entries = parse_search_results(search_result)
+    event_summaries = [
+        entry.summary
+        for entry in entries
+        if entry.summary in {"Timed Event Test", "All Day Event Test"}
+    ]
+    assert "Timed Event Test" in event_summaries, (
+        f"Timed event not found in search results: {search_result}"
+    )
+    assert "All Day Event Test" in event_summaries, (
+        f"All-day event not found in search results: {search_result}"
+    )
+    assert event_summaries.index("Timed Event Test") < event_summaries.index(
+        "All Day Event Test"
+    ), "Events should be sorted with timed event before all-day event"
 
     logger.info("Test mixed date/datetime sorting PASSED.")
 

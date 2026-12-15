@@ -14,7 +14,6 @@ writes additionally need ``calendar.events``. Writes always pass
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
@@ -23,15 +22,11 @@ from dateutil.parser import isoparse
 
 from family_assistant.calendar_integration import CalendarSource
 from family_assistant.services.google_api import GoogleUserApi
-from family_assistant.services.google_provider import GOOGLE_PROVIDER, GoogleScope
+from family_assistant.services.google_provider import GoogleScope
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from zoneinfo import ZoneInfo
 
-    from family_assistant.services.api_backend import ApiBackend
-    from family_assistant.services.oauth_credentials import OAuthCredentialResolver
-    from family_assistant.storage.database import Database
     from family_assistant.tools.types import CalendarEvent, ToolExecutionContext
 
 # Google REST JSON has an open, endpoint-specific shape; callers narrow it with
@@ -49,7 +44,6 @@ _EVENTS_PAGE_SIZE = 2500
 _WRITABLE_ACCESS_ROLES = frozenset({"owner", "writer"})
 # A free/busy-only share exposes no event details to list.
 _UNREADABLE_ACCESS_ROLES = frozenset({"freeBusyReader"})
-_ACCEPTED_RESPONSES = frozenset({"accepted", "tentative"})
 
 
 def is_google_source_id(source_id: str | None) -> bool:
@@ -70,32 +64,6 @@ def google_source_id(calendar_id: str, *, primary: bool) -> str:
     if primary:
         return GOOGLE_PRIMARY_SOURCE_ID
     return f"{GOOGLE_SOURCE_PREFIX}{calendar_id}"
-
-
-def is_user_vetted_event(item: GoogleJson) -> bool:
-    """Whether the user themselves put this event on their calendar.
-
-    Anyone can send an invitation, and Google adds invitations to the calendar
-    before they are answered; Gmail-extracted events are built from email
-    content. Neither is the user's own word, so ambient surfaces (the per-turn
-    calendar context) show only events the user created, organises, or accepted.
-    The tools still find everything, and their output is tainted as untrusted.
-    """
-    if item.get("eventType") == "fromGmail":
-        return False
-    for role in ("organizer", "creator"):
-        person = item.get(role)
-        if isinstance(person, dict) and person.get("self"):
-            return True
-    attendees = item.get("attendees")
-    if isinstance(attendees, list):
-        for attendee in attendees:
-            if isinstance(attendee, dict) and attendee.get("self"):
-                return attendee.get("responseStatus") in _ACCEPTED_RESPONSES
-    # Neither the user's own event nor an invitation they answered: for example
-    # an invitation addressed to a group the user belongs to, which lists the
-    # group rather than the user among the attendees.
-    return False
 
 
 def _parse_event_time(
@@ -231,17 +199,6 @@ class GoogleCalendarClient:
         sources.sort(key=lambda source: source.source_id != GOOGLE_PRIMARY_SOURCE_ID)
         return sources
 
-    def primary_source(self) -> CalendarSource:
-        """A source for the primary calendar, without listing calendars."""
-        return CalendarSource(
-            source_id=GOOGLE_PRIMARY_SOURCE_ID,
-            name="Google Calendar",
-            kind="google",
-            url="",
-            writable=self.can_write,
-            google_calendar_id="primary",
-        )
-
     @staticmethod
     def _calendar_list_entry_to_source(
         item: object, *, can_write: bool
@@ -340,29 +297,3 @@ class GoogleCalendarClient:
     @classmethod
     def _event_url(cls, calendar_id: str, event_id: str) -> str:
         return f"{cls._events_url(calendar_id)}/{quote(event_id, safe='')}"
-
-
-type GoogleCalendarFactory = Callable[[str], GoogleCalendarClient | None]
-"""Builds a Google Calendar client for a turn's acting user, or None."""
-
-
-def google_calendar_factory(
-    credential_resolvers: Mapping[str, OAuthCredentialResolver],
-    api_backend: ApiBackend | None,
-    database: Callable[[], Database],
-) -> GoogleCalendarFactory | None:
-    """A per-user client factory, or None when Google Calendar is not offered."""
-    resolver = credential_resolvers.get(GOOGLE_PROVIDER.name)
-    if resolver is None or api_backend is None:
-        return None
-    if GoogleScope.CALENDAR_READONLY.value not in resolver.configured_scopes:
-        return None
-
-    def for_user(user_id: str) -> GoogleCalendarClient | None:
-        return GoogleCalendarClient.for_api(
-            GoogleUserApi(
-                resolver=resolver, backend=api_backend, db=database(), user_id=user_id
-            )
-        )
-
-    return for_user

@@ -683,21 +683,6 @@ def message_to_json_dict(
     raise TypeError(f"Unsupported message type for serialization: {type(msg)}")
 
 
-# Backwards-compatible alias for callers still expecting message_to_dict
-def message_to_dict(
-    msg: LLMMessage,
-    *,
-    include_taint_metadata: bool = False,
-) -> dict[str, object]:
-    """
-    Serialize a typed LLMMessage to a JSON-safe dict.
-
-    This intentionally accepts only typed message objects to keep APIs strict;
-    callers must perform deserialization before invoking this helper.
-    """
-    return message_to_json_dict(msg, include_taint_metadata=include_taint_metadata)
-
-
 # ast-grep-ignore: no-dict-any - Generic deserialization function
 def dict_to_message(data: dict[str, Any]) -> LLMMessage:
     """

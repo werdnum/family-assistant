@@ -248,24 +248,6 @@ class HomeAssistantClientWrapper:
         data = await self._client.request(url, params=params)
         return [homeassistant_api.History.model_validate({"states": s}) for s in data]
 
-    async def async_request(self, method: str, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
-        """
-        Make a request using the underlying client.
-
-        This method exists for compatibility but should be avoided for binary responses.
-
-        Args:
-            method: HTTP method
-            path: API path
-            **kwargs: Additional arguments
-
-        Returns:
-            The response from the API
-        """
-        return await self._client.request(
-            path=path, method=HTTPMethod(method.upper()), **kwargs
-        )
-
     async def async_get_entity_list_with_metadata(
         self, *, force_refresh: bool = False
     ) -> list[EntityMetadata]:

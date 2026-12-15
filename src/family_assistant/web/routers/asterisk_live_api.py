@@ -128,7 +128,6 @@ asterisk_live_router = APIRouter(tags=["Asterisk Live API"])
 
 # Gemini Audio Constants
 GEMINI_SAMPLE_RATE = 24000  # Gemini Live API output is 24kHz
-GEMINI_CHANNELS = 1
 
 JsonPrimitive: TypeAlias = str | int | float | bool | None  # noqa: UP040
 JsonValue: TypeAlias = JsonPrimitive | list["JsonValue"] | dict[str, "JsonValue"]  # noqa: UP040
@@ -846,27 +845,6 @@ class AsteriskLiveHandler:
             payload="ANSWER",
         )
         logger.info("Sent ANSWER command to Asterisk")
-
-    async def _trigger_greeting(self) -> None:
-        """Send a trigger to Gemini to initiate the greeting.
-
-        Gemini Live API is reactive by default - it waits for user input.
-        We send a brief text message to prompt it to speak first.
-        """
-        if not self.gemini_session:
-            return
-
-        # Send a context message to trigger the greeting
-        # The system instruction already tells Gemini to greet warmly
-        await self.gemini_session.send_realtime_input(
-            text="[The caller has just connected. Please greet them.]"
-        )
-        await self._trace_event(
-            "gemini_send",
-            "fa->gemini",
-            payload={"text": "[The caller has just connected. Please greet them.]"},
-        )
-        logger.info("Sent greeting trigger to Gemini")
 
     async def _send_precanned_greeting(self) -> None:
         """Play a pre-recorded greeting WAV file directly to Asterisk.

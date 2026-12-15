@@ -140,14 +140,6 @@ ACTION_REVIEW_VERDICTS: tuple[ToolCallReviewVerdict, ...] = (
 """The verdicts any review may be offered; ``allow_watched`` is program-only."""
 
 
-class BrowserActionReviewDecision(StrEnum):
-    """Browser-facing spelling of the shared reviewer verdicts."""
-
-    ALLOW = "allow"
-    ASK = "ask"
-    BLOCK = "block"
-
-
 class BrowserBriefReviewMode(StrEnum):
     """Session review mode decided once upfront from a browser delegation brief."""
 
@@ -304,15 +296,6 @@ class ToolCallReviewResult(BaseModel):
                 "allow_watched"
             )
         return self
-
-    @property
-    def browser_decision(self) -> BrowserActionReviewDecision:
-        """Map the shared verdict onto the browser action-review vocabulary."""
-        return {
-            ToolCallReviewVerdict.ALLOW: BrowserActionReviewDecision.ALLOW,
-            ToolCallReviewVerdict.CONFIRM: BrowserActionReviewDecision.ASK,
-            ToolCallReviewVerdict.DENY: BrowserActionReviewDecision.BLOCK,
-        }[self.verdict]
 
 
 class DelegatingPolicyContext(BaseModel):

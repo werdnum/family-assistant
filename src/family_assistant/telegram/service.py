@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from telegram import BotCommand, BotCommandScopeAllPrivateChats, Update
 from telegram.ext import (
@@ -27,17 +27,12 @@ if TYPE_CHECKING:
 
     from family_assistant.config_models import AppConfig
     from family_assistant.processing import DelegatableService, ProcessingService
-    from family_assistant.security.taint import TaintMetadata
     from family_assistant.services.attachment_registry import AttachmentRegistry
     from family_assistant.services.confirmation_service import ConfirmationService
     from family_assistant.services.confirmation_waiters import (
         ConfirmationResultWaiterRegistry,
     )
     from family_assistant.storage.database import Database
-    from family_assistant.tools.types import (
-        ConfirmationOutcome,
-        ToolCallReviewAuthorization,
-    )
 
 
 logger = logging.getLogger(__name__)
@@ -290,54 +285,6 @@ class TelegramService:
             )
         )
         logger.info("TelegramService initialized.")
-
-    # Add the confirmation request method to the service, delegating to the handler
-    async def request_confirmation_from_user(
-        self,
-        conversation_id: str,  # Changed from chat_id: int
-        # Add interface_type and turn_id to match the Protocol for consistency,
-        # even if they are just passed through.
-        interface_type: str,
-        turn_id: str | None,
-        prompt_text: str,
-        tool_name: str,
-        # ast-grep-ignore: no-dict-any - tool args have varying keys per tool
-        tool_args: dict[str, Any],
-        timeout: float,
-        target_user_id: str | None = None,
-        tool_call_id: str | None = None,
-        source_message_internal_id: int | None = None,
-        wait_for_durable_execution: bool = True,
-        taint_state_json: TaintMetadata | None = None,
-        processing_profile_id: str | None = None,
-        tool_call_review_authorization: ToolCallReviewAuthorization | None = None,
-    ) -> ConfirmationOutcome:
-        """Public method to request confirmation, called by policy enforcement."""
-        # Delegate directly to the confirmation manager
-        if self.confirmation_manager:
-            return await self.confirmation_manager.request_confirmation(
-                conversation_id=conversation_id,  # Pass string conversation_id
-                interface_type=interface_type,  # Pass new arg
-                turn_id=turn_id,  # Pass new arg
-                prompt_text=prompt_text,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                timeout=timeout,
-                target_user_id=target_user_id,
-                tool_call_id=tool_call_id,
-                source_message_internal_id=source_message_internal_id,
-                wait_for_durable_execution=wait_for_durable_execution,
-                taint_state_json=taint_state_json,
-                processing_profile_id=processing_profile_id,
-                tool_call_review_authorization=tool_call_review_authorization,
-            )
-        else:
-            logger.error(
-                "ConfirmationUIManager instance not available in TelegramService."
-            )
-            raise RuntimeError(
-                "Confirmation mechanism not properly initialized in handler."
-            )
 
     async def _set_bot_commands(self) -> None:
         """Sets the bot's commands visible in the Telegram interface."""

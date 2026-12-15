@@ -62,14 +62,6 @@ class EmailAuthenticationResult:
     def dmarc_passed(self) -> bool:
         return self.dmarc == "pass"
 
-    @property
-    def dkim_passed(self) -> bool:
-        return self.dkim == "pass"
-
-    @property
-    def spf_passed(self) -> bool:
-        return self.spf == "pass"
-
 
 def verify_email_authentication(
     raw_mime: bytes,

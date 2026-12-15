@@ -305,32 +305,6 @@ def build_local_tool_descriptors(
     ]
 
 
-def build_local_tool_descriptors_from_definitions(
-    definitions: Sequence[ToolDefinition],
-    metadata_by_name: dict[str, LocalToolMetadata],
-) -> list[ToolDescriptor]:
-    """Build local tool descriptors from a definitions list and metadata map."""
-    return [
-        build_tool_descriptor(
-            definition,
-            metadata_by_name[get_tool_name(definition)].tags,
-            origin="local",
-            destination_argument_paths=(
-                metadata_by_name[get_tool_name(definition)].destination_argument_paths
-            ),
-            deferred_confirmation_eligible=(
-                metadata_by_name[
-                    get_tool_name(definition)
-                ].deferred_confirmation_eligible
-            ),
-            cleanest_result_tier=(
-                metadata_by_name[get_tool_name(definition)].cleanest_result_tier
-            ),
-        )
-        for definition in definitions
-    ]
-
-
 def derive_mcp_annotation_tags(
     *,
     read_only_hint: bool | None,

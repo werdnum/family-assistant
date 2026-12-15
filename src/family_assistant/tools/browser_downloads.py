@@ -316,12 +316,6 @@ class LocalDownloadStore:
     def list_downloads(self) -> list[BrowserDownloadInfo]:
         return [_clone_download_info(entry.info) for entry in self._entries.values()]
 
-    def get_download(self, download_id: str) -> BrowserDownloadInfo | None:
-        entry = self._entries.get(download_id)
-        if entry is None:
-            return None
-        return _clone_download_info(entry.info)
-
     async def wait_for_new_download(
         self, before_count: int, *, wait_seconds: float = 1.0
     ) -> bool:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import TYPE_CHECKING
 
 from family_assistant.services.notifier import (
@@ -350,35 +349,6 @@ class UserQuestionService:
 
     def __init__(self, *, db: Database) -> None:
         self._db = db
-
-    async def create_question(
-        self,
-        *,
-        target_user_id: str,
-        interface_type: str,
-        conversation_id: str,
-        questions: list[UserQuestionItemDict],
-        subconversation_id: str | None = None,
-        turn_id: str | None = None,
-        tool_call_id: str | None = None,
-        processing_profile_id: str | None = None,
-        title: str | None = None,
-    ) -> UserQuestionRow:
-        """Create and commit a durable pending user question."""
-        request_id = f"q_{uuid.uuid4().hex[:16]}"
-        async with self._db.transaction() as tx:
-            return await tx.user_questions.create(
-                request_id=request_id,
-                target_user_id=target_user_id,
-                interface_type=interface_type,
-                conversation_id=conversation_id,
-                questions=questions,
-                subconversation_id=subconversation_id,
-                turn_id=turn_id,
-                tool_call_id=tool_call_id,
-                processing_profile_id=processing_profile_id,
-                title=title,
-            )
 
     async def get_for_user(
         self,

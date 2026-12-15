@@ -1,10 +1,8 @@
 """Tests for the centralized path resolution module."""
 
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from family_assistant import paths
 from family_assistant.paths import (
     FRONTEND_DIR,
     PACKAGE_ROOT,
@@ -14,7 +12,6 @@ from family_assistant.paths import (
     TEMPLATES_DIR,
     WEB_RESOURCES_DIR,
     get_docs_user_dir,
-    validate_paths_at_startup,
 )
 
 if TYPE_CHECKING:
@@ -71,56 +68,3 @@ class TestGetDocsUserDir:
         monkeypatch.setenv("DOCS_USER_DIR", str(tmp_path))
         docs = get_docs_user_dir()
         assert docs == tmp_path.resolve()
-
-
-class TestValidatePathsAtStartup:
-    """Verify startup validation reports missing expected directories."""
-
-    def test_dev_mode_validation(
-        self,
-        caplog: "pytest.LogCaptureFixture",
-        monkeypatch: "pytest.MonkeyPatch",
-        tmp_path: Path,
-    ) -> None:
-        monkeypatch.delenv("DOCS_USER_DIR", raising=False)
-        monkeypatch.setattr(paths, "STATIC_DIST_DIR", tmp_path / "missing-dist")
-        validate_paths_at_startup(dev_mode=True)
-        assert not [
-            record
-            for record in caplog.records
-            if record.name == paths.logger.name and record.levelno >= logging.WARNING
-        ]
-
-    def test_missing_docs_warning(
-        self,
-        caplog: "pytest.LogCaptureFixture",
-        monkeypatch: "pytest.MonkeyPatch",
-        tmp_path: Path,
-    ) -> None:
-        missing_docs = tmp_path / "missing-docs"
-        monkeypatch.setenv("DOCS_USER_DIR", str(missing_docs))
-        validate_paths_at_startup(dev_mode=True)
-        assert any(
-            record.name == paths.logger.name
-            and record.levelno == logging.WARNING
-            and "docs/user" in record.getMessage()
-            and str(missing_docs) in record.getMessage()
-            for record in caplog.records
-        )
-
-    def test_prod_mode_validation(
-        self,
-        caplog: "pytest.LogCaptureFixture",
-        monkeypatch: "pytest.MonkeyPatch",
-        tmp_path: Path,
-    ) -> None:
-        missing_dist = tmp_path / "missing-dist"
-        monkeypatch.setattr(paths, "STATIC_DIST_DIR", missing_dist)
-        validate_paths_at_startup(dev_mode=False)
-        assert any(
-            record.name == paths.logger.name
-            and record.levelno == logging.WARNING
-            and "static/dist (prod)" in record.getMessage()
-            and str(missing_dist) in record.getMessage()
-            for record in caplog.records
-        )

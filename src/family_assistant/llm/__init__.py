@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, cast
 
@@ -49,14 +49,6 @@ T = TypeVar("T", bound=BaseModel)
 type JsonPrimitive = str | int | float | bool | None
 type JsonValue = JsonPrimitive | list[JsonValue] | dict[str, JsonValue]
 type JsonObject = dict[str, JsonValue]
-
-
-class ParsedChoice(TypedDict, total=False):
-    delta: Mapping[str, object]
-
-
-class ParsedSSEChunk(TypedDict, total=False):
-    choices: list[ParsedChoice]
 
 
 class ProviderExternalRead(TypedDict):
@@ -747,104 +739,6 @@ def _format_messages_for_debug(
         lines.append(line)
 
     # Include tool info header if provided
-    if tools:
-        lines.append("\nTools:")
-        for tool in tools:
-            lines.append(f"  - {tool}")
-    if tool_choice:
-        lines.append(f"Tool choice: {tool_choice}")
-
-    return "\n".join(lines)
-
-
-def _format_serialized_messages_for_debug(
-    messages: Sequence[dict[str, object]],
-    tools: Sequence[ToolDefinition] | None = None,
-    tool_choice: str | None = None,
-) -> str:
-    """Format already-serialized messages (dict form) for debug logging."""
-    lines = [f"=== LLM Request ({len(messages)} messages) ==="]
-
-    for i, msg in enumerate(messages):
-        role = str(msg.get("role", "unknown"))
-        content = msg.get("content", "")
-
-        parts_field = msg.get("parts")
-        if parts_field and not content and isinstance(parts_field, list):
-            parts_strs = []
-            for part in parts_field:
-                if isinstance(part, dict):
-                    if "text" in part:
-                        parts_strs.append(_truncate_content(str(part["text"])))
-                    elif "inline_data" in part:
-                        inline = part["inline_data"]
-                        if isinstance(inline, dict):
-                            mime = str(inline.get("mime_type", "unknown"))
-                            data_size = len(inline.get("data", b""))
-                        else:
-                            mime = "unknown"
-                            data_size = 0
-                        parts_strs.append(f"[INLINE_DATA: {mime}, {data_size} bytes]")
-                    else:
-                        parts_strs.append(f"[PART: {list(part.keys())}]")
-                else:
-                    parts_strs.append(f"[{type(part).__name__}]")
-            content = " + ".join(parts_strs) if parts_strs else "[empty parts]"
-
-        if isinstance(content, list):
-            content_parts = []
-            for part in content:
-                if isinstance(part, dict):
-                    if part.get("type") == "text":
-                        text = str(part.get("text", ""))
-                        content_parts.append(_truncate_content(text))
-                    elif part.get("type") == "image_url":
-                        image_url = part.get("image_url", {})
-                        url = (
-                            str(image_url.get("url", ""))
-                            if isinstance(image_url, dict)
-                            else ""
-                        )
-                        content_parts.append(_truncate_content(url))
-                    else:
-                        content_parts.append(f"[{part.get('type', 'unknown')}]")
-                else:
-                    content_parts.append(_truncate_content(str(part)))
-            content_str = " + ".join(content_parts)
-        else:
-            content_str = _truncate_content(str(content))
-
-        tool_calls_str = ""
-        tool_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
-        if isinstance(tool_calls, list):
-            formatted_calls = []
-            for call in tool_calls:
-                if isinstance(call, dict):
-                    name = ""
-                    function_block = call.get("function")
-                    if isinstance(function_block, dict):
-                        name = str(function_block.get("name", ""))
-                    call_id = str(call.get("id", ""))
-                    formatted_calls.append(f"{name}(id={call_id})")
-            if formatted_calls:
-                tool_calls_str = " + tool_call(" + ", ".join(formatted_calls) + ")"
-
-        tool_info = ""
-        if role == "tool":
-            tool_call_id = str(msg.get("tool_call_id", "unknown"))
-            name = str(msg.get("name", "unknown"))
-            tool_info = f"({name}, id={tool_call_id})"
-
-        attachment_info = ""
-        attachments = msg.get("_attachments") if isinstance(msg, dict) else None
-        if isinstance(attachments, Sequence):
-            attachment_info = f" [_attachments: {len(attachments)}]"
-        elif attachments:
-            attachment_info = " [_attachments]"
-
-        line = f'  [{i}] {role}{tool_info}: "{content_str}"{tool_calls_str}{attachment_info}'
-        lines.append(line)
-
     if tools:
         lines.append("\nTools:")
         for tool in tools:

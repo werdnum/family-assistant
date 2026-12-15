@@ -61,25 +61,3 @@ def get_docs_user_dir() -> Path:
         return docker_fallback
 
     return default
-
-
-def validate_paths_at_startup(*, dev_mode: bool) -> None:
-    """Log warnings for expected directories that are missing.
-
-    Call once during application startup so operators get early, actionable
-    feedback rather than cryptic 404s at request time.
-    """
-    checks: list[tuple[str, Path]] = [
-        ("templates", TEMPLATES_DIR),
-        ("static", STATIC_DIR),
-        ("docs/user", get_docs_user_dir()),
-    ]
-
-    if dev_mode:
-        checks.append(("frontend (dev)", FRONTEND_DIR))
-    else:
-        checks.append(("static/dist (prod)", STATIC_DIST_DIR))
-
-    for label, path in checks:
-        if not path.is_dir():
-            logger.warning("Expected directory not found: %s → %s", label, path)

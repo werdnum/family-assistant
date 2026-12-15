@@ -96,24 +96,6 @@ class EventStorage:
             self.last_stored[key] = now
             await self._write_event_in_context(db_ctx, source_str, event_data, None)
 
-    async def _write_event(
-        self,
-        source_id: str,
-        # ast-grep-ignore: no-dict-any - event_data is arbitrary JSON from external sources with no fixed schema
-        event_data: dict[str, Any],
-        triggered_listener_ids: list[int] | None,
-    ) -> None:
-        """Write event to database (opens new DB context)."""
-        if self.get_db_context_func:
-            db_ctx = self.get_db_context_func()
-            await self._write_event_in_context(
-                db_ctx, source_id, event_data, triggered_listener_ids
-            )
-        else:
-            raise RuntimeError(
-                "EventStorage requires get_db_context_func to be provided"
-            )
-
     async def _write_event_in_context(
         self,
         db_ctx: DatabaseExecutor,

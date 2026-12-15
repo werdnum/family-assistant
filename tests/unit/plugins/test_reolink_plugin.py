@@ -15,7 +15,6 @@ from family_assistant.plugins.reolink.config import (
     ReolinkCameraItemConfig,
     ReolinkConfig,
 )
-from family_assistant.plugins.reolink.fake import FakeCameraBackend
 from family_assistant.plugins.reolink.instance import ReolinkInstance
 from family_assistant.plugins.reolink.plugin import REOLINK_PLUGIN
 from family_assistant.plugins.reolink.tools import list_cameras_tool
@@ -24,6 +23,7 @@ from family_assistant.storage.base import create_engine_with_sqlite_optimization
 from family_assistant.storage.database import Database
 from family_assistant.tools.catalog import LOCAL_TOOL_METADATA_BY_NAME
 from family_assistant.tools.types import ToolExecutionContext
+from tests.mocks.fake_camera import FakeCameraBackend
 
 CAMERA = {"host": "192.168.1.100", "username": "admin", "password": "cam-secret"}
 

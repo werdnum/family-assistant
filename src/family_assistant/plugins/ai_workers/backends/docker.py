@@ -469,96 +469,10 @@ class DockerBackend:
         logger.info(f"Cancelled container {job_id[:12]}")
         return True
 
-    async def get_container_logs(self, job_id: str, tail: int = 100) -> str | None:
-        """Get logs from a container.
-
-        Args:
-            job_id: The container ID
-            tail: Number of lines to retrieve from the end
-
-        Returns:
-            Log output or None if not available
-        """
-        proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "logs",
-            f"--tail={tail}",
-            job_id,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-
-        stdout, _ = await proc.communicate()
-
-        if proc.returncode != 0:
-            return None
-
-        return stdout.decode()
-
-    async def wait_for_completion(
-        self,
-        job_id: str,
-        poll_interval: float = 2.0,
-        timeout: float | None = None,
-    ) -> WorkerTaskResult:
-        """Wait for a container to complete.
-
-        Args:
-            job_id: The container ID to wait for
-            poll_interval: Seconds between status checks
-            timeout: Maximum seconds to wait (None for no limit)
-
-        Returns:
-            Final WorkerTaskResult
-        """
-        start_time = datetime.now(UTC)
-
-        while True:
-            result = await self.get_task_status(job_id)
-
-            if result.status not in {WorkerStatus.SUBMITTED, WorkerStatus.RUNNING}:
-                return result
-
-            if timeout:
-                elapsed = (datetime.now(UTC) - start_time).total_seconds()
-                if elapsed >= timeout:
-                    # Timeout reached - cancel and return
-                    await self.cancel_task(job_id)
-                    task = self._tasks.get(job_id)
-                    if task:
-                        task.status = WorkerStatus.TIMEOUT
-                        task.error_message = f"Task timed out after {timeout}s"
-                    return WorkerTaskResult(
-                        status=WorkerStatus.TIMEOUT,
-                        error_message=f"Task timed out after {timeout}s",
-                    )
-
-            await asyncio.sleep(poll_interval)
-
     def get_task(self, job_id: str) -> DockerTask | None:
         """Get a task by container ID (for inspection in tests)."""
         return self._tasks.get(job_id)
 
-    def get_task_by_task_id(self, task_id: str) -> DockerTask | None:
-        """Get a task by its task ID (for inspection in tests)."""
-        for task in self._tasks.values():
-            if task.task_id == task_id:
-                return task
-        return None
-
     def clear(self) -> None:
         """Clear all tracked tasks (for test cleanup)."""
         self._tasks.clear()
-
-    async def cleanup_containers(self) -> int:
-        """Stop and remove all containers created by this backend.
-
-        Returns:
-            Number of containers cleaned up
-        """
-        count = 0
-        for container_id, task in list(self._tasks.items()):
-            if task.status in {WorkerStatus.SUBMITTED, WorkerStatus.RUNNING}:
-                await self.cancel_task(container_id)
-                count += 1
-        return count
