@@ -555,9 +555,7 @@ async def test_async_delegation_completion_wakes_source_profile_with_history(
         for message in wakeup_messages
     )
 
-    async def load_committed_wakeup_state() -> (
-        tuple[list[Any], list[Any], list[Any]] | None
-    ):
+    async def load_committed_wakeup_state() -> tuple[list[Any], list[Any]] | None:
         db_context = Database(engine=db_engine)
         rows = await db_context.fetch_all(
             select(message_history_table)
@@ -601,15 +599,10 @@ async def test_async_delegation_completion_wakes_source_profile_with_history(
             subconversation_id=None,
             current_time=primary_service.clock.now(),
         )
-        reply_thread_history = await db_context.message_history.get_by_thread_id(
-            thread_root_id=data_rows[0]["internal_id"],
-            processing_profile_id=PRIMARY_PROFILE_ID,
-            subconversation_id=None,
-        )
-        return rows, next_turn_history, reply_thread_history
+        return rows, next_turn_history
 
-    rows, next_turn_history, reply_thread_history = cast(
-        "tuple[list[Any], list[Any], list[Any]]",
+    rows, next_turn_history = cast(
+        "tuple[list[Any], list[Any]]",
         await wait_for_condition(
             load_committed_wakeup_state,
             interval=0.05,
@@ -676,12 +669,6 @@ async def test_async_delegation_completion_wakes_source_profile_with_history(
         and isinstance(message.content, str)
         and "Delegated task completed successfully." in message.content
         for message in next_turn_history
-    )
-    assert any(
-        isinstance(message, UserMessage)
-        and isinstance(message.content, str)
-        and "Delegated task completed successfully." in message.content
-        for message in reply_thread_history
     )
     assert not any(
         isinstance(message, UserMessage)

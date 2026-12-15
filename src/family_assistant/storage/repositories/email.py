@@ -140,22 +140,6 @@ class EmailRepository(BaseRepository):
             )
         return stored_id
 
-    async def get_by_message_id(self, message_id_header: str) -> dict | None:
-        """
-        Retrieves an email by its Message-ID header.
-
-        Args:
-            message_id_header: The Message-ID header value
-
-        Returns:
-            Email data or None if not found
-        """
-        stmt = select(received_emails_table).where(
-            received_emails_table.c.message_id_header == message_id_header
-        )
-        row = await self._db.fetch_one(stmt)
-        return dict(row) if row else None
-
     async def get_recent(
         self,
         limit: int = 50,
@@ -183,52 +167,6 @@ class EmailRepository(BaseRepository):
             .order_by(received_emails_table.c.received_at.desc())
             .limit(limit)
             .offset(offset)
-        )
-
-        rows = await self._db.fetch_all(stmt)
-        return [dict(row) for row in rows]
-
-    async def search_by_sender(
-        self, sender_address: str, limit: int = 50
-    ) -> list[dict]:
-        """
-        Search emails by sender address.
-
-        Args:
-            sender_address: Email address to search for
-            limit: Maximum number of results
-
-        Returns:
-            List of matching emails
-        """
-        stmt = (
-            select(received_emails_table)
-            .where(received_emails_table.c.sender_address == sender_address)
-            .order_by(received_emails_table.c.received_at.desc())
-            .limit(limit)
-        )
-
-        rows = await self._db.fetch_all(stmt)
-        return [dict(row) for row in rows]
-
-    async def search_by_subject(
-        self, subject_pattern: str, limit: int = 50
-    ) -> list[dict]:
-        """
-        Search emails by subject pattern.
-
-        Args:
-            subject_pattern: Pattern to search for in subjects
-            limit: Maximum number of results
-
-        Returns:
-            List of matching emails
-        """
-        stmt = (
-            select(received_emails_table)
-            .where(received_emails_table.c.subject.contains(subject_pattern))
-            .order_by(received_emails_table.c.received_at.desc())
-            .limit(limit)
         )
 
         rows = await self._db.fetch_all(stmt)

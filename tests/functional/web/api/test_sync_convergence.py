@@ -90,8 +90,11 @@ class _World:
     async def edit_reply(self) -> None:
         internal_id = await self._some_assistant_message()
         if internal_id is not None:
-            await self.db.message_history.update_error_traceback(
-                internal_id, f"trace {self.rng.random():.6f}"
+            await self.db.execute(
+                message_history_table
+                .update()
+                .where(message_history_table.c.internal_id == internal_id)
+                .values(error_traceback=f"trace {self.rng.random():.6f}")
             )
 
     async def read(self) -> None:

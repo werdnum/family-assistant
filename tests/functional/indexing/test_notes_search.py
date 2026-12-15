@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 import pytest_asyncio
-from sqlalchemy import Text, select
+from sqlalchemy import Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.embeddings import MockEmbeddingGenerator
@@ -23,9 +23,13 @@ from family_assistant.indexing.tasks import handle_embed_and_store_batch
 from family_assistant.security.note_provenance import NoteProvenanceStamp
 from family_assistant.storage.database import Database
 from family_assistant.storage.notes import notes_table
-from family_assistant.storage.repositories.notes import NoteWritePolicy
+from family_assistant.storage.repositories.notes import NoteReadPolicy, NoteWritePolicy
 from family_assistant.storage.tasks import tasks_table
-from family_assistant.storage.vector import DocumentEmbeddingRecord, query_vectors
+from family_assistant.storage.vector import DocumentEmbeddingRecord, DocumentRecord
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
+)
 from family_assistant.task_worker import TaskWorker
 from family_assistant.tools.types import ToolExecutionContext
 from tests.conftest import cleanup_task_worker
@@ -289,9 +293,13 @@ async def test_note_update_reindexing_e2e(
 
         # Get document ID and count embeddings
         db = Database(engine=pg_vector_db_engine)
-        doc_record = await db.vector.get_document_by_source_id(unique_note_title)
-        assert doc_record is not None
-        document_db_id = doc_record.id
+        doc_row = await db.fetch_one(
+            select(DocumentRecord.id).where(
+                DocumentRecord.source_id == unique_note_title
+            )
+        )
+        assert doc_row is not None
+        document_db_id = int(doc_row["id"])
 
         initial_embeddings_stmt = select(DocumentEmbeddingRecord.content).where(
             DocumentEmbeddingRecord.document_id == document_db_id
@@ -382,13 +390,18 @@ async def test_note_update_reindexing_e2e(
         assert query_embedding is not None, "Query embedding not found"
 
         db = Database(engine=pg_vector_db_engine)
-        search_results = await query_vectors(
+        search_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="hybrid",
+                semantic_query="quantum entanglement",
+                keywords="quantum entanglement",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_ids=[unique_note_title],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=query_embedding,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            keywords="quantum entanglement",  # Match updated content
-            limit=5,
-            filters={"source_id": unique_note_title},
         )
 
         assert len(search_results) > 0, "Updated note not found in search"
@@ -415,7 +428,9 @@ async def test_note_update_reindexing_e2e(
         if document_db_id:
             try:
                 db_cleanup = Database(engine=pg_vector_db_engine)
-                await db_cleanup.vector.delete_document(document_db_id)
+                await db_cleanup.execute(
+                    delete(DocumentRecord).where(DocumentRecord.id == document_db_id)
+                )
             except Exception as e:
                 logger.warning(f"Cleanup error: {e}")
 
@@ -534,9 +549,13 @@ async def test_notes_indexing_graceful_degradation(
 
         # Verify document and embeddings
         db = Database(engine=pg_vector_db_engine)
-        doc_record = await db.vector.get_document_by_source_id(unique_note_title)
-        assert doc_record is not None
-        document_db_id = doc_record.id
+        doc_row = await db.fetch_one(
+            select(DocumentRecord.id).where(
+                DocumentRecord.source_id == unique_note_title
+            )
+        )
+        assert doc_row is not None
+        document_db_id = int(doc_row["id"])
 
         # Check embeddings
 
@@ -585,7 +604,9 @@ async def test_notes_indexing_graceful_degradation(
         if document_db_id:
             try:
                 db_cleanup = Database(engine=pg_vector_db_engine)
-                await db_cleanup.vector.delete_document(document_db_id)
+                await db_cleanup.execute(
+                    delete(DocumentRecord).where(DocumentRecord.id == document_db_id)
+                )
             except Exception as e:
                 logger.warning(f"Document cleanup error: {e}")
 

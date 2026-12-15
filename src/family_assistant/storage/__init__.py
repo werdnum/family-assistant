@@ -3,7 +3,6 @@ import logging
 import os
 import random
 import traceback
-from typing import Any
 
 from alembic.config import Config as AlembicConfig
 from sqlalchemy import (
@@ -79,30 +78,15 @@ from family_assistant.storage.taint_audit import taint_audit_events_table
 from family_assistant.storage.tasks import tasks_table
 from family_assistant.storage.turn_feedback import turn_feedback_table
 from family_assistant.storage.user_questions import user_questions_table
+from family_assistant.storage.vector import (
+    Base as VectorBase,  # For ORM
+)
+from family_assistant.storage.vector import (
+    Document,  # Protocol for document structure
+)
 from family_assistant.storage.voice_sessions import voice_sessions_table
 
 logger = logging.getLogger(__name__)
-
-# --- Vector Storage Imports ---
-try:
-    # Use absolute package path
-    from family_assistant.storage.vector import (
-        Base as VectorBase,  # For ORM
-    )
-    from family_assistant.storage.vector import (
-        Document,  # Protocol for document structure
-    )
-
-    VECTOR_STORAGE_ENABLED = True
-except ImportError:
-    # Define placeholder types if vector_storage is not available
-    class Base:  # type: ignore
-        pass
-
-    VectorBase = Base  # type: ignore
-    Document = Any  # type: ignore # Placeholder for the Document protocol if import fails
-    logger.warning("storage/vector.py not found. Vector storage features disabled.")
-    VECTOR_STORAGE_ENABLED = False
 
 
 # --- Helper Functions for Database Initialization (Refactored) ---
@@ -116,10 +100,6 @@ async def _is_alembic_managed(engine: AsyncEngine) -> bool:
         def inspector_sync(sync_conn: Connection) -> bool:
             """Checks for alembic_version table."""
             inspector = inspect(sync_conn)
-            # Ensure inspector is valid before calling methods
-            if inspector is None:
-                logger.error("SQLAlchemy inspector could not be created.")
-                raise RuntimeError("Failed to create SQLAlchemy inspector.")
             found_tables = inspector.get_table_names()
             logger.debug(f"Tables found by inspector: {found_tables}")
             return "alembic_version" in found_tables
@@ -136,13 +116,6 @@ async def _log_current_revision(engine: AsyncEngine) -> None:
 
         def sync_check_revision(sync_conn: Connection) -> str | None:
             inspector = inspect(sync_conn)
-            if inspector is None:
-                logger.error(
-                    "SQLAlchemy inspector could not be created for revision check."
-                )
-                raise RuntimeError(
-                    "Failed to create SQLAlchemy inspector for revision check."
-                )
             if "alembic_version" not in inspector.get_table_names():
                 logger.warning(
                     "Alembic version table not found when trying to query revision."
@@ -258,22 +231,17 @@ async def _create_initial_schema(engine: AsyncEngine) -> None:
 
 
 async def _initialize_vector_storage(engine: AsyncEngine) -> None:
-    """Initializes vector database components if enabled."""
-    if VECTOR_STORAGE_ENABLED:
-        logger.info("Initializing vector DB components...")
-        try:
-            # Use Database which handles its own retry logic for execution
-            vector_init_context = Database(engine=engine)
-            await vector_init_context.vector.init_db()
-            logger.info("Vector DB components initialized successfully.")
-        except Exception as vec_e:
-            logger.exception(
-                f"Failed to initialize vector database components: {vec_e!r}"
-            )
-            # Decide if this failure should prevent startup. For now, re-raise.
-            raise
-    else:
-        logger.info("Vector storage is disabled, skipping initialization.")
+    """Initializes vector database components."""
+    logger.info("Initializing vector DB components...")
+    try:
+        # Use Database which handles its own retry logic for execution
+        vector_init_context = Database(engine=engine)
+        await vector_init_context.vector.init_db()
+        logger.info("Vector DB components initialized successfully.")
+    except Exception as vec_e:
+        logger.exception(f"Failed to initialize vector database components: {vec_e!r}")
+        # Decide if this failure should prevent startup. For now, re-raise.
+        raise
 
 
 # --- Main Initialization Function ---
@@ -372,9 +340,11 @@ async def init_db(engine: AsyncEngine) -> None:
 # Define __all__ AFTER all functions/variables it references are defined.
 __all__ = [
     "Database",
+    "Document",  # Protocol for document structure
     # Enums
     "EventActionType",
     "EventSourceType",
+    "VectorBase",
     "calendar_event_provenance_table",
     "chatgpt_plan_credentials_table",
     "claude_agent_session_entries_table",
@@ -414,16 +384,4 @@ __all__ = [
     "user_oauth_connections_table",
     "user_questions_table",
     "voice_sessions_table",
-    # Vector Storage Exports are added conditionally below
-    # The names themselves will be defined (real or placeholder)
-    # __all__ controls `from .storage import *` and documents the public API
 ]
-
-# Extend __all__ conditionally for vector storage if it was enabled.
-# Check if vector_storage specific names are available and if the feature is enabled.
-if VECTOR_STORAGE_ENABLED:
-    __all__.extend([
-        "Document",  # Protocol for document structure
-        "VectorBase",
-    ])
-# --- Email Storage (Moved to storage/email.py, re-exported here for compatibility) ---

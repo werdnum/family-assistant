@@ -6,9 +6,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.storage.database import Database
+from family_assistant.storage.oauth_connections import user_oauth_connections_table
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -136,11 +138,17 @@ class TestGoogleConnections:
         )
 
         ctx = Database(engine=db_engine)
-        connections = await ctx.oauth_connections.list_connections()
-        user_a = [c for c in connections if c.user_id == "user-a"]
-        assert len(user_a) == 1
-        assert user_a[0].status == "active"
-        assert user_a[0].provider_account_email in {"a1@example.com", "a2@example.com"}
+        rows = await ctx.fetch_all(
+            select(user_oauth_connections_table).where(
+                user_oauth_connections_table.c.user_id == "user-a"
+            )
+        )
+        assert len(rows) == 1
+        assert rows[0]["status"] == "active"
+        assert rows[0]["provider_account_email"] in {
+            "a1@example.com",
+            "a2@example.com",
+        }
 
     @pytest.mark.asyncio
     async def test_upsert_reactivates_needs_reauth_connection(
@@ -165,17 +173,6 @@ class TestGoogleConnections:
             refresh_token_encrypted="cipher-new",
         )
         assert reconnected.status == "active"
-
-    @pytest.mark.asyncio
-    async def test_list_connections(self, db_context: Database) -> None:
-        await db_context.oauth_connections.upsert_connection(
-            "user-a", "google", "a@example.com", ["s1"], "cipher-a"
-        )
-        await db_context.oauth_connections.upsert_connection(
-            "user-b", "google", "b@example.com", ["s1"], "cipher-b"
-        )
-        connections = await db_context.oauth_connections.list_connections()
-        assert {c.user_id for c in connections} == {"user-a", "user-b"}
 
     @pytest.mark.asyncio
     async def test_mark_needs_reauth_matching_generation(

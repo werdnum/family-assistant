@@ -26,8 +26,8 @@ from family_assistant.storage.vector import (
     DocumentRecord,  # Import the ORM model for type hints if needed
     add_document,
     add_embedding,
-    delete_document,
-    get_document_by_source_id,
+    delete_documents_by_source,
+    get_document_by_id,
 )
 
 # Import the new query function and schema
@@ -235,17 +235,12 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     assert found_result.get("source_id") == test_source_id
     assert found_result.get("chunk_index") == 0  # Based on test setup
 
-    # --- Act & Assert: Retrieve Document by Source ID ---
+    # --- Act & Assert: Retrieve Document by ID ---
     db = Database(engine=pg_vector_db_engine)
-    logger.info(f"Retrieving document by source ID: {test_source_id}...")
-    # Note: get_document_by_source_id returns the ORM model
-    retrieved_doc: DocumentRecord | None = await get_document_by_source_id(
-        db, test_source_id
-    )
+    logger.info(f"Retrieving document by ID: {doc_id}...")
+    retrieved_doc: DocumentRecord | None = await get_document_by_id(db, doc_id)
 
-    assert retrieved_doc is not None, (
-        f"Document not retrieved by source ID '{test_source_id}'"
-    )
+    assert retrieved_doc is not None, f"Document not retrieved by ID '{doc_id}'"
     logger.info(f"Retrieved document: {retrieved_doc}")
 
     # Verify retrieved document matches original data
@@ -260,17 +255,19 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
 
     # --- Act & Assert: Delete Document ---
     db = Database(engine=pg_vector_db_engine)
-    logger.info(f"Deleting document with ID: {doc_id}...")
-    deleted = await delete_document(db, doc_id)
-    assert deleted is True, (
-        f"delete_document did not return True for existing ID {doc_id}"
+    logger.info(f"Deleting document with source_id: {test_source_id}...")
+    deleted_count = await delete_documents_by_source(
+        db, test_source_type, test_source_id
+    )
+    assert deleted_count == 1, (
+        f"delete_documents_by_source returned {deleted_count} for existing ID {doc_id}"
     )
     logger.info("Document deleted.")
 
     # --- Assert: Verify Deletion ---
     db = Database(engine=pg_vector_db_engine)
-    logger.info(f"Verifying document deletion by source ID: {test_source_id}...")
-    retrieved_doc_after_delete = await get_document_by_source_id(db, test_source_id)
+    logger.info(f"Verifying document deletion by ID: {doc_id}...")
+    retrieved_doc_after_delete = await get_document_by_id(db, doc_id)
     assert retrieved_doc_after_delete is None, (
         "Document was found after it should have been deleted"
     )
@@ -575,7 +572,7 @@ async def test_get_full_document_content_with_raw_content(
         # Cleanup
         if doc_id:
             db = Database(engine=pg_vector_db_engine)
-            await delete_document(db, doc_id)
+            await delete_documents_by_source(db, "test_doc", test_title)
             logger.info(f"Cleaned up test document {doc_id}")
 
     logger.info("--- Get Full Document Content Test Passed ---")
@@ -610,6 +607,6 @@ async def test_concurrent_add_document_same_source_id(db_engine: AsyncEngine) ->
 
     assert doc_ids[0] == doc_ids[1], "Both upserts must resolve to the same document"
     db = Database(engine=db_engine)
-    record = await get_document_by_source_id(db, source_id)
+    record = await get_document_by_id(db, doc_ids[0])
     assert record is not None
-    assert record.id == doc_ids[0]
+    assert record.source_id == source_id

@@ -2,10 +2,8 @@
 Handles storage for the event listener system.
 """
 
-import logging
-from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final
+from typing import Final
 
 from sqlalchemy import (
     JSON,
@@ -26,15 +24,6 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 
 from family_assistant.storage.base import metadata
-from family_assistant.storage.database import DatabaseExecutor
-from family_assistant.storage.types import (
-    ActionConfig,
-    EventListenerDict,
-    MatchConditions,
-    RecentEventDict,
-)
-
-logger = logging.getLogger(__name__)
 
 # Event type a spawned worker reports its own completion with, matched by the
 # one-time listener spawn_worker arms for it.
@@ -162,151 +151,3 @@ recent_events_table = Table(
     Index("idx_source_time", "source_id", "timestamp"),
     Index("idx_created", "created_at"),  # For efficient cleanup
 )
-
-
-async def create_event_listener(
-    db_context: DatabaseExecutor,
-    name: str,
-    source_id: str,
-    match_conditions: MatchConditions,
-    conversation_id: str,
-    interface_type: str = "telegram",
-    action_type: str = "wake_llm",
-    description: str | None = None,
-    action_config: ActionConfig | None = None,
-    condition_script: str | None = None,
-    one_time: bool = False,
-    enabled: bool = True,
-) -> int:
-    """Create a new event listener, returning its ID."""
-    return await db_context.events.create_event_listener(
-        name=name,
-        source_id=source_id,
-        match_conditions=match_conditions,
-        conversation_id=conversation_id,
-        interface_type=interface_type,
-        action_type=action_type,
-        description=description,
-        action_config=action_config,
-        condition_script=condition_script,
-        one_time=one_time,
-        enabled=enabled,
-    )
-
-
-async def get_event_listeners(
-    db_context: DatabaseExecutor,
-    conversation_id: str,
-    source_id: str | None = None,
-    enabled: bool | None = None,
-) -> list[EventListenerDict]:
-    """Get event listeners for a conversation with optional filters."""
-    return await db_context.events.get_event_listeners(
-        conversation_id=conversation_id,
-        source_id=source_id,
-        enabled=enabled,
-    )
-
-
-async def get_event_listener_by_id(
-    db_context: DatabaseExecutor,
-    listener_id: int,
-    conversation_id: str,
-) -> EventListenerDict | None:
-    """Get a specific listener, ensuring it belongs to the conversation."""
-    return await db_context.events.get_event_listener_by_id(
-        listener_id=listener_id,
-        conversation_id=conversation_id,
-    )
-
-
-async def update_event_listener_enabled(
-    db_context: DatabaseExecutor,
-    listener_id: int,
-    conversation_id: str,
-    enabled: bool,
-) -> bool:
-    """Toggle listener enabled status."""
-    return await db_context.events.update_event_listener_enabled(
-        listener_id=listener_id,
-        conversation_id=conversation_id,
-        enabled=enabled,
-    )
-
-
-async def delete_event_listener(
-    db_context: DatabaseExecutor,
-    listener_id: int,
-    conversation_id: str,
-) -> bool:
-    """Delete a listener."""
-    return await db_context.events.delete_event_listener(
-        listener_id=listener_id,
-        conversation_id=conversation_id,
-    )
-
-
-# Additional helper functions for event storage
-
-
-async def store_event(
-    db_context: DatabaseExecutor,
-    source_id: str,
-    # ast-grep-ignore: no-dict-any - event data has varying keys per event source type
-    event_data: dict[str, Any],
-    triggered_listener_ids: list[int] | None = None,
-    timestamp: datetime | None = None,
-) -> None:
-    """Store an event in the recent_events table."""
-    await db_context.events.store_event(
-        source_id=source_id,
-        event_data=event_data,
-        triggered_listener_ids=triggered_listener_ids,
-        timestamp=timestamp,
-    )
-
-
-async def query_recent_events(
-    db_context: DatabaseExecutor,
-    source_id: str | None = None,
-    hours: int = 24,
-    limit: int = 100,
-) -> list[RecentEventDict]:
-    """Query recent events with optional filters."""
-    return await db_context.events.query_recent_events(
-        source_id=source_id,
-        hours=hours,
-        limit=limit,
-    )
-
-
-async def cleanup_old_events(
-    db_context: DatabaseExecutor,
-    retention_hours: int = 48,
-) -> int:
-    """Clean up events older than retention period."""
-    return await db_context.events.cleanup_old_events(
-        retention_hours=retention_hours,
-    )
-
-
-# Rate limiting helper functions
-
-
-async def check_and_update_rate_limit(
-    db_context: DatabaseExecutor,
-    listener_id: int,
-    conversation_id: str,
-) -> tuple[bool, str | None]:
-    """Check rate limit and update counter atomically."""
-    return await db_context.events.check_and_update_rate_limit(
-        listener_id=listener_id,
-        conversation_id=conversation_id,
-    )
-
-
-# The functions below have been migrated to use the repository pattern
-# They remain here for backward compatibility
-
-# Re-export check_and_update_rate_limit as-is since it already uses the repository
-# check_and_update_rate_limit is already defined above

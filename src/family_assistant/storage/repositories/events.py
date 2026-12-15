@@ -1,6 +1,5 @@
 """Repository for events storage operations."""
 
-import json
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -30,7 +29,6 @@ from family_assistant.storage.database import DatabaseTransaction
 from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.events import (
     EventActionType,
-    EventSourceType,
     event_listeners_table,
     recent_events_table,
 )
@@ -743,70 +741,6 @@ class EventsRepository(BaseRepository):
             )
             return False
 
-    async def record_event(
-        self,
-        source_type: EventSourceType,
-        # ast-grep-ignore: no-dict-any - event metadata is unstructured JSON from external sources
-        metadata: dict[str, Any],
-    ) -> int:
-        """
-        Record a new event.
-
-        Args:
-            source_type: Type of event source
-            metadata: Event metadata
-
-        Returns:
-            ID of the created event
-        """
-        stmt = (
-            insert(recent_events_table)
-            .values(
-                source_type=source_type,
-                metadata=metadata,
-                created_at=datetime.utcnow(),
-            )
-            .returning(recent_events_table.c.id)
-        )
-
-        result = await self._db.execute(stmt)
-        event_id = result.scalar_one()
-
-        self._logger.debug(f"Recorded {source_type.value} event with ID {event_id}")
-        return event_id
-
-    async def get_recent_events(
-        self,
-        source_type: EventSourceType | None = None,
-        hours: int = 24,
-        limit: int = 100,
-        # ast-grep-ignore: no-dict-any - returns processed rows with parsed JSON metadata field
-    ) -> list[dict[str, Any]]:
-        """
-        Get recent events.
-
-        Args:
-            source_type: Filter by event source type
-            hours: How many hours back to look
-            limit: Maximum number of events to return
-
-        Returns:
-            List of event dictionaries
-        """
-        cutoff = datetime.utcnow() - timedelta(hours=hours)
-
-        query = select(recent_events_table).where(
-            recent_events_table.c.created_at >= cutoff
-        )
-
-        if source_type is not None:
-            query = query.where(recent_events_table.c.source_type == source_type)
-
-        query = query.order_by(recent_events_table.c.created_at.desc()).limit(limit)
-
-        rows = await self._db.fetch_all(query)
-        return [self._process_event_row(row) for row in rows]
-
     async def store_event(
         self,
         source_id: str,
@@ -1015,48 +949,6 @@ class EventsRepository(BaseRepository):
         result = await self._db.execute(stmt)
         return result.rowcount
 
-    def _process_listener_row(self, row: Mapping[str, Any]) -> EventListenerDict:
-        """Process a listener row from the database."""
-        listener = dict(row)
-
-        # Handle JSON fields that might be stored as strings
-        if isinstance(listener.get("event_filter"), str):
-            try:
-                listener["event_filter"] = json.loads(listener["event_filter"])
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse event_filter JSON for listener {listener.get('id')}"
-                )
-                listener["event_filter"] = {}
-
-        if isinstance(listener.get("action_config"), str):
-            try:
-                listener["action_config"] = json.loads(listener["action_config"])
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse action_config JSON for listener {listener.get('id')}"
-                )
-                listener["action_config"] = {}
-
-        return listener  # type: ignore[return-value]
-
-    # ast-grep-ignore: no-dict-any - processes old-format event rows with dynamic metadata field
-    def _process_event_row(self, row: Mapping[str, Any]) -> dict[str, Any]:
-        """Process an event row from the database."""
-        event = dict(row)
-
-        # Handle JSON metadata that might be stored as string
-        if isinstance(event.get("metadata"), str):
-            try:
-                event["metadata"] = json.loads(event["metadata"])
-            except json.JSONDecodeError:
-                self._logger.warning(
-                    f"Failed to parse metadata JSON for event {event.get('id')}"
-                )
-                event["metadata"] = {}
-
-        return event
-
     async def get_events_with_listeners(
         self,
         source_id: str | None = None,
@@ -1180,57 +1072,3 @@ class EventsRepository(BaseRepository):
         except SQLAlchemyError as e:
             self._logger.exception(f"Database error in get_event_by_id: {e}")
             raise
-
-    async def get_all_event_listeners(
-        self,
-        source_id: str | None = None,
-        action_type: str | None = None,
-        conversation_id: str | None = None,
-        enabled: bool | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[EventListenerDict], int]:
-        """Get all event listeners (admin view) with pagination."""
-        try:
-            return await self._get_all_event_listeners(
-                source_id,
-                action_type,
-                conversation_id,
-                enabled,
-                limit,
-                offset,
-            )
-        except SQLAlchemyError as e:
-            self._logger.exception(f"Database error in get_all_event_listeners: {e}")
-            raise
-
-    async def _get_all_event_listeners(
-        self,
-        source_id: str | None,
-        action_type: str | None,
-        conversation_id: str | None,
-        enabled: bool | None,
-        limit: int,
-        offset: int,
-    ) -> tuple[list[EventListenerDict], int]:
-        stmt = select(event_listeners_table)
-        if source_id:
-            stmt = stmt.where(event_listeners_table.c.source_id == source_id)
-        if action_type:
-            stmt = stmt.where(event_listeners_table.c.action_type == action_type)
-        if conversation_id:
-            stmt = stmt.where(
-                event_listeners_table.c.conversation_id == conversation_id
-            )
-        if enabled is not None:
-            stmt = stmt.where(event_listeners_table.c.enabled == enabled)
-
-        count_stmt = select(func.count().label("count")).select_from(
-            stmt.alias("listeners_subquery")
-        )
-        count_result = await self._db.fetch_one(count_stmt)
-        total_count = count_result["count"] if count_result else 0
-        stmt = stmt.order_by(event_listeners_table.c.created_at.desc()).limit(limit)
-        rows = await self._db.fetch_all(stmt.offset(offset))
-        listeners = [self._normalize_event_listener(dict(row)) for row in rows]
-        return listeners, total_count

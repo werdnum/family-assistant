@@ -35,11 +35,15 @@ from family_assistant.indexing.tasks import handle_embed_and_store_batch
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage.database import Database
 from family_assistant.storage.email import received_emails_table
+from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.tasks import tasks_table
 from family_assistant.storage.vector import (
     DocumentEmbeddingRecord,
     DocumentRecord,
-    query_vectors,
+)
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
 )
 from family_assistant.task_worker import TaskWorker
 from family_assistant.web.app_creator import app as fastapi_app
@@ -473,11 +477,16 @@ async def test_vector_ranking(
         query_results = None
         db = Database(engine=pg_vector_db_engine)
         logger.info("Querying vectors for ranking test...")
-        query_results = await query_vectors(
+        query_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="ranking test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=query_vec,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
         )
 
         # --- Assert ---
@@ -658,12 +667,17 @@ async def test_metadata_filtering(
         # Changed to filter on source_id as title filtering seems problematic in query_vectors
         active_filter = {"source_id": email2_msg_id}
         logger.info(f"Querying vectors with metadata filter {active_filter}...")
-        query_results = await query_vectors(
+        query_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="filter test query",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_ids=[email2_msg_id],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=query_vec,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters=active_filter,
         )
 
         # --- Assert ---
@@ -826,12 +840,17 @@ async def test_keyword_filtering(
         query_results = None
         db = Database(engine=pg_vector_db_engine)
         logger.info(f"Querying vectors with keyword: '{keyword}'...")
-        query_results = await query_vectors(
+        query_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="hybrid",
+                semantic_query=keyword,
+                keywords=keyword,
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=query_vec,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            keywords=keyword,  # Add the keyword search term
         )
 
         # --- Assert ---

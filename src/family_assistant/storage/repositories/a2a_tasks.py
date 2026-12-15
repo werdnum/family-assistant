@@ -256,22 +256,6 @@ class A2ATasksRepository(BaseRepository):
         result = await self._execute_with_logging("update_a2a_task_status", stmt)
         return result.rowcount > 0  # type: ignore[attr-defined]  # CursorResult always has rowcount
 
-    async def list_tasks(
-        self,
-        context_id: str | None = None,
-        limit: int = 100,
-    ) -> list[A2ATaskRow]:
-        """List A2A tasks, optionally filtered by context ID."""
-        stmt = (
-            select(a2a_tasks_table)
-            .order_by(a2a_tasks_table.c.created_at.desc())
-            .limit(limit)
-        )
-        if context_id:
-            stmt = stmt.where(a2a_tasks_table.c.context_id == context_id)
-        rows = await self._db.fetch_all(stmt)
-        return [self._row_to_typed(row) for row in rows]
-
     async def cancel_task(self, task_id: str) -> bool:
         """Cancel a task (set status to 'canceled')."""
         stmt = (

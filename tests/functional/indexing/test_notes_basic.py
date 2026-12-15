@@ -17,7 +17,10 @@ from family_assistant.indexing.tasks import handle_embed_and_store_batch
 from family_assistant.security.note_provenance import NoteProvenanceStamp
 from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.notes import NoteReadPolicy, NoteWritePolicy
-from family_assistant.storage.vector import query_vectors
+from family_assistant.storage.vector_search import (
+    VectorSearchQuery,
+    query_vector_store,
+)
 from family_assistant.task_worker import TaskWorker
 from tests.helpers import wait_for_tasks_to_complete
 from tests.mocks.idle_processing_service import make_idle_processing_service
@@ -132,13 +135,18 @@ async def test_notes_indexing_e2e(pg_vector_db_engine: AsyncEngine) -> None:
         new_task_event.set()
         await wait_for_tasks_to_complete(pg_vector_db_engine, timeout_seconds=20.0)
 
-        semantic_results = await query_vectors(
+        semantic_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="semantic",
+                semantic_query="quantum computing",
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_types=["note"],
+                embedding_types=["raw_note_text"],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=SEMANTIC_QUERY_VECTOR,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            limit=5,
-            filters={"source_type": "note"},
-            embedding_type_filter=["raw_note_text"],
         )
         assert [r["title"] for r in semantic_results] == [
             TEST_NOTE_TITLE,
@@ -153,14 +161,19 @@ async def test_notes_indexing_e2e(pg_vector_db_engine: AsyncEngine) -> None:
         assert TEST_NOTE_TITLE in indexed_text
         assert "Superposition: Qubits can exist in multiple states" in indexed_text
 
-        keyword_results = await query_vectors(
+        keyword_results = await query_vector_store(
             db,
+            VectorSearchQuery(
+                search_type="hybrid",
+                semantic_query=TEST_QUERY_KEYWORD,
+                keywords=TEST_QUERY_KEYWORD,
+                embedding_model=TEST_EMBEDDING_MODEL,
+                limit=5,
+                source_types=["note"],
+                embedding_types=["raw_note_text"],
+                read_policy=NoteReadPolicy.UNRESTRICTED,
+            ),
             query_embedding=KEYWORD_QUERY_VECTOR,
-            embedding_model=TEST_EMBEDDING_MODEL,
-            keywords=TEST_QUERY_KEYWORD,
-            limit=5,
-            filters={"source_type": "note"},
-            embedding_type_filter=["raw_note_text"],
         )
         assert [r["title"] for r in keyword_results] == [
             TEST_NOTE_TITLE,

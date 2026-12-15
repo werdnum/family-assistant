@@ -21,11 +21,9 @@ from pgvector.sqlalchemy import (  # type: ignore[import-untyped]
 )
 from sqlalchemy import (
     JSON,
-    and_,
     delete,
     func,
     literal_column,
-    or_,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
@@ -367,21 +365,6 @@ async def _load_document(
     return await db_context.atomic(_load)
 
 
-async def get_document_by_source_id(
-    db_context: DatabaseExecutor,
-    source_id: str,  # Added context
-) -> DocumentRecord | None:
-    """Retrieves a document ORM object by its source ID."""
-    stmt = select(DocumentRecord).where(DocumentRecord.source_id == source_id)
-    try:
-        return await _load_document(db_context, stmt)
-    except SQLAlchemyError as e:
-        logger.exception(
-            f"Database error retrieving document with source_id {source_id}: {e}"
-        )
-        raise
-
-
 class IndexedContentFingerprint(NamedTuple):
     """What a stored embedding was made from, for a re-index decision."""
 
@@ -575,259 +558,6 @@ async def _add_embedding(
     )
 
 
-async def delete_document(db_context: DatabaseExecutor, document_id: int) -> bool:
-    """
-    Deletes a document and its associated embeddings (via CASCADE constraint).
-
-    Returns:
-        True if a document was deleted, False otherwise.
-    """
-    stmt = delete(DocumentRecord).where(DocumentRecord.id == document_id)
-    try:
-        result = await db_context.execute(stmt)
-        deleted_count = result.rowcount
-    except SQLAlchemyError as e:
-        logger.exception(f"Database error deleting document {document_id}: {e}")
-        raise
-    if deleted_count > 0:
-        logger.info(
-            f"Successfully deleted document {document_id} and its embeddings (via cascade)."
-        )
-        return True
-    logger.warning(f"No document found with ID {document_id} to delete.")
-    return False
-
-
-async def query_vectors(
-    db_context: DatabaseExecutor,  # Added context
-    query_embedding: list[float],
-    embedding_model: str,
-    keywords: str | None = None,
-    # ast-grep-ignore: no-dict-any - document column filters with dynamic field names
-    filters: dict[str, Any] | None = None,
-    embedding_type_filter: list[str] | None = None,
-    limit: int = 10,
-    # ast-grep-ignore: no-dict-any - search results contain dynamic fields from joined tables
-) -> list[dict[str, Any]]:
-    """
-    Performs a hybrid search combining vector similarity and keyword search
-    with metadata filtering using the provided Database.
-
-    Args:
-        db_context: The Database to use for the query.
-        query_embedding: The vector representation of the search query.
-        embedding_model: Identifier of the model used for the query vector.
-        keywords: Keywords for full-text search.
-        filters: Dictionary of filters for the 'documents' table.
-        embedding_type_filter: List of allowed embedding types.
-        limit: The maximum number of results.
-
-    Returns:
-        A list of dictionaries representing relevant document embeddings.
-    """
-    if db_context.dialect_name != "postgresql":
-        logger.error("Vector search query requires PostgreSQL dialect. Skipping query.")
-        return []
-
-    # --- Query construction remains largely the same ---
-    # --- 1. Build Document Filter ---
-    doc_filter_conditions = []
-    if filters is not None:  # Check if filters is not None before iterating
-        for key, value in filters.items():
-            if hasattr(DocumentRecord, key):
-                # Ensure we are creating SQLAlchemy compatible expressions
-                # For example, direct booleans are not allowed in .where()
-                # This part seems okay as it uses column == value which is fine.
-                # The issue might be if `doc_filter` itself becomes a Python bool.
-                # However, `sa.true()` is used as a fallback, which is correct.
-                # The error at L658 might be a misinterpretation or an older error.
-                # We will focus on the `or_` clause error first.
-                column = getattr(DocumentRecord, key)
-                if isinstance(value, str | int | bool):
-                    doc_filter_conditions.append(column == value)
-                elif key.endswith("_gte") and isinstance(value, datetime):
-                    actual_key = key[:-4]
-                    if hasattr(DocumentRecord, actual_key):
-                        doc_filter_conditions.append(
-                            getattr(DocumentRecord, actual_key) >= value
-                        )
-                    else:
-                        logger.warning(
-                            f"Ignoring filter with unsupported key: {key} = {value}"
-                        )
-                elif key.endswith("_lte") and isinstance(value, datetime):
-                    actual_key = key[:-4]
-                    if hasattr(DocumentRecord, actual_key):
-                        doc_filter_conditions.append(
-                            getattr(DocumentRecord, actual_key) <= value
-                        )
-                    else:
-                        logger.warning(
-                            f"Ignoring filter with unsupported key: {key} = {value}"
-                        )
-                else:
-                    logger.warning(
-                        f"Ignoring filter with unsupported type or format: {key} = {value}"
-                    )
-                # Add more filter handling here
-            else:
-                logger.warning(f"Ignoring unknown filter key: {key}")
-    doc_filter_expression: sa.sql.ColumnElement[bool] = (
-        and_(*doc_filter_conditions) if doc_filter_conditions else sa.true()
-    )
-
-    # --- 2. Build Embedding Filter ---
-    embedding_filter_conditions = [
-        DocumentEmbeddingRecord.embedding_model == embedding_model
-    ]
-    if embedding_type_filter:
-        embedding_filter_conditions.append(
-            DocumentEmbeddingRecord.embedding_type.in_(embedding_type_filter)
-        )
-    embedding_filter_expression: sa.sql.ColumnElement[bool] = and_(
-        *embedding_filter_conditions
-    )
-
-    logger.info("Filter for vector query: %s", doc_filter_expression)
-
-    # --- 3. Vector Search CTE ---
-    distance_op = DocumentEmbeddingRecord.embedding.cosine_distance
-    vector_subquery = (
-        select(
-            DocumentEmbeddingRecord.id.label("embedding_id"),
-            DocumentEmbeddingRecord.document_id,
-            distance_op(query_embedding).label("distance"),
-        )
-        .join(DocumentRecord, DocumentEmbeddingRecord.document_id == DocumentRecord.id)
-        .where(doc_filter_expression)
-        .where(embedding_filter_expression)
-        .order_by(literal_column("distance").asc())
-        .limit(limit * 5)
-        .subquery("vector_subquery")
-    )
-    vector_results_cte = select(
-        vector_subquery.c.embedding_id,
-        vector_subquery.c.document_id,
-        vector_subquery.c.distance,
-        func
-        .row_number()
-        .over(order_by=vector_subquery.c.distance.asc())
-        .label("vec_rank"),
-    ).cte("vector_results")
-
-    # --- 4. FTS Search CTE (Conditional) ---
-    fts_results_cte = None
-    if keywords:
-        tsvector_col = func.to_tsvector("english", DocumentEmbeddingRecord.content)
-        tsquery = func.plainto_tsquery("english", keywords)
-        fts_subquery = (
-            select(
-                DocumentEmbeddingRecord.id.label("embedding_id"),
-                DocumentEmbeddingRecord.document_id,
-                func.ts_rank(tsvector_col, tsquery).label("score"),
-            )
-            .join(
-                DocumentRecord, DocumentEmbeddingRecord.document_id == DocumentRecord.id
-            )
-            .where(doc_filter_expression)
-            .where(DocumentEmbeddingRecord.content.is_not(None))  # Use .is_not(None)
-            .where(tsvector_col.op("@@")(tsquery))
-            .order_by(literal_column("score").desc())
-            .limit(limit * 5)
-            .subquery("fts_subquery")
-        )
-        fts_results_cte = select(
-            fts_subquery.c.embedding_id,
-            fts_subquery.c.document_id,
-            fts_subquery.c.score,
-            func
-            .row_number()
-            .over(order_by=fts_subquery.c.score.desc())
-            .label("fts_rank"),
-        ).cte("fts_results")
-
-    # --- 5. Final Query Construction (remains the same logic) ---
-    final_select_cols = [
-        DocumentEmbeddingRecord.id.label("embedding_id"),
-        DocumentEmbeddingRecord.document_id,
-        DocumentRecord.title,
-        DocumentRecord.source_type,
-        DocumentRecord.source_id,
-        DocumentRecord.source_uri,
-        DocumentRecord.created_at,
-        DocumentRecord.doc_metadata,
-        DocumentRecord.file_path,  # Add file_path to results
-        DocumentEmbeddingRecord.embedding_type,
-        DocumentEmbeddingRecord.content.label("embedding_source_content"),
-        DocumentEmbeddingRecord.embedding_metadata,  # Add embedding_metadata to output
-        DocumentEmbeddingRecord.chunk_index,
-        vector_results_cte.c.distance,
-        vector_results_cte.c.vec_rank,
-    ]
-    final_query_select = (  # Renamed to avoid conflict with final_query variable later
-        select(*final_select_cols)
-        .select_from(DocumentEmbeddingRecord)
-        .join(DocumentRecord, DocumentEmbeddingRecord.document_id == DocumentRecord.id)
-        .join(
-            vector_results_cte,
-            DocumentEmbeddingRecord.id == vector_results_cte.c.embedding_id,
-            isouter=True,
-        )
-    )
-    if fts_results_cte is not None:
-        final_select_cols.extend([
-            fts_results_cte.c.score.label("fts_score"),
-            fts_results_cte.c.fts_rank,
-        ])
-        final_query_select = final_query_select.join(
-            fts_results_cte,
-            DocumentEmbeddingRecord.id == fts_results_cte.c.embedding_id,
-            isouter=True,
-        )
-        rrf_score = (
-            func.coalesce(1.0 / (60 + vector_results_cte.c.vec_rank), 0.0)
-            + func.coalesce(1.0 / (60 + fts_results_cte.c.fts_rank), 0.0)
-        ).label("rrf_score")
-        final_select_cols.append(rrf_score)
-        final_query_select = final_query_select.where(
-            or_(
-                vector_results_cte.c.embedding_id.is_not(None),  # Use .is_not(None)
-                fts_results_cte.c.embedding_id.is_not(None),  # Use .is_not(None)
-            )
-        )
-        final_query_select = final_query_select.where(
-            doc_filter_expression
-        )  # Explicitly apply doc_filter
-        final_query_select = final_query_select.order_by(rrf_score.desc())
-    else:
-        final_query_select = final_query_select.where(
-            vector_results_cte.c.embedding_id.is_not(None)
-        )  # Use .is_not(None)
-        final_query_select = final_query_select.where(
-            doc_filter_expression
-        )  # Explicitly apply doc_filter
-        final_query_select = final_query_select.order_by(
-            vector_results_cte.c.distance.asc()
-        )
-    final_query_select = final_query_select.limit(limit)
-    final_query = final_query_select.with_only_columns(
-        *final_select_cols
-    )  # Assign to final_query
-
-    # --- 6. Execute and Return using Database ---
-    logger.info("Final vector query: %s", final_query)
-    try:
-        logger.debug(f"Executing vector search query: {final_query}")
-        # Use fetch_all which handles retry logic internally
-        rows = await db_context.fetch_all(final_query)
-        logger.info(f"Vector query returned {len(rows)} results.")
-        # fetch_all already returns list of dict-like mappings
-        return rows
-    except SQLAlchemyError as e:
-        logger.exception(f"Database error during vector query: {e}")
-        raise
-
-
 async def update_document_title_in_db(
     db_context: DatabaseExecutor, document_id: int, new_title: str
 ) -> None:
@@ -922,12 +652,9 @@ __all__ = [
     "DocumentRecord",  # Export SQLAlchemy ORM model
     "add_document",
     "add_embedding",
-    "delete_document",
     "delete_document_embeddings",  # Add new function
     "delete_documents_by_source",
     "get_document_by_id",
-    "get_document_by_source_id",
     "init_vector_db",
-    "query_vectors",
     "update_document_title_in_db",  # Add new function to __all__
 ]

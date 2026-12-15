@@ -106,19 +106,6 @@ class OAuthConnectionsRepository(BaseRepository):
             )
             raise
 
-    async def list_connections(self) -> list[OAuthConnectionModel]:
-        """Return all connections, for status/diagnostics surfaces."""
-        try:
-            stmt = select(user_oauth_connections_table).order_by(
-                user_oauth_connections_table.c.user_id,
-                user_oauth_connections_table.c.provider,
-            )
-            rows = await self._db.fetch_all(stmt)
-            return [_row_to_connection(row) for row in rows]
-        except SQLAlchemyError as e:
-            self._logger.exception(f"Database error in list_connections: {e}")
-            raise
-
     async def upsert_connection(
         self,
         user_id: str,

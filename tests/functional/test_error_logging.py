@@ -9,10 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.storage import error_logs_table
 from family_assistant.storage.database import Database
-from family_assistant.storage.error_logs import (
-    cleanup_old_error_logs,
-    get_error_logs,
-)
 from family_assistant.utils.logging_handler import SQLAlchemyErrorHandler
 
 
@@ -106,18 +102,18 @@ async def test_error_logging_integration(db_engine: AsyncEngine) -> None:
         assert third_error["level"] == "CRITICAL"
         assert third_error["message"] == "Critical system failure"
 
-        # Test the get_error_logs function
-        errors = await get_error_logs(db_context, level="ERROR")
+        # Test the error_logs repository queries
+        errors = await db_context.error_logs.get_all(level="ERROR")
         assert len(errors) == 2  # Only ERROR level, not CRITICAL
 
-        errors = await get_error_logs(db_context, level="CRITICAL")
+        errors = await db_context.error_logs.get_all(level="CRITICAL")
         assert len(errors) == 1
 
         # Test filtering by logger name
-        errors = await get_error_logs(db_context, logger_name="test_error_logger")
+        errors = await db_context.error_logs.get_all(logger_name="test_error_logger")
         assert len(errors) == 3
 
-        errors = await get_error_logs(db_context, logger_name="nonexistent")
+        errors = await db_context.error_logs.get_all(logger_name="nonexistent")
         assert len(errors) == 0
 
     finally:
@@ -165,7 +161,7 @@ async def test_error_log_cleanup(db_engine: AsyncEngine) -> None:
     await db_context.execute(stmt3)
 
     # Run cleanup with 30 day retention
-    deleted_count = await cleanup_old_error_logs(db_context, retention_days=30)
+    deleted_count = await db_context.error_logs.delete_old(now - timedelta(days=30))
 
     # Should have deleted 1 error (the 40-day old one)
     assert deleted_count == 1

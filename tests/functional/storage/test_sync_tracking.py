@@ -99,7 +99,12 @@ async def test_an_update_restamps_the_row(db_engine: AsyncEngine) -> None:
     internal_id = await _add_message(db, "c1")
     before = await _cursor_of(db, internal_id)
 
-    await db.message_history.update_error_traceback(internal_id, "boom")
+    await db.execute(
+        message_history_table
+        .update()
+        .where(message_history_table.c.internal_id == internal_id)
+        .values(error_traceback="boom")
+    )
 
     assert await _cursor_of(db, internal_id) > before
 

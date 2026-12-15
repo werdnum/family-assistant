@@ -53,10 +53,6 @@ class ScriptRow(ScriptModel):
     """The stored definition record, as written: JSON text, parsed at resolution."""
 
 
-class ScriptNotFoundError(Exception):
-    """Raised when a script cannot be found."""
-
-
 class ScriptsRepository(BaseRepository):
     """Repository for managing stored scripts."""
 

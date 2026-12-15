@@ -18,12 +18,12 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import select, update
 
+from family_assistant.llm.messages import AssistantMessage, UserMessage
 from family_assistant.security.note_provenance import NoteProvenanceStamp
 from family_assistant.security.taint import TurnTaintState
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage.base import attachment_metadata_table
 from family_assistant.storage.database import Database
-from family_assistant.storage.message_history import add_message_to_history
 from family_assistant.storage.repositories.notes import NoteWritePolicy
 
 if TYPE_CHECKING:
@@ -140,16 +140,11 @@ class TestReapUnreferencedAttachments:
             registry, db_context, age=timedelta(days=2), filename="abandoned.png"
         )
 
-        await add_message_to_history(
-            db_context,
+        await db_context.message_history.add_message(
+            UserMessage.from_trusted_user(content="here is a photo"),
             interface_type="web",
             conversation_id=CONVERSATION,
-            interface_message_id=None,
-            turn_id=None,
-            thread_root_id=None,
             timestamp=datetime.now(UTC),
-            role="user",
-            content="here is a photo",
             attachments=[
                 {
                     "type": "image",
@@ -159,16 +154,11 @@ class TestReapUnreferencedAttachments:
             ],
         )
         # A message with no attachments at all must not upset the scan.
-        await add_message_to_history(
-            db_context,
+        await db_context.message_history.add_message(
+            AssistantMessage(content="nice photo"),
             interface_type="web",
             conversation_id=CONVERSATION,
-            interface_message_id=None,
-            turn_id=None,
-            thread_root_id=None,
             timestamp=datetime.now(UTC),
-            role="assistant",
-            content="nice photo",
         )
 
         reaped = await registry.reap_unreferenced_attachments(
@@ -209,16 +199,11 @@ class TestReapUnreferencedAttachments:
     ) -> None:
         registry, db_context = registry_and_db
         attachment_id = await _upload(registry, db_context, age=timedelta(days=2))
-        message_id = await add_message_to_history(
-            db_context,
+        message_id = await db_context.message_history.add_message(
+            UserMessage.from_trusted_user(content="linked by column"),
             interface_type="web",
             conversation_id=CONVERSATION,
-            interface_message_id=None,
-            turn_id=None,
-            thread_root_id=None,
             timestamp=datetime.now(UTC),
-            role="user",
-            content="linked by column",
         )
         await db_context.execute(
             update(attachment_metadata_table)
@@ -275,16 +260,11 @@ class TestReapUnreferencedAttachments:
                 age=timedelta(days=10),
                 filename=f"sent-{index}.png",
             )
-            await add_message_to_history(
-                db_context,
+            await db_context.message_history.add_message(
+                UserMessage.from_trusted_user(content="here is a photo"),
                 interface_type="web",
                 conversation_id=CONVERSATION,
-                interface_message_id=None,
-                turn_id=None,
-                thread_root_id=None,
                 timestamp=datetime.now(UTC),
-                role="user",
-                content="here is a photo",
                 attachments=[{"type": "image", "attachment_id": sent}],
             )
         abandoned = await _upload(
@@ -312,16 +292,11 @@ class TestReapUnreferencedAttachments:
                 age=timedelta(days=10),
                 filename=f"sent-{index}.png",
             )
-            await add_message_to_history(
-                db_context,
+            await db_context.message_history.add_message(
+                UserMessage.from_trusted_user(content="here is a photo"),
                 interface_type="web",
                 conversation_id=CONVERSATION,
-                interface_message_id=None,
-                turn_id=None,
-                thread_root_id=None,
                 timestamp=datetime.now(UTC),
-                role="user",
-                content="here is a photo",
                 attachments=[{"type": "image", "attachment_id": sent}],
             )
         abandoned = await _upload(
