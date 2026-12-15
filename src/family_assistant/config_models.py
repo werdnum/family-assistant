@@ -657,14 +657,18 @@ class ProcessingConfig(BaseModel):
             raise ValueError(msg) from e
         return v
 
-    # The prompt's history window: whole turns, newest first, until their
-    # rendered size reaches the budget (characters), always keeping the newest
-    # `history_min_turns`, and never a turn older than the age cap. The `web_`
+    # The prompt's history window: whole turns, always keeping the newest
+    # `history_min_turns`, and never a turn older than the age cap. Once the
+    # provider counts a prompt above `history_compact_at_tokens`, the next turn
+    # starts with a compaction event that brings it down to about
+    # `history_compact_to_tokens` (half the trigger when unset). The `web_`
     # variants override them on the web interface when set.
-    history_budget_chars: int = 40_000
+    history_compact_at_tokens: int = 100_000
+    history_compact_to_tokens: int | None = None
     history_min_turns: int = 2
     history_max_age_hours: float = 24.0
-    web_history_budget_chars: int | None = None
+    web_history_compact_at_tokens: int | None = None
+    web_history_compact_to_tokens: int | None = None
     web_history_min_turns: int | None = None
     web_history_max_age_hours: float | None = None
     # The first message after this much quiet is a compaction event. Provider

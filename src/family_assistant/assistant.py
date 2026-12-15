@@ -1781,10 +1781,16 @@ class Assistant:
             taint_sink_class=profile_proc_conf.taint_sink_class,
             prompts=profile_proc_conf.prompts,
             timezone=ZoneInfo(profile_proc_conf.timezone),
-            history_budget_chars=profile_proc_conf.history_budget_chars,
+            history_compact_at_tokens=profile_proc_conf.history_compact_at_tokens,
+            history_compact_to_tokens=profile_proc_conf.history_compact_to_tokens,
             history_min_turns=profile_proc_conf.history_min_turns,
             history_max_age_hours=profile_proc_conf.history_max_age_hours,
-            web_history_budget_chars=profile_proc_conf.web_history_budget_chars,
+            web_history_compact_at_tokens=(
+                profile_proc_conf.web_history_compact_at_tokens
+            ),
+            web_history_compact_to_tokens=(
+                profile_proc_conf.web_history_compact_to_tokens
+            ),
             web_history_min_turns=profile_proc_conf.web_history_min_turns,
             history_idle_gap_minutes=profile_proc_conf.history_idle_gap_minutes,
             web_history_idle_gap_minutes=(

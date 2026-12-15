@@ -1147,14 +1147,20 @@ default_profile_settings:
 
     # Default values, can be overridden by environment variables.
     timezone: "Australia/Sydney"
-    # The history window: whole turns, newest first, up to a budget in
-    # characters, always keeping the newest `history_min_turns`. Cached history
-    # is cheap, so the budget is set for the model's attention, not for cost.
-    history_budget_chars: 40000
+    # The history window: whole turns, always keeping the newest
+    # `history_min_turns`. Once the provider counts a prompt (system prompt,
+    # tools and history) above `history_compact_at_tokens`, the next turn
+    # starts by masking old tool results, then compacting old turns, until the
+    # prompt is back near `history_compact_to_tokens`. The wide gap means many
+    # turns append, reusing the prompt cache, between compactions; the trigger
+    # stays below the 200k-token long-context price step.
+    history_compact_at_tokens: 100000
+    history_compact_to_tokens: 50000
     history_min_turns: 2
-    history_max_age_hours: 2
+    history_max_age_hours: 8
     # Web-specific history settings for better conversation context
-    web_history_budget_chars: 120000
+    web_history_compact_at_tokens: 150000
+    web_history_compact_to_tokens: 75000
     web_history_max_age_hours: 720 # 30 days
     # Telegram conversations come in bursts; the first message after an hour's
     # quiet re-decides the window while the provider cache is cold anyway.
@@ -1796,9 +1802,11 @@ service_profiles:
       # reported, so the budget per turn is modest; what has to be generous is
       # history, which carries the brief and every report across the phases.
       max_iterations: 30
-      history_budget_chars: 400000
+      history_compact_at_tokens: 150000
+      history_compact_to_tokens: 100000
       history_max_age_hours: 48
-      web_history_budget_chars: 400000
+      web_history_compact_at_tokens: 150000
+      web_history_compact_to_tokens: 100000
       web_history_max_age_hours: 48
       prompts:
         system_prompt: |
@@ -2614,7 +2622,7 @@ service_profiles:
       prompts:
         system_prompt: "You are an automated event handler assistant. You are responding to events from scripts and automations. Provide clear, concise responses focused on the event context.\n\nNotes you save are automatically confined to the event_logs visibility label (they are not visible to the main assistant); do not try to make them broadly visible, and do not try to modify notes outside that label."
       # No history: each event is handled on its own.
-      history_budget_chars: 0
+      history_compact_at_tokens: 0
       history_min_turns: 0
       history_max_age_hours: 0.5 # 30 minutes - events are typically immediate
     tools_policy: # REPLACES default_profile_settings.tools_policy entirely for this profile
@@ -2757,7 +2765,7 @@ service_profiles:
       # a final reply. Anything higher only buys loops over a store it has
       # already read.
       max_iterations: 6
-      history_budget_chars: 0
+      history_compact_at_tokens: 0
       history_min_turns: 0
       history_max_age_hours: 0.5
       prompts:
@@ -3000,9 +3008,11 @@ service_profiles:
       allowed_delegation_sources: ["council"]
       model_tier: "deep"
       max_iterations: 40
-      history_budget_chars: 400000
+      history_compact_at_tokens: 150000
+      history_compact_to_tokens: 100000
       history_max_age_hours: 48
-      web_history_budget_chars: 400000
+      web_history_compact_at_tokens: 150000
+      web_history_compact_to_tokens: 100000
       web_history_max_age_hours: 48
       prompts:
         system_prompt: |

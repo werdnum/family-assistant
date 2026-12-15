@@ -300,7 +300,7 @@ def _service_stub(
             id=profile_id,
             prompts={},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=0,
+            history_compact_at_tokens=0,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,

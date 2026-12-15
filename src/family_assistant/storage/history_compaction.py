@@ -1,7 +1,8 @@
 """The record of each history compaction event.
 
 An event decides, once, how every completed turn up to it renders in the prompt
--- verbatim, compacted, or not at all -- and later requests read the decision
+-- verbatim, with its tool results trimmed or masked, compacted, or not at
+all -- and later requests read the decision
 back rather than re-deciding, so the window only appends between events. Only
 the decision is stored: the compacted rendering is derived from the message
 rows, so nothing here carries conversation text or taint of its own. See
@@ -46,7 +47,8 @@ history_compaction_events_table = Table(
     # lose their bound thinking when the event changed the prefix before them.
     Column("open_turn_keys", JSON().with_variant(JSONB, "postgresql"), nullable=False),
     Column("reason", String(32), nullable=False),
-    # turn key -> {"mode": "verbatim" | "compacted", "strip_through": row id};
+    # turn key -> {"mode": "verbatim" | "trimmed" | "masked" | "compacted",
+    # "strip_through": row id};
     # a decided turn absent from the map is no longer in the window.
     Column("decisions", JSON().with_variant(JSONB, "postgresql"), nullable=False),
     # Whether the event changed what the prompt carries; an event that did
@@ -67,7 +69,17 @@ history_compaction_events_table = Table(
 
 
 class TurnMode(StrEnum):
+    """How much of a turn an event keeps, from most to least.
+
+    ``TRIMMED`` cuts each very large tool result to its start and end;
+    ``MASKED`` replaces every tool result with a stub but keeps the user's
+    messages, the assistant's text and its tool calls whole; ``COMPACTED``
+    keeps only what the user said, stubs and the final answer.
+    """
+
     VERBATIM = "verbatim"
+    TRIMMED = "trimmed"
+    MASKED = "masked"
     COMPACTED = "compacted"
 
 

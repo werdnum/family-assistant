@@ -63,7 +63,7 @@ async def test_the_next_turn_extends_the_previous_request(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a test assistant."},
             timezone=ZoneInfo("Australia/Sydney"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=24,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -188,7 +188,7 @@ async def test_parallel_results_replay_in_the_order_they_were_sent(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a test assistant."},
             timezone=ZoneInfo("Australia/Sydney"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=24,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,

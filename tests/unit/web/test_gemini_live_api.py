@@ -172,7 +172,7 @@ async def test_ephemeral_token_uses_confirmation_aware_tool_advertisement(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -248,7 +248,7 @@ async def test_ephemeral_token_builds_context_for_the_signed_in_user(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -294,7 +294,7 @@ def _voice_processing_service(
                 ),
             },
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -511,7 +511,7 @@ async def test_ephemeral_token_declares_meta_tools_for_on_demand_tools(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -580,7 +580,7 @@ async def test_voice_only_on_demand_tools_leave_chat_declarations_alone(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -641,7 +641,7 @@ async def test_ephemeral_token_declares_everything_when_on_demand_is_off(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -766,7 +766,7 @@ async def test_ephemeral_token_negotiates_api_version_with_v1alpha_default(
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,
@@ -849,7 +849,7 @@ async def test_ephemeral_token_gates_thinking_level_and_non_blocking_on_client_c
         service_config=ProcessingServiceConfig(
             prompts={"system_prompt": "You are a voice assistant."},
             timezone=ZoneInfo("UTC"),
-            history_budget_chars=100_000,
+            history_compact_at_tokens=100_000,
             history_max_age_hours=1,
             tools_config=ToolsConfig(),
             delegation_security_level=DelegationSecurityLevel.CONFIRM,

@@ -1246,7 +1246,7 @@ class ProcessingService:
         """
         limits = self.context_preparer.get_history_limits(interface_type)
         if (
-            limits.budget_chars > 0
+            limits.compact_at_tokens > 0
             or limits.min_turns > 0
             or subconversation_id is not None
             or not self.app_config.conversation_threads.enabled

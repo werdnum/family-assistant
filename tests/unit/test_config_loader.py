@@ -505,7 +505,7 @@ class TestNestedConfigPartialOverride:
                 "default_profile_settings": {
                     "processing_config": {
                         "timezone": "UTC",
-                        "history_budget_chars": 100_000,
+                        "history_compact_at_tokens": 100_000,
                         "max_iterations": 5,
                     }
                 }
@@ -526,7 +526,7 @@ class TestNestedConfigPartialOverride:
         result = source()
         pc = result["default_profile_settings"]["processing_config"]
         assert pc["timezone"] == "America/New_York"
-        assert pc["history_budget_chars"] == 100_000
+        assert pc["history_compact_at_tokens"] == 100_000
         assert pc["max_iterations"] == 5
 
 
@@ -979,9 +979,9 @@ class TestResolveServiceProfile:
     @pytest.mark.parametrize(
         ("key", "default_value", "override"),
         [
-            ("history_budget_chars", 100_000, 0),
+            ("history_compact_at_tokens", 100_000, 0),
             ("history_min_turns", 2, 0),
-            ("web_history_budget_chars", 200_000, 0),
+            ("web_history_compact_at_tokens", 200_000, 0),
             ("web_history_min_turns", 4, 0),
         ],
     )

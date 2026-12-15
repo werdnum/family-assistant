@@ -17,10 +17,15 @@ from family_assistant.llm.messages import (
 )
 from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.processing.history_compaction import (
+    TRIM_HEAD_CHARS,
+    TRIM_TAIL_CHARS,
+    TRIM_THRESHOLD_CHARS,
     CompactionCandidate,
     CompactionCapabilities,
     can_compact,
+    can_reduce_tool_results,
     plan_compaction,
+    reduce_tool_results,
     render_compacted_turn,
 )
 from family_assistant.security.taint import (
@@ -42,6 +47,8 @@ def _candidate(
     *,
     verbatim: int = 1_000,
     compacted: int | None = 100,
+    trimmed: int | None = None,
+    masked: int | None = None,
     age: timedelta = timedelta(minutes=5),
     previous: TurnDecision | None = VERBATIM,
     explicit: bool = False,
@@ -53,6 +60,8 @@ def _candidate(
         compacted_size=compacted,
         previous=previous,
         explicit=explicit,
+        trimmed_size=trimmed,
+        masked_size=masked,
     )
 
 
@@ -452,3 +461,175 @@ def test_an_image_without_an_id_is_never_compacted() -> None:
     assert not can_compact(
         turn, CompactionCapabilities(history_tool=True, media_tool=True)
     )
+
+
+def test_older_turns_tool_results_are_masked_before_any_turn_is_compacted() -> None:
+    modes = _plan(
+        [
+            _candidate("a", masked=300),
+            _candidate("b", masked=300),
+            _candidate("c", masked=300),
+        ],
+        target=1_700,
+    )
+
+    assert modes == {
+        "a": TurnMode.MASKED,
+        "b": TurnMode.MASKED,
+        "c": TurnMode.VERBATIM,
+    }
+
+
+def test_the_newest_turn_is_trimmed_before_older_turns_are_compacted() -> None:
+    modes = _plan(
+        [
+            _candidate("older", masked=500),
+            _candidate("newest", verbatim=100_000, trimmed=12_000, masked=2_000),
+        ],
+        target=13_000,
+    )
+
+    assert modes == {"older": TurnMode.MASKED, "newest": TurnMode.TRIMMED}
+
+
+def test_a_masked_turn_is_not_dropped_while_the_newest_can_still_shrink() -> None:
+    # Compacting "older" would not make it smaller than masking did, so it
+    # stays masked, and the newest turn is masked rather than dropping it.
+    modes = _plan(
+        [
+            _candidate("older", masked=200, compacted=300),
+            _candidate("newest", verbatim=6_000, masked=500),
+        ],
+        target=1_000,
+    )
+
+    assert modes == {"older": TurnMode.MASKED, "newest": TurnMode.MASKED}
+
+
+def test_the_newest_turn_is_masked_before_it_is_compacted() -> None:
+    modes = _plan(
+        [_candidate("newest", verbatim=100_000, trimmed=60_000, masked=3_000)],
+        target=5_000,
+    )
+
+    assert modes == {"newest": TurnMode.MASKED}
+
+
+def _heavy_turn() -> list[LLMMessage]:
+    return [
+        UserMessage(content="Reconcile the QBO export"),
+        AssistantMessage(
+            content="Plan: load the export, then match invoices.",
+            tool_calls=[
+                ToolCallItem(
+                    id="call-read",
+                    type="function",
+                    function=ToolCallFunction(
+                        name="read_workspace_file",
+                        arguments='{"path": "/workspace/qbo/reconcile.py"}',
+                    ),
+                ),
+                ToolCallItem(
+                    id="call-skill",
+                    type="function",
+                    function=ToolCallFunction(name="activate_tools", arguments="{}"),
+                ),
+            ],
+            provider_metadata={"provider": "anthropic", "thinking_blocks": []},
+        ),
+        ToolMessage(
+            tool_call_id="call-read",
+            name="read_workspace_file",
+            content="x" * 50_000,
+            taint_metadata=_external_taint(),
+        ),
+        ToolMessage(
+            tool_call_id="call-skill",
+            name="activate_tools",
+            content="How to use the QBO tools",
+            activated_tools=["qbo_query"],
+        ),
+        AssistantMessage(content="Ready to apply the matches."),
+    ]
+
+
+def test_masking_keeps_everything_but_tool_results() -> None:
+    messages = _heavy_turn()
+
+    masked = reduce_tool_results(messages, TurnMode.MASKED)
+
+    assert masked[0] == messages[0]
+    assert isinstance(masked[1], AssistantMessage)
+    assert masked[1].content == "Plan: load the export, then match invoices."
+    assert masked[1].tool_calls == messages[1].tool_calls  # pyright: ignore[reportAttributeAccessIssue]
+    assert masked[1].provider_metadata is None
+    result = masked[2]
+    assert isinstance(result, ToolMessage)
+    assert result.content == (
+        "[read_workspace_file result hidden to save space (50000 chars); "
+        'get_message_history(tool_call_ids=["call-read"]) retrieves it]'
+    )
+    assert result.taint_metadata == _external_taint()
+    assert masked[3] == messages[3]
+    assert activated_tool_names(masked) == {"qbo_query"}
+    assert masked[4] == messages[4]
+
+
+def test_masking_keeps_the_start_of_a_state_changing_outcome() -> None:
+    result = ToolMessage(
+        tool_call_id="call-1",
+        name="schedule_reminder",
+        content="Reminder task_42 scheduled\n" + "detail " * 200,
+    )
+
+    (masked,) = reduce_tool_results(
+        [result], TurnMode.MASKED, frozenset({"schedule_reminder"})
+    )
+
+    assert isinstance(masked, ToolMessage)
+    assert masked.content.startswith("Reminder task_42 scheduled detail")
+    assert "Rest of this schedule_reminder result hidden" in masked.content
+
+
+def test_trimming_keeps_the_start_and_end_of_only_very_large_results() -> None:
+    large = "a" * TRIM_HEAD_CHARS + "m" * 30_000 + "z" * TRIM_TAIL_CHARS
+    small = "s" * TRIM_THRESHOLD_CHARS
+
+    trimmed = reduce_tool_results(
+        [
+            ToolMessage(tool_call_id="big", name="lookup", content=large),
+            ToolMessage(tool_call_id="small", name="lookup", content=small),
+        ],
+        TurnMode.TRIMMED,
+    )
+
+    big, kept = trimmed
+    assert isinstance(big, ToolMessage)
+    assert isinstance(kept, ToolMessage)
+    assert big.content.startswith("a" * TRIM_HEAD_CHARS + "\n[... 30000 chars")
+    assert big.content.endswith("\n" + "z" * TRIM_TAIL_CHARS)
+    assert "mmm" not in big.content
+    assert 'get_message_history(tool_call_ids=["big"])' in big.content
+    assert kept.content == small
+
+
+def test_tool_results_are_reduced_only_for_a_profile_that_can_look_them_up() -> None:
+    rows = [_row(index, message) for index, message in enumerate(_heavy_turn())]
+
+    assert can_reduce_tool_results(
+        rows, CompactionCapabilities(history_tool=True, media_tool=False)
+    )
+    assert not can_reduce_tool_results(
+        rows, CompactionCapabilities(history_tool=False, media_tool=False)
+    )
+
+
+def test_a_compacted_read_line_names_the_paths_and_ids_it_read() -> None:
+    rows = [_row(index, message) for index, message in enumerate(_heavy_turn())]
+
+    rendered = render_compacted_turn(rows, ZoneInfo("UTC"))
+
+    text = "\n".join(
+        message.content for message in rendered if isinstance(message.content, str)
+    )
+    assert "[Called read_workspace_file with path=/workspace/qbo/reconcile.py]" in text

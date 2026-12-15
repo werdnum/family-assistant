@@ -2,7 +2,9 @@
 
 ## Status
 
-Implemented (#1353, #1355 and the Jev milestone); Jev relevance ships in shadow mode. Follows
+Implemented (#1353, #1355 and the Jev milestone); Jev relevance ships in shadow mode. Tool-result
+masking and the token trigger are described under
+[Masking before compacting](#masking-before-compacting). Follows
 [append-only-prompt.md](append-only-prompt.md), which makes every request the previous request plus
 appended messages and leaves "the history window drops messages from the front" to this document.
 Approach-level; construction detail belongs to the implementing PRs, and operator settings are in
@@ -101,6 +103,39 @@ compaction events the history window makes no edits to the prompt, only appends.
   renderer, and `prune_messages_for_context` is deleted. It is the one event that can run inside a
   tool round, where today's retry runs.
 
+### Masking before compacting
+
+Whole-turn compaction cut the wrong things. Tool output is most of an agent's context (in one
+tool-heavy turn, about 85k of 140k characters), and once read most of it is disposable, but the only
+way to shed it was to drop the assistant's own text and tool-call arguments with it. A single heavy
+turn could cross the budget by itself, so the turn the user was replying to was the one cut, and a
+follow-up like "let's do it" found the plan, code and paths gone and fetched the turn back, which
+grew the context and compacted again.
+
+- **Each turn has a ladder of renderings:** verbatim; *trimmed*, where every tool result over 20k
+  characters keeps its start and end; *masked*, where every tool result becomes a one-line stub
+  naming the lookup that returns it, and everything the user and assistant wrote stays whole,
+  tool-call arguments included; and compacted. An event moves turns down the ladder only as far as
+  the target needs: older turns are masked first, then the newest turns trimmed, then older turns
+  compacted or dropped, and only then are the newest turns masked and compacted. This is
+  observation masking: it keeps reasoning and actions and clears observations, and was found to
+  match or beat LLM summarisation at about half the cost (JetBrains Research, *The Complexity
+  Trap*, 2025).
+- **Masked results keep what must not be lost.** A state-changing call keeps the start of its
+  outcome, so a later turn does not repeat the action, and a result that activated on-demand tools
+  stays whole, so the activation keeps its instructions. Taint is untouched. Anthropic thinking in a
+  reduced turn is dropped, since its prefix changed; other providers' replay state holds only the
+  model's own output and stays.
+- **Compacted reads name what they read.** Each grouped read line lists the paths, ids, titles and
+  URLs from its calls' arguments, so the working state survives compaction without a summary.
+- **The trigger is the provider's token count.** An event runs when the profile's latest prompt in
+  the conversation, as the provider counted it (system prompt and tools included), passed
+  `compact_at`, and brings the prompt down to about `compact_to`. Turns are still sized in
+  characters for planning; the part of the prompt that is not history is what the provider counted
+  beyond the window's estimate, so the plan is calibrated at the moment it is made. The shipped
+  values (150k to 75k tokens on web, 100k to 50k elsewhere) sit below the 200k long-context price
+  step and leave many turns of cache reuse between events.
+
 ### Relevance at compaction events
 
 At a compaction event a classifier ranks which turns still in the window, verbatim or compacted, the
@@ -172,8 +207,12 @@ today. Window taint is computed over the rendered window by the same loader on e
   over-taints, which costs a confirmation, and never under-taints, so the decision is not shared
   between the two paths.
 
-- **Budgets start as estimates** and are tuned from the provider-reported prompt and cache token
-  counts already recorded in diagnostics. No tokenizer is added.
+- **No tokenizer.** The trigger reads the provider's own count of the previous prompt; the planning
+  target converts tokens to characters at four to one, with the provider's count absorbing the
+  error. Thresholds are per profile and interface, not per model.
+
+- **No masking inside a turn.** A turn's own history still grows until it ends; masking mid-turn,
+  and an LLM summary as a last resort, are follow-ups.
 
 ## Milestones
 

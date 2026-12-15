@@ -7,8 +7,8 @@ request it answered.
 
 Between compaction events the window only appends: the turns the latest event
 kept render as it decided, and every turn after it renders verbatim. An event
-runs at the start of a turn whenever the window has to change -- it outgrew its
-budget, a turn in it passed the age cap, the request points at a turn outside
+runs at the start of a turn whenever the window has to change -- the prompt
+outgrew its token budget, a turn in it passed the age cap, the request points at a turn outside
 it, or (where configured) the conversation was idle long enough for provider
 caches to have expired -- and decides every turn once more. See
 docs/design/history-compaction.md.
@@ -37,14 +37,15 @@ from family_assistant.llm.messages import (
     UserMessage,
 )
 from family_assistant.processing.history_compaction import (
-    COMPACTION_TARGET_RATIO,
     VERBATIM,
     CompactionCandidate,
     CompactionCapabilities,
     CompactionPlan,
     CompactionReason,
     can_compact,
+    can_reduce_tool_results,
     plan_compaction,
+    reduce_tool_results,
     render_compacted_turn,
     without_bound_thinking,
 )
@@ -70,6 +71,11 @@ logger = logging.getLogger(__name__)
 # charges for a typical photo, in characters of text.
 IMAGE_CHAR_COST = 4_000
 
+# Turns are sized in characters, which every rendering can measure without a
+# tokenizer; this converts a token budget into them. Only the planning target
+# relies on it: the trigger reads the provider's own count where there is one.
+CHARS_PER_TOKEN = 4
+
 # The most rows one window read fetches before whole turns are completed. A
 # window that reaches it is over any budget and compacts; it bounds the first
 # read of a long conversation, before any event has been recorded for it.
@@ -85,9 +91,17 @@ OPEN_TURN_MAX_QUIET = timedelta(minutes=30)
 
 @dataclass(frozen=True, slots=True)
 class HistoryLimits:
-    """How much history a window may hold, and when it is re-decided."""
+    """How much history a window may hold, and when it is re-decided.
 
-    budget_chars: int
+    ``compact_at_tokens`` is the whole prompt -- system prompt, tools and
+    history -- as the provider last counted it: past it, the next turn starts
+    with a compaction event. The event brings the prompt down to about
+    ``compact_to_tokens``. The gap between the two is how many turns append,
+    and reuse the provider's prompt cache, before the next event.
+    """
+
+    compact_at_tokens: int
+    compact_to_tokens: int
     min_turns: int
     max_age: timedelta
     # The first message after this much quiet is a compaction event: provider
@@ -254,6 +268,35 @@ def _opening_text(rows: Sequence[MessageWithMetadata]) -> str:
     return ""
 
 
+def _target_chars(
+    limits: HistoryLimits,
+    *,
+    window_chars: int,
+    reported_prompt_tokens: int | None,
+    context_length_target: int | None,
+) -> tuple[int, int]:
+    """The history size an event plans for, in characters, and the overhead.
+
+    ``compact_to_tokens`` is for the whole prompt, so the part that is not
+    history -- system prompt, context, tool definitions -- comes off it first.
+    That overhead is what the provider counted for the latest prompt less the
+    estimate for the window it carried, which is this window before the event.
+    The estimate's own error lands in the overhead, so the plan is calibrated
+    against the provider's count at the moment it is made.
+    """
+    overhead_tokens = (
+        max(0, reported_prompt_tokens - window_chars // CHARS_PER_TOKEN)
+        if reported_prompt_tokens is not None
+        else 0
+    )
+    if context_length_target is not None:
+        return context_length_target, overhead_tokens
+    return (
+        max(0, limits.compact_to_tokens - overhead_tokens) * CHARS_PER_TOKEN,
+        overhead_tokens,
+    )
+
+
 class HistoryWindowLoader:
     """Builds a request's history window from stored rows and recorded events."""
 
@@ -303,7 +346,20 @@ class HistoryWindowLoader:
                 self._timezone,
                 (await capabilities()).consequential_tools,
             )
+        if decision.mode in {TurnMode.TRIMMED, TurnMode.MASKED}:
+            return await self._render_reduced(
+                turn, decision.mode, (await capabilities()).consequential_tools
+            )
         return await self._render_verbatim(turn, decision.strip_through)
+
+    async def _render_reduced(
+        self, turn: HistoryTurn, mode: TurnMode, consequential_tools: Collection[str]
+    ) -> list[LLMMessage]:
+        return await self._render(
+            reduce_tool_results(
+                [row.message for row in turn.rows], mode, consequential_tools
+            )
+        )
 
     async def load(
         self,
@@ -429,9 +485,20 @@ class HistoryWindowLoader:
                     entry.turn, entry.decision, capabilities
                 )
 
+        reported_prompt_tokens = await history.get_latest_prompt_tokens(
+            interface_type=scope.interface_type,
+            conversation_id=scope.conversation_id,
+            processing_profile_id=scope.processing_profile_id,
+            subconversation_id=scope.subconversation_id,
+            exclude_turn_id=active_turn_id,
+        )
         reason = context_length_target and CompactionReason.CONTEXT_LENGTH
         reason = reason or self._trigger(
-            window, limits=limits, now=now, truncated=truncated
+            window,
+            limits=limits,
+            now=now,
+            truncated=truncated,
+            reported_prompt_tokens=reported_prompt_tokens,
         )
         compaction: CompactionReason | None = None
         active_strip_through = (
@@ -471,11 +538,8 @@ class HistoryWindowLoader:
                     else _opening_text(active_rows)
                 ),
                 record=record,
-                target_chars=(
-                    context_length_target
-                    if context_length_target is not None
-                    else int(limits.budget_chars * COMPACTION_TARGET_RATIO)
-                ),
+                context_length_target=context_length_target,
+                reported_prompt_tokens=reported_prompt_tokens,
             )
             for entry in window:
                 if entry.open:
@@ -539,8 +603,14 @@ class HistoryWindowLoader:
         limits: HistoryLimits,
         now: datetime,
         truncated: bool,
+        reported_prompt_tokens: int | None,
     ) -> CompactionReason | None:
-        """Why the window has to change at this request, or ``None``."""
+        """Why the window has to change at this request, or ``None``.
+
+        The budget is judged on the provider's own count of the profile's
+        latest prompt here, which covers the system prompt and tools as well
+        as the history. Without one, the window's estimated size stands in.
+        """
         in_window = [entry for entry in window if entry.decision is not None]
         if any(entry.decision is None for entry in window):
             return CompactionReason.REFERENCE
@@ -551,7 +621,14 @@ class HistoryWindowLoader:
         ):
             return CompactionReason.AGE
         size = sum(messages_size(entry.rendered) for entry in in_window)
-        if truncated or size > limits.budget_chars:
+        prompt_tokens = (
+            reported_prompt_tokens
+            if reported_prompt_tokens is not None
+            else -(-size // CHARS_PER_TOKEN)
+        )
+        # A window with nothing in it has nothing to compact, however large
+        # the system prompt and tools alone are.
+        if truncated or (in_window and prompt_tokens > limits.compact_at_tokens):
             return CompactionReason.BUDGET
         if (
             limits.idle_gap is not None
@@ -575,9 +652,21 @@ class HistoryWindowLoader:
         boundary: int,
         active_turn_id: str | None,
         request_text: str,
-        target_chars: int,
+        context_length_target: int | None,
+        reported_prompt_tokens: int | None,
         record: bool,
     ) -> CompactionPlan:
+        size_before = sum(
+            messages_size(entry.rendered)
+            for entry in window
+            if entry.decision is not None
+        )
+        target_chars, overhead_tokens = _target_chars(
+            limits,
+            window_chars=size_before,
+            reported_prompt_tokens=reported_prompt_tokens,
+            context_length_target=context_length_target,
+        )
         candidates: list[CompactionCandidate] = []
         for entry in window:
             if entry.open:
@@ -599,6 +688,7 @@ class HistoryWindowLoader:
                 if can_compact(entry.turn.rows, capabilities)
                 else None
             )
+            reducible = can_reduce_tool_results(entry.turn.rows, capabilities)
             candidates.append(
                 CompactionCandidate(
                     key=entry.turn.key,
@@ -607,17 +697,34 @@ class HistoryWindowLoader:
                     compacted_size=compacted_size,
                     previous=entry.decision,
                     explicit=entry.explicit,
+                    trimmed_size=messages_size(
+                        await self._render_reduced(
+                            entry.turn,
+                            TurnMode.TRIMMED,
+                            capabilities.consequential_tools,
+                        )
+                    )
+                    if reducible
+                    else None,
+                    masked_size=messages_size(
+                        await self._render_reduced(
+                            entry.turn,
+                            TurnMode.MASKED,
+                            capabilities.consequential_tools,
+                        )
+                    )
+                    if reducible
+                    else None,
                 )
             )
         cutoff = now - limits.max_age
         details: dict[str, object] = {
             "target_chars": target_chars,
-            "budget_chars": limits.budget_chars,
-            "size_before": sum(
-                messages_size(entry.rendered)
-                for entry in window
-                if entry.decision is not None
-            ),
+            "compact_at_tokens": limits.compact_at_tokens,
+            "compact_to_tokens": limits.compact_to_tokens,
+            "reported_prompt_tokens": reported_prompt_tokens,
+            "overhead_tokens": overhead_tokens,
+            "size_before": size_before,
         }
         relevant: frozenset[str] = frozenset()
         # A read that does not record the event needs the answers only where
@@ -664,13 +771,16 @@ class HistoryWindowLoader:
             relevant=relevant,
         )
         details["size_after"] = sum(
-            c.compacted_size
-            if plan.decisions[c.key].mode is TurnMode.COMPACTED
-            and c.compacted_size is not None
-            else c.verbatim_size
+            c.size(plan.decisions[c.key].mode) or c.verbatim_size
             for c in candidates
             if c.key in plan.decisions
         )
+        details["modes"] = {
+            mode.value: sum(
+                1 for decision in plan.decisions.values() if decision.mode is mode
+            )
+            for mode in TurnMode
+        }
         if not record:
             return plan
         await db.history_compaction.record(
