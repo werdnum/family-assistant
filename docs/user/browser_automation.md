@@ -120,8 +120,10 @@ screenshot, or drive it.
 - **Visibility:** Everything rendered on visited pages reaches the model (via accessibility
   snapshots or screenshots). Never type raw passwords into a chat request; use
   [authenticated-sites.md](authenticated-sites.md) or human browser handoff.
-- **Downloads and anti-bot gates:** Files downloaded land in the assistant's environment rather than
-  your device, and CAPTCHAs or anti-bot blocks require human handoff.
+- **Downloads and anti-bot gates:** Files downloaded in a browser session (such as bank CSV/OFX
+  exports or PDF statements) are captured by the browser service, retrieved via
+  `browser_get_download`, and saved as owner-scoped attachments so the assistant can analyze them or
+  attach them to its reply. CAPTCHAs or anti-bot blocks still require human handoff.
 
 ## Related Guides
 

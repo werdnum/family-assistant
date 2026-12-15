@@ -78,6 +78,8 @@ CONFINED_NON_SENSITIVE_READ_ALLOWLIST = {
     "wait": "current browser page",
     "browser_screenshot": "current browser page",
     "take_screenshot": "current browser page",
+    "browser_list_downloads": "current browser session downloads",
+    "browser_get_download": "current browser session downloads",
     # UI presentation tools that only format model-authored questions or
     # follow-up suggestions for the acting user; they read no private data.
     "ask_user_question": "presents structured questions to the acting user",

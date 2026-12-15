@@ -85,8 +85,12 @@ async def _take_screenshot_with_url(backend: BrowserBackend) -> ToolResult:
         mime_type="image/png",
         description="Browser screenshot",
     )
+    data: dict[str, object] = {"url": backend.current_url}
+    recent_downloads = backend.consume_recent_downloads()
+    if recent_downloads:
+        data["downloads"] = recent_downloads
     return ToolResult(
-        data={"url": backend.current_url},
+        data=data,
         attachments=[attachment],
     )
 

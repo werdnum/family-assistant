@@ -47,6 +47,13 @@ import httpx
 from rebrowser_playwright.async_api import Error as PlaywrightError
 from rebrowser_playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from family_assistant.tools.browser_downloads import (
+    DEFAULT_DOWNLOAD_WAIT_SECONDS,
+    MAX_DOWNLOAD_WAIT_SECONDS,
+    BrowserDownloadInfo,
+    coerce_download_info,
+    coerce_download_list,
+)
 from family_assistant.tools.browser_session import (
     BrowserSession,
     ScreenshotGeometry,
@@ -556,6 +563,17 @@ class BrowserBackend(Protocol):
         self, session_id: str, handback_token: str
     ) -> JsonDict: ...
 
+    async def list_downloads(self) -> list[BrowserDownloadInfo]: ...
+
+    async def get_download_content(
+        self,
+        download_id: str,
+        *,
+        wait_seconds: float = DEFAULT_DOWNLOAD_WAIT_SECONDS,
+    ) -> tuple[BrowserDownloadInfo, bytes]: ...
+
+    def consume_recent_downloads(self) -> list[BrowserDownloadInfo]: ...
+
     async def close(self) -> None: ...
 
 
@@ -564,6 +582,9 @@ class LocalPlaywrightBackend:
 
     def __init__(self, session: BrowserSession) -> None:
         self._session = session
+        self._seen_visual_download_states: dict[
+            str, tuple[str, int | None, str | None]
+        ] = {}
 
     @property
     def current_url(self) -> str:
@@ -614,7 +635,16 @@ class LocalPlaywrightBackend:
 
     async def goto(self, url: str) -> None:
         page = await self._page()
-        await page.goto(url)
+        before_count = len(self._session.local_downloads.list_downloads())
+        try:
+            await page.goto(url)
+        except PlaywrightError as exc:
+            if "download is starting" in str(exc).lower():
+                await self._session.local_downloads.wait_for_new_download(
+                    before_count, wait_seconds=1.0
+                )
+                return
+            raise
         self.invalidate_screenshot("page navigated")
 
     async def raw_snapshot(self, next_ref: int) -> Snapshot:
@@ -623,6 +653,9 @@ class LocalPlaywrightBackend:
         webmcp_tools = await self._list_webmcp_tools(page, raw.get("url") or page.url)
         if webmcp_tools:
             raw["webmcp_tools"] = webmcp_tools
+        downloads = self._session.local_downloads.list_downloads()
+        if downloads:
+            raw["downloads"] = downloads
         return raw
 
     async def _list_webmcp_tools(
@@ -1005,7 +1038,34 @@ class LocalPlaywrightBackend:
             "claim_handback requires browser-server integration"
         )
 
+    async def list_downloads(self) -> list[BrowserDownloadInfo]:
+        return self._session.local_downloads.list_downloads()
+
+    async def get_download_content(
+        self,
+        download_id: str,
+        *,
+        wait_seconds: float = DEFAULT_DOWNLOAD_WAIT_SECONDS,
+    ) -> tuple[BrowserDownloadInfo, bytes]:
+        clamped = max(0.0, min(wait_seconds, MAX_DOWNLOAD_WAIT_SECONDS))
+        try:
+            return await self._session.local_downloads.get_content(
+                download_id, wait_seconds=clamped
+            )
+        except (KeyError, FileNotFoundError, RuntimeError) as exc:
+            raise BrowserBackendError(str(exc)) from exc
+
+    def consume_recent_downloads(self) -> list[BrowserDownloadInfo]:
+        changed: list[BrowserDownloadInfo] = []
+        for item in self._session.local_downloads.list_downloads():
+            sig = (item["state"], item.get("size_bytes"), item.get("error"))
+            if self._seen_visual_download_states.get(item["download_id"]) != sig:
+                self._seen_visual_download_states[item["download_id"]] = sig
+                changed.append(item)
+        return changed
+
     async def close(self) -> None:
+        self._seen_visual_download_states.clear()
         await self._session.close()
 
 
@@ -1080,6 +1140,7 @@ class RemoteBrowserBackend:
         self._authenticated = authenticated
         self._autofill_enabled = autofill_enabled or authenticated is not None
         self.autofill_step_keys: dict[str, str] = {}
+        self._recent_downloads: list[BrowserDownloadInfo] = []
 
     @property
     def current_url(self) -> str:
@@ -1453,6 +1514,7 @@ class RemoteBrowserBackend:
         self._last_screenshot = None
         self._last_screenshot_invalidation_reason = "session reset"
         self.autofill_step_keys.clear()
+        self._recent_downloads.clear()
 
     def _is_unknown_session_response(self, resp: httpx.Response) -> bool:
         if resp.status_code != 404:
@@ -1545,6 +1607,18 @@ class RemoteBrowserBackend:
         url = result.get("url")
         if isinstance(url, str) and url:
             self._last_url = url
+        raw_downloads = result.get("downloads")
+        if (
+            command_type != "snapshot"
+            and isinstance(raw_downloads, list)
+            and raw_downloads
+        ):
+            parsed = coerce_download_list(raw_downloads)
+            if parsed:
+                by_id = {item["download_id"]: item for item in self._recent_downloads}
+                for item in parsed:
+                    by_id[item["download_id"]] = item
+                self._recent_downloads = list(by_id.values())
         return result
 
     async def _post_command(
@@ -1816,6 +1890,137 @@ class RemoteBrowserBackend:
 
     async def go_forward(self) -> None:
         await self._command("navigate_forward", {})
+
+    def consume_recent_downloads(self) -> list[BrowserDownloadInfo]:
+        if not self._recent_downloads:
+            return []
+        recent = list(self._recent_downloads)
+        self._recent_downloads.clear()
+        return recent
+
+    async def list_downloads(self) -> list[BrowserDownloadInfo]:
+        session_id = self._session_id
+        if session_id is None:
+            return []
+        try:
+            resp = await self._client.get(
+                f"{self._base_url}/v1/sessions/{session_id}/downloads",
+                headers=self._headers(),
+            )
+        except httpx.TimeoutException as exc:
+            raise BrowserBackendError(
+                f"browser-server did not respond to list downloads within "
+                f"{self._config.timeout_seconds:g}s."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise BrowserBackendError(
+                f"browser-server list downloads transport error ({type(exc).__name__})."
+            ) from exc
+        if self._is_session_gone_response(resp) or self._is_lease_lost_response(resp):
+            if self._authenticated is not None:
+                raise AuthenticatedSessionUnavailableError(
+                    f"browser-server refused list downloads on authenticated session "
+                    f"{self._authenticated.site_id!r}: session gone or lease lost."
+                )
+            raise self._session_lost_error("list downloads", session_id)
+        if resp.status_code in {404, 405}:
+            raise BrowserBackendError(
+                "browser-server does not support session downloads on this endpoint."
+            )
+        self._raise_for_status(resp, "list downloads")
+        payload = resp.json()
+        return coerce_download_list(
+            payload.get("downloads") if isinstance(payload, dict) else None
+        )
+
+    async def get_download_content(
+        self,
+        download_id: str,
+        *,
+        wait_seconds: float = DEFAULT_DOWNLOAD_WAIT_SECONDS,
+    ) -> tuple[BrowserDownloadInfo, bytes]:
+        session_id = self._session_id
+        if session_id is None:
+            raise BrowserBackendError(
+                "No active browser session exists to fetch downloads from."
+            )
+        clamped = max(0.0, min(wait_seconds, MAX_DOWNLOAD_WAIT_SECONDS))
+        http_timeout = max(self._config.timeout_seconds, clamped + 10.0)
+        try:
+            meta_resp = await self._client.get(
+                f"{self._base_url}/v1/sessions/{session_id}/downloads/{download_id}",
+                headers=self._headers(),
+                params={"wait_seconds": clamped} if clamped > 0 else None,
+                timeout=http_timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise BrowserBackendError(
+                f"browser-server did not respond to download metadata request within "
+                f"{http_timeout:g}s."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise BrowserBackendError(
+                f"browser-server download metadata transport error ({type(exc).__name__})."
+            ) from exc
+
+        if self._is_session_gone_response(meta_resp) or self._is_lease_lost_response(
+            meta_resp
+        ):
+            if self._authenticated is not None:
+                raise AuthenticatedSessionUnavailableError(
+                    f"browser-server refused download access on authenticated session "
+                    f"{self._authenticated.site_id!r}: session gone or lease lost."
+                )
+            raise self._session_lost_error("get download", session_id)
+        if meta_resp.status_code == 400:
+            raise ValueError(f"Invalid download_id {download_id!r}.")
+        if meta_resp.status_code == 404:
+            raise BrowserBackendError(
+                f"Download {download_id!r} was not found in this browser session."
+            )
+        self._raise_for_status(meta_resp, "get download")
+        info = coerce_download_info(meta_resp.json())
+        if info is None:
+            raise BrowserBackendError(
+                "browser-server returned malformed download metadata"
+            )
+        if info["state"] == "in_progress":
+            raise BrowserBackendError(
+                f"Download {download_id!r} ({info['suggested_filename']}) is still in "
+                "progress; call browser_get_download again with a longer wait_seconds."
+            )
+        if info["state"] == "failed":
+            raise BrowserBackendError(
+                f"Download {download_id!r} ({info['suggested_filename']}) failed: "
+                f"{info.get('error') or 'unknown error'}"
+            )
+
+        try:
+            content_resp = await self._client.get(
+                f"{self._base_url}/v1/sessions/{session_id}/downloads/{download_id}/content",
+                headers=self._headers(),
+                timeout=max(self._config.timeout_seconds, 30.0),
+            )
+        except httpx.TimeoutException as exc:
+            raise BrowserBackendError(
+                f"browser-server timed out streaming download {download_id!r}."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise BrowserBackendError(
+                f"browser-server download content transport error ({type(exc).__name__})."
+            ) from exc
+
+        if self._is_session_gone_response(content_resp) or self._is_lease_lost_response(
+            content_resp
+        ):
+            if self._authenticated is not None:
+                raise AuthenticatedSessionUnavailableError(
+                    f"browser-server refused download content on authenticated session "
+                    f"{self._authenticated.site_id!r}: session gone or lease lost."
+                )
+            raise self._session_lost_error("get download content", session_id)
+        self._raise_for_status(content_resp, "get download content")
+        return info, content_resp.content
 
     async def request_handoff(
         self,

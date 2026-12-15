@@ -557,4 +557,4 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "torch-cpu" }
 telegram-bot-api-mock = { git = "https://github.com/werdnum/telegram-bot-api-mock" }
-browser-handoff-service = { git = "https://github.com/werdnum/browser-server.git", rev = "17d136152f8f6fe949107f9c0d420be5a2a1de63" }
+browser-handoff-service = { git = "https://github.com/werdnum/browser-server.git", rev = "f621a4ba1ae5c015c64cdea822fdf246baf18776" }

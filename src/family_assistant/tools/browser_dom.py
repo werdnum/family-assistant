@@ -25,6 +25,7 @@ the same live tab.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
@@ -44,6 +45,14 @@ from family_assistant.tools.browser_backend import (
     StaleRefError,
     get_browser_backend,
     is_protected_browser_session,
+)
+from family_assistant.tools.browser_downloads import (
+    DEFAULT_DOWNLOAD_WAIT_SECONDS,
+    MAX_DOWNLOAD_WAIT_SECONDS,
+    BrowserDownloadInfo,
+    coerce_download_list,
+    format_downloads_snapshot_block,
+    resolve_download_mime_and_filename,
 )
 from family_assistant.tools.browser_page_tools import SNAPSHOT_RETURNING_TOOLS
 from family_assistant.tools.browser_session import (
@@ -65,7 +74,11 @@ from family_assistant.tools.browser_webmcp import (
     origin_of_url,
     webmcp_tools_fingerprint,
 )
-from family_assistant.tools.taint_helpers import record_sensitive_read
+from family_assistant.tools.model_view import model_view_of
+from family_assistant.tools.taint_helpers import (
+    record_sensitive_read,
+    tool_attachment_taint_state,
+)
 from family_assistant.tools.types import ToolAttachment, ToolDefinition, ToolResult
 from family_assistant.utils.scraping import convert_html_bytes_to_markdown
 
@@ -122,6 +135,7 @@ class Snapshot(TypedDict):
     next_ref: int
     roots: list[SnapshotNode]
     webmcp_tools: NotRequired[list[WebMCPToolDescriptor]]
+    downloads: NotRequired[list[BrowserDownloadInfo]]
 
 
 class SnapshotCounts(TypedDict):
@@ -139,6 +153,7 @@ class SnapshotData(TypedDict):
     refs: list[str]
     roots: list[SnapshotNode]
     webmcp_tools: NotRequired[list[WebMCPToolDescriptor]]
+    downloads: NotRequired[list[BrowserDownloadInfo]]
 
 
 logger = logging.getLogger(__name__)
@@ -151,8 +166,10 @@ __all__ = [
     "browser_exec_tool",
     "browser_extract_tool",
     "browser_fill_tool",
+    "browser_get_download_tool",
     "browser_hover_at_tool",
     "browser_hover_tool",
+    "browser_list_downloads_tool",
     "browser_open_tool",
     "browser_press_key_tool",
     "browser_request_handoff_tool",
@@ -299,6 +316,11 @@ async def _take_snapshot(
         session.last_webmcp_fingerprint = None
         session.last_webmcp_tools.clear()
 
+    downloads = coerce_download_list(snapshot.get("downloads"))
+    if downloads:
+        dl_block = format_downloads_snapshot_block(downloads)
+        text = f"{text}\n\n{dl_block}"
+
     data = SnapshotData(
         text=text,
         url=snapshot["url"] or backend.current_url,
@@ -309,6 +331,8 @@ async def _take_snapshot(
     )
     if webmcp_tools:
         data["webmcp_tools"] = webmcp_tools
+    if downloads:
+        data["downloads"] = downloads
     return data
 
 
@@ -1175,6 +1199,226 @@ async def browser_claim_handback_tool(
         )
 
 
+_INLINE_TEXT_PREVIEW_MAX_BYTES = 10 * 1024
+
+
+def _is_inline_text_mime(mime_type: str) -> bool:
+    return mime_type.startswith("text/") or mime_type in {
+        "application/json",
+        "application/xml",
+        "application/x-ofx",
+        "application/x-qif",
+        "application/x-qbo",
+    }
+
+
+@browser_operation()
+async def browser_list_downloads_tool(
+    exec_context: ToolExecutionContext,
+) -> ToolResult:
+    """List files downloaded in the current browser session."""
+    backend = await get_browser_backend(exec_context)
+    try:
+        downloads = await backend.list_downloads()
+    except BrowserBackendError as exc:
+        return ToolResult(
+            text=f"Could not list browser downloads: {exc}",
+            data={"error": "list_downloads_failed", "detail": str(exc)},
+        )
+    if not downloads:
+        return ToolResult(
+            text=(
+                "No files have been downloaded in this browser session yet "
+                f"(current page: {backend.current_url or 'none'})."
+            ),
+            data={"downloads": []},
+        )
+    return ToolResult(
+        text=format_downloads_snapshot_block(downloads),
+        data={"downloads": downloads},
+    )
+
+
+@browser_operation()
+async def browser_get_download_tool(
+    exec_context: ToolExecutionContext,
+    download_id: str | None = None,
+    wait_seconds: float = DEFAULT_DOWNLOAD_WAIT_SECONDS,
+) -> ToolResult:
+    """Fetch a downloaded browser file and store it in AttachmentRegistry."""
+    registry = exec_context.attachment_registry
+    if registry is None:
+        return ToolResult(
+            text="Error: attachment storage is not available in this context."
+        )
+
+    backend = await get_browser_backend(exec_context)
+    session = await get_browser_session(exec_context)
+    clamped_wait = max(0.0, min(float(wait_seconds), MAX_DOWNLOAD_WAIT_SECONDS))
+
+    resolved_id = download_id.strip() if isinstance(download_id, str) else ""
+    if not resolved_id:
+        try:
+            downloads = await backend.list_downloads()
+        except BrowserBackendError as exc:
+            return ToolResult(
+                text=f"Could not list browser downloads: {exc}",
+                data={"error": "list_downloads_failed", "detail": str(exc)},
+            )
+        if not downloads:
+            return ToolResult(
+                text=(
+                    "No files have been downloaded in this browser session yet "
+                    f"(current page: {backend.current_url or 'none'})."
+                ),
+                data={"error": "no_downloads"},
+            )
+        resolved_id = downloads[-1]["download_id"]
+
+    # Reuse the already-registered attachment if this download_id was fetched earlier in the session.
+    existing_attachment_id = session.stored_download_attachments.get(resolved_id)
+    if existing_attachment_id is not None:
+        existing_meta = await registry.get_attachment(
+            exec_context.db_context,
+            existing_attachment_id,
+            acting_user_id=exec_context.user_id,
+        )
+        if existing_meta is not None:
+            orig_name = (
+                existing_meta.metadata.get("original_filename")
+                if isinstance(existing_meta.metadata, dict)
+                else None
+            )
+            display_name = (
+                orig_name
+                if isinstance(orig_name, str) and orig_name
+                else existing_attachment_id
+            )
+            return ToolResult(
+                text=(
+                    f"Download {resolved_id} ({display_name}, {existing_meta.size} bytes, "
+                    f"{existing_meta.mime_type}) is already saved as attachment "
+                    f"{existing_attachment_id}. Call attach_to_response("
+                    f"attachment_ids=['{existing_attachment_id}']) to return it to the caller."
+                ),
+                attachments=[
+                    ToolAttachment(
+                        attachment_id=existing_attachment_id,
+                        mime_type=existing_meta.mime_type,
+                        content=None,
+                        description=existing_meta.description
+                        or f"Downloaded browser file: {display_name}",
+                    )
+                ],
+                data={
+                    "attachment_id": existing_attachment_id,
+                    "download_id": resolved_id,
+                    "filename": display_name,
+                    "mime_type": existing_meta.mime_type,
+                    "size": existing_meta.size,
+                    "reused": True,
+                },
+            )
+
+    try:
+        info, content = await backend.get_download_content(
+            resolved_id, wait_seconds=clamped_wait
+        )
+    except (BrowserBackendError, ValueError) as exc:
+        return ToolResult(
+            text=f"Could not retrieve browser download {resolved_id}: {exc}",
+            data={
+                "error": "get_download_failed",
+                "download_id": resolved_id,
+                "detail": str(exc),
+            },
+        )
+
+    filename, content_type = await asyncio.to_thread(
+        resolve_download_mime_and_filename,
+        info["suggested_filename"],
+        info.get("mime_type"),
+        content,
+    )
+    description = f"Downloaded browser file: {filename}"
+    try:
+        metadata = await registry.store_and_register_tool_attachment(
+            file_content=content,
+            filename=filename,
+            content_type=content_type,
+            tool_name="browser_get_download",
+            description=description,
+            conversation_id=exec_context.conversation_id,
+            owner_user_id=exec_context.user_id,
+            db_context=exec_context.db_context,
+            metadata={
+                "original_filename": filename,
+                "download_id": resolved_id,
+                "source_url": info.get("url_redacted"),
+                "sha256": info.get("sha256"),
+            },
+            taint_state=tool_attachment_taint_state(exec_context),
+        )
+    except ValueError as exc:
+        return ToolResult(
+            text=f"Error: could not store downloaded file '{filename}' — {exc}",
+            data={
+                "error": "attachment_store_failed",
+                "download_id": resolved_id,
+                "filename": filename,
+                "detail": str(exc),
+            },
+        )
+
+    session.stored_download_attachments[resolved_id] = metadata.attachment_id
+
+    view = await asyncio.to_thread(model_view_of, content, metadata.mime_type)
+    inline_content: bytes | None
+    inline_mime: str
+    if view is not None:
+        inline_content = view.content
+        inline_mime = view.mime_type
+    elif (
+        _is_inline_text_mime(metadata.mime_type)
+        and len(content) <= _INLINE_TEXT_PREVIEW_MAX_BYTES
+    ):
+        inline_content = content
+        inline_mime = metadata.mime_type
+    else:
+        inline_content = None
+        inline_mime = metadata.mime_type
+
+    text = (
+        f"Downloaded '{filename}' ({len(content)} bytes, {metadata.mime_type}) "
+        f"and saved as attachment {metadata.attachment_id}. "
+        f"Call attach_to_response(attachment_ids=['{metadata.attachment_id}']) "
+        "to return this file to the caller/user."
+    )
+    if view is not None and view.note:
+        text += f" {view.note}"
+
+    return ToolResult(
+        text=text,
+        attachments=[
+            ToolAttachment(
+                attachment_id=metadata.attachment_id,
+                mime_type=inline_mime,
+                content=inline_content,
+                description=description,
+            )
+        ],
+        data={
+            "attachment_id": metadata.attachment_id,
+            "download_id": resolved_id,
+            "filename": filename,
+            "mime_type": metadata.mime_type,
+            "size": len(content),
+            "sha256": info.get("sha256"),
+            "url": info.get("url_redacted"),
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tool definitions
 # ---------------------------------------------------------------------------
@@ -1672,6 +1916,55 @@ BROWSER_DOM_TOOLS_DEFINITION: list[ToolDefinition] = [
                     },
                 },
                 "required": ["session_id", "handback_token"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_list_downloads",
+            "description": (
+                "List files downloaded during the current browser session "
+                "(e.g. bank CSV/OFX/QIF transaction exports or PDF statements), "
+                "including each download's id, filename, state, size, and MIME type."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_get_download",
+            "description": (
+                "Fetch a file downloaded in the current browser session and save it "
+                "as an attachment so it can be analyzed with read_text_attachment/"
+                "execute_script or returned via attach_to_response. If download_id "
+                "is omitted, fetches the most recent download. Waits up to "
+                "wait_seconds if the transfer is still in progress."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "download_id": {
+                        "type": "string",
+                        "description": (
+                            "Download ID from a snapshot or browser_list_downloads "
+                            "(e.g. 'dl_...'). Omit to fetch the latest download."
+                        ),
+                    },
+                    "wait_seconds": {
+                        "type": "number",
+                        "description": (
+                            "Maximum seconds to wait if the download is still in "
+                            "progress (0 to 30, default 15)."
+                        ),
+                    },
+                },
+                "required": [],
             },
         },
     },
