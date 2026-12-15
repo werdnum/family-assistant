@@ -323,7 +323,7 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertEqual(sections.earlier.map(\.conversationID), ["old"])
     }
 
-    func testQuietAndDoneThreadsMergeIntoRecentUnreadFirstThenByDate() {
+    func testQuietAndDoneThreadsMergeIntoRecentSortedByDate() {
         let base = Date(timeIntervalSince1970: 1_760_000_000)
         var quietOld = thread("quiet-old", .waiting, updatedAt: base.addingTimeInterval(100))
         quietOld.isQuiet = true
@@ -341,7 +341,7 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertEqual(sections.groups.map(\.title), ["Waiting on you", "Recent"])
         XCTAssertEqual(
             sections.groups[1].threads.map(\.conversationID),
-            ["done-unread-new", "done-unread-old", "done-read-new", "quiet-new", "done-read-mid", "quiet-old"]
+            ["done-read-new", "quiet-new", "done-read-mid", "done-unread-new", "quiet-old", "done-unread-old"]
         )
         XCTAssertEqual(ThreadSwitcherSections.waitingCount(in: threads), 1)
         XCTAssertTrue(quietOld.canMarkDone, "A quiet thread can still be closed.")

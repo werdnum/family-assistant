@@ -56,14 +56,9 @@ const threadGroup = (thread: ThreadSummary, openConversationId?: string | null):
   return thread.state;
 };
 
-/** Unread threads first, then everything else sorted by most recent activity. */
+/** Sort settled threads by most recent activity, regardless of unread count. */
 const sortRecentThreads = (threads: ThreadSummary[]): ThreadSummary[] =>
   [...threads].sort((a, b) => {
-    const aUnread = (a.unread_count ?? 0) > 0 ? 1 : 0;
-    const bUnread = (b.unread_count ?? 0) > 0 ? 1 : 0;
-    if (aUnread !== bUnread) {
-      return bUnread - aUnread;
-    }
     const aTime = Date.parse(a.updated_at);
     const bTime = Date.parse(b.updated_at);
     const aInvalid = Number.isNaN(aTime);

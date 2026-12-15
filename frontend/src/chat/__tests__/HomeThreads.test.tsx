@@ -520,7 +520,7 @@ describe('Thread state, unread and echoes', () => {
     expect(screen.getByTestId('home-waiting-count')).toHaveTextContent('2 waiting');
   });
 
-  it('merges quiet and done threads into Recent with unread first then sorted by date', async () => {
+  it('merges quiet and done threads into Recent sorted strictly by date', async () => {
     serveThreads([
       QUOTES,
       thread({
@@ -571,11 +571,11 @@ describe('Thread state, unread and echoes', () => {
         .getAllByTestId(/^thread-item-web_conv_/)
         .map((item) => item.getAttribute('data-conversation-id'))
     ).toEqual([
-      'web_conv_done_unread_new',
-      'web_conv_done_unread_old',
       'web_conv_done_read_new',
       'web_conv_quiet_new',
+      'web_conv_done_unread_new',
       'web_conv_quiet_old',
+      'web_conv_done_unread_old',
     ]);
     expect(
       screen.getAllByTestId(/^thread-group-/).map((group) => group.getAttribute('data-testid'))
