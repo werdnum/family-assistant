@@ -190,3 +190,15 @@ def test_the_curator_runs_a_small_number_of_iterations(
 ) -> None:
     """Enough for a few reads, a proposal, one retry and a reply."""
     assert curator.processing_config.max_iterations <= 10
+
+
+def test_the_curator_prompt_names_review_sections_and_tool_contract(
+    curator: ServiceProfile,
+) -> None:
+    """The system prompt stays aligned with review.py section headers and tool fields."""
+    prompt = curator.processing_config.prompts["system_prompt"]
+
+    assert "Conversation under review" in prompt
+    assert "Memory entries you may update" in prompt
+    assert "get_note" in prompt
+    assert "message_ids" in prompt

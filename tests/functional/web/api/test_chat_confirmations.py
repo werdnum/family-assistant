@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -8,11 +9,15 @@ from sqlalchemy import select
 
 from family_assistant.config_models import AppConfig
 from family_assistant.services.confirmation_service import ConfirmationService
+from family_assistant.services.confirmation_waiters import (
+    ConfirmationResultWaiterRegistry,
+)
 from family_assistant.services.user_identity import UserIdentityResolver
 from family_assistant.storage.confirmation_requests import confirmation_requests_table
 from family_assistant.storage.database import Database
 from family_assistant.storage.tasks import tasks_table
 from family_assistant.web.dependencies import get_current_user
+from family_assistant.web.web_confirmation_ui_manager import WebConfirmationUIManager
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
@@ -375,3 +380,62 @@ async def test_web_can_approve_confirmation_created_for_matching_telegram_user(
         db_engine,
         f"confirmation_tool_execution:{request_id}",
     )
+
+
+@pytest.mark.asyncio
+async def test_web_confirmation_ui_manager_persists_origin_and_resolves_via_api(
+    app_fixture: FastAPI,
+    api_test_client: AsyncClient,
+    db_engine: AsyncEngine,
+) -> None:
+    """WebConfirmationUIManager persists origin metadata and resolves on web approval."""
+    stream_hub = app_fixture.state.conversation_stream_hub
+    subscription = await stream_hub.subscribe("web_conv_trip", from_seq=0)
+    manager = WebConfirmationUIManager(
+        confirmation_service=ConfirmationService(db=Database(db_engine)),
+        confirmation_result_waiters=ConfirmationResultWaiterRegistry(),
+        stream_hub=stream_hub,
+    )
+    request_task = asyncio.create_task(
+        manager.request_confirmation(
+            conversation_id="web_conv_trip",
+            interface_type="web",
+            turn_id=None,
+            prompt_text="Add the note?",
+            tool_name="add_or_update_note",
+            tool_args={"title": "Trip"},
+            timeout=60,
+            target_user_id="test_user",
+            tool_call_id="call-1",
+            wait_for_durable_execution=False,
+        )
+    )
+    try:
+        event = await asyncio.wait_for(subscription.queue.get(), timeout=5)
+        assert event.type == "tool_confirmation_request"
+        request_id = event.payload["request_id"]
+
+        pending_response = await api_test_client.get(
+            "/api/v1/chat/confirmations/pending"
+        )
+        assert pending_response.status_code == 200
+        confirmations = pending_response.json()["confirmations"]
+        assert len(confirmations) == 1
+        assert confirmations[0]["request_id"] == request_id
+        assert confirmations[0]["origin_interface_type"] == "web"
+        assert confirmations[0]["conversation_id"] == "web_conv_trip"
+
+        approve_response = await api_test_client.post(
+            "/api/v1/chat/confirm_tool",
+            json={"request_id": request_id, "approved": True},
+        )
+        assert approve_response.status_code == 200
+        assert approve_response.json()["success"] is True
+
+        outcome = await asyncio.wait_for(request_task, timeout=5)
+        assert outcome.kind == "approved"
+    finally:
+        stream_hub.unsubscribe("web_conv_trip", subscription.queue)
+        if not request_task.done():
+            request_task.cancel()
+            await asyncio.gather(request_task, return_exceptions=True)
