@@ -11,6 +11,7 @@ from family_assistant.actions import (
     WakeDestinationError,
     carry_wake_destination,
     threads_enabled,
+    validate_automation_action_config,
     validate_wake_destination,
     with_default_wake_destination,
 )
@@ -129,6 +130,7 @@ class UpdateEventAutomationRequest(BaseModel):
     name: str | None | object = _UNSET
     # ast-grep-ignore: no-dict-any - User-defined event matching criteria with arbitrary field/value pairs
     match_conditions: dict[str, Any] | None | object = _UNSET
+    action_type: str | None | object = _UNSET
     # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
     action_config: dict[str, Any] | None | object = _UNSET
     description: str | None | object = _UNSET
@@ -142,6 +144,7 @@ class UpdateScheduleAutomationRequest(BaseModel):
 
     name: str | None | object = _UNSET
     recurrence_rule: str | None | object = _UNSET
+    action_type: str | None | object = _UNSET
     # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
     action_config: dict[str, Any] | None | object = _UNSET
     description: str | None | object = _UNSET
@@ -202,7 +205,11 @@ async def _update_automation_record(
     db: Database,
     processing_service: ProcessingService,
     current_user: dict,
+    *,
+    target_action_type: str,
+    action_type_changing: bool,
 ) -> None:
+    restamp = request.action_config is not _UNSET or action_type_changing
     if automation_type == "event":
         if not isinstance(request, UpdateEventAutomationRequest):
             raise HTTPException(
@@ -252,15 +259,12 @@ async def _update_automation_record(
                 else existing.condition_script,
             ),
             processing_profile_id=(
-                processing_service.service_config.id
-                if request.action_config is not _UNSET
-                else None
+                processing_service.service_config.id if restamp else None
             ),
             created_by_user_id=(
-                str(current_user["user_identifier"])
-                if request.action_config is not _UNSET
-                else None
+                str(current_user["user_identifier"]) if restamp else None
             ),
+            action_type=target_action_type if action_type_changing else None,
             # Edited through the authenticated web UI: human-direct, and the
             # repository hashes the complete post-mutation definition.
             definition_taint_state=TurnTaintState.empty(),
@@ -283,15 +287,12 @@ async def _update_automation_record(
             enabled=request.enabled,
             timezone=processing_service.service_config.timezone,
             processing_profile_id=(
-                processing_service.service_config.id
-                if request.action_config is not _UNSET
-                else _UNSET
+                processing_service.service_config.id if restamp else _UNSET
             ),
             created_by_user_id=(
-                str(current_user["user_identifier"])
-                if request.action_config is not _UNSET
-                else _UNSET
+                str(current_user["user_identifier"]) if restamp else _UNSET
             ),
+            action_type=target_action_type if action_type_changing else None,
             # Edited through the authenticated web UI: human-direct, and the
             # repository hashes the complete post-mutation definition.
             definition_taint_state=TurnTaintState.empty(),
@@ -403,6 +404,10 @@ async def create_event_automation(
             status_code=400,
             detail=f"Invalid action_type. Must be one of: {', '.join(valid_actions)}",
         )
+    try:
+        validate_automation_action_config(request.action_type, request.action_config)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
     _check_wake_destination(
         request.action_type,
@@ -507,6 +512,10 @@ async def create_schedule_automation(
             status_code=400,
             detail=f"Invalid action_type. Must be one of: {', '.join(valid_actions)}",
         )
+    try:
+        validate_automation_action_config(request.action_type, request.action_config)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
     _check_wake_destination(
         request.action_type,
@@ -633,42 +642,54 @@ async def update_automation(
     if not existing:
         raise HTTPException(status_code=404, detail="Automation not found")
 
-    if request.action_config is not _UNSET and request.action_config is not None:
+    if request.action_type is not _UNSET:
+        if not isinstance(request.action_type, str) or request.action_type not in {
+            "wake_llm",
+            "script",
+        }:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid action_type. Must be one of: wake_llm, script",
+            )
+        target_action_type = request.action_type
+    else:
+        target_action_type = existing.action_type
+    action_type_changing = target_action_type != existing.action_type
+
+    if request.action_config is not _UNSET or action_type_changing:
+        candidate_config = (
+            cast("dict[str, Any]", request.action_config)
+            if request.action_config is not _UNSET and request.action_config is not None
+            else dict(existing.action_config or {})
+        )
+        try:
+            validate_automation_action_config(target_action_type, candidate_config)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
         _check_wake_destination(
-            existing.action_type,
-            cast("dict[str, Any]", request.action_config),
+            target_action_type,
+            candidate_config,
             interface_type=existing.interface_type,
             current_user=current_user,
             processing_service=processing_service,
         )
-        request.action_config = carry_wake_destination(
-            cast("dict[str, Any]", request.action_config),
-            existing.action_config,
-        )
-
-    # When a script automation's action_config (and therefore its script)
-    # changes, validate it against the acting profile's tools before it is
-    # persisted and re-stamped, so an invalid script is rejected at the boundary
-    # rather than failing later at execution time (matches the create path).
-    # wake_llm action_config edits (e.g. {"context": ...}) are not scripts and
-    # must not go through the script validator.
-    if (
-        existing.action_type == "script"
-        and request.action_config is not _UNSET
-        and request.action_config is not None
-    ):
-        new_action_config = cast("dict[str, Any]", request.action_config)
-        script_error = await validate_script_action_config(db, new_action_config)
-        if script_error:
-            raise HTTPException(status_code=400, detail=script_error)
-        validation_error = await validate_action_scripts_with_provider(
-            db,
-            processing_service.tools_provider,
-            new_action_config,
-            keychute_config=processing_service.app_config.keychute_config,
-        )
-        if validation_error:
-            raise HTTPException(status_code=400, detail=validation_error)
+        if request.action_config is not _UNSET and request.action_config is not None:
+            request.action_config = carry_wake_destination(
+                cast("dict[str, Any]", request.action_config),
+                existing.action_config,
+            )
+        if target_action_type == "script":
+            script_error = await validate_script_action_config(db, candidate_config)
+            if script_error:
+                raise HTTPException(status_code=400, detail=script_error)
+            validation_error = await validate_action_scripts_with_provider(
+                db,
+                processing_service.tools_provider,
+                candidate_config,
+                keychute_config=processing_service.app_config.keychute_config,
+            )
+            if validation_error:
+                raise HTTPException(status_code=400, detail=validation_error)
 
     # Check name uniqueness if name is being changed
     if (
@@ -694,6 +715,8 @@ async def update_automation(
             db,
             processing_service,
             current_user,
+            target_action_type=target_action_type,
+            action_type_changing=action_type_changing,
         )
     except HTTPException:
         raise

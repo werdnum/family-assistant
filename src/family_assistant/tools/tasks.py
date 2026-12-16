@@ -26,6 +26,7 @@ from family_assistant.actions import (
     default_wake_destination,
     execute_action,
     threads_enabled,
+    validate_automation_action_config,
     validate_wake_destination,
     with_default_wake_destination,
 )
@@ -919,6 +920,10 @@ async def schedule_action_tool(
         action_type_enum = ActionType(action_type)
     except ValueError:
         return f"Error: Invalid action_type. Must be one of: {[e.value for e in ActionType]}"
+    try:
+        validate_automation_action_config(action_type_enum, action_config)
+    except ValueError as err:
+        return f"Error: {err}"
 
     # Validate action config based on type
     if action_type_enum == ActionType.WAKE_LLM and "context" not in action_config:

@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.sql import functions as func
 
+from family_assistant.actions import validate_automation_action_config
 from family_assistant.security.definition_records import (
     CreationDisposition,
     DefinitionArtifactKind,
@@ -191,6 +192,7 @@ class EventsRepository(BaseRepository):
         Returns:
             ID of the created listener
         """
+        validate_automation_action_config(action_type, action_config)
         definition_record = stamp_definition(
             content=listener_definition_content(
                 name=name,
@@ -618,6 +620,7 @@ class EventsRepository(BaseRepository):
         definition_taint_state: TurnTaintState | None = None,
         definition_gate: DefinitionGateOutcome | None = None,
         definition_human_direct: bool = False,
+        action_type: str | EventActionType | None = None,
     ) -> bool:
         """
         Update an event listener.
@@ -649,13 +652,26 @@ class EventsRepository(BaseRepository):
             return False
 
         # Prepare update values
-        update_values = {
+        effective_action_type = (
+            str(getattr(action_type, "value", action_type))
+            if action_type is not None
+            else str(existing["action_type"])
+        )
+        merged_action_config: ActionConfig | None = (
+            action_config if action_config is not None else existing["action_config"]
+        )
+        validate_automation_action_config(effective_action_type, merged_action_config)
+
+        update_values: dict[str, object] = {
             "name": name,
             "description": description,
             "match_conditions": match_conditions,
             "one_time": one_time,
             "enabled": enabled,
         }
+
+        if action_type is not None:
+            update_values["action_type"] = effective_action_type
 
         # Only update action_config if provided
         if action_config is not None:
@@ -671,9 +687,6 @@ class EventsRepository(BaseRepository):
         # Always update condition_script (can be None to clear it)
         update_values["condition_script"] = condition_script
 
-        merged_action_config: ActionConfig | None = (
-            action_config if action_config is not None else existing["action_config"]
-        )
         # Hash the complete post-mutation definition: ``action_config`` is
         # retained from the stored row when the caller omits it, so a record
         # built from the arguments alone would describe content no gate saw.
@@ -698,7 +711,7 @@ class EventsRepository(BaseRepository):
                 description=description,
                 source_id=str(existing["source_id"]),
                 match_conditions=match_conditions,
-                action_type=str(existing["action_type"]),
+                action_type=effective_action_type,
                 action_config=merged_action_config,
                 condition_script=condition_script,
             ),

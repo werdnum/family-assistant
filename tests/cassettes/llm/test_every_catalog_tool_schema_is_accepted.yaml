@@ -491,7 +491,8 @@ interactions:
       of the automation to update"},"automation_type":{"type":"string","enum":["event","schedule"],"description":"Type
       of automation"},"trigger_config":{"type":"object","description":"New trigger
       configuration (optional). For event automations: event_filter (object), condition_script
-      (string or null). For schedule automations: recurrence_rule (string)."},"action_config":{"type":"object","description":"New
+      (string or null). For schedule automations: recurrence_rule (string)."},"action_type":{"type":"string","enum":["wake_llm","script"],"description":"New
+      action type (optional): ''wake_llm'' or ''script''"},"action_config":{"type":"object","description":"New
       action configuration (optional)"},"description":{"type":"string","description":"New
       description (optional)"}},"required":["automation_id","automation_type"]},"type":"function"},{"description":"Enable
       a disabled automation","name":"enable_automation","parameters":{"type":"object","properties":{"automation_id":{"type":"integer","description":"ID
@@ -2038,7 +2039,8 @@ interactions:
       of the automation to update"},"automation_type":{"type":"string","enum":["event","schedule"],"description":"Type
       of automation"},"trigger_config":{"type":"object","description":"New trigger
       configuration (optional). For event automations: event_filter (object), condition_script
-      (string or null). For schedule automations: recurrence_rule (string)."},"action_config":{"type":"object","description":"New
+      (string or null). For schedule automations: recurrence_rule (string)."},"action_type":{"type":"string","enum":["wake_llm","script"],"description":"New
+      action type (optional): ''wake_llm'' or ''script''"},"action_config":{"type":"object","description":"New
       action configuration (optional)"},"description":{"type":"string","description":"New
       description (optional)"}},"required":["automation_id","automation_type"]},"type":"function"},{"description":"Enable
       a disabled automation","name":"enable_automation","parameters":{"type":"object","properties":{"automation_id":{"type":"integer","description":"ID
@@ -3629,7 +3631,8 @@ interactions:
       of the automation to update"},"automation_type":{"type":"string","enum":["event","schedule"],"description":"Type
       of automation"},"trigger_config":{"type":"object","description":"New trigger
       configuration (optional). For event automations: event_filter (object), condition_script
-      (string or null). For schedule automations: recurrence_rule (string)."},"action_config":{"type":"object","description":"New
+      (string or null). For schedule automations: recurrence_rule (string)."},"action_type":{"type":"string","enum":["wake_llm","script"],"description":"New
+      action type (optional): ''wake_llm'' or ''script''"},"action_config":{"type":"object","description":"New
       action configuration (optional)"},"description":{"type":"string","description":"New
       description (optional)"}},"required":["automation_id","automation_type"]},"type":"function"},{"description":"Enable
       a disabled automation","name":"enable_automation","parameters":{"type":"object","properties":{"automation_id":{"type":"integer","description":"ID
@@ -5251,7 +5254,8 @@ interactions:
       of the automation to update"},"automation_type":{"type":"string","enum":["event","schedule"],"description":"Type
       of automation"},"trigger_config":{"type":"object","description":"New trigger
       configuration (optional). For event automations: event_filter (object), condition_script
-      (string or null). For schedule automations: recurrence_rule (string)."},"action_config":{"type":"object","description":"New
+      (string or null). For schedule automations: recurrence_rule (string)."},"action_type":{"type":"string","enum":["wake_llm","script"],"description":"New
+      action type (optional): ''wake_llm'' or ''script''"},"action_config":{"type":"object","description":"New
       action configuration (optional)"},"description":{"type":"string","description":"New
       description (optional)"}},"required":["automation_id","automation_type"]},"type":"function"},{"description":"Enable
       a disabled automation","name":"enable_automation","parameters":{"type":"object","properties":{"automation_id":{"type":"integer","description":"ID
@@ -8594,7 +8598,8 @@ interactions:
       of the automation to update"},"automation_type":{"type":"string","enum":["event","schedule"],"description":"Type
       of automation"},"trigger_config":{"type":"object","description":"New trigger
       configuration (optional). For event automations: event_filter (object), condition_script
-      (string or null). For schedule automations: recurrence_rule (string)."},"action_config":{"type":"object","description":"New
+      (string or null). For schedule automations: recurrence_rule (string)."},"action_type":{"type":"string","enum":["wake_llm","script"],"description":"New
+      action type (optional): ''wake_llm'' or ''script''"},"action_config":{"type":"object","description":"New
       action configuration (optional)"},"description":{"type":"string","description":"New
       description (optional)"}},"required":["automation_id","automation_type"]},"type":"function"},{"description":"Enable
       a disabled automation","name":"enable_automation","parameters":{"type":"object","properties":{"automation_id":{"type":"integer","description":"ID

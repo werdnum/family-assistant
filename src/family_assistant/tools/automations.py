@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, cast
@@ -11,6 +12,7 @@ from family_assistant.actions import (
     assert_wake_llm_allowed,
     carry_wake_destination,
     threads_enabled,
+    validate_automation_action_config,
     validate_wake_destination,
     with_default_wake_destination,
 )
@@ -30,6 +32,7 @@ from family_assistant.tools.stored_scripts import (
 from family_assistant.tools.types import ToolDefinition, ToolResult
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -228,6 +231,11 @@ For script:
                     "trigger_config": {
                         "type": "object",
                         "description": "New trigger configuration (optional). For event automations: event_filter (object), condition_script (string or null). For schedule automations: recurrence_rule (string).",
+                    },
+                    "action_type": {
+                        "type": "string",
+                        "enum": ["wake_llm", "script"],
+                        "description": "New action type (optional): 'wake_llm' or 'script'",
                     },
                     "action_config": {
                         "type": "object",
@@ -537,6 +545,7 @@ async def create_automation_tool(
     async def create_automation() -> ToolResult:
         # Validate automation_type first
         validated_type = _validate_automation_type(automation_type)
+        validate_automation_action_config(action_type, action_config)
 
         # wake_llm actions do not honor the creating profile at execution time, so
         # a confined profile (allow_wake_llm disabled) must not create one (it
@@ -787,6 +796,87 @@ async def list_automations_tool(
         return ToolResult(text=error_msg, data={"error": error_msg})
 
 
+def _resolve_automation_action_type(
+    stored_action_type: str,
+    config: Mapping[str, object],
+) -> tuple[str, str | None]:
+    """Resolve the reported action type and an optional mismatch warning.
+
+    Some automations carry ``action_type`` inside ``action_config`` that
+    differs from the top-level column. Prefer ``action_config["action_type"]``
+    when present so callers see what the config describes, while surfacing a
+    warning because runtime execution uses the top-level column.
+    """
+    config_action_type = config.get("action_type")
+    if isinstance(config_action_type, str) and config_action_type.strip():
+        resolved = config_action_type.strip()
+        if resolved != stored_action_type:
+            return (
+                resolved,
+                f"Warning: Stored top-level action_type is '{stored_action_type}', "
+                f"which differs from action_config.action_type ('{resolved}'); "
+                "runtime execution uses the top-level action_type.",
+            )
+        return resolved, None
+
+    if stored_action_type != "script" and (
+        config.get("script_name") or config.get("script_code")
+    ):
+        return (
+            stored_action_type,
+            f"Warning: action_config contains script fields while stored top-level "
+            f"action_type is '{stored_action_type}'; runtime execution uses the "
+            "top-level action_type.",
+        )
+
+    return stored_action_type, None
+
+
+def _format_automation_action_lines(
+    stored_action_type: str,
+    config: Mapping[str, object] | None,
+) -> tuple[str, list[str]]:
+    """Return the resolved action_type and formatted text lines for an action."""
+    config_map: Mapping[str, object] = config or {}
+    action_type, warning = _resolve_automation_action_type(
+        stored_action_type, config_map
+    )
+    lines = [f"Action: {action_type}"]
+    if warning:
+        lines.append(warning)
+
+    if not config_map:
+        return action_type, lines
+
+    displayed_keys: set[str] = set()
+    config_action_type = config_map.get("action_type")
+    if isinstance(config_action_type, str) and config_action_type.strip():
+        displayed_keys.add("action_type")
+
+    if config_map.get("context"):
+        lines.append(f"Context: {config_map['context']}")
+        displayed_keys.add("context")
+
+    if config_map.get("script_name"):
+        lines.append(f"Script: {config_map['script_name']} (stored)")
+        displayed_keys.add("script_name")
+        if config_map.get("parameters"):
+            lines.append(f"Parameters: {config_map['parameters']}")
+            displayed_keys.add("parameters")
+
+    if config_map.get("script_code"):
+        lines.append(f"Script:\n{config_map['script_code']}")
+        displayed_keys.add("script_code")
+
+    extra_config = {k: v for k, v in config_map.items() if k not in displayed_keys}
+    if extra_config:
+        lines.append(
+            f"Action config: {json.dumps(extra_config, sort_keys=True, default=str)}"
+        )
+
+    return action_type, lines
+
+
 async def get_automation_tool(
     exec_context: ToolExecutionContext,
     automation_id: int,
@@ -850,19 +940,11 @@ async def get_automation_tool(
                 )
 
         # Action info
-        action_type = automation.action_type
-        lines.append(f"Action: {action_type}")
-        if automation.action_config:
-            config = automation.action_config
-            if action_type == "wake_llm" and config.get("context"):
-                lines.append(f"Context: {config['context']}")
-            elif action_type == "script":
-                if config.get("script_name"):
-                    lines.append(f"Script: {config['script_name']} (stored)")
-                    if config.get("parameters"):
-                        lines.append(f"Parameters: {config['parameters']}")
-                elif config.get("script_code"):
-                    lines.append(f"Script:\n{config['script_code']}")
+        stored_action_type = str(automation.action_type)
+        action_type, action_lines = _format_automation_action_lines(
+            stored_action_type, automation.action_config
+        )
+        lines.extend(action_lines)
 
         # Build structured data
         result_data = {
@@ -872,6 +954,8 @@ async def get_automation_tool(
             "enabled": automation.enabled,
             "action_type": action_type,
         }
+        if action_type != stored_action_type:
+            result_data["stored_action_type"] = stored_action_type
         if automation.description:
             result_data["description"] = automation.description
         if auto_type == "event":
@@ -914,6 +998,7 @@ async def update_automation_tool(
     # ast-grep-ignore: no-dict-any - action config has varying keys per action type
     action_config: dict[str, Any] | None = None,
     description: str | None = None,
+    action_type: str | None = None,
 ) -> ToolResult:
     """
     Update an automation's configuration.
@@ -925,6 +1010,7 @@ async def update_automation_tool(
         trigger_config: New trigger configuration (optional)
         action_config: New action configuration (optional)
         description: New description (optional)
+        action_type: New action type ('wake_llm' or 'script', optional)
 
     Returns:
         ToolResult with success or error message and structured data
@@ -932,6 +1018,10 @@ async def update_automation_tool(
 
     async def update_automation() -> ToolResult:
         type_param = _validate_automation_type(automation_type)
+        if action_type is not None and action_type not in {"wake_llm", "script"}:
+            raise ValueError(
+                f"Invalid action_type: {action_type}. Must be 'wake_llm' or 'script'"
+            )
 
         # Verify exists
         existing = await exec_context.db_context.automations.get_by_id(
@@ -963,48 +1053,59 @@ async def update_automation_tool(
             )
             return ToolResult(text=f"Error: {error_msg}", data={"error": error_msg})
 
+        target_action_type = (
+            action_type if action_type is not None else str(existing.action_type)
+        )
+        action_type_changing = target_action_type != str(existing.action_type)
+
         # A profile that may not wake the LLM must not keep, retarget or
-        # reschedule an existing wake_llm automation either (the ownership check
-        # above still permits same-profile and legacy unstamped automations, and
-        # an action_config update re-stamps provenance to this profile).
-        if existing.action_type == "wake_llm":
+        # reschedule an existing wake_llm automation, nor convert a script into
+        # wake_llm (the ownership check above still permits same-profile and
+        # legacy unstamped automations, and an action update re-stamps
+        # provenance to this profile).
+        if existing.action_type == "wake_llm" or target_action_type == "wake_llm":
             try:
                 assert_wake_llm_allowed("wake_llm", exec_context.allow_wake_llm)
             except WakeLlmProfileError as err:
                 return ToolResult(text=f"Error: {err}", data={"error": str(err)})
 
-        # When a script automation's action_config (and therefore its script) is
-        # being changed, validate the new config and its script against the
-        # updating profile's tools and re-stamp creator provenance, so the
-        # updated script is validated and executed under the same (updating)
-        # profile. wake_llm action_config edits are not scripts and skip the
-        # script validators.
+        # When action_type or action_config is being changed, validate the
+        # resulting config and its script against the updating profile's tools
+        # and re-stamp creator provenance, so the updated script is validated
+        # and executed under the same (updating) profile. wake_llm action_config
+        # edits are not scripts and skip the script validators.
         restamp_profile_id: str | None = None
         restamp_user_id: str | None = None
         updated_config: dict[str, object] | None = None
-        if action_config is not None:
+        if action_config is not None or action_type_changing:
+            candidate_config = (
+                action_config
+                if action_config is not None
+                else dict(existing.action_config or {})
+            )
+            validate_automation_action_config(target_action_type, candidate_config)
             restamp_profile_id = exec_context.processing_profile_id
             restamp_user_id = exec_context.user_id
             validate_wake_destination(
-                existing.action_type,
-                action_config,
+                target_action_type,
+                candidate_config,
                 interface_type=existing.interface_type,
                 owner_user_id=restamp_user_id or existing.created_by_user_id,
                 threads_enabled=threads_enabled(exec_context.processing_service),
             )
             updated_config = carry_wake_destination(
-                action_config, existing.action_config
+                candidate_config, existing.action_config
             )
-            if existing.action_type == "script":
+            if target_action_type == "script":
                 script_error = await validate_script_action_config(
-                    exec_context.db_context, action_config
+                    exec_context.db_context, candidate_config
                 )
                 if script_error:
                     return ToolResult(
                         text=f"Error: {script_error}", data={"error": script_error}
                     )
                 validation_error = await validate_action_scripts(
-                    exec_context, action_config
+                    exec_context, candidate_config
                 )
                 if validation_error:
                     return ToolResult(
@@ -1074,6 +1175,7 @@ async def update_automation_tool(
                 condition_script=condition_script,
                 processing_profile_id=restamp_profile_id,
                 created_by_user_id=restamp_user_id,
+                action_type=target_action_type if action_type_changing else None,
             )
 
         else:  # schedule
@@ -1093,6 +1195,9 @@ async def update_automation_tool(
                 update_kwargs["recurrence_rule"] = recurrence_rule
             if updated_config is not None:
                 update_kwargs["action_config"] = updated_config
+            if action_type_changing:
+                update_kwargs["action_type"] = target_action_type
+            if updated_config is not None or action_type_changing:
                 if restamp_profile_id is not None:
                     update_kwargs["processing_profile_id"] = restamp_profile_id
                 if restamp_user_id is not None:

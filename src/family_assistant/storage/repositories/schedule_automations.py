@@ -11,7 +11,11 @@ from dateutil.parser import ParserError
 from sqlalchemy import delete, insert, null, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from family_assistant.actions import home_owner_for, wants_new_conversation
+from family_assistant.actions import (
+    home_owner_for,
+    validate_automation_action_config,
+    wants_new_conversation,
+)
 from family_assistant.security.definition_records import (
     CreationDisposition,
     DefinitionArtifactKind,
@@ -493,6 +497,7 @@ class ScheduleAutomationsRepository(BaseRepository):
             raise ValueError(
                 f"Invalid action_type '{action_type}'. Must be one of: {', '.join(sorted(VALID_ACTION_TYPES))}"
             )
+        validate_automation_action_config(action_type, action_config)
         next_scheduled_at = self._first_occurrence(recurrence_rule, timezone=timezone)
         if next_scheduled_at is None:
             raise ValueError(f"Invalid RRULE: {recurrence_rule}")
@@ -993,6 +998,7 @@ class ScheduleAutomationsRepository(BaseRepository):
         definition_taint_state: TurnTaintState | None = None,
         definition_gate: DefinitionGateOutcome | None = None,
         definition_human_direct: bool = False,
+        action_type: str | None = None,
     ) -> bool:
         """
         Update automation configuration, synchronizing task queue as needed.
@@ -1022,6 +1028,30 @@ class ScheduleAutomationsRepository(BaseRepository):
 
         # ast-grep-ignore: no-dict-any - SQLAlchemy update values dict has heterogeneous column types
         update_values: dict[str, Any] = {}
+
+        if action_type is not None:
+            if action_type not in VALID_ACTION_TYPES:
+                raise ValueError(
+                    f"Invalid action_type '{action_type}'. Must be one of: {', '.join(sorted(VALID_ACTION_TYPES))}"
+                )
+            update_values["action_type"] = action_type
+
+        target_action_type = (
+            action_type
+            if action_type is not None
+            else cast("str", existing["action_type"])
+        )
+        action_type_changing = (
+            action_type is not None and action_type != existing["action_type"]
+        )
+        target_action_config = (
+            action_config
+            if isinstance(action_config, dict)
+            else existing["action_config"]
+        )
+        validate_automation_action_config(
+            target_action_type, cast("ActionConfig | None", target_action_config)
+        )
 
         if isinstance(name, str) or name is None:
             update_values["name"] = name
@@ -1071,13 +1101,14 @@ class ScheduleAutomationsRepository(BaseRepository):
         name_changing = isinstance(name, str) and name != existing["name"]
         name_affects_task = (
             name_changing
-            and existing["action_type"] == "script"
+            and target_action_type == "script"
             and "task_name" not in (existing["action_config"] or {})
         )
 
         needs_task_sync = (
             recurrence_changing
             or action_config_changing
+            or action_type_changing
             or enabled_changing
             or name_affects_task
             # Re-stamping provenance must rebuild the pending task too, otherwise
@@ -1125,7 +1156,7 @@ class ScheduleAutomationsRepository(BaseRepository):
                     "str",
                     update_values.get("recurrence_rule", existing["recurrence_rule"]),
                 ),
-                action_type=cast("str", existing["action_type"]),
+                action_type=target_action_type,
                 action_config=cast(
                     "ActionConfig | None",
                     update_values.get("action_config", existing["action_config"]),
@@ -1169,6 +1200,9 @@ class ScheduleAutomationsRepository(BaseRepository):
                     name_override=name if isinstance(name, str) else None,
                     timezone=timezone,
                     next_at_override=next_at_override,
+                    action_type_override=target_action_type
+                    if action_type_changing
+                    else None,
                     db=txn,
                 )
 
@@ -1389,6 +1423,7 @@ class ScheduleAutomationsRepository(BaseRepository):
         *,
         timezone: ZoneInfo,
         next_at_override: datetime | None = None,
+        action_type_override: str | None = None,
         db: DatabaseExecutor | None = None,
     ) -> datetime | None:
         """
@@ -1445,7 +1480,11 @@ class ScheduleAutomationsRepository(BaseRepository):
             )
             return None
 
-        action_type = automation["action_type"]
+        action_type = (
+            action_type_override
+            if action_type_override is not None
+            else automation["action_type"]
+        )
         task_type = "llm_callback" if action_type == "wake_llm" else "script_execution"
         task_id = f"sched_auto_{automation_id}_{uuid.uuid4().hex[:8]}"
 

@@ -88,6 +88,34 @@ def assert_wake_llm_allowed(
         )
 
 
+def validate_automation_action_config(
+    action_type: ActionType | str,
+    action_config: Mapping[str, object] | None,
+) -> None:
+    """Reject ``action_config`` payloads that embed or contradict ``action_type``.
+
+    ``action_type`` is stored on its own column and drives runtime execution and
+    profile confinement. Embedding ``action_type`` inside ``action_config`` (or
+    putting ``script_code`` / ``script_name`` on a ``wake_llm`` action) creates
+    rows whose config disagrees with what actually executes.
+    """
+    resolved = ActionType(action_type)
+    if not action_config:
+        return
+    if "action_type" in action_config:
+        raise ValueError(
+            "action_config must not contain 'action_type'; pass 'action_type' at "
+            "the top level instead"
+        )
+    if resolved == ActionType.WAKE_LLM and (
+        "script_code" in action_config or "script_name" in action_config
+    ):
+        raise ValueError(
+            "action_config for 'wake_llm' cannot contain 'script_code' or "
+            "'script_name'; set action_type='script' to run a script"
+        )
+
+
 # Values of an action config's ``conversation`` key, naming where its wakes
 # land: the conversation the automation was created in, the owner's Home, or a
 # fresh conversation per firing. A script action takes source or home, for its
