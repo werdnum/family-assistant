@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, cast
@@ -30,6 +31,7 @@ from family_assistant.tools.stored_scripts import (
 from family_assistant.tools.types import ToolDefinition, ToolResult
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -787,6 +789,87 @@ async def list_automations_tool(
         return ToolResult(text=error_msg, data={"error": error_msg})
 
 
+def _resolve_automation_action_type(
+    stored_action_type: str,
+    config: Mapping[str, object],
+) -> tuple[str, str | None]:
+    """Resolve the reported action type and an optional mismatch warning.
+
+    Some automations carry ``action_type`` inside ``action_config`` that
+    differs from the top-level column. Prefer ``action_config["action_type"]``
+    when present so callers see what the config describes, while surfacing a
+    warning because runtime execution uses the top-level column.
+    """
+    config_action_type = config.get("action_type")
+    if isinstance(config_action_type, str) and config_action_type.strip():
+        resolved = config_action_type.strip()
+        if resolved != stored_action_type:
+            return (
+                resolved,
+                f"Warning: Stored top-level action_type is '{stored_action_type}', "
+                f"which differs from action_config.action_type ('{resolved}'); "
+                "runtime execution uses the top-level action_type.",
+            )
+        return resolved, None
+
+    if stored_action_type != "script" and (
+        config.get("script_name") or config.get("script_code")
+    ):
+        return (
+            stored_action_type,
+            f"Warning: action_config contains script fields while stored top-level "
+            f"action_type is '{stored_action_type}'; runtime execution uses the "
+            "top-level action_type.",
+        )
+
+    return stored_action_type, None
+
+
+def _format_automation_action_lines(
+    stored_action_type: str,
+    config: Mapping[str, object] | None,
+) -> tuple[str, list[str]]:
+    """Return the resolved action_type and formatted text lines for an action."""
+    config_map: Mapping[str, object] = config or {}
+    action_type, warning = _resolve_automation_action_type(
+        stored_action_type, config_map
+    )
+    lines = [f"Action: {action_type}"]
+    if warning:
+        lines.append(warning)
+
+    if not config_map:
+        return action_type, lines
+
+    displayed_keys: set[str] = set()
+    config_action_type = config_map.get("action_type")
+    if isinstance(config_action_type, str) and config_action_type.strip():
+        displayed_keys.add("action_type")
+
+    if config_map.get("context"):
+        lines.append(f"Context: {config_map['context']}")
+        displayed_keys.add("context")
+
+    if config_map.get("script_name"):
+        lines.append(f"Script: {config_map['script_name']} (stored)")
+        displayed_keys.add("script_name")
+        if config_map.get("parameters"):
+            lines.append(f"Parameters: {config_map['parameters']}")
+            displayed_keys.add("parameters")
+
+    if config_map.get("script_code"):
+        lines.append(f"Script:\n{config_map['script_code']}")
+        displayed_keys.add("script_code")
+
+    extra_config = {k: v for k, v in config_map.items() if k not in displayed_keys}
+    if extra_config:
+        lines.append(
+            f"Action config: {json.dumps(extra_config, sort_keys=True, default=str)}"
+        )
+
+    return action_type, lines
+
+
 async def get_automation_tool(
     exec_context: ToolExecutionContext,
     automation_id: int,
@@ -850,19 +933,11 @@ async def get_automation_tool(
                 )
 
         # Action info
-        action_type = automation.action_type
-        lines.append(f"Action: {action_type}")
-        if automation.action_config:
-            config = automation.action_config
-            if action_type == "wake_llm" and config.get("context"):
-                lines.append(f"Context: {config['context']}")
-            elif action_type == "script":
-                if config.get("script_name"):
-                    lines.append(f"Script: {config['script_name']} (stored)")
-                    if config.get("parameters"):
-                        lines.append(f"Parameters: {config['parameters']}")
-                elif config.get("script_code"):
-                    lines.append(f"Script:\n{config['script_code']}")
+        stored_action_type = str(automation.action_type)
+        action_type, action_lines = _format_automation_action_lines(
+            stored_action_type, automation.action_config
+        )
+        lines.extend(action_lines)
 
         # Build structured data
         result_data = {
@@ -872,6 +947,8 @@ async def get_automation_tool(
             "enabled": automation.enabled,
             "action_type": action_type,
         }
+        if action_type != stored_action_type:
+            result_data["stored_action_type"] = stored_action_type
         if automation.description:
             result_data["description"] = automation.description
         if auto_type == "event":
