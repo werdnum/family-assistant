@@ -40,6 +40,50 @@ def test_required_check_accepts_successful_jobs() -> None:
     assert _run_required_check(results) == 0
 
 
+def test_detect_changes_covers_non_python_runtime_and_test_inputs() -> None:
+    """Runtime YAML, templates, pytest config, runner scripts, and cassettes must trigger tests."""
+    workflow = yaml.safe_load(
+        Path(".github/workflows/ci-with-devcontainer.yml").read_text(encoding="utf-8")
+    )
+    detect_steps = workflow["jobs"]["detect-changes"]["steps"]
+    filter_step = next(step for step in detect_steps if step.get("id") == "filter")
+    filters = yaml.safe_load(filter_step["with"]["filters"])
+
+    assert {
+        "defaults.yaml",
+        "prompts.yaml",
+        "pytest.ini",
+        "scripts/run_pytest_*.py",
+        "scripts/memory_gate.py",
+        "src/family_assistant/templates/**",
+        "src/family_assistant/skills/**",
+    } <= set(filters["backend_source"])
+    assert {
+        "tests/**/*.py",
+        "tests/data/**",
+        "tests/fixtures/**",
+        "tests/cassettes/**",
+    } <= set(filters["backend_tests_unit"])
+    assert "src/family_assistant/templates/**" in filters["web_api"]
+
+
+def test_backend_jobs_always_upload_compact_reports_and_joblogs() -> None:
+    """Passing backend runs must retain compact JSON reports and shard joblogs."""
+    workflow = yaml.safe_load(
+        Path(".github/workflows/ci-with-devcontainer.yml").read_text(encoding="utf-8")
+    )
+    for job_name in ("test-backend", "test-backend-postgres"):
+        upload_step = next(
+            step
+            for step in workflow["jobs"][job_name]["steps"]
+            if step["name"].startswith("Upload backend test results")
+        )
+        assert upload_step["if"] == "always()"
+        upload_path = upload_step["with"]["path"]
+        assert ".pytest-adaptive/joblog.tsv" in upload_path
+        assert "report.json" in upload_path
+
+
 def _run_required_check(results: dict[str, str]) -> int:
     workflow = yaml.safe_load(
         Path(".github/workflows/ci-with-devcontainer.yml").read_text(encoding="utf-8")

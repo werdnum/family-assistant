@@ -260,7 +260,11 @@ def _write_shard_manifests(
     return shards_file
 
 
-def _merge_summary(reports: list[JsonObject], exit_code: int) -> JsonObject:
+def _merge_summary(
+    reports: list[JsonObject],
+    exit_code: int,
+    wall_duration: float | None = None,
+) -> JsonObject:
     merged_summary: dict[str, int] = {}
     tests: list[object] = []
     warnings: list[object] = []
@@ -287,7 +291,7 @@ def _merge_summary(reports: list[JsonObject], exit_code: int) -> JsonObject:
         if isinstance(report_duration, int | float):
             duration += report_duration
 
-    return {
+    merged: JsonObject = {
         "created": time.time(),
         "duration": duration,
         "exitcode": exit_code,
@@ -297,10 +301,16 @@ def _merge_summary(reports: list[JsonObject], exit_code: int) -> JsonObject:
         "tests": tests,
         "warnings": warnings,
     }
+    if wall_duration is not None:
+        merged["wall_duration"] = wall_duration
+    return merged
 
 
 def _write_merged_json_report(
-    report_file: Path, shard_reports_dir: Path, exit_code: int
+    report_file: Path,
+    shard_reports_dir: Path,
+    exit_code: int,
+    wall_duration: float | None = None,
 ) -> None:
     reports: list[JsonObject] = []
     for shard_report_file in sorted(shard_reports_dir.glob("shard-*.json")):
@@ -312,7 +322,10 @@ def _write_merged_json_report(
         report_file = _repo_root() / report_file
     report_file.parent.mkdir(parents=True, exist_ok=True)
     report_file.write_text(
-        json.dumps(_merge_summary(reports, exit_code), indent=2) + "\n",
+        json.dumps(
+            _merge_summary(reports, exit_code, wall_duration=wall_duration), indent=2
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -458,12 +471,15 @@ def main() -> int:
         f"batch_size={batch_size}, jobs={jobs}, load={load_limit}, "
         f"mem_threshold={mem_threshold or 'platform default'}, delay={delay}"
     )
+    run_start = time.monotonic()
     result = subprocess.run(command, check=False, cwd=_repo_root(), env=env)
+    wall_duration = time.monotonic() - run_start
     if json_report_file is not None:
         _write_merged_json_report(
             json_report_file,
             shard_reports_dir,
             result.returncode,
+            wall_duration=wall_duration,
         )
         # The merged report holds everything the shard reports did.
         shutil.rmtree(shard_reports_dir)
