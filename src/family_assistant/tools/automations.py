@@ -12,6 +12,7 @@ from family_assistant.actions import (
     assert_wake_llm_allowed,
     carry_wake_destination,
     threads_enabled,
+    validate_automation_action_config,
     validate_wake_destination,
     with_default_wake_destination,
 )
@@ -230,6 +231,11 @@ For script:
                     "trigger_config": {
                         "type": "object",
                         "description": "New trigger configuration (optional). For event automations: event_filter (object), condition_script (string or null). For schedule automations: recurrence_rule (string).",
+                    },
+                    "action_type": {
+                        "type": "string",
+                        "enum": ["wake_llm", "script"],
+                        "description": "New action type (optional): 'wake_llm' or 'script'",
                     },
                     "action_config": {
                         "type": "object",
@@ -539,6 +545,7 @@ async def create_automation_tool(
     async def create_automation() -> ToolResult:
         # Validate automation_type first
         validated_type = _validate_automation_type(automation_type)
+        validate_automation_action_config(action_type, action_config)
 
         # wake_llm actions do not honor the creating profile at execution time, so
         # a confined profile (allow_wake_llm disabled) must not create one (it
@@ -991,6 +998,7 @@ async def update_automation_tool(
     # ast-grep-ignore: no-dict-any - action config has varying keys per action type
     action_config: dict[str, Any] | None = None,
     description: str | None = None,
+    action_type: str | None = None,
 ) -> ToolResult:
     """
     Update an automation's configuration.
@@ -1002,6 +1010,7 @@ async def update_automation_tool(
         trigger_config: New trigger configuration (optional)
         action_config: New action configuration (optional)
         description: New description (optional)
+        action_type: New action type ('wake_llm' or 'script', optional)
 
     Returns:
         ToolResult with success or error message and structured data
@@ -1009,6 +1018,10 @@ async def update_automation_tool(
 
     async def update_automation() -> ToolResult:
         type_param = _validate_automation_type(automation_type)
+        if action_type is not None and action_type not in {"wake_llm", "script"}:
+            raise ValueError(
+                f"Invalid action_type: {action_type}. Must be 'wake_llm' or 'script'"
+            )
 
         # Verify exists
         existing = await exec_context.db_context.automations.get_by_id(
@@ -1040,48 +1053,59 @@ async def update_automation_tool(
             )
             return ToolResult(text=f"Error: {error_msg}", data={"error": error_msg})
 
+        target_action_type = (
+            action_type if action_type is not None else str(existing.action_type)
+        )
+        action_type_changing = target_action_type != str(existing.action_type)
+
         # A profile that may not wake the LLM must not keep, retarget or
-        # reschedule an existing wake_llm automation either (the ownership check
-        # above still permits same-profile and legacy unstamped automations, and
-        # an action_config update re-stamps provenance to this profile).
-        if existing.action_type == "wake_llm":
+        # reschedule an existing wake_llm automation, nor convert a script into
+        # wake_llm (the ownership check above still permits same-profile and
+        # legacy unstamped automations, and an action update re-stamps
+        # provenance to this profile).
+        if existing.action_type == "wake_llm" or target_action_type == "wake_llm":
             try:
                 assert_wake_llm_allowed("wake_llm", exec_context.allow_wake_llm)
             except WakeLlmProfileError as err:
                 return ToolResult(text=f"Error: {err}", data={"error": str(err)})
 
-        # When a script automation's action_config (and therefore its script) is
-        # being changed, validate the new config and its script against the
-        # updating profile's tools and re-stamp creator provenance, so the
-        # updated script is validated and executed under the same (updating)
-        # profile. wake_llm action_config edits are not scripts and skip the
-        # script validators.
+        # When action_type or action_config is being changed, validate the
+        # resulting config and its script against the updating profile's tools
+        # and re-stamp creator provenance, so the updated script is validated
+        # and executed under the same (updating) profile. wake_llm action_config
+        # edits are not scripts and skip the script validators.
         restamp_profile_id: str | None = None
         restamp_user_id: str | None = None
         updated_config: dict[str, object] | None = None
-        if action_config is not None:
+        if action_config is not None or action_type_changing:
+            candidate_config = (
+                action_config
+                if action_config is not None
+                else dict(existing.action_config or {})
+            )
+            validate_automation_action_config(target_action_type, candidate_config)
             restamp_profile_id = exec_context.processing_profile_id
             restamp_user_id = exec_context.user_id
             validate_wake_destination(
-                existing.action_type,
-                action_config,
+                target_action_type,
+                candidate_config,
                 interface_type=existing.interface_type,
                 owner_user_id=restamp_user_id or existing.created_by_user_id,
                 threads_enabled=threads_enabled(exec_context.processing_service),
             )
             updated_config = carry_wake_destination(
-                action_config, existing.action_config
+                candidate_config, existing.action_config
             )
-            if existing.action_type == "script":
+            if target_action_type == "script":
                 script_error = await validate_script_action_config(
-                    exec_context.db_context, action_config
+                    exec_context.db_context, candidate_config
                 )
                 if script_error:
                     return ToolResult(
                         text=f"Error: {script_error}", data={"error": script_error}
                     )
                 validation_error = await validate_action_scripts(
-                    exec_context, action_config
+                    exec_context, candidate_config
                 )
                 if validation_error:
                     return ToolResult(
@@ -1151,6 +1175,7 @@ async def update_automation_tool(
                 condition_script=condition_script,
                 processing_profile_id=restamp_profile_id,
                 created_by_user_id=restamp_user_id,
+                action_type=target_action_type if action_type_changing else None,
             )
 
         else:  # schedule
@@ -1170,6 +1195,9 @@ async def update_automation_tool(
                 update_kwargs["recurrence_rule"] = recurrence_rule
             if updated_config is not None:
                 update_kwargs["action_config"] = updated_config
+            if action_type_changing:
+                update_kwargs["action_type"] = target_action_type
+            if updated_config is not None or action_type_changing:
                 if restamp_profile_id is not None:
                     update_kwargs["processing_profile_id"] = restamp_profile_id
                 if restamp_user_id is not None:

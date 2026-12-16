@@ -1,17 +1,19 @@
 """CRUD operations for automations (create, list, get, update, delete)."""
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.config_models import AppConfig, KeychuteConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.storage.database import Database
+from family_assistant.storage.events import event_listeners_table
 from family_assistant.storage.tasks import tasks_table
 from family_assistant.tools.automations import (
     create_automation_tool,
@@ -1632,24 +1634,28 @@ async def test_get_automation_reports_nested_action_type_script_and_script_code(
     db_engine: AsyncEngine,
 ) -> None:
     """Regression: get_automation must not report Action: wake_llm or omit script_code
-    when action_config holds action_type='script' and script_code while the top-level
-    column is 'wake_llm'."""
+    when a legacy row has action_config holding action_type='script' and script_code
+    while the top-level column is 'wake_llm'."""
     db_ctx = Database(engine=db_engine)
     script_code = "if event.get('state') == 'on':\n    pass\n"
-    listener_id = await db_ctx.events.create_event_listener(
-        name="Guardrailed Script Listener",
-        source_id="home_assistant",
-        match_conditions={"entity_id": "light.kitchen"},
-        conversation_id="nested_action_type_conv",
-        action_type="wake_llm",
-        action_config=cast(
-            "ActionConfig",
-            {
+    stmt = (
+        insert(event_listeners_table)
+        .values(
+            name="Guardrailed Script Listener",
+            source_id="home_assistant",
+            match_conditions={"entity_id": "light.kitchen"},
+            conversation_id="nested_action_type_conv",
+            action_type="wake_llm",
+            action_config={
                 "action_type": "script",
                 "script_code": script_code,
             },
-        ),
+            created_at=datetime.now(UTC),
+            daily_executions=0,
+        )
+        .returning(event_listeners_table.c.id)
     )
+    listener_id = (await db_ctx.execute(stmt)).scalar_one()
     exec_context = _exec_context_with_profile(
         db_ctx,
         conversation_id="nested_action_type_conv",
@@ -1682,23 +1688,27 @@ async def test_get_automation_reports_nested_action_type_script_and_script_code(
 async def test_get_automation_reports_nested_action_type_script_name_and_parameters(
     db_engine: AsyncEngine,
 ) -> None:
-    """get_automation displays script_name and parameters when action_config carries action_type='script'."""
+    """get_automation displays script_name and parameters when legacy action_config carries action_type='script'."""
     db_ctx = Database(engine=db_engine)
-    listener_id = await db_ctx.events.create_event_listener(
-        name="Nested Stored Script Listener",
-        source_id="home_assistant",
-        match_conditions={"entity_id": "sensor.temp"},
-        conversation_id="nested_stored_script_conv",
-        action_type="wake_llm",
-        action_config=cast(
-            "ActionConfig",
-            {
+    stmt = (
+        insert(event_listeners_table)
+        .values(
+            name="Nested Stored Script Listener",
+            source_id="home_assistant",
+            match_conditions={"entity_id": "sensor.temp"},
+            conversation_id="nested_stored_script_conv",
+            action_type="wake_llm",
+            action_config={
                 "action_type": "script",
                 "script_name": "guardrailed_script",
                 "parameters": {"threshold": 5},
             },
-        ),
+            created_at=datetime.now(UTC),
+            daily_executions=0,
+        )
+        .returning(event_listeners_table.c.id)
     )
+    listener_id = (await db_ctx.execute(stmt)).scalar_one()
     exec_context = _exec_context_with_profile(
         db_ctx,
         conversation_id="nested_stored_script_conv",
@@ -1729,14 +1739,21 @@ async def test_get_automation_displays_script_code_without_nested_action_type(
 ) -> None:
     """get_automation still displays script_code even if top-level is wake_llm and action_config has no action_type."""
     db_ctx = Database(engine=db_engine)
-    listener_id = await db_ctx.events.create_event_listener(
-        name="Script Code Without Nested Type",
-        source_id="home_assistant",
-        match_conditions={"entity_id": "sensor.door"},
-        conversation_id="script_code_no_nested_conv",
-        action_type="wake_llm",
-        action_config=cast("ActionConfig", {"script_code": "x = 42\n"}),
+    stmt = (
+        insert(event_listeners_table)
+        .values(
+            name="Script Code Without Nested Type",
+            source_id="home_assistant",
+            match_conditions={"entity_id": "sensor.door"},
+            conversation_id="script_code_no_nested_conv",
+            action_type="wake_llm",
+            action_config={"script_code": "x = 42\n"},
+            created_at=datetime.now(UTC),
+            daily_executions=0,
+        )
+        .returning(event_listeners_table.c.id)
     )
+    listener_id = (await db_ctx.execute(stmt)).scalar_one()
     exec_context = _exec_context_with_profile(
         db_ctx,
         conversation_id="script_code_no_nested_conv",
@@ -1754,3 +1771,189 @@ async def test_get_automation_displays_script_code_without_nested_action_type(
     assert "Action: wake_llm" in text.splitlines()
     assert "Script:\nx = 42\n" in text
     assert "action_config contains script fields" in text
+
+
+@pytest.mark.asyncio
+async def test_create_and_update_reject_action_type_inside_action_config(
+    db_engine: AsyncEngine,
+) -> None:
+    """Creating or updating an automation with action_type inside action_config is rejected."""
+    db_ctx = Database(engine=db_engine)
+    exec_context = _exec_context_with_profile(
+        db_ctx,
+        conversation_id="reject_nested_type_conv",
+        processing_profile_id="default_assistant",
+        user_id="user-1",
+    )
+
+    create_bad = await create_automation_tool(
+        exec_context=exec_context,
+        name="Bad Nested Create",
+        automation_type="event",
+        trigger_config={"event_source": "home_assistant", "event_filter": {}},
+        action_type="wake_llm",
+        action_config={"action_type": "script", "script_code": "x = 1\n"},
+    )
+    assert "Error:" in create_bad.get_text()
+    assert "must not contain 'action_type'" in create_bad.get_text()
+
+    create_wake_script = await create_automation_tool(
+        exec_context=exec_context,
+        name="Bad Wake With Script",
+        automation_type="event",
+        trigger_config={"event_source": "home_assistant", "event_filter": {}},
+        action_type="wake_llm",
+        action_config={"script_code": "x = 1\n"},
+    )
+    assert "Error:" in create_wake_script.get_text()
+    assert "cannot contain 'script_code'" in create_wake_script.get_text()
+
+    created = await create_automation_tool(
+        exec_context=exec_context,
+        name="Valid Wake Auto",
+        automation_type="event",
+        trigger_config={"event_source": "home_assistant", "event_filter": {}},
+        action_type="wake_llm",
+        action_config={"context": "Check door"},
+    )
+    created_data = created.get_data()
+    assert isinstance(created_data, dict)
+    auto_id = int(created_data["id"])
+
+    update_bad = await update_automation_tool(
+        exec_context=exec_context,
+        automation_id=auto_id,
+        automation_type="event",
+        action_config={"action_type": "script", "script_code": "x = 1\n"},
+    )
+    assert "Error:" in update_bad.get_text()
+    assert "must not contain 'action_type'" in update_bad.get_text()
+
+    update_wake_script = await update_automation_tool(
+        exec_context=exec_context,
+        automation_id=auto_id,
+        automation_type="event",
+        action_config={"script_code": "x = 1\n"},
+    )
+    assert "Error:" in update_wake_script.get_text()
+    assert "cannot contain 'script_code'" in update_wake_script.get_text()
+
+
+@pytest.mark.asyncio
+async def test_update_automation_converts_action_type_with_validation(
+    db_engine: AsyncEngine,
+) -> None:
+    """update_automation supports top-level action_type changes for event and schedule automations."""
+    db_ctx = Database(engine=db_engine)
+    exec_context = _exec_context_with_profile(
+        db_ctx,
+        conversation_id="convert_action_type_conv",
+        processing_profile_id="default_assistant",
+        user_id="user-1",
+    )
+
+    created_event = await create_automation_tool(
+        exec_context=exec_context,
+        name="Convert Event Auto",
+        automation_type="event",
+        trigger_config={"event_source": "home_assistant", "event_filter": {}},
+        action_type="wake_llm",
+        action_config={"context": "Door opened"},
+    )
+    event_data = created_event.get_data()
+    assert isinstance(event_data, dict)
+    event_id = int(event_data["id"])
+
+    # Converting wake_llm -> script rejects invalid script syntax
+    bad_script = await update_automation_tool(
+        exec_context=exec_context,
+        automation_id=event_id,
+        automation_type="event",
+        action_type="script",
+        action_config={"script_code": "def broken(:\n"},
+    )
+    assert "Error:" in bad_script.get_text()
+
+    # Converting wake_llm -> script succeeds with valid script_code
+    good_script = await update_automation_tool(
+        exec_context=exec_context,
+        automation_id=event_id,
+        automation_type="event",
+        action_type="script",
+        action_config={"script_code": "x = 1\n"},
+    )
+    good_data = good_script.get_data()
+    assert isinstance(good_data, dict)
+    assert good_data.get("success") is True
+
+    fetched = await get_automation_tool(
+        exec_context=exec_context,
+        automation_id=event_id,
+        automation_type="event",
+    )
+    assert "Action: script" in fetched.get_text()
+    assert "Script:\nx = 1\n" in fetched.get_text()
+    assert "Warning:" not in fetched.get_text()
+
+    # Converting schedule wake_llm -> script also rebuilds its pending task
+    created_sched = await create_automation_tool(
+        exec_context=exec_context,
+        name="Convert Schedule Auto",
+        automation_type="schedule",
+        trigger_config={"recurrence_rule": "FREQ=DAILY;BYHOUR=7;BYMINUTE=0"},
+        action_type="wake_llm",
+        action_config={"context": "Morning check"},
+    )
+    sched_data = created_sched.get_data()
+    assert isinstance(sched_data, dict)
+    sched_id = int(sched_data["id"])
+
+    converted_sched = await update_automation_tool(
+        exec_context=exec_context,
+        automation_id=sched_id,
+        automation_type="schedule",
+        action_type="script",
+        action_config={"script_code": "y = 2\n"},
+    )
+    converted_data = converted_sched.get_data()
+    assert isinstance(converted_data, dict)
+    assert converted_data.get("success") is True
+
+    rows = await db_ctx.fetch_all(
+        select(tasks_table).where(
+            (tasks_table.c.status == "pending")
+            & (tasks_table.c.task_id.like(f"sched_auto_{sched_id}_%"))
+        )
+    )
+    assert len(rows) == 1
+    assert rows[0]["task_type"] == "script_execution"
+    assert rows[0]["payload"]["script_code"] == "y = 2\n"
+
+    # Confined profile (allow_wake_llm=False) cannot convert script -> wake_llm
+    confined_ctx = ToolExecutionContext(
+        interface_type="web",
+        conversation_id="convert_action_type_conv",
+        user_name="test_user",
+        turn_id="test_turn",
+        db_context=db_ctx,
+        processing_service=None,
+        clock=None,
+        plugins=None,
+        event_sources=None,
+        attachment_registry=None,
+        timezone=ZoneInfo("UTC"),
+        processing_profile_id="default_assistant",
+        user_id="user-1",
+        allow_wake_llm=False,
+        credential_resolvers=None,
+        api_backend=None,
+    )
+    denied = await update_automation_tool(
+        exec_context=confined_ctx,
+        automation_id=event_id,
+        automation_type="event",
+        action_type="wake_llm",
+        action_config={"context": "Try to escape"},
+    )
+    assert "Error:" in denied.get_text()
+    assert "allow_wake_llm" in denied.get_text()

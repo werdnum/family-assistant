@@ -175,6 +175,27 @@ async def test_an_unchanged_field_restated_in_full_is_not_a_change(
 
 
 @pytest.mark.asyncio
+async def test_changing_action_type_is_included_in_diff(
+    db_engine: AsyncEngine,
+) -> None:
+    automation_id = await _create(db_engine, tracker=InMemoryTurnTaintTracker())
+
+    change = await describe_automation_update(
+        Database(engine=db_engine),
+        {
+            "automation_id": automation_id,
+            "automation_type": "schedule",
+            "action_type": "script",
+            "action_config": {"script_code": "x = 1\n"},
+        },
+    )
+
+    assert change is not None
+    assert "-wake_llm" in change.diff_text
+    assert "+script" in change.diff_text
+
+
+@pytest.mark.asyncio
 async def test_a_missing_automation_has_no_change(db_engine: AsyncEngine) -> None:
     assert (
         await describe_automation_update(

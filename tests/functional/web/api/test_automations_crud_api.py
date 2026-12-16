@@ -643,3 +643,54 @@ class TestScheduleAutomationsAPI:
         )
         assert enable_response.status_code == 200
         assert enable_response.json()["enabled"] is True
+
+    async def test_rejects_nested_action_type_and_supports_top_level_action_type_update(
+        self, api_test_client: AsyncClient
+    ) -> None:
+        """API rejects action_type inside action_config and supports top-level action_type on PATCH."""
+        bad_create = await api_test_client.post(
+            "/api/automations/event",
+            json={
+                "name": "API Nested Action Type Reject",
+                "source_id": "home_assistant",
+                "match_conditions": {},
+                "action_type": "wake_llm",
+                "action_config": {"action_type": "script", "script_code": "x = 1\n"},
+                "conversation_id": "test_api",
+            },
+        )
+        assert bad_create.status_code == 400
+        assert "action_type" in bad_create.json()["detail"]
+
+        created = await api_test_client.post(
+            "/api/automations/event",
+            json={
+                "name": "API Action Type Convert",
+                "source_id": "home_assistant",
+                "match_conditions": {},
+                "action_type": "wake_llm",
+                "action_config": {"context": "Initial wake"},
+                "conversation_id": "test_api",
+            },
+        )
+        assert created.status_code == 200
+        auto_id = created.json()["id"]
+
+        bad_patch = await api_test_client.patch(
+            f"/api/automations/event/{auto_id}",
+            json={
+                "action_config": {"action_type": "script", "script_code": "x = 1\n"},
+            },
+        )
+        assert bad_patch.status_code == 400
+
+        converted = await api_test_client.patch(
+            f"/api/automations/event/{auto_id}",
+            json={
+                "action_type": "script",
+                "action_config": {"script_code": "x = 1\n"},
+            },
+        )
+        assert converted.status_code == 200
+        assert converted.json()["action_type"] == "script"
+        assert converted.json()["action_config"]["script_code"] == "x = 1\n"

@@ -58,6 +58,9 @@ async def describe_automation_update(
         return None
 
     diffs: list[str | None] = []
+    action_type = arguments.get("action_type")
+    if isinstance(action_type, str):
+        diffs.append(field_diff("action_type", existing.action_type, action_type))
     description = arguments.get("description")
     if description is not None:
         diffs.append(field_diff("description", existing.description, description))
