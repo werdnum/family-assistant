@@ -199,17 +199,9 @@ async def test_empty_state_display(web_test_fixture_readonly: WebTestFixture) ->
     # Navigate to notes list
     await notes_page.navigate_to_notes_list()
 
-    # Check if we have any notes
-    note_count = await notes_page.get_note_count()
-
-    if note_count == 0:
-        # Verify empty state is visible
-        assert await notes_page.is_empty_state_visible()
-    else:
-        # If there are existing notes, create a new test that cleans them up first
-        # For now, just verify that notes are displayed
-        assert note_count > 0
-        assert not await notes_page.is_empty_state_visible()
+    # Require an empty database so this never passes without verifying empty state
+    assert await notes_page.get_note_count() == 0
+    assert await notes_page.is_empty_state_visible()
 
 
 @pytest.mark.playwright

@@ -30,6 +30,14 @@ organized by feature area, not by implementation.
   `no-asyncio-sleep-in-tests`, `no-time-sleep-in-tests`, and `no-playwright-wait-for-timeout`; use
   `# ast-grep-ignore: <rule>` with a reason for the rare genuine exception.
 
+- **Justify fixture cost and prove bug-fix detection.** State the concrete failure a new test
+  protects against, and prefer the lowest boundary (`actual_app` / `ASGITransport` / repository over
+  Playwright) unless browser interaction, UI state, or end-to-end wiring requires it. For bug fixes,
+  confirm the new regression test fails on the unfixed implementation for the intended assertion
+  (not merely due to missing imports), and avoid conditional `if/else` fallback branches that let a
+  test pass without exercising its target invariant. When weakening or deleting assertions, record
+  what retained test still catches the fault.
+
 ## Finding Flaky Tests
 
 Use pytest-flakefinder rather than a shell loop:

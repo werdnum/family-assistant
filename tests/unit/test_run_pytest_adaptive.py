@@ -192,3 +192,20 @@ def test_browser_batches_respect_a_smaller_explicit_target() -> None:
         nodeids[2:4],
         nodeids[4:],
     ]
+
+
+def test_merge_summary_records_wall_duration_separately_from_shard_sum() -> None:
+    runner = _load_runner_module()
+    merged = runner._merge_summary(
+        [
+            {"duration": 12.5, "summary": {"passed": 2}, "tests": [{"nodeid": "a"}]},
+            {"duration": 15.0, "summary": {"passed": 3}, "tests": [{"nodeid": "b"}]},
+        ],
+        exit_code=0,
+        wall_duration=16.25,
+    )
+
+    assert merged["duration"] == 27.5
+    assert merged["wall_duration"] == 16.25
+    assert merged["summary"] == {"passed": 5}
+    assert merged["tests"] == [{"nodeid": "a"}, {"nodeid": "b"}]

@@ -106,21 +106,39 @@ jobs:
               - 'frontend/**/__tests__/**'
             backend_source:
               - 'src/**/*.py'
+              - 'src/family_assistant/templates/**'
+              - 'src/family_assistant/skills/**'
+              - 'src/family_assistant/eval/**'
+              - 'src/family_assistant/web/resources/**'
+              - 'src/family_assistant/static/**'
               - 'alembic/**'
               - 'alembic.ini'
+              - 'defaults.yaml'
+              - 'prompts.yaml'
+              - 'pytest.ini'
+              - 'scripts/run_pytest_*.py'
+              - 'scripts/memory_gate.py'
             backend_tests_unit:
               - 'tests/**/*.py'
+              - 'tests/data/**'
+              - 'tests/fixtures/**'
+              - 'tests/cassettes/**'
             # Browser tests live under ui/, and their fixtures in the conftest
             # files above them, so a single-level test_*.py glob misses both.
             backend_tests_playwright:
               - 'tests/functional/web/**'
               - 'tests/functional/conftest.py'
               - 'tests/conftest.py'
+              - 'tests/helpers.py'
+              - 'tests/mocks/**'
+              - 'pytest.ini'
+              - 'scripts/run_pytest_*.py'
             ci_workflow:
               - '.github/workflows/ci-*.yml'
               - '.github/actions/**'
             web_api:
               - 'src/family_assistant/web/**/*.py'
+              - 'src/family_assistant/templates/**'
             dockerfile_changes:
               - 'Dockerfile'
               - '.devcontainer/Dockerfile'
@@ -500,12 +518,14 @@ jobs:
           PY
       - name: Upload backend test results (${{ matrix.title }})
         uses: actions/upload-artifact@v7
-        # Successful runs keep the summary above; retain full diagnostics for
-        # failures and cancellations (including timeouts) for seven days.
-        if: failure() || cancelled()
+        # Retain compact per-test outcomes/timings (passing logs stripped in
+        # conftest.py) and adaptive shard joblogs for 1 day on success, 7 on failure.
+        if: always()
         with:
           name: backend-test-artifacts-${{ matrix.suite }}-${{ github.run_id }}
-          path: test-results/backend-${{ matrix.suite }}-report.json
+          path: |
+            test-results/backend-${{ matrix.suite }}-report.json
+            .pytest-adaptive/joblog.tsv
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: ignore
   test-backend-postgres:
@@ -631,12 +651,14 @@ jobs:
           PY
       - name: Upload backend test results (PostgreSQL)
         uses: actions/upload-artifact@v7
-        # Successful runs keep the summary above; retain full diagnostics for
-        # failures and cancellations (including timeouts) for seven days.
-        if: failure() || cancelled()
+        # Retain compact per-test outcomes/timings (passing logs stripped in
+        # conftest.py) and adaptive shard joblogs for 1 day on success, 7 on failure.
+        if: always()
         with:
           name: backend-test-artifacts-postgres-${{ github.run_id }}
-          path: test-results/backend-postgres-report.json
+          path: |
+            test-results/backend-postgres-report.json
+            .pytest-adaptive/joblog.tsv
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: ignore
 
