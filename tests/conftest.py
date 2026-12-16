@@ -40,7 +40,7 @@ except ImportError:
         pgserver = None  # type: ignore[assignment]
 from caldav.lib import error as caldav_error  # Import the error module
 from passlib.hash import bcrypt
-from sqlalchemy import text
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 import family_assistant.storage.tasks as tasks_module
@@ -207,6 +207,23 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         else:
             # Regular tests get all selected backends
             metafunc.parametrize("db_engine", db_backends, indirect=True)
+
+    # `alembic_engine` is an empty database for migration tests, one per
+    # selected backend. The PostgreSQL parameter carries the `postgres` marker so
+    # `-m 'not postgres'` deselects it.
+    if "alembic_engine" in metafunc.fixturenames:
+        metafunc.parametrize(
+            "alembic_engine",
+            [
+                pytest.param(
+                    backend,
+                    marks=[pytest.mark.postgres] if backend == "postgres" else [],
+                    id=backend,
+                )
+                for backend in _selected_db_backends(metafunc.config)
+            ],
+            indirect=True,
+        )
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
@@ -727,6 +744,87 @@ def postgres_schema_template(
 
     if built:
         asyncio.run(_drop_postgres_database(admin_url, template_name))
+
+
+def _sqlite_alembic_engine() -> Generator[Engine]:
+    """Yield a sync SQLite engine over an empty temporary database file."""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        db_path = tmp.name
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        if os.path.exists(db_path):
+            os.unlink(db_path)
+
+
+def _postgres_alembic_engine(
+    postgres_container: ContainerProtocol,
+) -> Generator[Engine]:
+    """Yield a sync PostgreSQL engine over a freshly created empty database.
+
+    pytest-alembic drives migrations through ``alembic/env.py``, which runs the
+    injected engine synchronously, so this hands it a sync (psycopg) engine
+    rather than the app's asyncpg engine. A unique empty database is created for
+    isolation and dropped on teardown.
+    """
+    admin_url = postgres_container.get_connection_url().replace(
+        "postgresql://", "postgresql+psycopg://", 1
+    )
+    unique_db_name = f"test_alembic_{uuid.uuid4().hex[:12]}"
+
+    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{unique_db_name}"'))
+    finally:
+        admin_engine.dispose()
+
+    # Preserve any Unix-socket query parameters (?host=/tmp/...) from pgserver.
+    if "?" in admin_url:
+        base_url, query_params = admin_url.rsplit("?", 1)
+        db_part = base_url.rsplit("/", 1)[0]
+        test_db_url = f"{db_part}/{unique_db_name}?{query_params}"
+    else:
+        test_db_url = admin_url.rsplit("/", 1)[0] + f"/{unique_db_name}"
+
+    engine = create_engine(test_db_url)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+        try:
+            with admin_engine.connect() as conn:
+                conn.execute(
+                    text(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                        "WHERE datname = :dbname AND pid <> pg_backend_pid()"
+                    ),
+                    {"dbname": unique_db_name},
+                )
+                conn.execute(text(f'DROP DATABASE IF EXISTS "{unique_db_name}"'))
+        finally:
+            admin_engine.dispose()
+
+
+@pytest.fixture
+def alembic_engine(request: pytest.FixtureRequest) -> Generator[Engine]:
+    """Provide an empty database engine for migration tests, per backend.
+
+    pytest-alembic uses it, and so can any test that drives ``alembic upgrade``
+    itself. The backend ("sqlite" or "postgres") is injected by ``pytest_generate_tests``
+    based on the ``--db``/``--postgres`` selection. PostgreSQL reuses the
+    session-scoped ``postgres_container`` fixture (pgserver or
+    ``TEST_DATABASE_URL``).
+    """
+    if request.param == "sqlite":
+        yield from _sqlite_alembic_engine()
+    else:
+        postgres_container = request.getfixturevalue("postgres_container")
+        yield from _postgres_alembic_engine(postgres_container)
 
 
 @pytest_asyncio.fixture(

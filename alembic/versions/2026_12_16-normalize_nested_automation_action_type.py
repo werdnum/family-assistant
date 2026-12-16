@@ -37,6 +37,12 @@ depends_on: str | Sequence[str] | None = None
 
 _LIVE_TASK_STATUSES = ("pending", "processing", "failed")
 
+# Both tables store ``action_type`` in the shared PostgreSQL ``eventactiontype``
+# enum. Declaring the column as ``sa.String`` makes asyncpg bind ``$1::VARCHAR``,
+# which PostgreSQL refuses to assign to an enum column.
+# ``sa.table`` emits no DDL, so this never creates the type.
+_ACTION_TYPE_ENUM = sa.Enum("wake_llm", "script", name="eventactiontype")
+
 _event_listeners_table = sa.table(
     "event_listeners",
     sa.column("id", sa.Integer),
@@ -44,7 +50,7 @@ _event_listeners_table = sa.table(
     sa.column("description", sa.Text),
     sa.column("source_id", sa.String),
     sa.column("match_conditions", sa.JSON),
-    sa.column("action_type", sa.String),
+    sa.column("action_type", _ACTION_TYPE_ENUM),
     sa.column("action_config", sa.JSON),
     sa.column("condition_script", sa.Text),
     sa.column("definition_record", sa.JSON),
@@ -56,7 +62,7 @@ _schedule_automations_table = sa.table(
     sa.column("name", sa.String),
     sa.column("description", sa.Text),
     sa.column("recurrence_rule", sa.String),
-    sa.column("action_type", sa.String),
+    sa.column("action_type", _ACTION_TYPE_ENUM),
     sa.column("action_config", sa.JSON),
     sa.column("conversation_id", sa.String),
     sa.column("interface_type", sa.String),
