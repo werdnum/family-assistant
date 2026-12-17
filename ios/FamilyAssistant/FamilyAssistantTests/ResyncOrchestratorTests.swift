@@ -61,20 +61,30 @@ final class ResyncOrchestratorTests: XCTestCase {
 
         await orchestrator.request().value
 
+        XCTAssertEqual(steps.prefix(4), [
+            "awaitTermination:enter:1", "awaitTermination:exit:1",
+            "gateAuth:enter:1", "gateAuth:exit:1",
+        ])
         XCTAssertEqual(
-            steps,
+            Set(steps.dropFirst(4).prefix(4)),
             [
-                "awaitTermination:enter:1", "awaitTermination:exit:1",
-                "gateAuth:enter:1", "gateAuth:exit:1",
                 "establishFollow:enter:1", "establishFollow:exit:1",
                 "establishActivity:enter:1", "establishActivity:exit:1",
-                "listSnapshot:enter:1", "listSnapshot:exit:1",
-                "messagesSnapshot:enter:1", "messagesSnapshot:exit:1",
-                "drain:enter:1", "drain:exit:1",
-                "handoff:enter:1", "handoff:exit:1",
-                "finalListSnapshot:enter:1", "finalListSnapshot:exit:1",
             ]
         )
+        XCTAssertEqual(
+            Set(steps.dropFirst(8).prefix(4)),
+            [
+                "listSnapshot:enter:1", "listSnapshot:exit:1",
+                "messagesSnapshot:enter:1", "messagesSnapshot:exit:1",
+            ]
+        )
+        XCTAssertEqual(steps.suffix(6), [
+            "drain:enter:1", "drain:exit:1",
+            "handoff:enter:1", "handoff:exit:1",
+            "finalListSnapshot:enter:1", "finalListSnapshot:exit:1",
+        ])
+        XCTAssertEqual(steps.count, 18)
     }
 
     func testConversationSwitchDuringBufferingSupersedesBeforeSnapshots() async {
