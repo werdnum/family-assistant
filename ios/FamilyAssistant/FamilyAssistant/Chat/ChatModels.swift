@@ -1735,6 +1735,7 @@ struct ChatConversationMessagesResponse: Decodable {
     /// request asks for it (`include_conversation_profile`). For a thread it is
     /// the thread's own profile.
     let latestUserProfileID: String?
+    let conversationModelTier: String?
     let conversationKind: ChatConversationKind?
     let thread: ChatThreadSummary?
     /// What a share link shows: `conversation` or `message`. Sent only by the
@@ -1753,6 +1754,7 @@ struct ChatConversationMessagesResponse: Decodable {
         case hasMoreAfter = "has_more_after"
         case activeTurns = "active_turns"
         case latestUserProfileID = "latest_user_profile_id"
+        case conversationModelTier = "conversation_model_tier"
         case conversationKind = "conversation_kind"
         case thread
         case browserView = "browser_view"
@@ -1768,6 +1770,7 @@ struct ChatConversationMessagesResponse: Decodable {
         hasMoreAfter = try container.decodeIfPresent(Bool.self, forKey: .hasMoreAfter) ?? false
         activeTurns = try container.decodeIfPresent([ChatActiveTurnInfo].self, forKey: .activeTurns) ?? []
         latestUserProfileID = try container.decodeIfPresent(String.self, forKey: .latestUserProfileID)
+        conversationModelTier = try container.decodeIfPresent(String.self, forKey: .conversationModelTier)
         conversationKind = ChatConversationKind(
             rawValue: try container.decodeIfPresent(String.self, forKey: .conversationKind)
         )

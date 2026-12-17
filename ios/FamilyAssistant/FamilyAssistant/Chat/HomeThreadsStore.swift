@@ -343,12 +343,45 @@ final class HomeThreadsStore {
         }
     }
 
+    func refreshRecentConversations() async {
+        isLoadingConversations = true
+        defer { isLoadingConversations = false }
+        do {
+            let recent = try await apiClient.listRecentOrdinaryConversations()
+            let recentIDs = Set(recent.map(\.conversationID))
+            let untouched = conversations.filter { !recentIDs.contains($0.conversationID) }
+            conversations = (recent + untouched).sorted { $0.lastTimestamp > $1.lastTimestamp }
+            conversationsRefreshFailed = false
+        } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
+            conversationsRefreshFailed = true
+            errorReporter.report(error, component: "Chat.recentOrdinaryConversations")
+        }
+    }
+
     /// Refresh on an activity ping: a thread run starting or ending, or any
     /// conversation of the caller's changing.
     func refreshForActivity() async {
-        await refreshThreads()
         if listsConversations {
-            await refreshConversations()
+            async let threadsRefresh: Void = refreshThreads()
+            async let conversationsRefresh: Void = refreshConversations()
+            _ = await (threadsRefresh, conversationsRefresh)
+        } else {
+            await refreshThreads()
+        }
+    }
+
+    /// Incremental refresh after resync handoff or an activity ping, fetching
+    /// only the most recent page of ordinary conversations when listed.
+    func refreshRecentForActivity() async {
+        if listsConversations {
+            async let threadsRefresh: Void = refreshThreads()
+            async let conversationsRefresh: Void = refreshRecentConversations()
+            _ = await (threadsRefresh, conversationsRefresh)
+        } else {
+            await refreshThreads()
         }
     }
 

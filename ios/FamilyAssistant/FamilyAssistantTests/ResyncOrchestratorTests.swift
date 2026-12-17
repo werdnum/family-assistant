@@ -61,26 +61,57 @@ final class ResyncOrchestratorTests: XCTestCase {
 
         await orchestrator.request().value
 
+        XCTAssertEqual(steps.prefix(4), [
+            "awaitTermination:enter:1", "awaitTermination:exit:1",
+            "gateAuth:enter:1", "gateAuth:exit:1",
+        ])
         XCTAssertEqual(
-            steps,
+            Set(steps.dropFirst(4).prefix(4)),
             [
-                "awaitTermination:enter:1", "awaitTermination:exit:1",
-                "gateAuth:enter:1", "gateAuth:exit:1",
                 "establishFollow:enter:1", "establishFollow:exit:1",
                 "establishActivity:enter:1", "establishActivity:exit:1",
-                "listSnapshot:enter:1", "listSnapshot:exit:1",
-                "messagesSnapshot:enter:1", "messagesSnapshot:exit:1",
-                "drain:enter:1", "drain:exit:1",
-                "handoff:enter:1", "handoff:exit:1",
-                "finalListSnapshot:enter:1", "finalListSnapshot:exit:1",
             ]
         )
+        XCTAssertEqual(
+            Set(steps.dropFirst(8).prefix(4)),
+            [
+                "listSnapshot:enter:1", "listSnapshot:exit:1",
+                "messagesSnapshot:enter:1", "messagesSnapshot:exit:1",
+            ]
+        )
+        XCTAssertEqual(steps.suffix(6), [
+            "drain:enter:1", "drain:exit:1",
+            "handoff:enter:1", "handoff:exit:1",
+            "finalListSnapshot:enter:1", "finalListSnapshot:exit:1",
+        ])
+        XCTAssertEqual(steps.count, 18)
+    }
+
+    func testConversationSwitchDuringBufferingSupersedesBeforeSnapshots() async {
+        // A switch during stream establishment supersedes before Step 5 starts,
+        // so the stale conversation is never snapshotted.
+        let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-a")
+        host.onEstablishFollow = { [weak host] in
+            if host?.followEstablishCount == 1 {
+                host?.selectedConversationID = "conv-b"
+            }
+        }
+        let orchestrator = ResyncOrchestrator(host: host)
+
+        await orchestrator.request().value
+
+        XCTAssertEqual(host.messagesSnapshotConversationIDs, ["conv-b"])
+        XCTAssertEqual(host.restartStreamsCount, 1)
+        XCTAssertEqual(host.phaseFinishCount, 1)
     }
 
     func testConversationSwitchMidResyncSupersedesAndTargetsNewSelection() async {
-        // F4: a switch to another conversation during the list snapshot supersedes
-        // the attempt — the stale message snapshot is discarded AND a fresh resync
-        // targets the new selection (rather than restarting streams on the old one).
+        // F4: a switch to another conversation during Step 5 supersedes the attempt
+        // — buffered follow events are not drained and a fresh resync targets the
+        // new selection (rather than restarting streams on the old one). Note that
+        // because listSnapshot and messagesSnapshot run concurrently in Step 5,
+        // `conv-a`'s snapshot may start before the switch lands; the re-run must
+        // target `conv-b` and restart streams once.
         let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-a")
         host.onListSnapshot = { host in
             if host.listSnapshotCount == 1 {
@@ -92,9 +123,9 @@ final class ResyncOrchestratorTests: XCTestCase {
         await orchestrator.request().value
 
         XCTAssertEqual(
-            host.messagesSnapshotConversationIDs,
-            ["conv-b"],
-            "The re-run must snapshot the NEW conversation, never the stale one."
+            host.messagesSnapshotConversationIDs.last,
+            "conv-b",
+            "The re-run must snapshot the NEW conversation, never leave the old one active."
         )
         XCTAssertEqual(
             host.restartStreamsCount, 1,
@@ -132,30 +163,41 @@ final class ResyncOrchestratorTests: XCTestCase {
             "A selection switch mid-attempt must not drain the stale conversation's follow buffer."
         )
         XCTAssertEqual(
-            host.messagesSnapshotConversationIDs,
-            ["conv-b"],
+            host.messagesSnapshotConversationIDs.last,
+            "conv-b",
             "The re-run targets the new selection."
         )
     }
 
-    func testGenerationBumpMidResyncAbortsRemainingApply() async {
-        let host = FakeResyncHost(generation: 5, selectedConversationID: "conv-x")
-        // A background bump lands during the list snapshot: the newer generation
-        // owns state now, so neither the message snapshot nor the stream restart
-        // should run for this superseded resync.
-        host.onListSnapshot = { host in
+    func testGenerationBumpMidResyncAbortsBeforeSnapshotsWhenPreStep5AndAbortsAfterStep5() async {
+        let preSnapshotHost = FakeResyncHost(generation: 5, selectedConversationID: "conv-x")
+        // A background bump lands during stream establishment: Step 5 snapshots
+        // and stream restart must not run at all for this superseded resync.
+        preSnapshotHost.onEstablishFollow = { [weak preSnapshotHost] in
+            preSnapshotHost?.generation = 6
+        }
+        let preOrchestrator = ResyncOrchestrator(host: preSnapshotHost)
+        await preOrchestrator.request().value
+
+        XCTAssertEqual(preSnapshotHost.listSnapshotCount, 0)
+        XCTAssertTrue(preSnapshotHost.messagesSnapshotConversationIDs.isEmpty)
+        XCTAssertEqual(preSnapshotHost.restartStreamsCount, 0)
+        XCTAssertEqual(preSnapshotHost.phaseFinishCount, 1, "The syncing phase is always closed out.")
+
+        let midSnapshotHost = FakeResyncHost(generation: 5, selectedConversationID: "conv-x")
+        // A background bump lands during Step 5: neither buffered drain nor stream
+        // restart may run for this superseded resync.
+        midSnapshotHost.onListSnapshot = { host in
             if host.listSnapshotCount == 1 {
                 host.generation = 6
             }
         }
-        let orchestrator = ResyncOrchestrator(host: host)
+        let midOrchestrator = ResyncOrchestrator(host: midSnapshotHost)
+        await midOrchestrator.request().value
 
-        await orchestrator.request().value
-
-        XCTAssertEqual(host.listSnapshotCount, 1)
-        XCTAssertTrue(host.messagesSnapshotConversationIDs.isEmpty)
-        XCTAssertEqual(host.restartStreamsCount, 0)
-        XCTAssertEqual(host.phaseFinishCount, 1, "The syncing phase is always closed out.")
+        XCTAssertEqual(midSnapshotHost.listSnapshotCount, 1)
+        XCTAssertEqual(midSnapshotHost.restartStreamsCount, 0)
+        XCTAssertEqual(midSnapshotHost.phaseFinishCount, 1, "The syncing phase is always closed out.")
     }
 
     func testAuthRejectedMidResyncAbortsCleanlyWithoutRestartingStreams() async {
@@ -318,8 +360,8 @@ final class ResyncOrchestratorTests: XCTestCase {
             "A fresh resync must run to completion for the new generations."
         )
         XCTAssertEqual(
-            host.messagesSnapshotConversationIDs, ["conv-1"],
-            "The follow-up run applies the message snapshot the aborted one skipped."
+            host.messagesSnapshotConversationIDs.last, "conv-1",
+            "The follow-up run snapshots the selection under the new generations."
         )
         XCTAssertGreaterThanOrEqual(
             host.authGateCount, 2,
@@ -677,6 +719,85 @@ final class ResyncOrchestratorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(host.restartStreamsCount, 1)
     }
 
+    func testMessagesSnapshotRunsConcurrentlyWithSlowListSnapshot() async {
+        // A slow/blocked list snapshot (e.g. home/threads + ordinary pages over a
+        // high-RTT link) must never block the selected conversation's messages snapshot.
+        let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-1")
+        let listGate = AsyncGate()
+        host.onListSnapshotAsync = { _ in
+            await listGate.wait()
+        }
+        let orchestrator = ResyncOrchestrator(host: host)
+
+        let task = orchestrator.request()
+        try? await waitUntil {
+            host.listSnapshotCount == 1 && host.messagesSnapshotConversationIDs == ["conv-1"]
+        }
+        XCTAssertEqual(
+            host.messagesSnapshotConversationIDs,
+            ["conv-1"],
+            "messagesSnapshot must complete while listSnapshot is still in flight."
+        )
+
+        listGate.open()
+        await task.value
+        XCTAssertEqual(host.restartStreamsCount, 1)
+    }
+
+    func testEstablishFollowAndActivityStreamsRunConcurrently() async {
+        let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-1")
+        let followEntered = AsyncGate()
+        let activityEntered = AsyncGate()
+        let releaseBoth = AsyncGate()
+        host.onEstablishFollow = {
+            followEntered.open()
+            await releaseBoth.wait()
+        }
+        host.onEstablishActivity = {
+            activityEntered.open()
+            await releaseBoth.wait()
+        }
+        let orchestrator = ResyncOrchestrator(host: host)
+
+        let task = orchestrator.request()
+        await followEntered.wait()
+        await activityEntered.wait()
+        releaseBoth.open()
+        await task.value
+
+        XCTAssertEqual(host.followEstablishCount, 1)
+        XCTAssertEqual(host.activityEstablishCount, 1)
+        XCTAssertEqual(host.restartStreamsCount, 1)
+    }
+
+    func testDeadlineWhileListSnapshotRunningAfterMessagesFinishedReportsListSnapshot() async {
+        let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-1")
+        let neverFinishList = AsyncGate()
+        host.onListSnapshotAsync = { _ in
+            await neverFinishList.wait()
+        }
+        var breadcrumbs: [(component: String, extraData: [String: String])] = []
+        let orchestrator = ResyncOrchestrator(
+            host: host,
+            overallDeadlineSeconds: 0.05,
+            breadcrumb: { component, extraData in
+                breadcrumbs.append((component, extraData))
+            }
+        )
+
+        await orchestrator.request().value
+        neverFinishList.open()
+
+        XCTAssertEqual(host.messagesSnapshotConversationIDs, ["conv-1"])
+        XCTAssertTrue(
+            breadcrumbs.contains {
+                $0.component == "Chat.resyncStuck"
+                    && $0.extraData["last_step"] == "listSnapshot"
+            },
+            "When messagesSnapshot already exited, the stuck step must name listSnapshot."
+        )
+    }
+
     // MARK: - Helpers
 
     private static func tokenEvent(turnID: String, text: String) -> ChatStreamEvent {
@@ -791,6 +912,7 @@ private final class FakeResyncHost: ResyncHost {
     /// (e.g. to model the app backgrounding mid-gate by bumping `generation`).
     var onAuthGate: ((FakeResyncHost) async -> Void)?
     var onEstablishFollow: (() async -> Void)?
+    var onEstablishActivity: (() async -> Void)?
     private(set) var awaitTerminationCount = 0
     private(set) var authGateCount = 0
     private(set) var presentedAuthWallCount = 0
@@ -872,6 +994,7 @@ private final class FakeResyncHost: ResyncHost {
         generation _: Int
     ) async -> AsyncThrowingStream<ChatActivityStreamEvent, Error>? {
         activityEstablishCount += 1
+        await onEstablishActivity?()
         return activityStreamSource?.makeStream()
     }
 
@@ -892,6 +1015,11 @@ private final class FakeResyncHost: ResyncHost {
     }
 
     func applyMessagesSnapshot(conversationID: String) async {
+        // Mirror `ChatViewModel`'s selection guard so a conversation switch during
+        // concurrent Step 5 snapshots discards the stale selection's snapshot.
+        guard selectedConversationID == conversationID else {
+            return
+        }
         messagesSnapshotConversationIDs.append(conversationID)
     }
 

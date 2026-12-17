@@ -89,6 +89,10 @@ struct ChatAPIClient {
     /// Receives the timing of the requests a send depends on.
     var requestTimingObserver: (@Sendable (ChatRequestTiming) -> Void)?
     private static let conversationPageSize = 100
+    /// Bounded recent message page size for initial/fallback conversation loads
+    /// (matches the web client and subconversation peek limit; older pages are
+    /// loaded on demand via `before_id`).
+    static let initialMessagePageSize = 50
     /// Smaller than a list page: search shows its first page while the rest
     /// waits for scrolling, so the first page is what the person waits for.
     static let conversationSearchPageSize = 50
@@ -217,23 +221,68 @@ struct ChatAPIClient {
         query: String?,
         ordinaryOnly: Bool = false
     ) async throws -> [ChatConversationSummary] {
-        var conversations: [ChatConversationSummary] = []
-        var offset = 0
-
-        while true {
-            let response = try await listConversationPage(
-                limit: Self.conversationPageSize,
-                offset: offset,
-                query: query,
-                ordinaryOnly: ordinaryOnly
-            )
-            conversations.append(contentsOf: response.conversations)
-
-            guard let total = response.count, !response.conversations.isEmpty, conversations.count < total else {
-                return conversations
-            }
-            offset += response.conversations.count
+        let firstPage = try await listConversationPage(
+            limit: Self.conversationPageSize,
+            offset: 0,
+            query: query,
+            ordinaryOnly: ordinaryOnly
+        )
+        let firstConversations = firstPage.conversations
+        guard let total = firstPage.count,
+              !firstConversations.isEmpty,
+              firstConversations.count < total
+        else {
+            return firstConversations
         }
+
+        let step = firstConversations.count
+        let remainingOffsets = Array(stride(from: step, to: total, by: step))
+        var pagesByOffset: [Int: [ChatConversationSummary]] = [:]
+        // Cap concurrent page fetches so pagination does not saturate the
+        // HTTP/1.1 connection pool shared with message loads and sends.
+        let maxConcurrentPages = 3
+        try await withThrowingTaskGroup(of: (Int, [ChatConversationSummary]).self) { group in
+            var nextIndex = 0
+            let initialBatch = min(maxConcurrentPages, remainingOffsets.count)
+            for _ in 0..<initialBatch {
+                let offset = remainingOffsets[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let page = try await listConversationPage(
+                        limit: Self.conversationPageSize,
+                        offset: offset,
+                        query: query,
+                        ordinaryOnly: ordinaryOnly
+                    )
+                    return (offset, page.conversations)
+                }
+            }
+            while let (offset, rows) = try await group.next() {
+                pagesByOffset[offset] = rows
+                if nextIndex < remainingOffsets.count {
+                    let nextOffset = remainingOffsets[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let page = try await listConversationPage(
+                            limit: Self.conversationPageSize,
+                            offset: nextOffset,
+                            query: query,
+                            ordinaryOnly: ordinaryOnly
+                        )
+                        return (nextOffset, page.conversations)
+                    }
+                }
+            }
+        }
+
+        var conversations = firstConversations
+        var seenIDs = Set(firstConversations.map(\.conversationID))
+        for offset in remainingOffsets {
+            for row in pagesByOffset[offset] ?? [] where seenIDs.insert(row.conversationID).inserted {
+                conversations.append(row)
+            }
+        }
+        return conversations
     }
 
     /// Fetch only the most recent page of conversation summaries.
@@ -243,6 +292,12 @@ struct ChatAPIClient {
     /// the first page. Paging the entire history on every event is wasteful.
     func listRecentConversations() async throws -> [ChatConversationSummary] {
         try await listConversationPage(limit: Self.conversationPageSize, offset: 0).conversations
+    }
+
+    /// Fetch only the most recent page of ordinary conversations (for the
+    /// thread switcher's "Earlier" section on incremental activity refreshes).
+    func listRecentOrdinaryConversations() async throws -> [ChatConversationSummary] {
+        try await listConversationPage(limit: Self.conversationPageSize, offset: 0, ordinaryOnly: true).conversations
     }
 
     /// One page of the caller's conversations matching `query` anywhere in
@@ -283,20 +338,23 @@ struct ChatAPIClient {
         return try JSONDecoder.chatDecoder.decode(ChatConversationListResponse.self, from: data)
     }
 
-    /// Load a conversation's full persisted history (oldest → newest) together
-    /// with the server-reported `active_turns`, so the caller can tail-attach to a
-    /// turn already running server-side (e.g. started on another device).
+    /// Load a conversation's most recent persisted history page (oldest → newest)
+    /// together with the server-reported `active_turns`, so the caller can
+    /// tail-attach to a turn already running server-side (e.g. started on
+    /// another device). Older pages are fetched on demand with `beforeID`.
     ///
     /// `includeConversationProfile` also asks which kind of conversation this is
     /// and which profile its history is under (for a thread, its own).
     func getMessages(
         conversationID: String,
-        includeConversationProfile: Bool = false
+        includeConversationProfile: Bool = false,
+        limit: Int = initialMessagePageSize
     ) async throws -> ChatConversationMessagesResponse {
         try await getMessagesPage(
             conversationID: conversationID,
+            beforeID: nil,
             after: nil,
-            limit: 0,
+            limit: limit,
             includeConversationProfile: includeConversationProfile
         )
     }
@@ -403,15 +461,17 @@ struct ChatAPIClient {
         )
     }
 
-    /// Load only messages newer than `after` (ISO-8601 timestamp).
+    /// Load a bounded page of messages, optionally older than `beforeID` or newer
+    /// than `after` (ISO-8601 timestamp).
     ///
     /// Incremental loads after a turn or live event pass the timestamp of the
     /// newest message already held, so only the delta crosses the wire instead
-    /// of the entire history. The server's paginated path honors `after` only
-    /// with a non-zero limit (limit=0 falls back to returning everything), so a
-    /// page size is required; the caller pages on `hasMoreAfter`.
+    /// of the entire history. The server's paginated path honors `after`/`before_id`
+    /// only with a non-zero limit (limit=0 falls back to returning everything), so
+    /// a page size is required; the caller pages on `hasMoreAfter` / `hasMoreBefore`.
     func getMessagesPage(
         conversationID: String,
+        beforeID: Int? = nil,
         after: Date?,
         limit: Int,
         includeConversationProfile: Bool = false,
@@ -424,6 +484,9 @@ struct ChatAPIClient {
             resolvingAgainstBaseURL: false
         )
         var queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let beforeID {
+            queryItems.append(URLQueryItem(name: "before_id", value: String(beforeID)))
+        }
         if let after {
             queryItems.append(URLQueryItem(name: "after", value: Self.iso8601Formatter.string(from: after)))
         }

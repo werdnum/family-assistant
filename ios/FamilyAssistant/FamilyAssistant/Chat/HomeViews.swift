@@ -357,6 +357,9 @@ struct HomeRootView: View {
             viewModel.onListRefresh = { [weak store] in
                 await store?.refreshForActivity()
             }
+            viewModel.onRecentListRefresh = { [weak store] in
+                await store?.refreshRecentForActivity()
+            }
             viewModel.startHomeThread = { [weak store] start in
                 await store?.startThreadInHome(start) ?? false
             }

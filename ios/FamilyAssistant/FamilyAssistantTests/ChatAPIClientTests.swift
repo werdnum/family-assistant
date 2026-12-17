@@ -1556,6 +1556,120 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertTrue(data.isEmpty)
     }
 
+    func testGetMessagesUsesBoundedDefaultLimit() async throws {
+        var queryItems: [String: String] = [:]
+        ChatMockBackendURLProtocol.respond { request in
+            queryItems = Self.queryItems(from: request)
+            return .json(
+                """
+                {
+                  "conversation_id":"web_conv_bounded",
+                  "messages":[],
+                  "count":0,
+                  "total_messages":0,
+                  "has_more_before":true,
+                  "has_more_after":false
+                }
+                """
+            )
+        }
+
+        let response = try await makeClient().getMessages(
+            conversationID: "web_conv_bounded",
+            includeConversationProfile: true
+        )
+
+        let expectedLimit = String(ChatAPIClient.initialMessagePageSize)
+        XCTAssertEqual(queryItems["limit"], expectedLimit)
+        XCTAssertEqual(queryItems["include_conversation_profile"], "true")
+        XCTAssertTrue(response.hasMoreBefore)
+    }
+
+    func testGetMessagesPageSendsBeforeIDAndDecodesConversationModelTier() async throws {
+        var queryItems: [String: String] = [:]
+        ChatMockBackendURLProtocol.respond { request in
+            queryItems = Self.queryItems(from: request)
+            return .json(
+                """
+                {
+                  "conversation_id":"web_conv_before",
+                  "messages":[],
+                  "count":0,
+                  "total_messages":0,
+                  "has_more_before":false,
+                  "has_more_after":true,
+                  "conversation_model_tier":"deep"
+                }
+                """
+            )
+        }
+
+        let response = try await makeClient().getMessagesPage(
+            conversationID: "web_conv_before",
+            beforeID: 42,
+            after: nil,
+            limit: 50
+        )
+
+        XCTAssertEqual(queryItems["before_id"], "42")
+        XCTAssertEqual(queryItems["limit"], "50")
+        XCTAssertEqual(response.conversationModelTier, "deep")
+    }
+
+    func testListConversationsFetchesRemainingPagesConcurrentlyInOrder() async throws {
+        let requestedOffsets = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let queryItems = Self.queryItems(from: request)
+            let offset = Int(queryItems["offset"] ?? "0") ?? 0
+            requestedOffsets.increment()
+            switch offset {
+            case 0:
+                return .json(
+                    """
+                    {
+                      "conversations":[
+                        {"conversation_id":"c1","last_message":"1","last_timestamp":"2026-06-08T12:03:00Z","message_count":1},
+                        {"conversation_id":"c2","last_message":"2","last_timestamp":"2026-06-08T12:02:00Z","message_count":1}
+                      ],
+                      "count":6
+                    }
+                    """
+                )
+            case 2:
+                return .json(
+                    """
+                    {
+                      "conversations":[
+                        {"conversation_id":"c3","last_message":"3","last_timestamp":"2026-06-08T12:01:00Z","message_count":1},
+                        {"conversation_id":"c4","last_message":"4","last_timestamp":"2026-06-08T12:00:00Z","message_count":1}
+                      ],
+                      "count":6
+                    }
+                    """
+                )
+            case 4:
+                return .json(
+                    """
+                    {
+                      "conversations":[
+                        {"conversation_id":"c5","last_message":"5","last_timestamp":"2026-06-08T11:59:00Z","message_count":1},
+                        {"conversation_id":"c6","last_message":"6","last_timestamp":"2026-06-08T11:58:00Z","message_count":1}
+                      ],
+                      "count":6
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"conversations":[],"count":6}"#)
+            }
+        }
+
+        let conversations = try await makeClient().listConversations()
+
+        XCTAssertEqual(requestedOffsets.value, 3)
+        XCTAssertEqual(conversations.map(\.conversationID), ["c1", "c2", "c3", "c4", "c5", "c6"])
+    }
+
     private func makeClient() -> ChatAPIClient {
         ChatAPIClient(authManager: makeAuthManager())
     }
