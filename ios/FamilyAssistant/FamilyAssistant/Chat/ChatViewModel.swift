@@ -2191,9 +2191,10 @@ final class ChatViewModel {
             let renderedAll = Self.renderMessages(from: persistedBackendMessages, runningTurnIDs: runningIDs)
             let renderedByID = Dictionary(renderedAll.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             let rendered = Self.renderMessages(from: delta, runningTurnIDs: runningIDs)
-            reconcileUserQuestions(from: renderedAll, authoritative: renderedAll, replace: false)
+            reconcileUserQuestions(from: rendered, authoritative: rendered, replace: false)
             // Drop optimistic local placeholders now that persisted copies exist,
-            // update held persisted rows (e.g. pairing newly arrived tool results),
+            // update tool calls on held persisted rows (e.g. pairing newly arrived
+            // tool results while preserving client-mutated state like feedback),
             // and append any new persisted rows. Still-running live-follow bubbles
             // are preserved and ordered by creation time (see withLiveFollowBubbles):
             // dropping them would strand a running turn and dangle its mapping. A
@@ -2202,7 +2203,7 @@ final class ChatViewModel {
             var merged = Self.removingMovedTurns(
                 messages.filter { !$0.id.hasPrefix("local_") },
                 markedIn: rendered
-            ).map { renderedByID[$0.id] ?? $0 }
+            ).map { Self.reconcilingToolCalls(in: $0, with: renderedByID[$0.id]) }
             let existingIDs = Set(merged.map(\.id))
             merged.append(contentsOf: renderedAll.filter { !existingIDs.contains($0.id) })
             replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(merged))
@@ -6757,6 +6758,21 @@ final class ChatViewModel {
         return rendered
     }
 
+    /// Refresh only `toolCalls` on an already-held persisted row from a fresh
+    /// cross-page rendering, leaving client-mutated state (such as `feedback`
+    /// and live-updated `userQuestion` answers) untouched.
+    private nonisolated static func reconcilingToolCalls(
+        in existing: ChatMessage,
+        with rendered: ChatMessage?
+    ) -> ChatMessage {
+        guard let rendered, existing.toolCalls != rendered.toolCalls else {
+            return existing
+        }
+        var updated = existing
+        updated.toolCalls = rendered.toolCalls
+        return updated
+    }
+
     /// `held` with the rows of every turn `incoming` marks as moved taken out.
     /// A moved turn's rows are deleted from Home and a marker carrying the
     /// turn's id takes their place, but a delta fetch only brings what is new,
@@ -6872,8 +6888,10 @@ final class ChatViewModel {
             let existingIDs = Set(messages.map(\.id))
             let freshOlder = renderedAll.filter { !existingIDs.contains($0.id) }
             if !freshBackendOlder.isEmpty {
-                reconcileUserQuestions(from: renderedAll, authoritative: renderedAll, replace: false)
-                let updatedExisting = messages.map { renderedByID[$0.id] ?? $0 }
+                reconcileUserQuestions(from: freshOlder, authoritative: freshOlder, replace: false)
+                let updatedExisting = messages.map {
+                    Self.reconcilingToolCalls(in: $0, with: renderedByID[$0.id])
+                }
                 messages = freshOlder + updatedExisting
             }
             let updatedGrouped = groupedMessages

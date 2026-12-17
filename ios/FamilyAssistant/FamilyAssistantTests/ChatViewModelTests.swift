@@ -14279,6 +14279,111 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(call.resultText, "Sunny 24C")
     }
 
+    func testFeedbackPersistsAcrossEarlierPageLoadAndDeltaMerge() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            let query = request.url?.query ?? ""
+            if method == "PUT", path == "/api/v1/chat/conversations/web_conv_feedback_cache/turns/turn-rated/feedback" {
+                return .json(#"{"turn_id":"turn-rated","rating":"up","comment":null}"#)
+            }
+            if method == "GET", path == "/api/v1/chat/conversations/web_conv_feedback_cache/messages" {
+                if query.contains("before_id=") {
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_feedback_cache",
+                          "messages":[
+                            {
+                              "internal_id":100,
+                              "role":"user",
+                              "content":"Earlier prompt",
+                              "timestamp":"2026-06-08T10:00:00Z",
+                              "turn_id":"turn-earlier"
+                            }
+                          ],
+                          "count":1,
+                          "total_messages":3,
+                          "has_more_before":false,
+                          "has_more_after":true
+                        }
+                        """
+                    )
+                }
+                if query.contains("after=") {
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_feedback_cache",
+                          "messages":[
+                            {
+                              "internal_id":300,
+                              "role":"assistant",
+                              "content":"Follow-up reply",
+                              "timestamp":"2026-06-08T10:00:03Z",
+                              "turn_id":"turn-next"
+                            }
+                          ],
+                          "count":1,
+                          "total_messages":3,
+                          "has_more_before":true,
+                          "has_more_after":false
+                        }
+                        """
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_feedback_cache",
+                      "messages":[
+                        {
+                          "internal_id":201,
+                          "role":"assistant",
+                          "content":"Rated reply",
+                          "timestamp":"2026-06-08T10:00:02Z",
+                          "turn_id":"turn-rated"
+                        }
+                      ],
+                      "count":1,
+                      "total_messages":2,
+                      "has_more_before":true,
+                      "has_more_after":false
+                    }
+                    """
+                )
+            }
+            if method == "GET", path == "/api/v1/chat/confirmations/pending" {
+                return .json(#"{"confirmations":[]}"#)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_feedback_cache")
+        await model.loadMessages()
+        XCTAssertNil(model.messages.first { $0.id == "msg_201" }?.feedback)
+
+        let outcome = await model.rateTurn("turn-rated", rating: .up)
+        XCTAssertEqual(outcome, .saved)
+        XCTAssertEqual(model.messages.first { $0.id == "msg_201" }?.feedback, .up)
+
+        await model.loadEarlierMessages()
+        XCTAssertEqual(model.messages.map(\.id), ["msg_100", "msg_201"])
+        XCTAssertEqual(
+            model.messages.first { $0.id == "msg_201" }?.feedback,
+            .up,
+            "Paging in earlier messages must preserve locally saved feedback."
+        )
+
+        await model.applyMessagesSnapshot(conversationID: "web_conv_feedback_cache")
+        XCTAssertEqual(model.messages.map(\.id), ["msg_100", "msg_201", "msg_300"])
+        XCTAssertEqual(
+            model.messages.first { $0.id == "msg_201" }?.feedback,
+            .up,
+            "Delta merge reconciliation must preserve locally saved feedback."
+        )
+    }
+
     private func privateStringArray(_ name: String, in model: ChatViewModel) -> [String] {
         for child in Mirror(reflecting: model).children where child.label == name {
             guard let value = child.value as? [String] else {
