@@ -71,6 +71,7 @@ from family_assistant.threads.echo import announce_home_change, echo_finished_tu
 from family_assistant.tools.live_meta import LiveMetaToolsProvider
 from family_assistant.tools.on_demand import OnDemandToolsView
 from family_assistant.utils.clock import Clock, SystemClock
+from family_assistant.utils.otel_streams import iterate_in_span
 from family_assistant.utils.text_normalization import normalize_latex_to_unicode
 
 from .attachments import AttachmentProcessor
@@ -3000,17 +3001,7 @@ class ProcessingService:
             )
 
         events = interaction_events()
-
-        async def traced_events() -> AsyncGenerator[LLMStreamEvent]:
-            while True:
-                try:
-                    with trace.use_span(span, end_on_exit=False):
-                        stream_event = await anext(events)
-                except StopAsyncIteration:
-                    return
-                yield stream_event
-
-        traced_iterator = traced_events()
+        traced_iterator = iterate_in_span(span, events)
         try:
             async for stream_event in traced_iterator:
                 yield stream_event

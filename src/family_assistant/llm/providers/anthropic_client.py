@@ -78,6 +78,7 @@ from family_assistant.llm.messages import (
 )
 from family_assistant.llm.utils.call_telemetry import LLMCallTelemetry
 from family_assistant.tools.types import ToolDefinition
+from family_assistant.utils.otel_streams import iterate_in_span
 
 from ..base import (
     AuthenticationError,
@@ -2017,103 +2018,97 @@ class AnthropicClient(BaseLLMClient):
                     return
 
                 # Use Anthropic streaming
-                with trace.use_span(span, end_on_exit=False):
-                    async with self.client.messages.stream(**params) as stream:
-                        current_tool: _StreamingToolAccumulator | None = None
-                        started_usage: Any | None = None
-                        started_message: object | None = None
+                async with self.client.messages.stream(**params) as stream:
+                    current_tool: _StreamingToolAccumulator | None = None
+                    started_usage: Any | None = None
+                    started_message: object | None = None
 
-                        async for event in stream:
-                            # Usage arrives in two frames -- the prompt side on
-                            # message_start, the output side on message_delta --
-                            # and is recorded as each lands rather than only at
-                            # the end, so a stream that is cancelled or dies
-                            # keeps the tokens the provider already reported.
-                            if event.type == "message_start":
-                                log_input_transformations(event.message)
-                                started_message = event.message
-                                started_usage = getattr(event.message, "usage", None)
-                                if started_usage is not None:
-                                    telemetry.record_usage(
-                                        self._reasoning_info_from_usage(started_usage)
-                                    )
-                                telemetry.record_response_metadata(
-                                    resolved_model=getattr(
-                                        event.message, "model", None
-                                    ),
-                                    response_id=getattr(event.message, "id", None),
+                    async for event in iterate_in_span(span, stream):
+                        # Usage arrives in two frames -- the prompt side on
+                        # message_start, the output side on message_delta --
+                        # and is recorded as each lands rather than only at
+                        # the end, so a stream that is cancelled or dies
+                        # keeps the tokens the provider already reported.
+                        if event.type == "message_start":
+                            log_input_transformations(event.message)
+                            started_message = event.message
+                            started_usage = getattr(event.message, "usage", None)
+                            if started_usage is not None:
+                                telemetry.record_usage(
+                                    self._reasoning_info_from_usage(started_usage)
                                 )
-                            elif event.type == "message_delta":
-                                delta_usage = getattr(event, "usage", None)
-                                if (
-                                    delta_usage is not None
-                                    and started_usage is not None
-                                ):
-                                    telemetry.record_usage(
-                                        self._reasoning_info_from_usage(
-                                            _MergedAnthropicUsage(
-                                                started_usage, delta_usage
-                                            )
+                            telemetry.record_response_metadata(
+                                resolved_model=getattr(event.message, "model", None),
+                                response_id=getattr(event.message, "id", None),
+                            )
+                        elif event.type == "message_delta":
+                            delta_usage = getattr(event, "usage", None)
+                            if delta_usage is not None and started_usage is not None:
+                                telemetry.record_usage(
+                                    self._reasoning_info_from_usage(
+                                        _MergedAnthropicUsage(
+                                            started_usage, delta_usage
                                         )
                                     )
+                                )
 
-                            if event.type == "content_block_start":
-                                block = event.content_block
-                                if block.type == "tool_use":
-                                    current_tool = {
-                                        "id": block.id,
-                                        "name": block.name,
-                                        "arguments": "",
-                                    }
+                        if event.type == "content_block_start":
+                            block = event.content_block
+                            if block.type == "tool_use":
+                                current_tool = {
+                                    "id": block.id,
+                                    "name": block.name,
+                                    "arguments": "",
+                                }
 
-                            elif event.type == "content_block_delta":
-                                delta = event.delta
-                                if delta.type == "text_delta":
-                                    content_event = LLMStreamEvent(
-                                        type="content", content=delta.text
-                                    )
-                                    telemetry.observe_event(content_event)
-                                    yield content_event  # noqa: ASYNC119
-                                elif delta.type == "thinking_delta":
-                                    # Surfaced as its own event type so it can
-                                    # never be mistaken for response content.
-                                    # The authoritative copy used for replay is
-                                    # taken from the final message below, which
-                                    # carries the signature these deltas lack.
-                                    thinking_event = LLMStreamEvent(
-                                        type="thinking", content=delta.thinking
-                                    )
-                                    telemetry.observe_event(thinking_event)
-                                    yield thinking_event  # noqa: ASYNC119
-                                elif (
-                                    delta.type == "input_json_delta"
-                                    and current_tool is not None
-                                ):
-                                    current_tool["arguments"] += delta.partial_json
-
+                        elif event.type == "content_block_delta":
+                            delta = event.delta
+                            if delta.type == "text_delta":
+                                content_event = LLMStreamEvent(
+                                    type="content", content=delta.text
+                                )
+                                telemetry.observe_event(content_event)
+                                yield content_event  # noqa: ASYNC119
+                            elif delta.type == "thinking_delta":
+                                # Surfaced as its own event type so it can
+                                # never be mistaken for response content.
+                                # The authoritative copy used for replay is
+                                # taken from the final message below, which
+                                # carries the signature these deltas lack.
+                                thinking_event = LLMStreamEvent(
+                                    type="thinking", content=delta.thinking
+                                )
+                                telemetry.observe_event(thinking_event)
+                                yield thinking_event  # noqa: ASYNC119
                             elif (
-                                event.type == "content_block_stop"
+                                delta.type == "input_json_delta"
                                 and current_tool is not None
                             ):
-                                tool_call = ToolCallItem(
-                                    id=current_tool["id"],
-                                    type="function",
-                                    function=ToolCallFunction(
-                                        name=current_tool["name"],
-                                        arguments=current_tool["arguments"] or "{}",
-                                    ),
-                                )
-                                tool_call_event = LLMStreamEvent(
-                                    type="tool_call",
-                                    tool_call=tool_call,
-                                    tool_call_id=current_tool["id"],
-                                )
-                                telemetry.observe_event(tool_call_event)
-                                yield tool_call_event  # noqa: ASYNC119
-                                current_tool = None
+                                current_tool["arguments"] += delta.partial_json
 
-                        # Get final message for usage info
-                        final_message = await stream.get_final_message()
+                        elif (
+                            event.type == "content_block_stop"
+                            and current_tool is not None
+                        ):
+                            tool_call = ToolCallItem(
+                                id=current_tool["id"],
+                                type="function",
+                                function=ToolCallFunction(
+                                    name=current_tool["name"],
+                                    arguments=current_tool["arguments"] or "{}",
+                                ),
+                            )
+                            tool_call_event = LLMStreamEvent(
+                                type="tool_call",
+                                tool_call=tool_call,
+                                tool_call_id=current_tool["id"],
+                            )
+                            telemetry.observe_event(tool_call_event)
+                            yield tool_call_event  # noqa: ASYNC119
+                            current_tool = None
+
+                    # Get final message for usage info
+                    final_message = await stream.get_final_message()
 
                 metadata: StreamEventMetadata = {}
                 if final_message:

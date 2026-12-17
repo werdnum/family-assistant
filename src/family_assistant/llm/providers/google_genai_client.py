@@ -99,6 +99,7 @@ from family_assistant.processing.protocol import (
 )
 from family_assistant.tools.computer_use_names import COMPUTER_USE_FUNCTION_NAMES
 from family_assistant.tools.types import ToolDefinition, normalize_json_schema_type
+from family_assistant.utils.otel_streams import iterate_in_span
 
 from ..base import (
     AuthenticationError,
@@ -2116,47 +2117,42 @@ class GoogleGenAIClient(BaseLLMClient):
             served_model: str | None = None
             served_tier: object = None
             status: object = None
-            with trace.use_span(span, end_on_exit=False):
-                async for chunk in stream:
-                    interaction = getattr(chunk, "interaction", None)
-                    if model := getattr(interaction, "model", None):
-                        served_model = model
-                        telemetry.record_response_metadata(resolved_model=model)
-                    if reported := getattr(interaction, "usage", None):
-                        usage = reported
-                        telemetry.record_usage(
-                            self._reasoning_info_from_interaction_usage(reported)
-                        )
-                    served_tier = (
-                        getattr(interaction, "service_tier", None) or served_tier
+            async for chunk in iterate_in_span(span, stream):
+                interaction = getattr(chunk, "interaction", None)
+                if model := getattr(interaction, "model", None):
+                    served_model = model
+                    telemetry.record_response_metadata(resolved_model=model)
+                if reported := getattr(interaction, "usage", None):
+                    usage = reported
+                    telemetry.record_usage(
+                        self._reasoning_info_from_interaction_usage(reported)
                     )
-                    event = _event_dict(chunk)
-                    event_type = event.get("event_type")
-                    index = event.get("index")
-                    if event_type == "step.start" and isinstance(index, int):
-                        accumulator.start(index, event.get("step") or {})
-                    elif event_type == "step.delta" and isinstance(index, int):
-                        text = accumulator.delta(index, event.get("delta") or {})
-                        if text:
-                            text_event = LLMStreamEvent(type="content", content=text)
-                            telemetry.observe_event(text_event)
-                            yield text_event  # noqa: ASYNC119 - use_span only scopes the tracing context
-                            content_yielded = True
-                    elif event_type == "step.stop" and isinstance(index, int):
-                        accumulator.stop(index)
-                    elif event_type == "interaction.status_update":
-                        status = event.get("status") or status
-                        self._raise_for_failed_chat_interaction(status)
-                    elif event_type in {
-                        "interaction.completed",
-                        "interaction.complete",
-                    }:
-                        status = getattr(interaction, "status", None) or status
-                        self._raise_for_failed_chat_interaction(status)
-                    elif event_type == "error":
-                        raise self._stream_error_frame_exception(
-                            chunk.error, "Gemini chat"
-                        )
+                served_tier = getattr(interaction, "service_tier", None) or served_tier
+                event = _event_dict(chunk)
+                event_type = event.get("event_type")
+                index = event.get("index")
+                if event_type == "step.start" and isinstance(index, int):
+                    accumulator.start(index, event.get("step") or {})
+                elif event_type == "step.delta" and isinstance(index, int):
+                    text = accumulator.delta(index, event.get("delta") or {})
+                    if text:
+                        text_event = LLMStreamEvent(type="content", content=text)
+                        telemetry.observe_event(text_event)
+                        yield text_event
+                        content_yielded = True
+                elif event_type == "step.stop" and isinstance(index, int):
+                    accumulator.stop(index)
+                elif event_type == "interaction.status_update":
+                    status = event.get("status") or status
+                    self._raise_for_failed_chat_interaction(status)
+                elif event_type in {
+                    "interaction.completed",
+                    "interaction.complete",
+                }:
+                    status = getattr(interaction, "status", None) or status
+                    self._raise_for_failed_chat_interaction(status)
+                elif event_type == "error":
+                    raise self._stream_error_frame_exception(chunk.error, "Gemini chat")
 
             steps = accumulator.steps
             output = read_steps(steps)
@@ -3436,115 +3432,107 @@ class GoogleGenAIClient(BaseLLMClient):
             finish_reason: object = None
 
             # Process stream chunks
-            with trace.use_span(span, end_on_exit=False):
-                async for chunk in stream_response:  # type: ignore[misc]
-                    if getattr(chunk, "usage_metadata", None):
-                        latest_usage_metadata = chunk.usage_metadata
-                        # Recorded as it arrives, not only once the stream ends
-                        # cleanly: a stream that dies mid-flight still spent
-                        # what the provider has already reported, and the
-                        # failure finalizer reads whatever telemetry holds.
-                        # Gemini's counts are cumulative, so the latest wins.
-                        telemetry.record_usage(
-                            self._reasoning_info_from_usage_metadata(
-                                latest_usage_metadata
-                            )
-                        )
-                    resolved_model = chunk.model_version or resolved_model
-                    response_id = chunk.response_id or response_id
-                    finish_reason = _first_finish_reason(chunk) or finish_reason
-                    # Recorded as it arrives, like the usage above: a stream
-                    # that dies later is finalized without reaching the block
-                    # below, and a failure filed under the requested alias
-                    # cannot be compared with that model's successes.
-                    if resolved_model or response_id:
-                        telemetry.record_response_metadata(
-                            resolved_model=resolved_model, response_id=response_id
-                        )
+            async for chunk in iterate_in_span(span, stream_response):  # type: ignore[misc]
+                if getattr(chunk, "usage_metadata", None):
+                    latest_usage_metadata = chunk.usage_metadata
+                    # Recorded as it arrives, not only once the stream ends
+                    # cleanly: a stream that dies mid-flight still spent
+                    # what the provider has already reported, and the
+                    # failure finalizer reads whatever telemetry holds.
+                    # Gemini's counts are cumulative, so the latest wins.
+                    telemetry.record_usage(
+                        self._reasoning_info_from_usage_metadata(latest_usage_metadata)
+                    )
+                resolved_model = chunk.model_version or resolved_model
+                response_id = chunk.response_id or response_id
+                finish_reason = _first_finish_reason(chunk) or finish_reason
+                # Recorded as it arrives, like the usage above: a stream
+                # that dies later is finalized without reaching the block
+                # below, and a failure filed under the requested alias
+                # cannot be compared with that model's successes.
+                if resolved_model or response_id:
+                    telemetry.record_response_metadata(
+                        resolved_model=resolved_model, response_id=response_id
+                    )
 
-                    # Walk the parts rather than reading ``chunk.text``: that
-                    # joins the text parts of a chunk that also carries a
-                    # function call, and the call would be lost with it. Only
-                    # the first candidate is the answer, as ``chunk.text`` and
-                    # the non-streaming path read it; any others are
-                    # alternatives to it.
-                    if chunk.candidates:
-                        for candidate in chunk.candidates[:1]:
-                            if (
-                                hasattr(candidate, "content")
-                                and candidate.content
-                                and hasattr(candidate.content, "parts")
-                                and candidate.content.parts
-                                is not None  # Fix None check
-                            ):
-                                for part in candidate.content.parts:
-                                    # Extract thought summary if present (readable for debugging/introspection)
-                                    is_thought = (
-                                        hasattr(part, "thought") and part.thought
+                # Walk the parts rather than reading ``chunk.text``: that
+                # joins the text parts of a chunk that also carries a
+                # function call, and the call would be lost with it. Only
+                # the first candidate is the answer, as ``chunk.text`` and
+                # the non-streaming path read it; any others are
+                # alternatives to it.
+                if chunk.candidates:
+                    for candidate in chunk.candidates[:1]:
+                        if (
+                            hasattr(candidate, "content")
+                            and candidate.content
+                            and hasattr(candidate.content, "parts")
+                            and candidate.content.parts is not None  # Fix None check
+                        ):
+                            for part in candidate.content.parts:
+                                # Extract thought summary if present (readable for debugging/introspection)
+                                is_thought = hasattr(part, "thought") and part.thought
+                                if is_thought:
+                                    # When part.thought is True, the thought text is in part.text
+                                    thought_text = getattr(part, "text", "")
+                                    thought_summaries.append({
+                                        "part_index": part_index,
+                                        "summary": thought_text,
+                                    })
+
+                                # Handle text parts - but skip thought parts (they're for debugging only)
+                                if (
+                                    not is_thought
+                                    and hasattr(part, "text")
+                                    and part.text
+                                ):
+                                    part_event = LLMStreamEvent(
+                                        type="content", content=part.text
                                     )
-                                    if is_thought:
-                                        # When part.thought is True, the thought text is in part.text
-                                        thought_text = getattr(part, "text", "")
-                                        thought_summaries.append({
-                                            "part_index": part_index,
-                                            "summary": thought_text,
-                                        })
+                                    telemetry.observe_event(part_event)
+                                    yield part_event
+                                    content_yielded = True
 
-                                    # Handle text parts - but skip thought parts (they're for debugging only)
-                                    if (
-                                        not is_thought
-                                        and hasattr(part, "text")
-                                        and part.text
-                                    ):
-                                        part_event = LLMStreamEvent(
-                                            type="content", content=part.text
-                                        )
-                                        telemetry.observe_event(part_event)
-                                        yield part_event  # noqa: ASYNC119
-                                        content_yielded = True
+                                # Accumulate function calls with their thought signatures
+                                if (
+                                    hasattr(part, "function_call")
+                                    and part.function_call
+                                ):
+                                    func_call = part.function_call
+                                    if func_call.name:
+                                        # Generate a unique ID for the tool call
+                                        tool_call_id = f"call_{uuid.uuid4().hex[:24]}"
 
-                                    # Accumulate function calls with their thought signatures
-                                    if (
-                                        hasattr(part, "function_call")
-                                        and part.function_call
-                                    ):
-                                        func_call = part.function_call
-                                        if func_call.name:
-                                            # Generate a unique ID for the tool call
-                                            tool_call_id = (
-                                                f"call_{uuid.uuid4().hex[:24]}"
+                                        # Check if this part also has a thought signature
+                                        thought_sig = None
+                                        if (
+                                            hasattr(part, "thought_signature")
+                                            and part.thought_signature
+                                        ):
+                                            # Wrap in opaque GeminiThoughtSignature - no processing
+                                            thought_sig = GeminiThoughtSignature(
+                                                part.thought_signature
+                                            )
+                                            if self.should_debug_messages:
+                                                logger.info(
+                                                    "Captured thought_signature for tool_call %s (len=%d)",
+                                                    tool_call_id,
+                                                    len(part.thought_signature),
+                                                )
+                                        elif self.should_debug_messages:
+                                            logger.info(
+                                                "No thought_signature present for tool_call %s",
+                                                tool_call_id,
                                             )
 
-                                            # Check if this part also has a thought signature
-                                            thought_sig = None
-                                            if (
-                                                hasattr(part, "thought_signature")
-                                                and part.thought_signature
-                                            ):
-                                                # Wrap in opaque GeminiThoughtSignature - no processing
-                                                thought_sig = GeminiThoughtSignature(
-                                                    part.thought_signature
-                                                )
-                                                if self.should_debug_messages:
-                                                    logger.info(
-                                                        "Captured thought_signature for tool_call %s (len=%d)",
-                                                        tool_call_id,
-                                                        len(part.thought_signature),
-                                                    )
-                                            elif self.should_debug_messages:
-                                                logger.info(
-                                                    "No thought_signature present for tool_call %s",
-                                                    tool_call_id,
-                                                )
+                                        # Store func_call with its signature for later emission
+                                        accumulated_tool_calls.append((
+                                            tool_call_id,
+                                            func_call,
+                                            thought_sig,
+                                        ))
 
-                                            # Store func_call with its signature for later emission
-                                            accumulated_tool_calls.append((
-                                                tool_call_id,
-                                                func_call,
-                                                thought_sig,
-                                            ))
-
-                                    part_index += 1
+                                part_index += 1
 
             # Emit accumulated tool calls, each with its own thought signature if present
             for tool_call_id, func_call, thought_sig in accumulated_tool_calls:

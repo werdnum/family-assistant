@@ -1,6 +1,9 @@
 """Unit tests for RetryingLLMClient streaming fallback."""
 
-from collections.abc import AsyncIterator, Callable, Sequence
+import asyncio
+import contextvars
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from typing import TYPE_CHECKING, TypeVar
 from unittest.mock import patch
 
@@ -298,3 +301,40 @@ async def test_anthropic_primary_failing_before_output_streams_from_fallback() -
     assert [event.type for event in events] == ["content", "done"]
     assert events[0].content == "Fallback content"
     assert fallback.stream_calls == 1
+
+
+@pytest.mark.no_db
+async def test_stream_closed_from_another_context_detaches_cleanly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stream abandoned mid-way and closed by another task closes quietly.
+
+    asyncio finalizes an async generator nobody closed with ``aclose()`` in a
+    task of its own, so the close runs in a different ``Context`` from the one
+    the stream was iterated in. A tracing context held across the ``yield``
+    cannot be detached there, which OpenTelemetry logs as an error.
+    """
+    primary_closed = False
+
+    async def primary_stream() -> AsyncIterator[LLMStreamEvent]:
+        nonlocal primary_closed
+        try:
+            yield LLMStreamEvent(type="content", content="first")
+            yield LLMStreamEvent(type="content", content="second")
+        finally:
+            primary_closed = True
+
+    client = RetryingLLMClient(
+        primary_client=ScriptedStreamingClient([primary_stream]),
+        primary_model="test-model",
+    )
+    stream = client.generate_response_stream([create_user_message("test")])
+    assert isinstance(stream, AsyncGenerator)
+    first = await anext(stream)
+    assert first.content == "first"
+
+    with caplog.at_level(logging.ERROR, logger="opentelemetry.context"):
+        await asyncio.create_task(stream.aclose(), context=contextvars.Context())
+
+    assert not [r for r in caplog.records if r.name == "opentelemetry.context"]
+    assert primary_closed
