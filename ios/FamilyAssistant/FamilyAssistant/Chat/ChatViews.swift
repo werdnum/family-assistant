@@ -572,11 +572,22 @@ struct ChatThreadView: View {
                     .padding(.top, 80)
                 }
                 if viewModel.hasEarlierMessages {
-                    Button("Load earlier messages") {
-                        viewModel.showEarlierMessages()
+                    Button {
+                        Task { await viewModel.loadEarlierMessages() }
+                    } label: {
+                        if viewModel.isLoadingEarlierMessages {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading earlier messages…")
+                            }
+                        } else {
+                            Text("Load earlier messages")
+                        }
                     }
                     .font(.subheadline)
                     .padding(.vertical, 4)
+                    .disabled(viewModel.isLoadingEarlierMessages)
                     .accessibilityIdentifier("chat-load-earlier")
                 }
                 ForEach(viewModel.visibleGroupedMessages) { message in

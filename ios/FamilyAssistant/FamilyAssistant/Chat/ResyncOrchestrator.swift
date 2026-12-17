@@ -183,13 +183,14 @@ final class ResyncOrchestrator {
     private var currentAttempt = 1
     private var overflowRestarts = 0
     private var lastEnteredResyncStep: String?
+    private var activeResyncSteps: [String] = []
     private var activeRunID: UUID?
 
     init(
         host: ResyncHost,
         bufferCapacity: Int = 256,
         maxRestarts: Int = 3,
-        overallDeadlineSeconds: Double = 25,
+        overallDeadlineSeconds: Double = 35,
         breadcrumb: ChatSyncBreadcrumb? = nil
     ) {
         self.host = host
@@ -310,7 +311,9 @@ final class ResyncOrchestrator {
             terminalOutcome = outcome
         case .deadline:
             terminalOutcome = .degraded
-            let stuckStep = lastEnteredResyncStep ?? "unknown"
+            let stuckStep = activeResyncSteps.isEmpty
+                ? (lastEnteredResyncStep ?? "unknown")
+                : activeResyncSteps.joined(separator: ",")
             stopBuffering()
             restartStreams(host: host, attempt: currentAttempt, runID: runID)
             breadcrumb?(
@@ -447,6 +450,7 @@ final class ResyncOrchestrator {
 
     private func attemptResync(host: ResyncHost, attempt: Int, runID: UUID) async -> ResyncOutcome {
         resetBuffer()
+        activeResyncSteps.removeAll()
         let generations = ResyncGenerations(
             follow: host.resyncFollowGeneration,
             activity: host.resyncActivityGeneration
@@ -545,27 +549,34 @@ final class ResyncOrchestrator {
             stopBuffering()
             return .aborted
         }
+        if host.resyncSelectedConversationID != selectedConversationID {
+            stopBuffering()
+            return .superseded
+        }
 
         // Step 5: authoritative snapshots (full-replacement list + selected
-        // conversation messages/active_turns).
-        reportStep("listSnapshot", edge: "enter", attempt: attempt, runID: runID)
-        let fullListSnapshotSucceeded = await host.applyListSnapshot()
+        // conversation messages/active_turns) fetched concurrently so a slow
+        // list/threads response never starves the active conversation's messages.
+        async let listSnapshotTask = runListSnapshotStep(host: host, attempt: attempt, runID: runID)
+        async let messagesSnapshotTask: Void = runMessagesSnapshotStep(
+            host: host,
+            selectedConversationID: selectedConversationID,
+            attempt: attempt,
+            runID: runID
+        )
+
+        let fullListSnapshotSucceeded = await listSnapshotTask
+        await messagesSnapshotTask
         guard activeRunID == runID else {
             return .aborted
         }
-        reportStep("listSnapshot", edge: "exit", attempt: attempt, runID: runID)
 
         if bufferOverflowed {
             return abortForOverflow()
         }
-        guard !Task.isCancelled, generationsStillCurrent(generations, host: host) else {
-            stopBuffering()
-            return .aborted
-        }
-
-        // A selection switch mid-attempt (the list snapshot's await let the user
-        // move to another thread) SUPERSEDES this attempt: the buffered follow
-        // events belong to the OLD conversation, and the follow handler fences by
+        // A selection switch mid-attempt (a snapshot await let the user move to
+        // another thread) SUPERSEDES this attempt: the buffered follow events
+        // belong to the OLD conversation, and the follow handler fences by
         // generation — not conversation — so draining them here could route stale
         // tokens at the new thread, and `restartStreams()` could reconnect the old
         // followConversationID. Abort WITHOUT draining the stale follow buffer and
@@ -573,23 +584,6 @@ final class ResyncOrchestrator {
         // account-global (they only trigger a full-replacement list refetch), so
         // dropping them is safe — the fresh run's snapshot + final list refetch
         // reconcile the list regardless.
-        if host.resyncSelectedConversationID != selectedConversationID {
-            stopBuffering()
-            return .superseded
-        }
-
-        if let selectedConversationID {
-            reportStep("messagesSnapshot", edge: "enter", attempt: attempt, runID: runID)
-            await host.applyMessagesSnapshot(conversationID: selectedConversationID)
-            guard activeRunID == runID else {
-                return .aborted
-            }
-            reportStep("messagesSnapshot", edge: "exit", attempt: attempt, runID: runID)
-        }
-
-        if bufferOverflowed {
-            return abortForOverflow()
-        }
         if host.resyncSelectedConversationID != selectedConversationID {
             stopBuffering()
             return .superseded
@@ -658,6 +652,27 @@ final class ResyncOrchestrator {
         return .overflowRestart
     }
 
+    private func runListSnapshotStep(host: ResyncHost, attempt: Int, runID: UUID) async -> Bool {
+        reportStep("listSnapshot", edge: "enter", attempt: attempt, runID: runID)
+        let succeeded = await host.applyListSnapshot()
+        reportStep("listSnapshot", edge: "exit", attempt: attempt, runID: runID)
+        return succeeded
+    }
+
+    private func runMessagesSnapshotStep(
+        host: ResyncHost,
+        selectedConversationID: String?,
+        attempt: Int,
+        runID: UUID
+    ) async {
+        guard let selectedConversationID else {
+            return
+        }
+        reportStep("messagesSnapshot", edge: "enter", attempt: attempt, runID: runID)
+        await host.applyMessagesSnapshot(conversationID: selectedConversationID)
+        reportStep("messagesSnapshot", edge: "exit", attempt: attempt, runID: runID)
+    }
+
     private func startBuffering(
         host: ResyncHost,
         selectedConversationID: String?,
@@ -665,47 +680,78 @@ final class ResyncOrchestrator {
         attempt: Int,
         runID: UUID
     ) async {
-        if let selectedConversationID {
-            reportStep("establishFollow", edge: "enter", attempt: attempt, runID: runID)
-            let stream = await host.establishFollowStream(
-                conversationID: selectedConversationID,
-                generation: generations.follow
-            )
-            guard activeRunID == runID, !Task.isCancelled else {
-                return
-            }
-            reportStep("establishFollow", edge: "exit", attempt: attempt, runID: runID)
-            if let stream {
-                followBufferingTask = Task { [weak self] in
-                    do {
-                        // Enqueue every delivered event: a finished stream drains its
-                        // buffered tail before ending, and a cancelled iterator over an
-                        // unfinished stream simply returns nil (loop ends) — so no
-                        // yielded-but-unbuffered event is dropped on handover.
-                        //
-                        // Reject a post-cancel delivery: cancellation is cooperative, so
-                        // an element already produced before `stopBuffering` cancelled
-                        // this task can still be delivered afterward. On the MainActor the
-                        // isCancelled check is atomic with element receipt (no await
-                        // between), so an overflow-restart that reset the shared buffer
-                        // cannot see this stale element appended to the next attempt's
-                        // buffer (it would otherwise be drained and re-rendered when the
-                        // replacement follow connection replays the same seq). A natural
-                        // stream finish is not cancellation, so tail draining is intact.
-                        for try await event in stream {
-                            if Task.isCancelled { break }
-                            self?.enqueue(.follow(event))
-                        }
-                    } catch {
-                        // A drop during buffering is fine: the loop that takes over on
-                        // handover reconnects, and the snapshot already covers content.
-                    }
-                }
-            } else {
-                bufferingDegraded = true
-            }
-        }
+        async let followSetup: Void = establishAndBufferFollow(
+            host: host,
+            selectedConversationID: selectedConversationID,
+            generations: generations,
+            attempt: attempt,
+            runID: runID
+        )
+        async let activitySetup: Void = establishAndBufferActivity(
+            host: host,
+            generations: generations,
+            attempt: attempt,
+            runID: runID
+        )
+        _ = await (followSetup, activitySetup)
+    }
 
+    private func establishAndBufferFollow(
+        host: ResyncHost,
+        selectedConversationID: String?,
+        generations: ResyncGenerations,
+        attempt: Int,
+        runID: UUID
+    ) async {
+        guard let selectedConversationID else {
+            return
+        }
+        reportStep("establishFollow", edge: "enter", attempt: attempt, runID: runID)
+        let stream = await host.establishFollowStream(
+            conversationID: selectedConversationID,
+            generation: generations.follow
+        )
+        guard activeRunID == runID, !Task.isCancelled else {
+            return
+        }
+        reportStep("establishFollow", edge: "exit", attempt: attempt, runID: runID)
+        if let stream {
+            followBufferingTask = Task { [weak self] in
+                do {
+                    // Enqueue every delivered event: a finished stream drains its
+                    // buffered tail before ending, and a cancelled iterator over an
+                    // unfinished stream simply returns nil (loop ends) — so no
+                    // yielded-but-unbuffered event is dropped on handover.
+                    //
+                    // Reject a post-cancel delivery: cancellation is cooperative, so
+                    // an element already produced before `stopBuffering` cancelled
+                    // this task can still be delivered afterward. On the MainActor the
+                    // isCancelled check is atomic with element receipt (no await
+                    // between), so an overflow-restart that reset the shared buffer
+                    // cannot see this stale element appended to the next attempt's
+                    // buffer (it would otherwise be drained and re-rendered when the
+                    // replacement follow connection replays the same seq). A natural
+                    // stream finish is not cancellation, so tail draining is intact.
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        self?.enqueue(.follow(event))
+                    }
+                } catch {
+                    // A drop during buffering is fine: the loop that takes over on
+                    // handover reconnects, and the snapshot already covers content.
+                }
+            }
+        } else {
+            bufferingDegraded = true
+        }
+    }
+
+    private func establishAndBufferActivity(
+        host: ResyncHost,
+        generations: ResyncGenerations,
+        attempt: Int,
+        runID: UUID
+    ) async {
         reportStep("establishActivity", edge: "enter", attempt: attempt, runID: runID)
         let activityStream = await host.establishActivityStream(generation: generations.activity)
         guard activeRunID == runID, !Task.isCancelled else {
@@ -734,6 +780,11 @@ final class ResyncOrchestrator {
         }
         if edge == "enter" {
             lastEnteredResyncStep = step
+            if !activeResyncSteps.contains(step) {
+                activeResyncSteps.append(step)
+            }
+        } else if edge == "exit" {
+            activeResyncSteps.removeAll { $0 == step }
         }
         breadcrumb?(
             "Chat.resyncStep",

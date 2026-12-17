@@ -29,6 +29,8 @@ final class ChatViewModel {
     private(set) var threadSummary: ChatThreadSummary?
     /// The profile the server says the open conversation's history is under.
     @ObservationIgnored private var serverConversationProfileID: String?
+    /// The sticky model tier the server says the open conversation is on.
+    @ObservationIgnored private var serverConversationModelTier: String?
     /// Whether the server has described the open conversation (its kind and
     /// profile). Home and conversations pushed over it cannot send until it
     /// has: the profile a send runs under, and so the history it sees, comes
@@ -56,6 +58,9 @@ final class ChatViewModel {
     /// refresh what it shows alongside (the thread list). A resync matters as
     /// much as a ping: the activity stream does not replay what it missed.
     @ObservationIgnored var onListRefresh: (@MainActor () async -> Void)?
+    /// Optional incremental list refresh used on activity pings and resync handoff.
+    /// Falls back to `onListRefresh` when not set.
+    @ObservationIgnored var onRecentListRefresh: (@MainActor () async -> Void)?
     var messages: [ChatMessage] = [] {
         // Cheap unless a read could be recorded: the check that reads the
         // messages runs once the position has settled, not per streamed token.
@@ -188,6 +193,16 @@ final class ChatViewModel {
         }
     }
     @ObservationIgnored private var activeMessageLoads = 0
+    /// Whether the server has older messages before the oldest loaded page.
+    private(set) var hasMoreEarlierMessagesOnServer = false
+    /// Whether an older-messages page fetch is currently in flight.
+    private(set) var isLoadingEarlierMessages = false
+    /// Oldest backend message `internal_id` currently loaded, used as `before_id`
+    /// when paging older history on demand.
+    @ObservationIgnored private var oldestLoadedPersistedMessageID: Int?
+    /// Monotonic counter bumped on full message replacements and conversation
+    /// switches so an in-flight older-page fetch cannot insert into a replaced transcript.
+    @ObservationIgnored private var messageLoadEpoch = 0
     /// Whether `bootstrap` has finished once: the conversation is loaded and
     /// its profile adopted. An input to `isReadyForRoutedPrompt`.
     @ObservationIgnored private var hasBootstrapped = false {
@@ -842,8 +857,9 @@ final class ChatViewModel {
         // seconds on every cold launch. Started here it connects in tens of
         // milliseconds, alongside the fetches rather than behind them.
         syncCoordinator.startActivityStream(reason: .initial)
-        await loadProfiles()
-        await refreshConversations()
+        async let profilesLoad: Void = loadProfiles()
+        async let conversationsLoad: Bool = refreshConversations()
+        _ = await (profilesLoad, conversationsLoad)
         // Only load through the normal selection path when launch restored or
         // explicitly opened a real conversation. Auto-created empty drafts stay
         // visible without becoming the persisted "last conversation" until the
@@ -1229,6 +1245,10 @@ final class ChatViewModel {
         endedTurnStatusByTurnID.removeAll()
         resetTurnControlState()
         displayedMessageNewerOffset = 0
+        hasMoreEarlierMessagesOnServer = false
+        oldestLoadedPersistedMessageID = nil
+        isLoadingEarlierMessages = false
+        messageLoadEpoch += 1
         if isSwitchingConversation {
             swapDraft(leaving: conversationID, entering: id)
             persistedMessagesConversationID = nil
@@ -1345,7 +1365,7 @@ final class ChatViewModel {
         // A tier the profile no longer offers is not restored: the server
         // already continues such a conversation on the default, and naming the
         // tier on the next send would be refused.
-        guard let latest, let tier = Self.chosenModelTier(of: latest),
+        guard let tier = serverConversationModelTier ?? latest.flatMap(Self.chosenModelTier(of:)),
               tier != defaultModelTierID,
               selectableModelTiers.contains(where: { $0.id == tier })
         else {
@@ -1379,6 +1399,10 @@ final class ChatViewModel {
         endedTurnStatusByTurnID.removeAll()
         resetTurnControlState()
         displayedMessageNewerOffset = 0
+        hasMoreEarlierMessagesOnServer = false
+        oldestLoadedPersistedMessageID = nil
+        isLoadingEarlierMessages = false
+        messageLoadEpoch += 1
         if !preservingDraft {
             swapDraft(leaving: conversationID, entering: nil)
         }
@@ -1422,6 +1446,7 @@ final class ChatViewModel {
         conversationKind = nil
         threadSummary = nil
         serverConversationProfileID = nil
+        serverConversationModelTier = nil
         hasConversationMetadata = false
         conversationMetadataLoadFailed = false
         browserLiveView.reset()
@@ -1623,6 +1648,7 @@ final class ChatViewModel {
         guard let id = conversationID ?? self.conversationID else {
             return
         }
+        messageLoadEpoch += 1
         activeMessageLoads += 1
         isLoadingMessages = true
         // Reset on EVERY exit, including the stale-selection guards below: a
@@ -1654,9 +1680,12 @@ final class ChatViewModel {
                 conversationKind = response.conversationKind
                 threadSummary = response.thread
                 serverConversationProfileID = response.latestUserProfileID
+                serverConversationModelTier = response.conversationModelTier
                 hasConversationMetadata = true
                 conversationMetadataLoadFailed = false
             }
+            hasMoreEarlierMessagesOnServer = response.hasMoreBefore
+            oldestLoadedPersistedMessageID = response.messages.compactMap { Int($0.internalID) }.first
             let rendered = Self.renderMessages(
                 from: response.messages,
                 runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
@@ -6744,11 +6773,12 @@ final class ChatViewModel {
         return Array(grouped[range])
     }
 
-    /// Whether another older page can be shown while keeping the eager render
-    /// window bounded.
+    /// Whether another older page can be shown (either already held locally
+    /// outside the render window or still available from the server).
     var hasEarlierMessages: Bool {
         let grouped = groupedMessages
         return visibleGroupedMessageRange(in: grouped).lowerBound > grouped.startIndex
+            || hasMoreEarlierMessagesOnServer
     }
 
     /// Whether the current bounded window is hiding newer bubbles below it.
@@ -6768,6 +6798,82 @@ final class ChatViewModel {
             displayedMessageNewerOffset + Self.displayedMessagePageSize,
             maxOffset
         )
+    }
+
+    /// Reveal an older page of messages, fetching an earlier server page via
+    /// `before_id` when the locally loaded history is exhausted (or fewer than a
+    /// display page of older bubbles remain locally).
+    func loadEarlierMessages() async {
+        let grouped = groupedMessages
+        let currentRange = visibleGroupedMessageRange(in: grouped)
+        let localEarlierCount = grouped.distance(from: grouped.startIndex, to: currentRange.lowerBound)
+        if localEarlierCount >= Self.displayedMessagePageSize || !hasMoreEarlierMessagesOnServer {
+            showEarlierMessages()
+            return
+        }
+        guard let id = conversationID,
+              let beforeID = oldestLoadedPersistedMessageID,
+              !isLoadingEarlierMessages
+        else {
+            showEarlierMessages()
+            return
+        }
+
+        let anchorID = currentRange.isEmpty ? nil : grouped[currentRange.lowerBound].id
+        let epoch = messageLoadEpoch
+        isLoadingEarlierMessages = true
+        defer { isLoadingEarlierMessages = false }
+
+        do {
+            let page = try await apiClient.getMessagesPage(
+                conversationID: id,
+                beforeID: beforeID,
+                after: nil,
+                limit: ChatAPIClient.initialMessagePageSize
+            )
+            guard self.conversationID == id, self.messageLoadEpoch == epoch else {
+                return
+            }
+            hasMoreEarlierMessagesOnServer = page.hasMoreBefore
+            if let firstID = page.messages.compactMap({ Int($0.internalID) }).first {
+                oldestLoadedPersistedMessageID = firstID
+            }
+            let rendered = Self.renderMessages(
+                from: page.messages,
+                runningTurnIDs: knownRunningTurnIDs
+            )
+            let existingIDs = Set(messages.map(\.id))
+            let freshOlder = rendered.filter { !existingIDs.contains($0.id) }
+            if !freshOlder.isEmpty {
+                reconcileUserQuestions(from: freshOlder, authoritative: freshOlder, replace: false)
+                messages.insert(contentsOf: freshOlder, at: 0)
+            }
+            let updatedGrouped = groupedMessages
+            let windowSize = min(Self.displayedMessageWindowCount, updatedGrouped.count)
+            let maxOffset = max(0, updatedGrouped.count - windowSize)
+            if let anchorID,
+               let anchorIndex = updatedGrouped.firstIndex(where: { $0.id == anchorID }),
+               anchorIndex > updatedGrouped.startIndex
+            {
+                displayedMessageNewerOffset = min(updatedGrouped.count - anchorIndex, maxOffset)
+            } else {
+                showEarlierMessages()
+            }
+        } catch {
+            guard self.conversationID == id, self.messageLoadEpoch == epoch else {
+                return
+            }
+            if localEarlierCount > 0 {
+                showEarlierMessages()
+            }
+            handleUserReadFailure(
+                operation: .messagesLoad,
+                reason: .messagesLoad,
+                conversationID: id,
+                error: error
+            )
+            errorReporter.report(error, component: "Chat.messages.loadEarlier")
+        }
     }
 
     /// Reveal a newer page after the user has paged backward through history.
@@ -7036,7 +7142,7 @@ extension ChatViewModel: SyncStreamDelegate {
         // buffered resync drain silent (finding 10): the drain routes through this
         // same handler.
         await refreshRecentConversations()
-        await onListRefresh?()
+        await (onRecentListRefresh ?? onListRefresh)?()
     }
 
     func presentFollowStreamAuthWall(_ error: Error, generation: Int) {
@@ -7217,7 +7323,7 @@ extension ChatViewModel: ResyncHost {
         // This post-handoff fallback only closes the activity no-replay window, so
         // merge the bounded recent page instead of paginating the full history again.
         await refreshRecentConversations()
-        await onListRefresh?()
+        await (onRecentListRefresh ?? onListRefresh)?()
     }
 
     func applyMessagesSnapshot(conversationID: String) async {

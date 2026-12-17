@@ -1296,6 +1296,65 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertEqual(activitySignals, 3)
     }
 
+    func testHomeThreadsStoreRefreshRecentForActivityUsesSinglePageOfOrdinaryConversations() async {
+        let queries = LockedStrings()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/home/threads" {
+                return .json(#"{"home_conversation_id":"home","threads":[]}"#)
+            }
+            if path == "/api/v1/chat/conversations" {
+                let query = request.url?.query ?? ""
+                queries.append(query)
+                let items = Dictionary(
+                    uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                        .compactMap { item in item.value.map { (item.name, $0) } }
+                )
+                if items["offset"] == "0" {
+                    return .json(
+                        """
+                        {
+                          "conversations":[
+                            {"conversation_id":"ord_1","last_message":"Recent","last_timestamp":"2026-06-08T12:05:00Z","message_count":2}
+                          ],
+                          "count":2
+                        }
+                        """
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversations":[
+                        {"conversation_id":"ord_2","last_message":"Older","last_timestamp":"2026-06-08T12:00:00Z","message_count":1}
+                      ],
+                      "count":2
+                    }
+                    """
+                )
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let store = HomeThreadsStore(
+            homeConversationID: "home",
+            apiClient: ChatAPIClient(authManager: makeAuthManager())
+        )
+        store.listsConversations = true
+        await store.refreshForActivity()
+        XCTAssertEqual(store.conversations.map(\.conversationID), ["ord_1", "ord_2"])
+
+        queries.reset()
+        await store.refreshRecentForActivity()
+        XCTAssertEqual(
+            queries.values.count,
+            1,
+            "refreshRecentForActivity must fetch only offset=0 when ordinary conversations are listed."
+        )
+        XCTAssertTrue(queries.values[0].contains("offset=0"))
+        XCTAssertEqual(store.conversations.map(\.conversationID), ["ord_1", "ord_2"])
+    }
+
     func testPromptRoutedMidBootstrapSendsOnceOnHomesProfile() async throws {
         PreferredProfile.store("research")
         let messagesRequested = expectation(description: "Home's history requested")

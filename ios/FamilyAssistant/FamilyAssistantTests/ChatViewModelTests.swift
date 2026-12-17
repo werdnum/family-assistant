@@ -1998,7 +1998,7 @@ final class ChatViewModelTests: XCTestCase {
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/\(conversationID)/messages"):
-                if Self.queryItems(from: request)["limit"] == "0" {
+                if Self.queryItems(from: request)["limit"] == String(ChatAPIClient.initialMessagePageSize) {
                     guard fullLoads.increment() == 1 else {
                         return .json(messagesBody("[]"))
                     }
@@ -2080,7 +2080,7 @@ final class ChatViewModelTests: XCTestCase {
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/\(conversationID)/messages"):
-                if Self.queryItems(from: request)["limit"] == "0" {
+                if Self.queryItems(from: request)["limit"] == String(ChatAPIClient.initialMessagePageSize) {
                     switch fullLoads.increment() {
                     case 1:
                         return .hangingStream(messagesBody("[]"), controller: firstLoad)
@@ -14057,6 +14057,151 @@ final class ChatViewModelTests: XCTestCase {
             ["standard": "Standard", "deep": "Deep", "frontier": "Max"],
             "A past reply's tier is named even when its profile is not the selected one."
         )
+    }
+
+    func testLoadMessagesUsesBoundedLimitAndPagesEarlierViaBeforeID() async throws {
+        let requests = AtomicStringList()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            guard path == "/api/v1/chat/conversations/web_conv_paged/messages" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            let query = request.url?.query ?? ""
+            requests.append(query)
+            let items = Self.queryItems(from: request)
+            if let beforeID = items["before_id"] {
+                XCTAssertEqual(beforeID, "101")
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_paged",
+                      "messages":[
+                        {"internal_id":99,"role":"user","content":"Older 1","timestamp":"2026-06-08T10:00:00Z"},
+                        {"internal_id":100,"role":"assistant","content":"Older 2","timestamp":"2026-06-08T10:01:00Z"}
+                      ],
+                      "count":2,
+                      "total_messages":4,
+                      "has_more_before":false,
+                      "has_more_after":true
+                    }
+                    """
+                )
+            }
+            return .json(
+                """
+                {
+                  "conversation_id":"web_conv_paged",
+                  "messages":[
+                    {"internal_id":101,"role":"user","content":"Recent 1","timestamp":"2026-06-08T12:00:00Z"},
+                    {"internal_id":102,"role":"assistant","content":"Recent 2","timestamp":"2026-06-08T12:01:00Z"}
+                  ],
+                  "count":2,
+                  "total_messages":4,
+                  "has_more_before":true,
+                  "has_more_after":false
+                }
+                """
+            )
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_paged")
+        await model.loadMessages()
+
+        XCTAssertEqual(model.messages.map(\.id), ["msg_101", "msg_102"])
+        XCTAssertTrue(
+            model.hasEarlierMessages,
+            "hasEarlierMessages must remain true when the server reports has_more_before=true."
+        )
+        XCTAssertTrue(
+            requests.values.first?.contains("limit=\(ChatAPIClient.initialMessagePageSize)") == true
+        )
+
+        await model.loadEarlierMessages()
+
+        XCTAssertEqual(model.messages.map(\.id), ["msg_99", "msg_100", "msg_101", "msg_102"])
+        XCTAssertEqual(model.visibleGroupedMessages.map(\.id), ["msg_99", "msg_100", "msg_101", "msg_102"])
+        XCTAssertFalse(model.hasEarlierMessages)
+        XCTAssertEqual(requests.values.count, 2)
+    }
+
+    func testLoadEarlierMessagesAnchorsWindowWithoutSkippingNewlyLoadedMessages() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            let items = Self.queryItems(from: request)
+            if items["before_id"] == "100" {
+                let older = (65..<100).map { idx in
+                    """
+                    {"internal_id":\(idx),"role":"\(idx.isMultiple(of: 2) ? "user" : "assistant")","content":"M\(idx)","timestamp":"2026-06-08T10:\(String(format: "%02d", idx - 65)):00Z"}
+                    """
+                }.joined(separator: ",")
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_anchor","messages":[\(older)],"count":35,"total_messages":50,"has_more_before":false,"has_more_after":true}
+                    """
+                )
+            }
+            let recent = (100..<115).map { idx in
+                """
+                {"internal_id":\(idx),"role":"\(idx.isMultiple(of: 2) ? "user" : "assistant")","content":"M\(idx)","timestamp":"2026-06-08T12:\(String(format: "%02d", idx - 100)):00Z"}
+                """
+            }.joined(separator: ",")
+            return .json(
+                """
+                {"conversation_id":"web_conv_anchor","messages":[\(recent)],"count":15,"total_messages":50,"has_more_before":true,"has_more_after":false}
+                """
+            )
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_anchor")
+        await model.loadMessages()
+        XCTAssertEqual(model.visibleGroupedMessages.first?.id, "msg_100")
+        XCTAssertEqual(model.visibleGroupedMessages.last?.id, "msg_114")
+
+        await model.loadEarlierMessages()
+
+        // The 30-bubble window must end right before msg_100 (at msg_99), not skip 95..99.
+        XCTAssertEqual(model.visibleGroupedMessages.count, ChatViewModel.displayedMessageWindowCount)
+        XCTAssertEqual(model.visibleGroupedMessages.last?.id, "msg_99")
+        XCTAssertEqual(model.visibleGroupedMessages.first?.id, "msg_70")
+        XCTAssertTrue(model.hasEarlierMessages, "65..69 remain locally hidden above the window.")
+        XCTAssertTrue(model.hasNewerMessages)
+
+        // Next loadEarlierMessages slides the local window without hitting the server.
+        await model.loadEarlierMessages()
+        XCTAssertEqual(model.visibleGroupedMessages.first?.id, "msg_65")
+        XCTAssertFalse(model.hasEarlierMessages)
+    }
+
+    func testLoadMessagesAdoptsServerConversationModelTierWhenRecentPageHasOnlyUserRows() async {
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            guard path == "/api/v1/chat/conversations/web_conv_server_tier/messages" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            return .json(
+                """
+                {
+                  "conversation_id":"web_conv_server_tier",
+                  "messages":[
+                    {"internal_id":50,"role":"user","content":"Follow up","timestamp":"2026-10-16T12:00:00Z","processing_profile_id":"default_assistant"}
+                  ],
+                  "count":1,
+                  "total_messages":10,
+                  "has_more_before":true,
+                  "has_more_after":false,
+                  "latest_user_profile_id":"default_assistant",
+                  "conversation_model_tier":"deep",
+                  "conversation_kind":"conversation"
+                }
+                """
+            )
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_other", role: .pushed)
+        model.profiles = [Self.tieredProfile()]
+
+        await model.selectConversation("web_conv_server_tier")
+
+        XCTAssertEqual(model.modelTierChoice, "deep")
     }
 
     private func privateStringArray(_ name: String, in model: ChatViewModel) -> [String] {
