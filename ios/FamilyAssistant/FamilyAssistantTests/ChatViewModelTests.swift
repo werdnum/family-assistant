@@ -14204,6 +14204,81 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(model.modelTierChoice, "deep")
     }
 
+    func testLoadEarlierMessagesPreservesToolResultsAcrossPageBoundary() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            guard path == "/api/v1/chat/conversations/web_conv_tool_boundary/messages" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            let items = Self.queryItems(from: request)
+            if items["before_id"] == "101" {
+                // Older page holds the assistant tool_call whose tool result landed in the recent page.
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_tool_boundary",
+                      "messages":[
+                        {
+                          "internal_id":100,
+                          "role":"assistant",
+                          "content":"",
+                          "timestamp":"2026-06-08T10:00:00Z",
+                          "turn_id":"turn-boundary",
+                          "tool_calls":[{"id":"tc-boundary","type":"function","function":{"name":"lookup_weather","arguments":"{}"}}]
+                        }
+                      ],
+                      "count":1,
+                      "total_messages":3,
+                      "has_more_before":false,
+                      "has_more_after":true
+                    }
+                    """
+                )
+            }
+            // Recent page starts with the tool-role result row.
+            return .json(
+                """
+                {
+                  "conversation_id":"web_conv_tool_boundary",
+                  "messages":[
+                    {
+                      "internal_id":101,
+                      "role":"tool",
+                      "tool_call_id":"tc-boundary",
+                      "content":"Sunny 24C",
+                      "tool_outcome":"succeeded",
+                      "timestamp":"2026-06-08T10:00:01Z",
+                      "turn_id":"turn-boundary"
+                    },
+                    {
+                      "internal_id":102,
+                      "role":"assistant",
+                      "content":"It is sunny and 24C.",
+                      "timestamp":"2026-06-08T10:00:02Z",
+                      "turn_id":"turn-boundary"
+                    }
+                  ],
+                  "count":2,
+                  "total_messages":3,
+                  "has_more_before":true,
+                  "has_more_after":false
+                }
+                """
+            )
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_tool_boundary")
+        await model.loadMessages()
+        XCTAssertEqual(model.messages.map(\.id), ["msg_102"])
+
+        await model.loadEarlierMessages()
+
+        let toolBubble = try XCTUnwrap(model.messages.first { $0.id == "msg_100" })
+        let call = try XCTUnwrap(toolBubble.toolCalls.first)
+        XCTAssertEqual(call.status, .succeeded)
+        XCTAssertEqual(call.resultText, "Sunny 24C")
+    }
+
     private func privateStringArray(_ name: String, in model: ChatViewModel) -> [String] {
         for child in Mirror(reflecting: model).children where child.label == name {
             guard let value = child.value as? [String] else {

@@ -200,6 +200,10 @@ final class ChatViewModel {
     /// Oldest backend message `internal_id` currently loaded, used as `before_id`
     /// when paging older history on demand.
     @ObservationIgnored private var oldestLoadedPersistedMessageID: Int?
+    /// Raw persisted backend rows retained across page loads and deltas so
+    /// assistant tool-call rows and their `.tool` result rows can still be
+    /// paired even when a page boundary falls between them.
+    @ObservationIgnored private var persistedBackendMessages: [ChatBackendMessage] = []
     /// Monotonic counter bumped on full message replacements and conversation
     /// switches so an in-flight older-page fetch cannot insert into a replaced transcript.
     @ObservationIgnored private var messageLoadEpoch = 0
@@ -859,7 +863,7 @@ final class ChatViewModel {
         syncCoordinator.startActivityStream(reason: .initial)
         async let profilesLoad: Void = loadProfiles()
         async let conversationsLoad: Bool = refreshConversations()
-        _ = await (profilesLoad, conversationsLoad)
+        await profilesLoad
         // Only load through the normal selection path when launch restored or
         // explicitly opened a real conversation. Auto-created empty drafts stay
         // visible without becoming the persisted "last conversation" until the
@@ -867,6 +871,7 @@ final class ChatViewModel {
         if let conversationID, conversationSelection != nil, !opensGeneratedLaunchDraft {
             await selectConversation(conversationID, shouldLoadMessages: true)
         }
+        _ = await conversationsLoad
         startPendingConfirmationsPolling()
         if let initialPrompt, shouldProcessInitialPrompt(initialPrompt) {
             lastProcessedInitialPrompt = initialPrompt
@@ -1247,9 +1252,11 @@ final class ChatViewModel {
         displayedMessageNewerOffset = 0
         hasMoreEarlierMessagesOnServer = false
         oldestLoadedPersistedMessageID = nil
+        persistedBackendMessages.removeAll()
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
         if isSwitchingConversation {
+            persistedBackendMessages.removeAll()
             swapDraft(leaving: conversationID, entering: id)
             persistedMessagesConversationID = nil
             setPendingDelegations([])
@@ -1401,6 +1408,7 @@ final class ChatViewModel {
         displayedMessageNewerOffset = 0
         hasMoreEarlierMessagesOnServer = false
         oldestLoadedPersistedMessageID = nil
+        persistedBackendMessages.removeAll()
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
         if !preservingDraft {
@@ -1685,9 +1693,10 @@ final class ChatViewModel {
                 conversationMetadataLoadFailed = false
             }
             hasMoreEarlierMessagesOnServer = response.hasMoreBefore
-            oldestLoadedPersistedMessageID = response.messages.compactMap { Int($0.internalID) }.first
+            persistedBackendMessages = response.messages
+            oldestLoadedPersistedMessageID = persistedBackendMessages.compactMap { Int($0.internalID) }.first
             let rendered = Self.renderMessages(
-                from: response.messages,
+                from: persistedBackendMessages,
                 runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
             )
             let combined = withLiveFollowBubbles(rendered)
@@ -2170,20 +2179,32 @@ final class ChatViewModel {
             guard !isSendActivelyStreaming else {
                 return
             }
-            let rendered = Self.renderMessages(from: delta, runningTurnIDs: Self.runningTurnIDs(in: activeTurns))
-            reconcileUserQuestions(from: rendered, authoritative: rendered, replace: false)
+            let runningIDs = Self.runningTurnIDs(in: activeTurns)
+            let movedTurnIDs = Set(delta.filter { $0.movedToThread != nil }.compactMap(\.turnID))
+            if !movedTurnIDs.isEmpty {
+                persistedBackendMessages.removeAll { row in
+                    row.movedToThread == nil && (row.turnID.map(movedTurnIDs.contains) ?? false)
+                }
+            }
+            let existingBackendIDs = Set(persistedBackendMessages.map(\.internalID))
+            persistedBackendMessages.append(contentsOf: delta.filter { !existingBackendIDs.contains($0.internalID) })
+            let renderedAll = Self.renderMessages(from: persistedBackendMessages, runningTurnIDs: runningIDs)
+            let renderedByID = Dictionary(renderedAll.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            let rendered = Self.renderMessages(from: delta, runningTurnIDs: runningIDs)
+            reconcileUserQuestions(from: renderedAll, authoritative: renderedAll, replace: false)
             // Drop optimistic local placeholders now that persisted copies exist,
-            // then append the fetched delta. Still-running live-follow bubbles are
-            // preserved and ordered by creation time (see withLiveFollowBubbles):
+            // update held persisted rows (e.g. pairing newly arrived tool results),
+            // and append any new persisted rows. Still-running live-follow bubbles
+            // are preserved and ordered by creation time (see withLiveFollowBubbles):
             // dropping them would strand a running turn and dangle its mapping. A
             // retired follow bubble is already unmapped (see
             // finalizeLiveFollowBubble), so it is dropped here.
             var merged = Self.removingMovedTurns(
                 messages.filter { !$0.id.hasPrefix("local_") },
                 markedIn: rendered
-            )
+            ).map { renderedByID[$0.id] ?? $0 }
             let existingIDs = Set(merged.map(\.id))
-            merged.append(contentsOf: rendered.filter { !existingIDs.contains($0.id) })
+            merged.append(contentsOf: renderedAll.filter { !existingIDs.contains($0.id) })
             replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(merged))
             let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
             await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
@@ -6835,18 +6856,25 @@ final class ChatViewModel {
                 return
             }
             hasMoreEarlierMessagesOnServer = page.hasMoreBefore
-            if let firstID = page.messages.compactMap({ Int($0.internalID) }).first {
+            let existingBackendIDs = Set(persistedBackendMessages.map(\.internalID))
+            let freshBackendOlder = page.messages.filter { !existingBackendIDs.contains($0.internalID) }
+            if !freshBackendOlder.isEmpty {
+                persistedBackendMessages = freshBackendOlder + persistedBackendMessages
+            }
+            if let firstID = persistedBackendMessages.compactMap({ Int($0.internalID) }).first {
                 oldestLoadedPersistedMessageID = firstID
             }
-            let rendered = Self.renderMessages(
-                from: page.messages,
+            let renderedAll = Self.renderMessages(
+                from: persistedBackendMessages,
                 runningTurnIDs: knownRunningTurnIDs
             )
+            let renderedByID = Dictionary(renderedAll.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             let existingIDs = Set(messages.map(\.id))
-            let freshOlder = rendered.filter { !existingIDs.contains($0.id) }
-            if !freshOlder.isEmpty {
-                reconcileUserQuestions(from: freshOlder, authoritative: freshOlder, replace: false)
-                messages.insert(contentsOf: freshOlder, at: 0)
+            let freshOlder = renderedAll.filter { !existingIDs.contains($0.id) }
+            if !freshBackendOlder.isEmpty {
+                reconcileUserQuestions(from: renderedAll, authoritative: renderedAll, replace: false)
+                let updatedExisting = messages.map { renderedByID[$0.id] ?? $0 }
+                messages = freshOlder + updatedExisting
             }
             let updatedGrouped = groupedMessages
             let windowSize = min(Self.displayedMessageWindowCount, updatedGrouped.count)

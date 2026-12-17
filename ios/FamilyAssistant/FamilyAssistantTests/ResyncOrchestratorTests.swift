@@ -77,11 +77,31 @@ final class ResyncOrchestratorTests: XCTestCase {
         )
     }
 
+    func testConversationSwitchDuringBufferingSupersedesBeforeSnapshots() async {
+        // A switch during stream establishment supersedes before Step 5 starts,
+        // so the stale conversation is never snapshotted.
+        let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-a")
+        host.onEstablishFollow = { [weak host] in
+            if host?.followEstablishCount == 1 {
+                host?.selectedConversationID = "conv-b"
+            }
+        }
+        let orchestrator = ResyncOrchestrator(host: host)
+
+        await orchestrator.request().value
+
+        XCTAssertEqual(host.messagesSnapshotConversationIDs, ["conv-b"])
+        XCTAssertEqual(host.restartStreamsCount, 1)
+        XCTAssertEqual(host.phaseFinishCount, 1)
+    }
+
     func testConversationSwitchMidResyncSupersedesAndTargetsNewSelection() async {
         // F4: a switch to another conversation during Step 5 supersedes the attempt
-        // — the stale conversation's snapshot is not applied to the new selection,
-        // buffered follow events are not drained, and a fresh resync targets the
-        // new selection (rather than restarting streams on the old one).
+        // — buffered follow events are not drained and a fresh resync targets the
+        // new selection (rather than restarting streams on the old one). Note that
+        // because listSnapshot and messagesSnapshot run concurrently in Step 5,
+        // `conv-a`'s snapshot may start before the switch lands; the re-run must
+        // target `conv-b` and restart streams once.
         let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-a")
         host.onListSnapshot = { host in
             if host.listSnapshotCount == 1 {
@@ -93,9 +113,9 @@ final class ResyncOrchestratorTests: XCTestCase {
         await orchestrator.request().value
 
         XCTAssertEqual(
-            host.messagesSnapshotConversationIDs,
-            ["conv-b"],
-            "The re-run must snapshot the NEW conversation, never the stale one."
+            host.messagesSnapshotConversationIDs.last,
+            "conv-b",
+            "The re-run must snapshot the NEW conversation, never leave the old one active."
         )
         XCTAssertEqual(
             host.restartStreamsCount, 1,
@@ -133,8 +153,8 @@ final class ResyncOrchestratorTests: XCTestCase {
             "A selection switch mid-attempt must not drain the stale conversation's follow buffer."
         )
         XCTAssertEqual(
-            host.messagesSnapshotConversationIDs,
-            ["conv-b"],
+            host.messagesSnapshotConversationIDs.last,
+            "conv-b",
             "The re-run targets the new selection."
         )
     }
