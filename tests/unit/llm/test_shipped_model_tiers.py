@@ -65,10 +65,10 @@ def _standard_fallback_parameters(config: AppConfig) -> dict[str, dict[str, obje
     )
 
 
-def test_standard_tier_primary_runs_hydrogen_at_medium_thinking(
+def test_standard_tier_primary_runs_helium_at_medium_thinking(
     shipped_config: AppConfig,
 ) -> None:
-    """`standard` runs Hydrogen at medium thinking; `gemini_4_hydrogen` stays default high."""
+    """`standard` runs Helium at medium thinking; `gemini_helium` stays default high."""
     resolved = resolve_tier_client_config(
         shipped_config.model_tiers["standard"], shipped_config.llm_parameters
     )["retry_config"]
@@ -79,17 +79,17 @@ def test_standard_tier_primary_runs_hydrogen_at_medium_thinking(
     assert isinstance(wrapped, FlexClient)
     primary = wrapped.inner
     preset_resolved = resolve_tier_client_config(
-        shipped_config.model_tiers["gemini_4_hydrogen"], shipped_config.llm_parameters
+        shipped_config.model_tiers["gemini_helium"], shipped_config.llm_parameters
     )
     preset = LLMClientFactory.create_client({**preset_resolved, "api_key": "test-key"})
 
     assert isinstance(primary, GoogleGenAIClient)
-    assert primary.model_name == "models/gemini-4-hydrogen"
+    assert primary.model_name == "models/gemini-helium"
     assert primary._get_model_specific_params(primary.model_name) == {
         "thinking_config": {"thinking_level": "medium"},
     }
     assert isinstance(preset, GoogleGenAIClient)
-    assert preset.model_name == "models/gemini-4-hydrogen"
+    assert preset.model_name == "models/gemini-helium"
     assert preset._get_model_specific_params(preset.model_name) == {}
 
 
@@ -165,7 +165,13 @@ def test_browser_fallback_has_no_completion_policy(
 
 @pytest.mark.parametrize(
     "preset",
-    ["claude_sonnet_5_5", "claude_haiku_5_5", "gpt_6_1_terra", "gemini_4_hydrogen"],
+    [
+        "claude_sonnet_5_5",
+        "claude_haiku_5_5",
+        "gpt_6_1_terra",
+        "gemini_4_hydrogen",
+        "gemini_helium",
+    ],
 )
 def test_default_assistant_can_run_the_standard_candidate_presets(
     shipped_config: AppConfig, preset: str
@@ -187,7 +193,7 @@ def test_default_assistant_keeps_the_gemini_sonnet_chain(
         "retry_config": {
             "primary": {
                 "provider": "google",
-                "model": "gemini-4-hydrogen",
+                "model": "gemini-helium",
                 "model_parameters": _standard_primary_parameters(shipped_config),
                 "flex": True,
             },
@@ -258,7 +264,7 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
         "retry_config": {
             "primary": {
                 "provider": "google",
-                "model": "gemini-4-hydrogen",
+                "model": "gemini-helium",
                 "model_parameters": _standard_primary_parameters(shipped_config),
                 "flex": True,
             },
@@ -271,25 +277,25 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
     }
 
 
-def test_remaining_gemini_workhorse_surfaces_use_hydrogen_medium(
+def test_remaining_gemini_workhorse_surfaces_use_helium_medium(
     shipped_config: AppConfig,
     provider_api_keys: None,
 ) -> None:
-    """Every former Flash surface runs Gemini 4 Hydrogen at medium thinking."""
+    """Every Gemini workhorse surface runs Gemini Helium at medium thinking."""
     medium = {"thinking_config": {"thinking_level": "medium"}}
 
     for entry in (
         shipped_config.model_routing.classifier,
         shipped_config.conversation_summaries.model,
     ):
-        assert entry.model == "gemini-4-hydrogen"
+        assert entry.model == "gemini-helium"
         assert entry.llm_parameters == medium
 
     assert shipped_config.tool_call_review is not None
     assert shipped_config.tool_call_review.retry_config is not None
     review_fallback = shipped_config.tool_call_review.retry_config.fallback
     assert review_fallback is not None
-    assert review_fallback.model == "gemini-4-hydrogen"
+    assert review_fallback.model == "gemini-helium"
     assert review_fallback.llm_parameters == medium
 
     assistant = Assistant(shipped_config, llm_client_overrides={})
@@ -299,7 +305,7 @@ def test_remaining_gemini_workhorse_surfaces_use_hydrogen_medium(
     review_client = reviewer._llm_client_factory()
     fallback_client = getattr(review_client, "fallback_client", None)
     assert isinstance(fallback_client, GoogleGenAIClient)
-    assert fallback_client.model_name == "models/gemini-4-hydrogen"
+    assert fallback_client.model_name == "models/gemini-helium"
     assert (
         fallback_client._get_model_specific_params(fallback_client.model_name) == medium
     )
@@ -311,13 +317,13 @@ def test_remaining_gemini_workhorse_surfaces_use_hydrogen_medium(
         assert isinstance(fallback_cfg, dict)
         client = LLMClientFactory.create_client({**fallback_cfg, "api_key": "test-key"})
         assert isinstance(client, GoogleGenAIClient)
-        assert client.model_name == "models/gemini-4-hydrogen"
+        assert client.model_name == "models/gemini-helium"
         assert client._get_model_specific_params(client.model_name) == medium
 
     media_cfg = _client_config_for(shipped_config, "media_analyst")
     media_client = LLMClientFactory.create_client({**media_cfg, "api_key": "test-key"})
     assert isinstance(media_client, GoogleGenAIClient)
-    assert media_client.model_name == "models/gemini-4-hydrogen"
+    assert media_client.model_name == "models/gemini-helium"
     assert media_client._get_model_specific_params(media_client.model_name) == medium
 
 
@@ -457,13 +463,13 @@ def test_snapshot_browser_profiles_run_the_browser_tier(
     assert profile.processing_config.model_tier == "browser"
 
 
-def test_browser_tier_runs_sol_with_a_hydrogen_fallback_at_medium_effort(
+def test_browser_tier_runs_sol_with_a_helium_fallback_at_medium_effort(
     shipped_config: AppConfig,
 ) -> None:
     """End to end: shipped tier -> factory -> the params each entry's request carries.
 
     Both entries pin medium effort so the browser tier's effort wins over
-    global high-effort defaults on `gpt-6.2-sol` and `gemini-4-hydrogen`.
+    global high-effort defaults on `gpt-6.2-sol` and `gemini-helium`.
     """
     resolved = resolve_tier_client_config(
         shipped_config.model_tiers["browser"], shipped_config.llm_parameters
@@ -483,7 +489,7 @@ def test_browser_tier_runs_sol_with_a_hydrogen_fallback_at_medium_effort(
         "reasoning_effort": "medium"
     }
     assert isinstance(fallback, GoogleGenAIClient)
-    assert fallback.model_name == "models/gemini-4-hydrogen"
+    assert fallback.model_name == "models/gemini-helium"
     assert fallback._get_model_specific_params(fallback.model_name) == {
         "thinking_config": {"thinking_level": "medium"},
     }

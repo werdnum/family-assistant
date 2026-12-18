@@ -142,7 +142,7 @@ Attachments are represented as metadata dicts with keys `id`, `filename`, `mime_
 
 ### LLM and Classifier Functions
 
-- **`llm(prompt, system=None, model=None)`** -> `str` response (default model: `gemini-4-hydrogen`,
+- **`llm(prompt, system=None, model=None)`** -> `str` response (default model: `gemini-helium`,
   medium thinking).
 - **`llm_json(prompt, schema=None, system=None, model=None)`** -> parsed JSON, optionally guided by
   a JSON Schema `dict` (`schema={"type": "object", "properties": {...}}`).

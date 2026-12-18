@@ -189,9 +189,10 @@ model_tiers:
     chain:
       # Gemini is the primary on the interactive path because it is the only
       # configured provider whose adapter represents audio and video at all, so
-      # media users send is read in the turn it arrives. Hydrogen runs at medium
-      # thinking on `standard` to balance quality and interactive latency (while
-      # the `gemini_4_hydrogen` preset stays at its default `high` thinking).
+      # media users send is read in the turn it arrives. Helium (succeeding
+      # Hydrogen at the same list price) runs at medium thinking on `standard`
+      # to balance quality and interactive latency (while the `gemini_helium`
+      # preset stays at its default `high` thinking).
       # Sonnet is the safety net, at medium effort because this path answers
       # interactively, where time-to-first-token is felt directly. Sonnet 5.5
       # takes the `adaptive` thinking shape and rejects `enabled` +
@@ -200,7 +201,7 @@ model_tiers:
       # back to Standard when Flex is full; interactive calls never do. See
       # docs/design/flex-inference.md.
       - provider: "google"
-        model: "gemini-4-hydrogen"
+        model: "gemini-helium"
         flex: true
         llm_parameters:
           thinking_config:
@@ -278,9 +279,10 @@ model_tiers:
   # interactive latency, which is what put Flash on `standard`. Selected only
   # by the browser profiles' `model_tier`; no profile lists it as a choice.
   # Medium effort on both: each step is a small decision over a fresh snapshot,
-  # and a 50-step run multiplies whatever each step costs. Hydrogen is a
-  # different provider from Sol and scored closely behind it in the 2026-11-23
-  # browser mini-eval (75% vs 80% pass, well ahead of Sonnet's 55%).
+  # and a 50-step run multiplies whatever each step costs. Helium succeeds
+  # Hydrogen (a different provider from Sol; Hydrogen scored closely behind Sol
+  # in the 2026-11-23 browser mini-eval: 75% vs 80% pass, well ahead of
+  # Sonnet's 55%).
   browser:
     label: "Browser"
     description: "Web browsing over accessibility snapshots."
@@ -290,7 +292,7 @@ model_tiers:
         llm_parameters:
           reasoning_effort: "medium"
       - provider: "google"
-        model: "gemini-4-hydrogen"
+        model: "gemini-helium"
         llm_parameters:
           thinking_config:
             thinking_level: "medium"
@@ -384,9 +386,18 @@ model_tiers:
     chain:
       - provider: "google"
         model: "gemini-4-neon"
+  # Google's fast, efficient successor to Gemini 4 Hydrogen, at its default
+  # `high` thinking level (no `llm_parameters`; `standard` runs the same model
+  # at `medium` thinking).
+  gemini_helium:
+    label: "Gemini Helium"
+    description: "Google's fast, efficient Gemini Helium model, at its default thinking level."
+    chain:
+      - provider: "google"
+        model: "gemini-helium"
   # Google's fast, efficient Gemini 4 model at its default `high` thinking
-  # level (no `llm_parameters`, so it also serves `coder` and the high-thinking
-  # experiment arm; `standard` runs the same model at `medium` thinking).
+  # level (no `llm_parameters`, so it also serves `coder` where Antigravity
+  # still documents `gemini-4-hydrogen`, and browser eval baselines).
   gemini_4_hydrogen:
     label: "Gemini 4 Hydrogen"
     description: "Google's fast, efficient Gemini 4 model, at its default thinking level."
@@ -426,11 +437,11 @@ model_routing:
   # One classifier for every profile. What varies per request is the tier list
   # and the profile's `auto_routing_guidance`, both of which travel with the
   # call, so a second classifier would be another model to evaluate for no
-  # decision it could make better. Hydrogen at medium thinking keeps routing
+  # decision it could make better. Helium at medium thinking keeps routing
   # cheap relative to the difference between the tiers it is choosing between.
   classifier:
     provider: "google"
-    model: "gemini-4-hydrogen"
+    model: "gemini-helium"
     llm_parameters:
       thinking_config:
         thinking_level: "medium"
@@ -450,11 +461,11 @@ model_routing:
 # is only ever displayed, never read back into a prompt.
 conversation_summaries:
   enabled: true
-  # Hydrogen at medium thinking keeps list labels cheap relative to the
+  # Helium at medium thinking keeps list labels cheap relative to the
   # conversation.
   model:
     provider: "google"
-    model: "gemini-4-hydrogen"
+    model: "gemini-helium"
     llm_parameters:
       thinking_config:
         thinking_level: "medium"
@@ -937,7 +948,7 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-4-hydrogen"
+      model: "gemini-helium"
       llm_parameters:
         thinking_config:
           thinking_level: "medium"
@@ -1140,7 +1151,7 @@ default_profile_settings:
   # intelligence control's "Specific model" submenu. Auto never routes to these.
   # A profile that names an inline model drops
   # this list, and one that declares its own replaces it.
-  delegation_model_tiers: ["gpt_6_3_astra", "gpt_6_2_sol", "gpt_6_1_terra", "claude_opus_5_5", "claude_sonnet_5_5", "claude_haiku_5_5", "claude_fable_5_2", "kimi_k3", "gemini_4_argon", "gemini_4_carbon", "gemini_4_hydrogen", "gemini_4_neon"]
+  delegation_model_tiers: ["gpt_6_3_astra", "gpt_6_2_sol", "gpt_6_1_terra", "claude_opus_5_5", "claude_sonnet_5_5", "claude_haiku_5_5", "claude_fable_5_2", "kimi_k3", "gemini_4_argon", "gemini_4_carbon", "gemini_4_hydrogen", "gemini_helium", "gemini_4_neon"]
   processing_config:
     # Inherited by every profile that does not select its own tier or name an
     # inline model.
@@ -2185,7 +2196,7 @@ service_profiles:
   - id: "reminder"
     description: "Assistant profile for handling system reminders. Its sole purpose is to formulate the reminder message to be sent to the user."
     # Writing a reminder sentence is a small text-only task run at volume, which
-    # is what Luna is for -- a fraction of gemini-4-hydrogen per token.
+    # is what Luna is for -- a fraction of gemini-helium per token.
     # Gemini stays as the fallback because a reminder that never fires is
     # user-visible.
     processing_config:
@@ -2195,7 +2206,7 @@ service_profiles:
           model: "gpt-6-luna"
         fallback:
           provider: "google"
-          model: "gemini-4-hydrogen"
+          model: "gemini-helium"
           llm_parameters:
             thinking_config:
               thinking_level: "medium"
@@ -2221,7 +2232,7 @@ service_profiles:
     processing_config:
       # Using simple format (no retry/fallback for browser tasks)
       provider: "google"
-      llm_model: "gemini-4-hydrogen"
+      llm_model: "gemini-helium"
       llm_parameters:
         thinking_config:
           thinking_level: "medium"
@@ -2380,7 +2391,7 @@ service_profiles:
     description: "Visual steps for on-demand credential browsing, sharing the protected session of credential_browser_profile. No site registration is required."
     processing_config:
       provider: "google"
-      llm_model: "gemini-4-hydrogen"
+      llm_model: "gemini-helium"
       llm_parameters:
         thinking_config:
           thinking_level: "medium"
@@ -2550,7 +2561,7 @@ service_profiles:
     description: "Visual half of an authenticated-site run, driven by Gemini's native computer-use capability against the same confined browser session. Invoked only by delegation from authenticated_browser_profile."
     processing_config:
       provider: "google"
-      llm_model: "gemini-4-hydrogen"
+      llm_model: "gemini-helium"
       llm_parameters:
         thinking_config:
           thinking_level: "medium"
@@ -2621,7 +2632,7 @@ service_profiles:
     # 'event_logs' is granted so the handler can read back its own notes.
     visibility_grants: ["default", "event_logs"]
     # Event wakes are high-volume and text-shaped, so Luna carries them at a
-    # fraction of gemini-4-hydrogen's cost, with Gemini as the fallback.
+    # fraction of gemini-helium's cost, with Gemini as the fallback.
     processing_config:
       include_aggregated_context: true
       retry_config:
@@ -2630,7 +2641,7 @@ service_profiles:
           model: "gpt-6-luna"
         fallback:
           provider: "google"
-          model: "gemini-4-hydrogen"
+          model: "gemini-helium"
           llm_parameters:
             thinking_config:
               thinking_level: "medium"
@@ -2705,7 +2716,7 @@ service_profiles:
     # hold all five.
     processing_config:
       provider: "google"
-      llm_model: "gemini-4-hydrogen"
+      llm_model: "gemini-helium"
       llm_parameters:
         thinking_config:
           thinking_level: "medium"

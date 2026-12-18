@@ -1725,7 +1725,7 @@ class TestLoadConfig:
             load_dotenv_file=False,
         )
 
-        assert config.model == "gemini/gemini-4-hydrogen"
+        assert config.model == "gemini/gemini-helium"
         assert config.database_url == "sqlite+aiosqlite:///family_assistant.db"
 
     def test_user_selectable_survives_partial_operator_override(
@@ -2907,13 +2907,15 @@ def test_shipped_browser_models_use_hydrogen_medium_for_fallback_and_visual() ->
     assert browser_chain[0].model == "gpt-6.2-sol"
     assert browser_chain[0].llm_parameters == {"reasoning_effort": "medium"}
     assert browser_chain[1].provider == "google"
-    assert browser_chain[1].model == "gemini-4-hydrogen"
+    assert browser_chain[1].model == "gemini-helium"
     assert browser_chain[1].llm_parameters == {
         "thinking_config": {"thinking_level": "medium"}
     }
 
-    # Global llm_parameters and the general-purpose Hydrogen preset stay at default thinking.
+    # Global llm_parameters and the general-purpose Helium/Hydrogen presets stay at default thinking.
+    assert "gemini-helium" not in config.llm_parameters
     assert "gemini-4-hydrogen" not in config.llm_parameters
+    assert config.model_tiers["gemini_helium"].chain[0].llm_parameters is None
     assert config.model_tiers["gemini_4_hydrogen"].chain[0].llm_parameters is None
 
     for profile_id in (
@@ -2924,7 +2926,7 @@ def test_shipped_browser_models_use_hydrogen_medium_for_fallback_and_visual() ->
         profile = next(p for p in config.service_profiles if p.id == profile_id)
         proc = profile.processing_config
         assert proc.provider == "google"
-        assert proc.llm_model == "gemini-4-hydrogen"
+        assert proc.llm_model == "gemini-helium"
         assert proc.enable_computer_use is True
         assert proc.llm_parameters == {"thinking_config": {"thinking_level": "medium"}}
 
@@ -2974,16 +2976,16 @@ def test_assistant_overlays_inline_profile_llm_parameters() -> None:
     )
     assistant = Assistant(config=config)
     client_config = assistant._build_profile_llm_client_config(
-        visual, "gemini-4-hydrogen", model_tier=None
+        visual, "gemini-helium", model_tier=None
     )
     assert client_config["provider"] == "google"
-    assert client_config["model"] == "gemini-4-hydrogen"
+    assert client_config["model"] == "gemini-helium"
     assert client_config["enable_computer_use"] is True
-    assert client_config["model_parameters"]["gemini-4-hydrogen"] == {
+    assert client_config["model_parameters"]["gemini-helium"] == {
         "thinking_config": {"thinking_level": "medium"}
     }
     # Global map must remain untouched.
-    assert "gemini-4-hydrogen" not in config.llm_parameters
+    assert "gemini-helium" not in config.llm_parameters
 
 
 def test_every_service_profile_field_is_accounted_for() -> None:

@@ -1251,7 +1251,7 @@ automatically.
 
 The shipped presets — `gpt_6_3_astra`, `gpt_6_2_sol`, `gpt_6_1_terra`, `claude_opus_5_5`,
 `claude_sonnet_5_5`, `claude_haiku_5_5`, `claude_fable_5_2`, `kimi_k3`, `gemini_4_argon`,
-`gemini_4_carbon`, `gemini_4_hydrogen` and `gemini_4_neon` — are listed once, in
+`gemini_4_carbon`, `gemini_4_hydrogen`, `gemini_helium` and `gemini_4_neon` — are listed once, in
 `default_profile_settings.delegation_model_tiers`, so a delegating model may pin any profile that
 has a tier to any of them without a confirmation ("run complex_tasks on Gemini 4 Argon"). A profile
 that names an inline model drops the inherited list, and a profile that declares its own replaces
@@ -1312,7 +1312,7 @@ model_routing:
   mode: "shadow" # off | shadow | active
   classifier:
     provider: "google"
-    model: "gemini-4-hydrogen"
+    model: "gemini-helium"
     llm_parameters:
       thinking_config:
         thinking_level: "medium"
@@ -1750,15 +1750,15 @@ the latest message. A background sweep summarizes a conversation once it has bee
 `idle_seconds`, and again after new messages; until then, and wherever summarizing failed, the list
 shows the latest message.
 
-| Key                      | Default (shipped)                       | Meaning                                                                               |
-| ------------------------ | --------------------------------------- | ------------------------------------------------------------------------------------- |
-| `enabled`                | `true`                                  | `false` stops new summaries; stored ones keep being shown.                            |
-| `model`                  | `gemini-4-hydrogen` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
-| `sweep_interval_minutes` | `2`                                     | How often the sweep runs.                                                             |
-| `idle_seconds`           | `60`                                    | Quiet time before a conversation is summarized.                                       |
-| `lookback_days`          | `30`                                    | Conversations quiet for longer than this are not summarized.                          |
-| `batch_size`             | `10`                                    | Summaries generated per sweep.                                                        |
-| `timeout_seconds`        | `60`                                    | Per attempt, at most 120. A timed-out attempt is retried once, then counts as failed. |
+| Key                      | Default (shipped)                   | Meaning                                                                               |
+| ------------------------ | ----------------------------------- | ------------------------------------------------------------------------------------- |
+| `enabled`                | `true`                              | `false` stops new summaries; stored ones keep being shown.                            |
+| `model`                  | `gemini-helium` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
+| `sweep_interval_minutes` | `2`                                 | How often the sweep runs.                                                             |
+| `idle_seconds`           | `60`                                | Quiet time before a conversation is summarized.                                       |
+| `lookback_days`          | `30`                                | Conversations quiet for longer than this are not summarized.                          |
+| `batch_size`             | `10`                                | Summaries generated per sweep.                                                        |
+| `timeout_seconds`        | `60`                                | Per attempt, at most 120. A timed-out attempt is retried once, then counts as failed. |
 
 A sweep stops starting new summaries once it could not finish one more within four minutes, even if
 every attempt timed out; the rest wait for the next sweep.
@@ -2561,7 +2561,7 @@ tool_call_review:
   retry_config:
     fallback:
       provider: "google"
-      model: "gemini-4-hydrogen"
+      model: "gemini-helium"
       llm_parameters:
         thinking_config:
           thinking_level: "medium"
