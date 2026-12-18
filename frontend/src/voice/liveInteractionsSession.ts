@@ -130,6 +130,8 @@ export async function connectLiveInteraction(
   });
 
   let closed = false;
+  let localCloseRequested = false;
+  let notifiedClose = false;
   let muted = false;
   let lastAudioSentAt = 0;
   let currentConnection: LiveInteractionConnection | null = null;
@@ -177,19 +179,37 @@ export async function connectLiveInteraction(
     });
   };
 
+  const HANDSHAKE_TIMEOUT_MS = 15_000;
   let resolveConnected: () => void = () => {};
   let rejectConnected: (err: Error) => void = () => {};
   const connectedPromise = new Promise<void>((resolve, reject) => {
     resolveConnected = resolve;
     rejectConnected = reject;
   });
-  let hasSignaledConnected = false;
+  let handshakeSettled = false;
+  let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearHandshakeTimer = () => {
+    if (handshakeTimer) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+  };
 
   const markConnected = () => {
-    if (!hasSignaledConnected) {
-      hasSignaledConnected = true;
+    if (!handshakeSettled) {
+      handshakeSettled = true;
+      clearHandshakeTimer();
       resolveConnected();
       callbacks.onConnected();
+    }
+  };
+
+  const failHandshake = (err: Error) => {
+    if (!handshakeSettled) {
+      handshakeSettled = true;
+      clearHandshakeTimer();
+      rejectConnected(err);
     }
   };
 
@@ -290,10 +310,11 @@ export async function connectLiveInteraction(
             case 'error': {
               const message = event.error?.message || event.error?.code || 'Live interaction error';
               const err = new Error(message);
-              if (!hasSignaledConnected) {
-                rejectConnected(err);
+              const failedBeforeConnect = !handshakeSettled;
+              failHandshake(err);
+              if (!failedBeforeConnect) {
+                callbacks.onError(err);
               }
-              callbacks.onError(err);
               closed = true;
               break;
             }
@@ -301,14 +322,18 @@ export async function connectLiveInteraction(
               // Safely ignore informational step.*, usage_update, and empty WebRTC wrappers.
               break;
           }
+          if (closed) {
+            break;
+          }
         }
       } catch (err) {
-        if (!closed) {
+        if (!closed && !localCloseRequested) {
           const error = err instanceof Error ? err : new Error(String(err));
-          if (!hasSignaledConnected) {
-            rejectConnected(error);
+          const failedBeforeConnect = !handshakeSettled;
+          failHandshake(error);
+          if (!failedBeforeConnect) {
+            callbacks.onError(error);
           }
-          callbacks.onError(error);
         }
         break;
       }
@@ -328,9 +353,14 @@ export async function connectLiveInteraction(
       break;
     }
 
+    const endedBeforeConnect = !handshakeSettled;
+    if (endedBeforeConnect) {
+      failHandshake(new Error('Live interaction closed before handshake completed'));
+    }
+    closed = true;
     cleanupMedia();
-    if (!closed) {
-      closed = true;
+    if (!localCloseRequested && !notifiedClose && !endedBeforeConnect) {
+      notifiedClose = true;
       callbacks.onClose();
     }
   };
@@ -338,20 +368,22 @@ export async function connectLiveInteraction(
   try {
     currentConnection = await openConnection();
     void runReceiveLoop(currentConnection);
-    // For WebRTC connections, DataChannel open completes connect() and emits interaction.connected
-    // shortly after; resolve once interaction.connected arrives (or immediately if already open).
-    await Promise.race([
-      connectedPromise,
-      new Promise<void>((resolve) => {
-        setTimeout(() => {
-          markConnected();
-          startDuplexKeepaliveIfNeeded();
-          resolve();
-        }, 3000);
-      }),
-    ]);
+    handshakeTimer = setTimeout(() => {
+      failHandshake(new Error('Timed out waiting for live interaction handshake'));
+    }, HANDSHAKE_TIMEOUT_MS);
+    await connectedPromise;
   } catch (err) {
+    localCloseRequested = true;
     closed = true;
+    clearHandshakeTimer();
+    if (currentConnection) {
+      try {
+        currentConnection.detach();
+      } catch {
+        // Ignore detach errors during failed startup.
+      }
+      currentConnection = null;
+    }
     cleanupMedia();
     throw err;
   }
@@ -399,10 +431,12 @@ export async function connectLiveInteraction(
       });
     },
     close: async () => {
-      if (closed) {
+      if (localCloseRequested) {
         return;
       }
+      localCloseRequested = true;
       closed = true;
+      clearHandshakeTimer();
       const conn = currentConnection;
       currentConnection = null;
       if (conn) {

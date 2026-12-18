@@ -659,7 +659,7 @@ def _create_token_response(
         tools=gemini_tools,
         system_instruction=system_instruction,
         model=gemini_live_config.model,
-        config=gemini_live_config,
+        config=gemini_live_config.model_copy(update={"api_mode": "bidi"}),
         api_version=api_version,
         profile_id=profile_id,
         voice_session_id=voice_session_id,
@@ -937,10 +937,11 @@ async def get_gemini_live_status(request: Request) -> GeminiLiveStatus:
     """Check if Gemini Live API is available and configured."""
     api_key = os.environ.get("GEMINI_API_KEY")
     gemini_live_config = get_gemini_live_config(request)
+    resolved_api_mode = gemini_live_config.resolved_api_mode()
     return GeminiLiveStatus(
         available=bool(api_key),
         model=gemini_live_config.model,
-        api_mode=gemini_live_config.resolved_api_mode(),
+        api_mode=resolved_api_mode,
         transport=gemini_live_config.transport,
         features={
             "voice_input": True,
@@ -954,5 +955,5 @@ async def get_gemini_live_status(request: Request) -> GeminiLiveStatus:
             "session_duration_minutes": gemini_live_config.session.max_duration_minutes,
             "token_validity_minutes": 30,
         },
-        config=gemini_live_config,
+        config=gemini_live_config.model_copy(update={"api_mode": resolved_api_mode}),
     )
