@@ -222,6 +222,7 @@ struct VoiceLiveConfig: Equatable, Decodable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case model
         case apiMode = "api_mode"
         case voice, session, transcription, transport
         case vad
@@ -255,8 +256,17 @@ struct VoiceLiveConfig: Equatable, Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
-        apiMode = try container.decodeIfPresent(APIMode.self, forKey: .apiMode) ?? .bidi
-        transport = try container.decodeIfPresent(VoiceTransport.self, forKey: .transport) ?? .webrtc
+        let rawAPIMode = try container.decodeIfPresent(String.self, forKey: .apiMode)
+        let modelName = try container.decodeIfPresent(String.self, forKey: .model)
+        switch rawAPIMode {
+        case "interactions":
+            apiMode = .interactions
+        case "auto":
+            apiMode = modelName == "gemini-live-duplex-1" ? .interactions : .bidi
+        default:
+            apiMode = .bidi
+        }
+        transport = (try? container.decodeIfPresent(VoiceTransport.self, forKey: .transport)) ?? .webrtc
         if let voice = try? container.nestedContainer(keyedBy: VoiceKeys.self, forKey: .voice) {
             voiceName = try voice.decodeIfPresent(String.self, forKey: .name) ?? Self.defaultVoiceName
             voiceLanguageCode = try voice.decodeIfPresent(String.self, forKey: .languageCode)
