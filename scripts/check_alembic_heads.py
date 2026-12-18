@@ -9,9 +9,10 @@ branch protection requires; run on every push to the base branch, it re-checks
 pull requests that CI passed against an older base.
 
 Migration files are read from git objects and parsed with `ast`, never imported,
-so a pull request's code is not executed. That is what lets the `statuses` mode
-run from `workflow_run` on `main` with a token that can write statuses for
-same-repo, Dependabot and fork pull requests alike.
+so a pull request's code is not executed. That lets `statuses` run safely
+against pull requests and from `main` (on `push`, `schedule`, and
+`workflow_dispatch`) to update statuses across same-repo, Dependabot, and fork
+pull requests.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 
 VERSIONS_DIR = "alembic/versions"
 STATUS_CONTEXT = "alembic-heads"
+TRUSTED_STATUS_CREATOR = "github-actions[bot]"
 API_ROOT = "https://api.github.com"
 
 
@@ -180,6 +182,18 @@ def touches_migrations(github: GitHub, number: int) -> bool:
     return any(f["filename"].startswith(f"{VERSIONS_DIR}/") for f in files)
 
 
+def has_trusted_status(
+    github: GitHub, head_sha: str, creator: str = TRUSTED_STATUS_CREATOR
+) -> bool:
+    """Return whether `head_sha` already has a current `alembic-heads` status."""
+    statuses = github.paginate(f"commits/{head_sha}/statuses")
+    reports = [s for s in statuses if s.get("context") == STATUS_CONTEXT]
+    if not reports:
+        return False
+    newest = max(reports, key=lambda s: (s["created_at"], s["id"]))
+    return (newest.get("creator") or {}).get("login") == creator
+
+
 def check_pull_request(github: GitHub, base: str, number: int) -> None:
     pull = github.request("GET", f"pulls/{number}")
     head_sha: str = pull["head"]["sha"]
@@ -219,6 +233,7 @@ def select_pull_requests(
     pr_numbers: list[int] | None = None,
     head_sha: str | None = None,
     check_all: bool = False,
+    only_missing: bool = False,
 ) -> list[int]:
     """Return open pull request numbers to check for the selected mode."""
     if pr_numbers is not None:
@@ -226,6 +241,12 @@ def select_pull_requests(
     open_pulls = github.paginate(f"pulls?state=open&base={base}")
     if head_sha is not None:
         return [p["number"] for p in open_pulls if p["head"]["sha"] == head_sha]
+    if only_missing:
+        return [
+            p["number"]
+            for p in open_pulls
+            if not has_trusted_status(github, p["head"]["sha"])
+        ]
     return [
         p["number"]
         for p in open_pulls
@@ -257,6 +278,11 @@ def main() -> int:
     selector.add_argument(
         "--all", action="store_true", help="check every open pull request"
     )
+    selector.add_argument(
+        "--missing",
+        action="store_true",
+        help="check open pull requests missing a current status on their head SHA",
+    )
     args = parser.parse_args()
 
     if args.command == "tree":
@@ -279,12 +305,15 @@ def main() -> int:
         pr_numbers=args.pr,
         head_sha=args.head_sha,
         check_all=args.all,
+        only_missing=args.missing,
     )
     if args.head_sha is not None and not numbers:
         print(
             f"No open PR targeting {args.base} at {args.head_sha[:12]}; "
             "nothing to report."
         )
+    elif args.missing and not numbers:
+        print(f"All open PRs targeting {args.base} already have {STATUS_CONTEXT}.")
     for number in numbers:
         check_pull_request(github, args.base, number)
     return 0
