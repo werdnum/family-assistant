@@ -19,6 +19,8 @@ protocol VoiceAudioIO: AnyObject {
     /// by the system, which happens before anything may start — the category has
     /// to be in place by then or the call comes up with no audio.
     func configureAudioSession() throws
+    func activateForWebRTC() async throws
+    func setDuplex(_ enabled: Bool)
     /// Start capture and begin playback, configuring the audio session first if
     /// nobody else has.
     func start() async throws
@@ -48,6 +50,8 @@ protocol VoiceAudioIO: AnyObject {
 }
 
 extension VoiceAudioIO {
+    func activateForWebRTC() async throws { try configureAudioSession() }
+    func setDuplex(_: Bool) {}
     func playCue(_: Data) {}
 }
 
@@ -58,6 +62,24 @@ enum VoiceAudioCue {
     /// A soft two-note ascending chime (~220 ms, E5 → A5) indicating that the
     /// voice session is connected and listening.
     static let connectedChimePCM24k: Data = makeConnectedChime()
+
+    static func wave(_ pcm24k: Data) -> Data {
+        var data = Data("RIFF".utf8)
+        func append(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(UInt32(pcm24k.count + 36))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        append(16)
+        data.append(contentsOf: [1, 0, 1, 0]) // PCM, mono
+        append(24000)
+        append(48000)
+        data.append(contentsOf: [2, 0, 16, 0]) // block alignment, bits per sample
+        data.append(contentsOf: "data".utf8)
+        append(UInt32(pcm24k.count))
+        data.append(pcm24k)
+        return data
+    }
 
     static func makeConnectedChime(sampleRate: Double = VoiceAudioFormat.outputSampleRate) -> Data {
         struct Note {
@@ -504,6 +526,40 @@ struct StallEscalation {
     }
 }
 
+/// Duplex never signals interruptions. Pull from a 250 ms rolling window
+/// instead of scheduling every packet behind seconds of stale audio.
+struct DuplexPlayback {
+    static let capacity = Int(VoiceAudioFormat.outputSampleRate / 4)
+    private var samples = [Float](repeating: 0, count: capacity)
+    private var head = 0
+    private(set) var count = 0
+
+    mutating func append(_ pcm: Data) {
+        pcm.withUnsafeBytes { bytes in
+            for sample in bytes.bindMemory(to: Int16.self).suffix(Self.capacity) {
+                samples[(head + count) % Self.capacity] = Float(sample) / 32768
+                if count == Self.capacity {
+                    head = (head + 1) % Self.capacity
+                } else {
+                    count += 1
+                }
+            }
+        }
+    }
+
+    mutating func render(into output: UnsafeMutableBufferPointer<Float>) {
+        for index in output.indices {
+            if count == 0 {
+                output[index] = 0
+            } else {
+                output[index] = samples[head]
+                head = (head + 1) % Self.capacity
+                count -= 1
+            }
+        }
+    }
+}
+
 /// `AVAudioEngine`-backed full-duplex audio for voice mode.
 ///
 /// Capture runs through the engine's voice-processing IO (hardware acoustic echo
@@ -528,6 +584,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
     /// data race that can crash.
     private struct TapState {
         var muted = false
+        var duplex = false
         var ducking = VoiceMicDucking()
         var cueGate = VoiceCueGate()
         var echo = VoiceEchoConvergence.forThisPlatform()
@@ -577,6 +634,28 @@ final class VoiceAudioEngine: VoiceAudioIO {
     private static let watchdogInterval: Duration = .seconds(5)
 
     private let activation: VoiceAudioActivationPolicy
+    private var duplexNode: AVAudioSourceNode?
+    private var duplexPlayback: OSAllocatedUnfairLock<DuplexPlayback>?
+
+    func setDuplex(_ enabled: Bool) {
+        tapState.withLock { $0.duplex = enabled }
+        duplexPlayback = enabled ? OSAllocatedUnfairLock(initialState: DuplexPlayback()) : nil
+    }
+
+    #if !os(watchOS)
+    private var rtcActive = false
+    private var cuePlayer: AVAudioPlayer?
+
+    @MainActor
+    func activateForWebRTC() async throws {
+        if let signal = activation.externalSignal {
+            try await signal.waitForActivation()
+        } else {
+            try configureAudioSession()
+        }
+        rtcActive = true
+    }
+    #endif
 
     init(activation: VoiceAudioActivationPolicy = .selfManaged) {
         self.activation = activation
@@ -637,6 +716,17 @@ final class VoiceAudioEngine: VoiceAudioIO {
     }
 
     func stop() {
+        #if !os(watchOS)
+        if rtcActive {
+            rtcActive = false
+            cuePlayer?.stop()
+            cuePlayer = nil
+            if activation.isSelfManaged {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+            return
+        }
+        #endif
         guard isRunning else { return }
         isRunning = false
         watchdogTask?.cancel()
@@ -660,6 +750,18 @@ final class VoiceAudioEngine: VoiceAudioIO {
             $0.lastCaptureAt = .now
         }
 
+        if let playback = duplexPlayback,
+           let format = AVAudioFormat(standardFormatWithSampleRate: VoiceAudioFormat.outputSampleRate, channels: 1) {
+            let node = AVAudioSourceNode(format: format) { _, _, frames, buffers in
+                let data = buffers.pointee.mBuffers.mData?.assumingMemoryBound(to: Float.self)
+                guard let data else { return noErr }
+                playback.withLock { $0.render(into: UnsafeMutableBufferPointer(start: data, count: Int(frames))) }
+                return noErr
+            }
+            engine.attach(node)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            duplexNode = node
+        }
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
 
@@ -669,7 +771,11 @@ final class VoiceAudioEngine: VoiceAudioIO {
             let (muted, gain, converter, audioCallback, levelCallback) = self.tapState.withLock { state in
                 state.lastCaptureAt = now
                 state.captureCount &+= 1
-                let gain: Float = (state.cueGate.isSilencingMic || state.echo.silencesMic(at: now)) ? 0
+                // A continuous Duplex stream must never trigger whole-reply
+                // echo suppression (especially on Watch) or permanent ducking.
+                let gain: Float = state.cueGate.isSilencingMic ? 0
+                    : state.duplex ? 1
+                    : state.echo.silencesMic(at: now) ? 0
                     : state.ducking.isDucked ? VoiceMicDucking.duckedGain : 1
                 return (state.muted, gain, state.converter, state.onCaptured, state.onInputLevel)
             }
@@ -688,6 +794,17 @@ final class VoiceAudioEngine: VoiceAudioIO {
         playerNode.play()
     }
 
+    private func detachPlayers() {
+        if let duplexNode {
+            engine.detach(duplexNode)
+            self.duplexNode = nil
+            duplexPlayback?.withLock { $0 = DuplexPlayback() }
+        }
+        if playerNode.engine != nil {
+            engine.detach(playerNode)
+        }
+    }
+
     /// Tear down the current graph (engine stopped first — manipulating nodes on
     /// a running engine can trap) and rebuild it from freshly-read formats.
     private func rebuildGraphAndRestart() throws {
@@ -695,9 +812,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
         playerNode.stop()
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
-        if playerNode.engine != nil {
-            engine.detach(playerNode)
-        }
+        detachPlayers()
         try buildGraphAndStart()
     }
 
@@ -707,9 +822,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
-        if playerNode.engine != nil {
-            engine.detach(playerNode)
-        }
+        detachPlayers()
         tapState.withLock {
             $0.converter = nil
             $0.lastCaptureAt = nil
@@ -723,6 +836,10 @@ final class VoiceAudioEngine: VoiceAudioIO {
     }
 
     func enqueue(_ pcm24k: Data) {
+        if let duplexPlayback {
+            if isRunning { duplexPlayback.withLock { $0.append(pcm24k) } }
+            return
+        }
         guard isRunning,
               let buffer = PCMConverter.makeBuffer(pcm16: pcm24k, sampleRate: VoiceAudioFormat.outputSampleRate),
               let channel = buffer.int16ChannelData
@@ -764,6 +881,18 @@ final class VoiceAudioEngine: VoiceAudioIO {
     }
 
     func playCue(_ pcm24k: Data) {
+        #if !os(watchOS)
+        if rtcActive {
+            // A one-shot player keeps the WebRTC audio unit as the only mic owner.
+            do {
+                cuePlayer = try AVAudioPlayer(data: VoiceAudioCue.wave(pcm24k))
+                cuePlayer?.play()
+            } catch {
+                onDiagnostic?("cue_failed", [:], error)
+            }
+            return
+        }
+        #endif
         guard isRunning,
               let buffer = PCMConverter.makeBuffer(pcm16: pcm24k, sampleRate: VoiceAudioFormat.outputSampleRate)
         else {
@@ -859,7 +988,7 @@ final class VoiceAudioEngine: VoiceAudioIO {
             inputs: inputs.map(\.rawValue),
             outputs: outputs.map(\.rawValue),
             isCarAudio: isCarAudio,
-            voiceProcessingEnabled: engine.inputNode.isVoiceProcessingEnabled
+            voiceProcessingEnabled: isRunning ? engine.inputNode.isVoiceProcessingEnabled : nil
         )
     }
 

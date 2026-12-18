@@ -138,6 +138,8 @@ private final class FakeVoiceAudioIO: VoiceAudioIO {
 private final class FakeVoiceCallSession: VoiceCallSession {
     var phase: VoiceSessionViewModel.Phase = .idle
     var isMuted = false
+    var activations: [Bool] = []
+    func callAudioActive(_ active: Bool) { activations.append(active) }
     /// Park in `start()` on the activation signal, the way the real session's
     /// audio engine does under CallKit.
     var waitsForActivation = false
@@ -622,6 +624,7 @@ final class VoiceCallCoordinatorTests: XCTestCase {
 
         coordinator.audioSessionDeactivated()
         XCTAssertFalse(session.activation.isActivated)
+        XCTAssertEqual(session.activations, [true, false])
     }
 
     func testConnectedIsReportedOnceWhenTheSessionGoesActive() async throws {

@@ -512,6 +512,40 @@ struct ChatAPIClient {
         return try JSONDecoder.chatDecoder.decode(ChatProfilesResponse.self, from: data)
     }
 
+    // CarPlay can log the localized failure. Never propagate a provider
+    // response body from the status or interaction-creation endpoints.
+    private func validateVoiceResponse(_ response: URLResponse, data: Data) throws {
+        do {
+            try validate(response: response, data: data)
+        } catch let ChatAPIError.server(status, _, retryAfter) {
+            throw ChatAPIError.server(statusCode: status, detail: nil, retryAfter: retryAfter)
+        }
+    }
+
+    func fetchVoiceConfig() async throws -> VoiceLiveConfig? {
+        struct Status: Decodable { let config: VoiceLiveConfig? }
+        let (data, response) = try await authorizedGETWithAuthRetry(url: apiURL("/api/gemini/status"))
+        if (response as? HTTPURLResponse)?.statusCode == 404 { return nil }
+        try validateVoiceResponse(response, data: data)
+        return try JSONDecoder.chatDecoder.decode(Status.self, from: data).config
+    }
+
+    func fetchLiveInteraction(
+        profileID: String?, model: String? = nil, vadProfile: String = "default"
+    ) async throws -> LiveInteractionSession {
+        var request = try await authManager.authorizedRequest(
+            url: apiURL("/api/gemini/live-interaction"), method: "POST"
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body = ["vad_profile": vadProfile]
+        body["profile_id"] = profileID
+        body["model"] = model
+        request.httpBody = try JSONEncoder().encode(body)
+        let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
+        try validateVoiceResponse(response, data: data)
+        return try JSONDecoder.chatDecoder.decode(LiveInteractionSession.self, from: data)
+    }
+
     /// Mint a single-use Gemini Live ephemeral token for native voice mode.
     ///
     /// POSTs `/api/gemini/ephemeral-token`. The returned token authorizes a direct
