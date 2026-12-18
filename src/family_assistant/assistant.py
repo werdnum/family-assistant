@@ -1086,7 +1086,10 @@ class Assistant:
         else:
             database_url = self.config.database_url
             self.database_engine = create_engine_with_sqlite_optimizations(database_url)
-            logger.info(f"Database engine created for URL: {database_url}")
+            logger.info(
+                "Database engine created for URL: %s",
+                self.database_engine.url.render_as_string(hide_password=True),
+            )
 
             # Initialize database only when we create our own engine
             await init_db(self.database_engine)
