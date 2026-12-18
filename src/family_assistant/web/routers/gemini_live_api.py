@@ -65,6 +65,13 @@ PropertySchema = dict[str, Any]
 
 
 LiveAPIVersion = Literal["v1alpha", "v1beta"]
+LiveInteractionsModel = Literal["gemini-live-1", "gemini-live-duplex-1"]
+LiveVADProfile = Literal["default", "car"]
+LIVE_INTERACTIONS_MODELS: frozenset[str] = frozenset({
+    "gemini-live-1",
+    "gemini-live-duplex-1",
+})
+DUPLEX_LIVE_MODEL = "gemini-live-duplex-1"
 
 
 class EphemeralTokenResponse(BaseModel):
@@ -124,6 +131,54 @@ class EphemeralTokenRequest(BaseModel):
     profile_id: str | None = None
     api_version: LiveAPIVersion = "v1alpha"
     supports_non_blocking_tools: bool = False
+
+
+class LiveInteractionRequest(BaseModel):
+    """Request model for creating a Gemini Live Interactions API session."""
+
+    profile_id: str | None = None
+    model: LiveInteractionsModel | None = None
+    vad_profile: LiveVADProfile = "default"
+
+
+class LiveInteractionResponse(BaseModel):
+    """Response model for POST /api/gemini/live-interaction."""
+
+    interaction_id: str
+    auth_token: str
+    expires_at: str
+    model: str
+    api_version: Literal["v1beta"] = "v1beta"
+    transport: Literal["webrtc", "websocket"]
+    is_duplex: bool
+    config: GeminiLiveConfig
+    voice_reminder_key: str = Field(
+        default=VOICE_SILENCE_REMINDER_KEY,
+        description=(
+            "The key the client adds to a tool result to tell the model its "
+            "silence has run long."
+        ),
+    )
+    voice_reminder_after_seconds: int = Field(
+        default=VOICE_SILENCE_REMINDER_AFTER_SECONDS,
+        description=(
+            "How long the assistant may stay silent, in seconds, before the "
+            "client attaches that reminder to the next tool result."
+        ),
+    )
+    voice_session_id: str = Field(
+        description=(
+            "Identifies this call. The server recorded the setup it handed out "
+            "under this id; the client attaches it to its voice telemetry, tool "
+            "calls and saved transcript so they can all be found together."
+        )
+    )
+    profile_id: str = Field(
+        description=(
+            "The profile the session actually runs under, after resolving the "
+            "request's profile_id."
+        )
+    )
 
 
 def _convert_json_schema_type_to_gemini(
@@ -249,6 +304,211 @@ def convert_tools_to_gemini_format(
         return []
 
     return [{"functionDeclarations": gemini_functions}]
+
+
+def _normalize_interactions_schema(schema: PropertySchema) -> PropertySchema:
+    """Normalize a JSON Schema object for the Live Interactions API."""
+    resolved_type, _ = normalize_json_schema_type(
+        schema.get("type", "object"), default="object"
+    )
+    normalized: PropertySchema = {"type": resolved_type.lower()}
+    if "description" in schema:
+        normalized["description"] = schema["description"]
+    if "properties" in schema and isinstance(schema["properties"], dict):
+        normalized["properties"] = {
+            prop_name: _normalize_interactions_schema(prop_schema)
+            for prop_name, prop_schema in schema["properties"].items()
+            if isinstance(prop_schema, dict)
+        }
+    if "items" in schema and isinstance(schema["items"], dict):
+        normalized["items"] = _normalize_interactions_schema(schema["items"])
+    if "required" in schema:
+        normalized["required"] = schema["required"]
+    if "enum" in schema:
+        normalized["enum"] = schema["enum"]
+    return normalized
+
+
+def convert_tools_to_interactions_format(
+    openai_tools: Sequence[ToolSchema],
+    tools_to_exclude: set[str],
+) -> list[GeminiToolDeclaration]:
+    """Convert OpenAI function definitions to Live Interactions API tool format."""
+    interactions_tools: list[GeminiToolDeclaration] = []
+    for tool in openai_tools:
+        func = tool.get("function", tool)
+        tool_name = func.get("name", "")
+        if not tool_name or tool_name in tools_to_exclude:
+            continue
+        declaration: GeminiToolDeclaration = {
+            "type": "function",
+            "name": tool_name,
+            "description": func.get("description", ""),
+        }
+        if "parameters" in func and isinstance(func["parameters"], dict):
+            declaration["parameters"] = _normalize_interactions_schema(
+                func["parameters"]
+            )
+        interactions_tools.append(declaration)
+    return interactions_tools
+
+
+def _map_interactions_vad_sensitivity(raw: str) -> Literal["low", "high"] | None:
+    normalized = raw.strip().upper()
+    if normalized in {"LOW", "START_SENSITIVITY_LOW", "END_SENSITIVITY_LOW"}:
+        return "low"
+    if normalized in {"HIGH", "START_SENSITIVITY_HIGH", "END_SENSITIVITY_HIGH"}:
+        return "high"
+    return None
+
+
+def _build_live_interaction_generation_config(
+    gemini_live_config: GeminiLiveConfig,
+    *,
+    model: str,
+    vad_profile: LiveVADProfile,
+) -> PropertySchema:
+    """Build ``generation_config`` for ``POST /v1beta/interactions``."""
+    speech_entry: PropertySchema = {"voice": gemini_live_config.voice.name}
+    if gemini_live_config.voice.language_code:
+        speech_entry["language"] = gemini_live_config.voice.language_code
+
+    generation_config: PropertySchema = {
+        "speech_config": [speech_entry],
+    }
+
+    if gemini_live_config.thinking.thinking_level is not None:
+        generation_config["thinking_level"] = (
+            gemini_live_config.thinking.thinking_level.lower()
+        )
+
+    # Custom VAD knobs are supported on gemini-live-1 only; gemini-live-duplex-1
+    # rejects them because full-duplex turn-taking is always automatic.
+    if model != DUPLEX_LIVE_MODEL:
+        vad = (
+            gemini_live_config.car_audio_vad
+            if vad_profile == "car"
+            else gemini_live_config.vad
+        )
+        audio_config: PropertySchema = {}
+        start_sens = _map_interactions_vad_sensitivity(vad.start_of_speech_sensitivity)
+        if start_sens is not None:
+            audio_config["start_of_speech_sensitivity"] = start_sens
+        end_sens = _map_interactions_vad_sensitivity(vad.end_of_speech_sensitivity)
+        if end_sens is not None:
+            audio_config["end_of_speech_sensitivity"] = end_sens
+        if vad.prefix_padding_ms is not None:
+            audio_config["prefix_padding_ms"] = vad.prefix_padding_ms
+        if vad.silence_duration_ms is not None:
+            audio_config["silence_duration_ms"] = vad.silence_duration_ms
+        if audio_config:
+            generation_config["audio_config"] = audio_config
+
+    return generation_config
+
+
+async def _create_live_interaction_response(
+    *,
+    api_key: str,
+    interaction_tools: list[GeminiToolDeclaration],
+    system_instruction: str,
+    gemini_live_config: GeminiLiveConfig,
+    model: str,
+    vad_profile: LiveVADProfile,
+    profile_id: str,
+    voice_session_id: str,
+) -> LiveInteractionResponse:
+    from family_assistant.llm.genai_sdk import (  # noqa: PLC0415 - Import here to handle missing dependency gracefully
+        gemini_http_options,
+        new_genai_client,
+    )
+
+    client = new_genai_client(
+        api_key=api_key, http_options=gemini_http_options(api_version="v1beta")
+    )
+    generation_config = _build_live_interaction_generation_config(
+        gemini_live_config,
+        model=model,
+        vad_profile=vad_profile,
+    )
+    now = datetime.datetime.now(tz=datetime.UTC)
+    expire_time = now + datetime.timedelta(minutes=30)
+
+    create_kwargs: PropertySchema = {
+        "model": model,
+        "store": False,
+        "system_instruction": system_instruction,
+        "generation_config": generation_config,
+        "api_version": "v1beta",
+    }
+    if interaction_tools:
+        create_kwargs["tools"] = interaction_tools
+
+    interaction = await client.aio.interactions.create(**create_kwargs)
+    interaction_id = getattr(interaction, "id", None)
+    if not isinstance(interaction_id, str) or not interaction_id:
+        msg = "Gemini Live Interactions API did not return an interaction id"
+        raise RuntimeError(msg)
+
+    token_response = await client.aio.interactions.auth_tokens.create(
+        interaction_id,
+        expire_time=expire_time,
+        api_version="v1beta",
+    )
+    auth_token = getattr(token_response, "auth_token", None)
+    if not isinstance(auth_token, str) or not auth_token:
+        msg = "Gemini Live Interactions API did not return an auth token"
+        raise RuntimeError(msg)
+
+    raw_expires = getattr(token_response, "expires_at", None)
+    if isinstance(raw_expires, datetime.datetime):
+        expires_at = raw_expires.isoformat()
+    elif isinstance(raw_expires, str) and raw_expires:
+        expires_at = raw_expires
+    else:
+        expires_at = expire_time.isoformat()
+    effective_config = gemini_live_config.model_copy(
+        update={"model": model, "api_mode": "interactions"}
+    )
+    logger.info(
+        "Successfully created Gemini Live Interaction (model=%s, transport=%s)",
+        model,
+        gemini_live_config.transport,
+    )
+    return LiveInteractionResponse(
+        interaction_id=interaction_id,
+        auth_token=auth_token,
+        expires_at=expires_at,
+        model=model,
+        api_version="v1beta",
+        transport=gemini_live_config.transport,
+        is_duplex=model == DUPLEX_LIVE_MODEL,
+        config=effective_config,
+        profile_id=profile_id,
+        voice_session_id=voice_session_id,
+    )
+
+
+def _resolve_target_service(
+    request: Request,
+    processing_service: ProcessingService,
+    profile_id: str | None,
+) -> ProcessingService:
+    """Resolve the ProcessingService for a voice session request."""
+    if not profile_id:
+        return processing_service
+    processing_services_registry = getattr(request.app.state, "processing_services", {})
+    candidate = processing_services_registry.get(profile_id)
+    if candidate is not None and candidate.kind == "remote":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Profile '{profile_id}' is a remote delegation-only profile and cannot be used for live audio.",
+        )
+    if candidate is not None:
+        logger.info(f"Using ProcessingService for profile_id: '{profile_id}'")
+        return candidate
+    logger.warning(f"Profile ID '{profile_id}' not found, using default service")
+    return processing_service
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,7 +659,7 @@ def _create_token_response(
         tools=gemini_tools,
         system_instruction=system_instruction,
         model=gemini_live_config.model,
-        config=gemini_live_config,
+        config=gemini_live_config.model_copy(update={"api_mode": "bidi"}),
         api_version=api_version,
         profile_id=profile_id,
         voice_session_id=voice_session_id,
@@ -565,11 +825,108 @@ async def create_ephemeral_token(
     return response
 
 
+@gemini_live_router.post("/live-interaction")
+async def create_live_interaction(
+    request: Request,
+    payload: LiveInteractionRequest,
+    processing_service: Annotated[ProcessingService, Depends(get_processing_service)],
+    current_user: Annotated[dict, Depends(get_current_user)],
+    db: Annotated[Database, Depends(get_db)],
+) -> LiveInteractionResponse:
+    """Create a Gemini Live Interactions session and mint an ephemeral auth token."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        logger.error("GEMINI_API_KEY environment variable not set")
+        raise HTTPException(
+            status_code=500,
+            detail="Voice mode is not configured. GEMINI_API_KEY is required.",
+        )
+
+    target_service = _resolve_target_service(
+        request, processing_service, payload.profile_id
+    )
+    gemini_live_config = get_gemini_live_config(request)
+    if payload.model is not None:
+        resolved_model = payload.model
+    elif gemini_live_config.model in LIVE_INTERACTIONS_MODELS:
+        resolved_model = gemini_live_config.model
+    else:
+        resolved_model = "gemini-live-1"
+
+    live_provider, tools_addition = await resolve_live_tools(
+        target_service, on_demand=gemini_live_config.tools.on_demand
+    )
+    tool_definitions = await get_tool_definitions_for_advertisement(
+        live_provider,
+        can_confirm=False,
+    )
+    interaction_tools = convert_tools_to_interactions_format(
+        cast("Sequence[ToolSchema]", tool_definitions),
+        set(),
+    )
+    tool_names = [t["name"] for t in interaction_tools]
+
+    prompt = await _get_formatted_system_prompt(
+        target_service,
+        acting_user_id=current_user["user_identifier"],
+        user_name=user_display_name(current_user),
+        tools_addition=tools_addition,
+    )
+
+    voice_session_id = str(uuid.uuid4())
+    try:
+        response = await _create_live_interaction_response(
+            api_key=api_key,
+            interaction_tools=interaction_tools,
+            system_instruction=prompt.text,
+            gemini_live_config=gemini_live_config,
+            model=resolved_model,
+            vad_profile=payload.vad_profile,
+            profile_id=target_service.service_config.id,
+            voice_session_id=voice_session_id,
+        )
+    except Exception as e:
+        logger.exception(f"Error creating live interaction: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to create live voice interaction: {e!s}",
+        ) from e
+
+    await db.voice_sessions.create(
+        session_id=voice_session_id,
+        user_id=current_user["user_identifier"],
+        profile_id=response.profile_id,
+        model=response.model,
+        live_config=response.config.model_dump(mode="json"),
+        tool_names=tool_names,
+        session_time_line=prompt.session_time_line,
+        timezone=str(target_service.service_config.timezone),
+        system_instruction=prompt.text,
+        created_at=datetime.datetime.now(tz=datetime.UTC),
+    )
+    logger.info(
+        "voice_session issued (live_interactions) voice_session_id=%s profile_id=%s "
+        "model=%s transport=%s session_time_line=%r tools=%d tool_declaration_bytes=%d "
+        "system_instruction_bytes=%d",
+        voice_session_id,
+        response.profile_id,
+        response.model,
+        response.transport,
+        prompt.session_time_line,
+        len(tool_names),
+        len(json.dumps(interaction_tools).encode()),
+        len(prompt.text.encode()),
+    )
+    return response
+
+
 class GeminiLiveStatus(BaseModel):
     """Response model for status endpoint."""
 
     available: bool
     model: str
+    api_mode: Literal["bidi", "interactions"]
+    transport: Literal["webrtc", "websocket"]
     features: dict[str, bool]
     limits: dict[str, int]
     config: GeminiLiveConfig
@@ -580,19 +937,23 @@ async def get_gemini_live_status(request: Request) -> GeminiLiveStatus:
     """Check if Gemini Live API is available and configured."""
     api_key = os.environ.get("GEMINI_API_KEY")
     gemini_live_config = get_gemini_live_config(request)
+    resolved_api_mode = gemini_live_config.resolved_api_mode()
     return GeminiLiveStatus(
         available=bool(api_key),
         model=gemini_live_config.model,
+        api_mode=resolved_api_mode,
+        transport=gemini_live_config.transport,
         features={
             "voice_input": True,
             "voice_output": True,
             "function_calling": True,
             "transcription": gemini_live_config.transcription.input_enabled
             or gemini_live_config.transcription.output_enabled,
+            "live_interactions": True,
         },
         limits={
             "session_duration_minutes": gemini_live_config.session.max_duration_minutes,
             "token_validity_minutes": 30,
         },
-        config=gemini_live_config,
+        config=gemini_live_config.model_copy(update={"api_mode": resolved_api_mode}),
     )

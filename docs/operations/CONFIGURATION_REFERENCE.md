@@ -3789,6 +3789,27 @@ The failure is only visible as a close code, so a session that dies this way is 
 
 ______________________________________________________________________
 
+## Voice Live API Mode and Transport (`gemini_live_config.api_mode`, `transport`)
+
+```yaml
+gemini_live_config:
+  model: "gemini-live-1"       # or "gemini-live-duplex-1"
+  api_mode: "auto"             # auto | bidi | interactions
+  transport: "webrtc"          # webrtc | websocket (for Live Interactions clients)
+```
+
+- `api_mode` — Selects which Gemini Live API surface clients connect to:
+  - `auto` (default) — Uses the **Live Interactions API** (`POST /api/gemini/live-interaction`) when
+    `model` is `gemini-live-duplex-1`, and `BidiGenerateContent`
+    (`POST /api/gemini/ephemeral-token`) otherwise.
+  - `interactions` — Forces the Live Interactions API for `gemini-live-1` or `gemini-live-duplex-1`
+    (unlocking native WebRTC in browsers and iOS, and full-duplex audio on `gemini-live-duplex-1`).
+  - `bidi` — Forces `BidiGenerateContent` WebSockets (invalid with `gemini-live-duplex-1`).
+- `transport` — Preferred Live Interactions transport for clients that support both (`webrtc` or
+  `websocket`; default `webrtc`). Apple Watch and Asterisk always use WebSocket.
+
+______________________________________________________________________
+
 ## Voice Background Thinking (`gemini_live_config.thinking`)
 
 ```yaml

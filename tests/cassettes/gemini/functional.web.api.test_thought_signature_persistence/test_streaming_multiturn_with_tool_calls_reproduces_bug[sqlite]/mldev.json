@@ -195,7 +195,8 @@
                 }
               ],
               "thoughts_token_count": 40,
-              "total_token_count": 285
+              "total_token_count": 285,
+              "service_tier": "standard"
             }
           },
           {
@@ -237,7 +238,8 @@
                 }
               ],
               "thoughts_token_count": 40,
-              "total_token_count": 285
+              "total_token_count": 285,
+              "service_tier": "standard"
             }
           }
         ]
@@ -482,7 +484,8 @@
                 }
               ],
               "thoughts_token_count": 37,
-              "total_token_count": 300
+              "total_token_count": 300,
+              "service_tier": "standard"
             }
           },
           {
@@ -523,7 +526,8 @@
                 }
               ],
               "thoughts_token_count": 37,
-              "total_token_count": 304
+              "total_token_count": 304,
+              "service_tier": "standard"
             }
           },
           {
@@ -566,7 +570,8 @@
                 }
               ],
               "thoughts_token_count": 37,
-              "total_token_count": 344
+              "total_token_count": 344,
+              "service_tier": "standard"
             }
           }
         ]
@@ -819,7 +824,8 @@
                 }
               ],
               "thoughts_token_count": 158,
-              "total_token_count": 450
+              "total_token_count": 450,
+              "service_tier": "standard"
             }
           },
           {
@@ -867,7 +873,8 @@
                 }
               ],
               "thoughts_token_count": 158,
-              "total_token_count": 470
+              "total_token_count": 470,
+              "service_tier": "standard"
             }
           },
           {
@@ -909,7 +916,8 @@
                 }
               ],
               "thoughts_token_count": 158,
-              "total_token_count": 470
+              "total_token_count": 470,
+              "service_tier": "standard"
             }
           }
         ]
@@ -1195,7 +1203,8 @@
                 }
               ],
               "thoughts_token_count": 32,
-              "total_token_count": 378
+              "total_token_count": 378,
+              "service_tier": "standard"
             }
           },
           {
@@ -1236,7 +1245,8 @@
                 }
               ],
               "thoughts_token_count": 32,
-              "total_token_count": 389
+              "total_token_count": 389,
+              "service_tier": "standard"
             }
           },
           {
@@ -1279,7 +1289,8 @@
                 }
               ],
               "thoughts_token_count": 32,
-              "total_token_count": 547
+              "total_token_count": 547,
+              "service_tier": "standard"
             }
           }
         ]

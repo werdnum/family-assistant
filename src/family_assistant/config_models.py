@@ -1431,12 +1431,31 @@ class GeminiLiveToolsConfig(BaseModel):
     """
 
 
+LiveApiMode = Literal["auto", "bidi", "interactions"]
+LiveTransportMode = Literal["webrtc", "websocket"]
+LIVE_INTERACTIONS_ONLY_MODELS = frozenset({"gemini-live-duplex-1"})
+LIVE_INTERACTIONS_SUPPORTED_MODELS = frozenset({
+    "gemini-live-1",
+    "gemini-live-duplex-1",
+})
+
+
 class GeminiLiveConfig(BaseModel):
     """Gemini Live Voice API configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
     model: str = "gemini-live-1"
+    api_mode: LiveApiMode = "auto"
+    """Which Gemini Live API surface clients connect to.
+
+    ``"auto"`` uses the Live Interactions API for models that require it
+    (``gemini-live-duplex-1``) and ``BidiGenerateContent`` otherwise. Set
+    ``"interactions"`` to run ``gemini-live-1`` over Live Interactions
+    (WebRTC / WebSocket) too.
+    """
+    transport: LiveTransportMode = "webrtc"
+    """Preferred transport for Live Interactions clients that support both."""
     tools: GeminiLiveToolsConfig = Field(default_factory=GeminiLiveToolsConfig)
     voice: GeminiVoiceConfig = Field(default_factory=GeminiVoiceConfig)
     session: GeminiSessionConfig = Field(default_factory=GeminiSessionConfig)
@@ -1463,6 +1482,36 @@ class GeminiLiveConfig(BaseModel):
     a function response before it says anything, so a large one is heard as
     dead air.
     """
+
+    @model_validator(mode="after")
+    def _validate_api_mode_for_model(self) -> GeminiLiveConfig:
+        if self.model in LIVE_INTERACTIONS_ONLY_MODELS and self.api_mode == "bidi":
+            msg = (
+                f"gemini_live_config.model='{self.model}' requires the Live "
+                "Interactions API; set api_mode to 'interactions' or 'auto'."
+            )
+            raise ValueError(msg)
+        if (
+            self.api_mode == "interactions"
+            and self.model not in LIVE_INTERACTIONS_SUPPORTED_MODELS
+        ):
+            msg = (
+                f"gemini_live_config.model='{self.model}' does not support "
+                "api_mode='interactions'; use 'gemini-live-1' or "
+                "'gemini-live-duplex-1'."
+            )
+            raise ValueError(msg)
+        return self
+
+    def resolved_api_mode(self) -> Literal["bidi", "interactions"]:
+        """Resolve ``api_mode`` (turning ``"auto"`` into a concrete surface)."""
+        if self.api_mode == "auto":
+            return (
+                "interactions"
+                if self.model in LIVE_INTERACTIONS_ONLY_MODELS
+                else "bidi"
+            )
+        return self.api_mode
 
 
 class IndexingProcessorConfig(BaseModel):

@@ -116,6 +116,8 @@ class GeminiLiveConfig(BaseModel):
     """Full Gemini Live Voice API configuration."""
 
     model: str = "gemini-live-1"
+    api_mode: Literal["auto", "bidi", "interactions"] = "auto"
+    transport: Literal["webrtc", "websocket"] = "webrtc"
     tools: GeminiLiveToolsConfig = GeminiLiveToolsConfig()
     voice: GeminiLiveVoiceConfig = GeminiLiveVoiceConfig()
     session: GeminiLiveSessionConfig = GeminiLiveSessionConfig()
@@ -131,12 +133,22 @@ class GeminiLiveConfig(BaseModel):
     thinking: GeminiLiveThinkingConfig = GeminiLiveThinkingConfig()
     greeting: GeminiLiveGreetingConfig = GeminiLiveGreetingConfig()
 
+    def resolved_api_mode(self) -> Literal["bidi", "interactions"]:
+        """Resolve ``api_mode`` (turning ``"auto"`` into a concrete surface)."""
+        if self.api_mode == "auto":
+            return "interactions" if self.model == "gemini-live-duplex-1" else "bidi"
+        return self.api_mode
+
     @classmethod
     # ast-grep-ignore: no-dict-any - Config dict from YAML has dynamic nested structure
     def from_dict(cls, config_dict: dict[str, Any]) -> "GeminiLiveConfig":
         """Create a GeminiLiveConfig from a dictionary (e.g., from config.yaml)."""
         return cls(
             model=config_dict.get("model", cls.model_fields["model"].default),
+            api_mode=config_dict.get("api_mode", cls.model_fields["api_mode"].default),
+            transport=config_dict.get(
+                "transport", cls.model_fields["transport"].default
+            ),
             tools=GeminiLiveToolsConfig(**config_dict.get("tools", {})),
             voice=GeminiLiveVoiceConfig(**config_dict.get("voice", {})),
             session=GeminiLiveSessionConfig(**config_dict.get("session", {})),

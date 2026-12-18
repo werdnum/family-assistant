@@ -148,11 +148,17 @@ export interface GeminiLiveThinkingConfig {
   thinking_level?: GeminiLiveThinkingLevel | null;
 }
 
+export type GeminiLiveApiMode = 'auto' | 'bidi' | 'interactions';
+export type GeminiLiveTransportMode = 'webrtc' | 'websocket';
+export type LiveInteractionsModel = 'gemini-live-1' | 'gemini-live-duplex-1';
+
 /**
  * Full Gemini Live configuration from backend.
  */
 export interface GeminiLiveConfig {
   model: string;
+  api_mode?: GeminiLiveApiMode;
+  transport?: GeminiLiveTransportMode;
   voice: GeminiLiveVoiceConfig;
   session: GeminiLiveSessionConfig;
   transcription: GeminiLiveTranscriptionConfig;
@@ -161,6 +167,47 @@ export interface GeminiLiveConfig {
   affective_dialog: GeminiLiveAffectiveDialogConfig;
   proactivity: GeminiLiveProactivityConfig;
   thinking: GeminiLiveThinkingConfig;
+}
+
+/**
+ * Response from POST /api/gemini/live-interaction.
+ */
+export interface LiveInteractionResponse {
+  interaction_id: string;
+  auth_token: string;
+  expires_at: string;
+  model: string;
+  api_version: 'v1beta';
+  transport: GeminiLiveTransportMode;
+  is_duplex: boolean;
+  config: GeminiLiveConfig;
+  voice_reminder_key?: string;
+  voice_reminder_after_seconds?: number;
+  voice_session_id: string;
+  profile_id: string;
+}
+
+/**
+ * Response from GET /api/gemini/status.
+ */
+export interface GeminiLiveStatusResponse {
+  available: boolean;
+  model: string;
+  api_mode?: 'bidi' | 'interactions';
+  transport?: GeminiLiveTransportMode;
+  features: Record<string, boolean>;
+  limits: Record<string, number>;
+  config: GeminiLiveConfig;
+}
+
+/**
+ * Options passed when initiating a voice session from the UI.
+ */
+export interface VoiceConnectOptions {
+  profileId?: string;
+  apiMode?: 'bidi' | 'interactions';
+  model?: LiveInteractionsModel;
+  transport?: GeminiLiveTransportMode;
 }
 
 /**
@@ -224,7 +271,9 @@ export interface AudioPlaybackState {
 export interface GeminiLiveState {
   sessionState: VoiceSessionState;
   transcripts: TranscriptEntry[];
-  connect: (profileId?: string) => Promise<void>;
+  isMuted: boolean;
+  setMuted: (muted: boolean) => void;
+  connect: (profileIdOrOptions?: string | VoiceConnectOptions) => Promise<void>;
   disconnect: () => void;
   sendAudio: (audioData: ArrayBuffer) => void;
 }

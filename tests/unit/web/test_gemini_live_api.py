@@ -32,6 +32,7 @@ from family_assistant.web.routers.gemini_live_api import (
     VOICE_SILENCE_REMINDER_KEY,
     _convert_json_schema_type_to_gemini,  # noqa: PLC2701 - unit tests need direct access to internal helper
     _convert_properties_to_gemini,  # noqa: PLC2701 - unit tests need direct access to internal helper
+    convert_tools_to_interactions_format,
     gemini_live_router,
 )
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
@@ -141,6 +142,32 @@ class _FakeAuthTokens:
         return types.SimpleNamespace(name="ephemeral-token")
 
 
+class _FakeInteractionAuthTokens:
+    calls: list[dict[str, object]] = []
+
+    @classmethod
+    async def create(
+        cls, interaction_id: str, **kwargs: object
+    ) -> types.SimpleNamespace:
+        cls.calls.append({"interaction_id": interaction_id, **kwargs})
+        return types.SimpleNamespace(
+            auth_token=f"auth_tokens/tok-{interaction_id}",
+            expires_at="2026-12-18T05:30:00+00:00",
+        )
+
+
+class _FakeAioInteractions:
+    create_calls: list[dict[str, object]] = []
+
+    def __init__(self) -> None:
+        self.auth_tokens = _FakeInteractionAuthTokens()
+
+    @classmethod
+    async def create(cls, **kwargs: object) -> types.SimpleNamespace:
+        cls.create_calls.append(dict(kwargs))
+        return types.SimpleNamespace(id=f"v1_inter_{len(cls.create_calls)}")
+
+
 class _FakeGenAIClient:
     requested_api_versions: list[str | None] = []
 
@@ -149,6 +176,7 @@ class _FakeGenAIClient:
         assert http_options.api_version in {"v1alpha", "v1beta"}
         self.requested_api_versions.append(http_options.api_version)
         self.auth_tokens = _FakeAuthTokens()
+        self.aio = types.SimpleNamespace(interactions=_FakeAioInteractions())
 
 
 @pytest.mark.asyncio
@@ -810,6 +838,80 @@ def test_default_voice_model_is_gemini_live_1() -> None:
     assert shipped.gemini_live_config.model == "gemini-live-1"
     assert AppConfig().gemini_live_config.model == "gemini-live-1"
     assert GeminiLiveConfig().model == "gemini-live-1"
+    assert shipped.gemini_live_config.api_mode == "auto"
+    assert shipped.gemini_live_config.resolved_api_mode() == "bidi"
+    assert shipped.gemini_live_config.transport == "webrtc"
+
+
+def test_live_api_mode_validation_and_resolution() -> None:
+    duplex_auto = AppConfig.model_validate({
+        "gemini_live_config": {"model": "gemini-live-duplex-1"}
+    })
+    assert duplex_auto.gemini_live_config.resolved_api_mode() == "interactions"
+
+    live_interactions = AppConfig.model_validate({
+        "gemini_live_config": {
+            "model": "gemini-live-1",
+            "api_mode": "interactions",
+            "transport": "websocket",
+        }
+    })
+    assert live_interactions.gemini_live_config.resolved_api_mode() == "interactions"
+    assert live_interactions.gemini_live_config.transport == "websocket"
+
+    with pytest.raises(ValueError, match="Live Interactions API"):
+        AppConfig.model_validate({
+            "gemini_live_config": {
+                "model": "gemini-live-duplex-1",
+                "api_mode": "bidi",
+            }
+        })
+
+    with pytest.raises(ValueError, match="does not support"):
+        AppConfig.model_validate({
+            "gemini_live_config": {
+                "model": "gemini-4-live",
+                "api_mode": "interactions",
+            }
+        })
+
+
+def test_convert_tools_to_interactions_format_normalizes_json_schema() -> None:
+    converted = convert_tools_to_interactions_format(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Look up weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": ["string", "null"], "description": "City"},
+                            "days": {"type": "integer"},
+                        },
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        set(),
+    )
+    assert converted == [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Look up weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City"},
+                    "days": {"type": "integer"},
+                },
+                "required": ["city"],
+            },
+        }
+    ]
 
 
 def test_thinking_level_normalizes_and_validates() -> None:
@@ -898,3 +1000,108 @@ async def test_ephemeral_token_gates_thinking_level_and_non_blocking_on_client_c
     default_body = default_mode.json()
     assert default_body["config"]["thinking"]["thinking_level"] is None
     assert "behavior" not in default_body["tools"][0]["functionDeclarations"][0]
+
+
+@pytest.mark.asyncio
+async def test_create_live_interaction_endpoint_for_live_1_and_duplex_1(
+    monkeypatch: pytest.MonkeyPatch,
+    db_engine: AsyncEngine,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-key")
+    _FakeAioInteractions.create_calls.clear()
+    _FakeInteractionAuthTokens.calls.clear()
+
+    fake_google = cast("Any", types.ModuleType("google"))
+    fake_google.genai = types.SimpleNamespace(Client=_FakeGenAIClient)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+
+    configured = AppConfig.model_validate({
+        "gemini_live_config": {
+            "model": "gemini-live-1",
+            "api_mode": "interactions",
+            "transport": "webrtc",
+            "voice": {"name": "Leda", "language_code": "en-AU"},
+            "thinking": {"thinking_level": "LOW"},
+        }
+    })
+    processing_service = ProcessingService(
+        llm_client=RuleBasedMockLLMClient(
+            rules=[],
+            default_response=LLMOutput(content="ok", tool_calls=None),
+        ),
+        tools_provider=VoiceModeStubToolsProvider(),
+        service_config=ProcessingServiceConfig(
+            prompts={"system_prompt": "You are a voice assistant."},
+            timezone=ZoneInfo("UTC"),
+            history_compact_at_tokens=100_000,
+            history_max_age_hours=1,
+            tools_config=ToolsConfig(),
+            delegation_security_level=DelegationSecurityLevel.CONFIRM,
+            id="voice-profile",
+        ),
+        context_providers=[],
+        server_url="http://testserver",
+        app_config=configured,
+    )
+
+    app = FastAPI()
+    app.include_router(gemini_live_router, prefix="/api")
+    app.state.database_engine = db_engine
+    app.state.processing_service = processing_service
+    app.state.config = configured
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        status_resp = await client.get("/api/gemini/status")
+        live_1_resp = await client.post(
+            "/api/gemini/live-interaction",
+            json={"vad_profile": "car"},
+        )
+        duplex_resp = await client.post(
+            "/api/gemini/live-interaction",
+            json={"model": "gemini-live-duplex-1", "vad_profile": "car"},
+        )
+
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
+    assert status_body["api_mode"] == "interactions"
+    assert status_body["transport"] == "webrtc"
+    assert status_body["features"]["live_interactions"] is True
+
+    assert live_1_resp.status_code == 200
+    live_1_body = live_1_resp.json()
+    assert live_1_body["interaction_id"] == "v1_inter_1"
+    assert live_1_body["auth_token"] == "auth_tokens/tok-v1_inter_1"
+    assert live_1_body["model"] == "gemini-live-1"
+    assert live_1_body["is_duplex"] is False
+    assert live_1_body["transport"] == "webrtc"
+
+    assert duplex_resp.status_code == 200
+    duplex_body = duplex_resp.json()
+    assert duplex_body["interaction_id"] == "v1_inter_2"
+    assert duplex_body["model"] == "gemini-live-duplex-1"
+    assert duplex_body["is_duplex"] is True
+
+    # Verify exact payloads sent to interactions.create
+    assert len(_FakeAioInteractions.create_calls) == 2
+    live_1_call = _FakeAioInteractions.create_calls[0]
+    assert live_1_call["store"] is False
+    assert live_1_call["model"] == "gemini-live-1"
+    live_1_gen = cast("dict[str, Any]", live_1_call["generation_config"])
+    assert live_1_gen["thinking_level"] == "low"
+    assert live_1_gen["speech_config"] == [{"voice": "Leda", "language": "en-AU"}]
+    assert live_1_gen["audio_config"] == {
+        "start_of_speech_sensitivity": "low",
+        "prefix_padding_ms": 300,
+    }
+
+    duplex_call = _FakeAioInteractions.create_calls[1]
+    assert duplex_call["model"] == "gemini-live-duplex-1"
+    duplex_gen = cast("dict[str, Any]", duplex_call["generation_config"])
+    assert duplex_gen["thinking_level"] == "low"
+    assert "audio_config" not in duplex_gen
+
+    # Verify session records were persisted to voice_sessions.
+    rec = await Database(db_engine).voice_sessions.get(duplex_body["voice_session_id"])
+    assert rec is not None
+    assert rec.model == "gemini-live-duplex-1"

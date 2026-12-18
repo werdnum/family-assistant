@@ -8,6 +8,8 @@ interface VoiceControlsProps {
   connectionState: VoiceConnectionState;
   onStartCall: () => void;
   onEndCall: () => void;
+  isMuted?: boolean;
+  onToggleMute?: () => void;
   disabled?: boolean;
 }
 
@@ -18,6 +20,8 @@ export function VoiceControls({
   connectionState,
   onStartCall,
   onEndCall,
+  isMuted = false,
+  onToggleMute,
   disabled = false,
 }: VoiceControlsProps) {
   const isConnected = connectionState === 'connected';
@@ -46,25 +50,45 @@ export function VoiceControls({
           </span>
         </button>
       ) : (
-        <button
-          type="button"
-          onClick={onEndCall}
-          disabled={isConnecting}
-          className={`
-            px-8 py-4 rounded-full text-lg font-semibold
-            transition-all duration-200 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2
-            ${
-              isConnecting
-                ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
-                : 'bg-red-700 hover:bg-red-800 text-white shadow-lg hover:shadow-xl active:scale-95'
-            }
-          `}
-        >
-          <span className="flex items-center gap-2">
-            <PhoneOffIcon />
-            {isConnecting ? 'Connecting…' : 'End Call'}
-          </span>
-        </button>
+        <>
+          {isConnected && onToggleMute && (
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-pressed={isMuted}
+              className={`
+                px-6 py-4 rounded-full text-lg font-semibold
+                transition-all duration-200 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2
+                ${
+                  isMuted
+                    ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-lg'
+                    : 'bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-100 shadow-md'
+                }
+              `}
+            >
+              {isMuted ? 'Unmute' : 'Mute'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onEndCall}
+            disabled={isConnecting}
+            className={`
+              px-8 py-4 rounded-full text-lg font-semibold
+              transition-all duration-200 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2
+              ${
+                isConnecting
+                  ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                  : 'bg-red-700 hover:bg-red-800 text-white shadow-lg hover:shadow-xl active:scale-95'
+              }
+            `}
+          >
+            <span className="flex items-center gap-2">
+              <PhoneOffIcon />
+              {isConnecting ? 'Connecting…' : 'End Call'}
+            </span>
+          </button>
+        </>
       )}
     </div>
   );
