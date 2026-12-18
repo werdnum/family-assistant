@@ -244,7 +244,8 @@
                   "token_count": 148
                 }
               ],
-              "total_token_count": 152
+              "total_token_count": 152,
+              "service_tier": "standard"
             }
           },
           {
@@ -285,7 +286,8 @@
                   "token_count": 148
                 }
               ],
-              "total_token_count": 155
+              "total_token_count": 155,
+              "service_tier": "standard"
             }
           },
           {
@@ -328,7 +330,8 @@
                   "token_count": 148
                 }
               ],
-              "total_token_count": 155
+              "total_token_count": 155,
+              "service_tier": "standard"
             }
           }
         ]
