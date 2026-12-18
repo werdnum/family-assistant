@@ -13,14 +13,21 @@ import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@go
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { arrayBufferToBase64, base64ToArrayBuffer, generateTranscriptId } from './audioUtils';
 import { configuredLiveOptions, inputAudioTranscriptionConfig } from './liveConnectOptions';
+import {
+  connectLiveInteraction,
+  type LiveInteractionsSessionHandle,
+} from './liveInteractionsSession';
+import { RollingTranscriptAccumulator, type LiveTranscriptEvent } from './rollingCaptions';
 import type {
   EphemeralTokenResponse,
   GeminiLiveState,
   GeminiToolCall,
   GeminiToolResponse,
+  LiveInteractionResponse,
   TaintMetadata,
   TranscriptEntry,
   VoiceActivityState,
+  VoiceConnectOptions,
   VoiceConnectionState,
   VoiceSessionState,
 } from './types';
@@ -106,10 +113,19 @@ export function useGeminiLive(): GeminiLiveState {
   const savedConversationIdRef = useRef<string | null>(null);
   const attemptIdRef = useRef<string | null>(null);
   const [connectingStatus, setConnectingStatus] = useState<string | undefined>(undefined);
+  const [isMuted, setIsMutedState] = useState(false);
+  const [webrtcAudioLevel, setWebrtcAudioLevel] = useState(0);
+  const [webrtcLastAudioFrameAt, setWebrtcLastAudioFrameAt] = useState<number | null>(null);
+  const [isWebrtcCapturing, setIsWebrtcCapturing] = useState(false);
 
   // Refs for mutable state
   const sessionRef = useRef<Session | null>(null);
+  const interactionSessionRef = useRef<LiveInteractionsSessionHandle | null>(null);
+  const rollingCaptionsRef = useRef<RollingTranscriptAccumulator>(
+    new RollingTranscriptAccumulator()
+  );
   const clientRef = useRef<GoogleGenAI | null>(null);
+  const isMutedRef = useRef(false);
   const canSendRealtimeInputRef = useRef(false);
   const sessionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const duckingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -456,11 +472,133 @@ export function useGeminiLive(): GeminiLiveState {
     [executeToolCall]
   );
 
+  const setMuted = useCallback((muted: boolean) => {
+    isMutedRef.current = muted;
+    setIsMutedState(muted);
+    interactionSessionRef.current?.setMuted(muted);
+  }, []);
+
+  /**
+   * Handle a single async function_call from the Live Interactions API.
+   */
+  const handleInteractionFunctionCall = useCallback(
+    async (toolCall: GeminiToolCall) => {
+      const handle = interactionSessionRef.current;
+      if (!handle) {
+        return;
+      }
+
+      const runOne = async () => {
+        if (interactionSessionRef.current !== handle) {
+          return;
+        }
+        setActivityState('processing');
+        rollingCaptionsRef.current.breakSpeakerContinuity();
+        activeToolCallCountRef.current += 1;
+
+        reportVoiceToolEvent('proposed', {
+          attempt_id: attemptIdRef.current,
+          conversation_id: conversationIdRef.current,
+          call_id: toolCall.id.slice(0, 100),
+          tool_name: toolCall.name.slice(0, 64),
+          target_tool:
+            toolCall.name === 'call_tool' && typeof toolCall.args.name === 'string'
+              ? toolCall.args.name.slice(0, 64)
+              : null,
+        });
+
+        const entryId = generateTranscriptId();
+        const updatedWithRunning = rollingCaptionsRef.current.appendEntries([
+          {
+            id: entryId,
+            role: 'tool',
+            text: toolCall.name,
+            timestamp: new Date(),
+            isFinal: true,
+            toolName: toolCall.name,
+            toolArgs: toolCall.args,
+            toolStatus: 'running',
+          },
+        ]);
+        transcriptsRef.current = updatedWithRunning;
+        setTranscripts(updatedWithRunning);
+
+        try {
+          const response = await executeToolCall(toolCall);
+          const updatedWithResult = rollingCaptionsRef.current.updateEntry(entryId, (entry) => ({
+            ...entry,
+            toolStatus: response.response.error ? 'error' : 'complete',
+            toolResult: response.response.error || response.response.result,
+            toolCompletedAt: new Date(),
+          }));
+          transcriptsRef.current = updatedWithResult;
+          setTranscripts(updatedWithResult);
+
+          if (interactionSessionRef.current !== handle) {
+            return;
+          }
+
+          const reminder = voiceReminderRef.current;
+          const silentFor = Date.now() - silenceBrokenAtRef.current;
+          const remindNow = reminder !== null && silentFor >= reminder.afterMs;
+          if (remindNow) {
+            silenceBrokenAtRef.current = Date.now();
+          }
+          const resultPayload =
+            remindNow && reminder !== null
+              ? {
+                  ...response.response,
+                  [reminder.key]:
+                    `You have been silent for about ${Math.round(silentFor / 1000)} ` +
+                    'seconds. Say a few words to the user so they know you are still ' +
+                    'working, then carry on.',
+                }
+              : response.response;
+
+          await handle.sendFunctionResult({
+            call_id: response.id,
+            name: response.name,
+            is_error: Boolean(response.response.error),
+            result: resultPayload,
+          });
+          reportVoiceToolEvent('responses_sent', {
+            attempt_id: attemptIdRef.current,
+            conversation_id: conversationIdRef.current,
+            call_count: 1,
+          });
+        } catch (err) {
+          reportVoiceToolEvent('responses_send_failed', {
+            attempt_id: attemptIdRef.current,
+            conversation_id: conversationIdRef.current,
+            call_count: 1,
+          });
+          console.error('Error handling Live Interaction function_call:', err);
+        } finally {
+          activeToolCallCountRef.current = Math.max(0, activeToolCallCountRef.current - 1);
+        }
+      };
+
+      const next = toolExecutionTailRef.current.then(runOne, runOne);
+      toolExecutionTailRef.current = next;
+      await next;
+    },
+    [executeToolCall]
+  );
+
   /**
    * Send audio data to Gemini.
    */
   const sendAudio = useCallback((audioData: ArrayBuffer) => {
-    if (!sessionRef.current || !canSendRealtimeInputRef.current) {
+    if (!canSendRealtimeInputRef.current || isMutedRef.current) {
+      return;
+    }
+
+    if (interactionSessionRef.current) {
+      interactionSessionRef.current.sendAudio(audioData);
+      return;
+    }
+
+    if (!sessionRef.current) {
       return;
     }
 
@@ -577,7 +715,7 @@ export function useGeminiLive(): GeminiLiveState {
    */
   const handleSessionError = useCallback((err: Error) => {
     console.error('Gemini session error:', err);
-    if (sessionRef.current) {
+    if (sessionRef.current || interactionSessionRef.current) {
       disconnectRef.current();
     }
     setError(err.message);
@@ -588,7 +726,7 @@ export function useGeminiLive(): GeminiLiveState {
    * Handle session close (callback-based API).
    */
   const handleSessionClose = useCallback(() => {
-    if (!sessionRef.current) {
+    if (!sessionRef.current && !interactionSessionRef.current) {
       return;
     }
     console.warn('Gemini session closed unexpectedly');
@@ -596,25 +734,43 @@ export function useGeminiLive(): GeminiLiveState {
   }, []);
 
   /**
-   * Connect to Gemini Live API.
+   * Connect to Gemini Live API (either BidiGenerateContent or Live Interactions API).
    */
   const connect = useCallback(
-    async (profileId?: string) => {
+    async (profileIdOrOptions?: string | VoiceConnectOptions) => {
       if (connectionState === 'connecting' || connectionState === 'connected') {
         return;
       }
 
+      const options: VoiceConnectOptions =
+        typeof profileIdOrOptions === 'string'
+          ? { profileId: profileIdOrOptions }
+          : (profileIdOrOptions ?? {});
+      const profileId = options.profileId;
+      const useLiveInteractions =
+        options.apiMode === 'interactions' ||
+        options.model === 'gemini-live-duplex-1' ||
+        (options.apiMode !== 'bidi' && options.model === 'gemini-live-1');
+
       try {
         setConnectionState('connecting');
-        setConnectingStatus('Starting microphone...');
+        setConnectingStatus(
+          useLiveInteractions ? 'Creating live session...' : 'Starting microphone...'
+        );
         setError(null);
         setTranscripts([]);
         transcriptsRef.current = [];
+        rollingCaptionsRef.current.reset();
         conversationIdRef.current = generateConversationId();
         savedConversationIdRef.current = null;
         attemptIdRef.current = crypto.randomUUID();
         const attemptId = attemptIdRef.current;
         setSessionDuration(0);
+        setIsMutedState(false);
+        isMutedRef.current = false;
+        setWebrtcAudioLevel(0);
+        setWebrtcLastAudioFrameAt(null);
+        setIsWebrtcCapturing(false);
         lastTranscriptRef.current = null;
         toolProfileIdRef.current = profileId;
         toolTaintMetadataRef.current = {
@@ -628,6 +784,153 @@ export function useGeminiLive(): GeminiLiveState {
         toolExecutionTailRef.current = Promise.resolve();
         cancelledToolCallIdsRef.current.clear();
         activeToolCallCountRef.current = 0;
+
+        if (useLiveInteractions) {
+          const interactionResponse = await fetch('/api/gemini/live-interaction', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              profile_id: profileId,
+              ...(options.model ? { model: options.model } : {}),
+            }),
+          });
+
+          if (!interactionResponse.ok) {
+            const errorData = await interactionResponse.json().catch(() => ({}));
+            throw new Error(errorData.detail || 'Failed to create live voice interaction');
+          }
+
+          const rawSessionData: LiveInteractionResponse = await interactionResponse.json();
+          const sessionData: LiveInteractionResponse = options.transport
+            ? { ...rawSessionData, transport: options.transport }
+            : rawSessionData;
+          toolProfileIdRef.current = sessionData.profile_id;
+          voiceReminderRef.current =
+            sessionData.voice_reminder_key &&
+            typeof sessionData.voice_reminder_after_seconds === 'number'
+              ? {
+                  key: sessionData.voice_reminder_key,
+                  afterMs: sessionData.voice_reminder_after_seconds * 1000,
+                }
+              : null;
+          silenceBrokenAtRef.current = Date.now();
+
+          if (sessionData.transport === 'websocket') {
+            setConnectingStatus('Starting microphone...');
+            await audioPlayback.preparePlayback();
+            await audioCapture.startCapture();
+          }
+
+          setConnectingStatus(
+            sessionData.transport === 'webrtc'
+              ? 'Connecting over WebRTC...'
+              : 'Connecting to Gemini...'
+          );
+
+          const handle = await connectLiveInteraction(sessionData, {
+            onConnected: () => {
+              if (attemptIdRef.current === attemptId) {
+                setActivityState('listening');
+              }
+            },
+            onAudio: (base64Pcm24k) => {
+              if (attemptIdRef.current === attemptId) {
+                handleAudioResponse(base64Pcm24k);
+              }
+            },
+            onAudioStop: () => {
+              if (attemptIdRef.current === attemptId && activeToolCallCountRef.current === 0) {
+                setActivityState('listening');
+              }
+            },
+            onInterrupted: () => {
+              if (attemptIdRef.current === attemptId) {
+                audioPlayback.stopPlayback();
+                setActivityState('listening');
+              }
+            },
+            onTranscriptEvent: (event: LiveTranscriptEvent) => {
+              if (attemptIdRef.current !== attemptId) {
+                return;
+              }
+              if (event.source === 'user' && event.text) {
+                silenceBrokenAtRef.current = Date.now();
+              } else if (event.source === 'model' && event.text) {
+                silenceBrokenAtRef.current = Date.now();
+              }
+              const nextEntries = rollingCaptionsRef.current.handleEvent(event);
+              if (nextEntries) {
+                transcriptsRef.current = nextEntries;
+                setTranscripts(nextEntries);
+              }
+            },
+            onStatusUpdate: (status) => {
+              if (attemptIdRef.current !== attemptId) {
+                return;
+              }
+              if (status === 'in_progress' || status === 'requires_action') {
+                setActivityState('processing');
+              } else if (status === 'idle') {
+                setActivityState(activeToolCallCountRef.current > 0 ? 'processing' : 'listening');
+              }
+            },
+            onFunctionCall: (toolCall) => {
+              if (attemptIdRef.current === attemptId) {
+                handleInteractionFunctionCall(toolCall).catch((err) => {
+                  console.error('Error handling interaction function call:', err);
+                });
+              }
+            },
+            onAudioLevel: (level, ts) => {
+              if (attemptIdRef.current === attemptId) {
+                setWebrtcAudioLevel(level);
+                setWebrtcLastAudioFrameAt(ts);
+              }
+            },
+            onError: (err) => {
+              if (attemptIdRef.current === attemptId) {
+                handleSessionError(err);
+              }
+            },
+            onClose: () => {
+              if (attemptIdRef.current === attemptId) {
+                handleSessionClose();
+              }
+            },
+          });
+
+          interactionSessionRef.current = handle;
+          canSendRealtimeInputRef.current = true;
+          if (sessionData.transport === 'webrtc') {
+            setIsWebrtcCapturing(true);
+          }
+
+          setConnectionState('connected');
+          reportVoiceToolEvent('session_connected', {
+            attempt_id: attemptIdRef.current,
+            conversation_id: conversationIdRef.current,
+            api_mode: 'interactions',
+            transport: sessionData.transport,
+            model: sessionData.model,
+          });
+          setActivityState('listening');
+          setSessionStartTime(Date.now());
+          setConnectingStatus(undefined);
+
+          maxDurationMinutesRef.current = sessionData.config.session.max_duration_minutes;
+          sessionTimerRef.current = setInterval(() => {
+            setSessionDuration((prev) => {
+              const newDuration = prev + 1;
+              if (newDuration >= maxDurationMinutesRef.current * 60) {
+                disconnect();
+              }
+              return newDuration;
+            });
+          }, 1000);
+          return;
+        }
 
         await audioPlayback.preparePlayback();
         await audioCapture.startCapture();
@@ -798,6 +1101,12 @@ export function useGeminiLive(): GeminiLiveState {
         toolExecutionTailRef.current = Promise.resolve();
         cancelledToolCallIdsRef.current.clear();
         activeToolCallCountRef.current = 0;
+        if (interactionSessionRef.current) {
+          const handle = interactionSessionRef.current;
+          interactionSessionRef.current = null;
+          void handle.close().catch(() => {});
+        }
+        setIsWebrtcCapturing(false);
         if (sessionRef.current) {
           const session = sessionRef.current;
           sessionRef.current = null;
@@ -816,6 +1125,8 @@ export function useGeminiLive(): GeminiLiveState {
       connectionState,
       audioCapture,
       audioPlayback,
+      handleAudioResponse,
+      handleInteractionFunctionCall,
       handleSessionMessage,
       handleSessionError,
       handleSessionClose,
@@ -903,6 +1214,16 @@ export function useGeminiLive(): GeminiLiveState {
     toolExecutionTailRef.current = Promise.resolve();
     cancelledToolCallIdsRef.current.clear();
     activeToolCallCountRef.current = 0;
+    if (interactionSessionRef.current) {
+      const handle = interactionSessionRef.current;
+      interactionSessionRef.current = null;
+      void handle.close().catch(() => {});
+    }
+    setIsWebrtcCapturing(false);
+    setWebrtcAudioLevel(0);
+    setWebrtcLastAudioFrameAt(null);
+    setIsMutedState(false);
+    isMutedRef.current = false;
     if (sessionRef.current) {
       const session = sessionRef.current;
       sessionRef.current = null;
@@ -967,14 +1288,16 @@ export function useGeminiLive(): GeminiLiveState {
     sessionStartTime,
     sessionDuration,
     connectingStatus,
-    isCapturingAudio: audioCapture.isCapturing,
-    audioLevel: audioCapture.audioLevel,
-    lastAudioFrameAt: audioCapture.lastAudioFrameAt,
+    isCapturingAudio: isWebrtcCapturing || audioCapture.isCapturing,
+    audioLevel: isWebrtcCapturing ? webrtcAudioLevel : audioCapture.audioLevel,
+    lastAudioFrameAt: isWebrtcCapturing ? webrtcLastAudioFrameAt : audioCapture.lastAudioFrameAt,
   };
 
   return {
     sessionState,
     transcripts,
+    isMuted,
+    setMuted,
     connect,
     disconnect,
     sendAudio,

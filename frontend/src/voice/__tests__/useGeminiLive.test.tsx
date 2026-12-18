@@ -3,7 +3,8 @@ import { act, renderHook } from '@testing-library/react';
 import { HttpResponse, http } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { server } from '../../test/setup.js';
-import type { EphemeralTokenResponse } from '../types';
+import type { LiveInteractionsCallbacks } from '../liveInteractionsSession';
+import type { EphemeralTokenResponse, LiveInteractionResponse } from '../types';
 import { type GeminiLiveCallbacks, useGeminiLive } from '../useGeminiLive';
 
 const setDuckingMock = vi.fn();
@@ -75,6 +76,7 @@ function liveMessage(partial: Partial<LiveServerMessage>): LiveServerMessage {
 describe('useGeminiLive non-blocking thinking lifecycle', () => {
   afterEach(() => {
     delete window.__TEST_GEMINI_SESSION_FACTORY__;
+    delete window.__TEST_LIVE_INTERACTION_FACTORY__;
     setDuckingMock.mockClear();
   });
 
@@ -211,6 +213,143 @@ describe('useGeminiLive non-blocking thinking lifecycle', () => {
 
     expect(executedTools).toEqual(['slow_tool']);
     expect(sendToolResponse).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  it('connects via Live Interactions, handles overlapping transcripts, async function calls, mute, and clean close', async () => {
+    const liveInteractionResponse: LiveInteractionResponse = {
+      interaction_id: 'v1_test_duplex',
+      auth_token: 'auth_tokens/test_duplex',
+      expires_at: '2026-12-18T05:30:00Z',
+      model: 'gemini-live-duplex-1',
+      api_version: 'v1beta',
+      transport: 'webrtc',
+      is_duplex: true,
+      config: {
+        ...sampleTokenResponse.config,
+        model: 'gemini-live-duplex-1',
+        api_mode: 'interactions',
+        transport: 'webrtc',
+      },
+      voice_reminder_key: 'voice_mode_reminder',
+      voice_reminder_after_seconds: 20,
+      voice_session_id: 'sess-duplex-1',
+      profile_id: 'default_assistant',
+    };
+
+    let interactionBody: Record<string, unknown> | undefined;
+    server.use(
+      http.post('/api/gemini/live-interaction', async ({ request }) => {
+        interactionBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(liveInteractionResponse);
+      }),
+      http.post('/api/errors/', () => HttpResponse.json({ status: 'ok' })),
+      http.post('/api/v1/chat/voice-sessions', () =>
+        HttpResponse.json({ conversation_id: 'conv-duplex', message_count: 2 })
+      ),
+      http.post('/api/tools/execute/:name', async ({ params }) =>
+        HttpResponse.json({ result: { city: 'Sydney', temp_c: 24, tool: String(params.name) } })
+      )
+    );
+
+    const setMutedMock = vi.fn();
+    const sendFunctionResultMock = vi.fn().mockResolvedValue(undefined);
+    const closeMock = vi.fn().mockResolvedValue(undefined);
+    let capturedCallbacks: LiveInteractionsCallbacks | undefined;
+
+    window.__TEST_LIVE_INTERACTION_FACTORY__ = async (_sessionData, callbacks) => {
+      capturedCallbacks = callbacks;
+      callbacks.onConnected();
+      return {
+        sendAudio: vi.fn(),
+        setMuted: setMutedMock,
+        sendFunctionResult: sendFunctionResultMock,
+        close: closeMock,
+      };
+    };
+
+    const { result, unmount } = renderHook(() => useGeminiLive());
+    await act(async () => {
+      await result.current.connect({
+        profileId: 'default_assistant',
+        apiMode: 'interactions',
+        model: 'gemini-live-duplex-1',
+        transport: 'webrtc',
+      });
+    });
+
+    expect(interactionBody).toEqual({
+      profile_id: 'default_assistant',
+      model: 'gemini-live-duplex-1',
+    });
+    expect(result.current.sessionState.connection).toBe('connected');
+
+    act(() => {
+      capturedCallbacks?.onTranscriptEvent({
+        event_type: 'output.transcript.start',
+        transcript_id: 'm1',
+        source: 'model',
+      });
+      capturedCallbacks?.onTranscriptEvent({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'm1',
+        source: 'model',
+        transcription_type: 'final',
+        text: 'Checking Sydney ',
+      });
+      capturedCallbacks?.onTranscriptEvent({
+        event_type: 'output.transcript.start',
+        transcript_id: 'u1',
+        source: 'user',
+      });
+      capturedCallbacks?.onTranscriptEvent({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'u1',
+        source: 'user',
+        transcription_type: 'final',
+        text: 'thanks',
+      });
+      capturedCallbacks?.onTranscriptEvent({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'm1',
+        source: 'model',
+        transcription_type: 'final',
+        text: 'weather now.',
+      });
+    });
+
+    expect(result.current.transcripts).toHaveLength(2);
+    expect(result.current.transcripts[0].text).toBe('Checking Sydney weather now.');
+    expect(result.current.transcripts[1].text).toBe('thanks');
+
+    await act(async () => {
+      capturedCallbacks?.onFunctionCall({
+        id: 'fc-1',
+        name: 'get_weather',
+        args: { city: 'Sydney' },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(sendFunctionResultMock).toHaveBeenCalledWith({
+      call_id: 'fc-1',
+      name: 'get_weather',
+      is_error: false,
+      result: { result: { city: 'Sydney', temp_c: 24, tool: 'get_weather' } },
+    });
+
+    act(() => {
+      result.current.setMuted(true);
+    });
+    expect(result.current.isMuted).toBe(true);
+    expect(setMutedMock).toHaveBeenCalledWith(true);
+
+    act(() => {
+      result.current.disconnect();
+    });
+    expect(closeMock).toHaveBeenCalledTimes(1);
 
     unmount();
   });

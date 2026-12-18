@@ -5,8 +5,14 @@
  * using the Gemini Live API.
  */
 
-import { useEffect } from 'react';
-import { SESSION_CONFIG } from './types';
+import { useEffect, useState } from 'react';
+import {
+  SESSION_CONFIG,
+  type GeminiLiveStatusResponse,
+  type GeminiLiveTransportMode,
+  type LiveInteractionsModel,
+  type VoiceConnectOptions,
+} from './types';
 import { StatusIndicator } from './StatusIndicator';
 import { TranscriptPanel } from './TranscriptPanel';
 import { useGeminiLive } from './useGeminiLive';
@@ -116,8 +122,12 @@ function ErrorDisplay({ error, onDismiss }: { error: string; onDismiss: () => vo
 /**
  * Main voice page component.
  */
+type VoiceModeChoice = 'bidi' | 'live-1' | 'duplex-1';
+
 export function VoicePage() {
-  const { sessionState, transcripts, connect, disconnect } = useGeminiLive();
+  const { sessionState, transcripts, isMuted, setMuted, connect, disconnect } = useGeminiLive();
+  const [modeChoice, setModeChoice] = useState<VoiceModeChoice>('bidi');
+  const [transportChoice, setTransportChoice] = useState<GeminiLiveTransportMode>('webrtc');
 
   // The page needs no data to render, so it is ready once mounted.
   useEffect(() => {
@@ -127,8 +137,46 @@ export function VoicePage() {
     };
   }, []);
 
+  // Load server defaults for Live API mode, model, and transport.
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/gemini/status')
+      .then((res) => (res.ok ? (res.json() as Promise<GeminiLiveStatusResponse>) : null))
+      .then((status) => {
+        if (cancelled || !status) {
+          return;
+        }
+        if (status.api_mode === 'interactions' || status.model === 'gemini-live-duplex-1') {
+          setModeChoice(status.model === 'gemini-live-duplex-1' ? 'duplex-1' : 'live-1');
+        } else {
+          setModeChoice('bidi');
+        }
+        if (status.transport === 'webrtc' || status.transport === 'websocket') {
+          setTransportChoice(status.transport);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleStartCall = () => {
-    void resolveVoiceProfileId().then(connect);
+    void resolveVoiceProfileId().then((profileId) => {
+      if (modeChoice === 'bidi') {
+        void connect(profileId);
+        return;
+      }
+      const model: LiveInteractionsModel =
+        modeChoice === 'duplex-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+      const opts: VoiceConnectOptions = {
+        profileId,
+        apiMode: 'interactions',
+        model,
+        transport: transportChoice,
+      };
+      void connect(opts);
+    });
   };
 
   const handleEndCall = () => {
@@ -141,6 +189,8 @@ export function VoicePage() {
   };
 
   const isSessionActive = sessionState.connection === 'connected';
+  const isLocked =
+    sessionState.connection === 'connecting' || sessionState.connection === 'connected';
 
   return (
     <div
@@ -150,7 +200,38 @@ export function VoicePage() {
       <div className="max-w-4xl mx-auto p-4">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-2">
           <h1 className="text-2xl font-semibold text-gray-800 dark:text-white">Voice Mode</h1>
-          <SessionTimer duration={sessionState.sessionDuration} isActive={isSessionActive} />
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-1.5 text-sm text-gray-600 dark:text-gray-300">
+              <span>Mode</span>
+              <select
+                aria-label="Voice mode"
+                value={modeChoice}
+                disabled={isLocked}
+                onChange={(e) => setModeChoice(e.target.value as VoiceModeChoice)}
+                className="rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-2 py-1 text-sm text-gray-800 dark:text-gray-100 disabled:opacity-50"
+              >
+                <option value="bidi">Gemini Live 1 (Classic WS)</option>
+                <option value="live-1">Gemini Live 1 (Live Interactions)</option>
+                <option value="duplex-1">Gemini Live Duplex 1 (Full-Duplex)</option>
+              </select>
+            </label>
+            {modeChoice !== 'bidi' && (
+              <label className="flex items-center gap-1.5 text-sm text-gray-600 dark:text-gray-300">
+                <span>Transport</span>
+                <select
+                  aria-label="Voice transport"
+                  value={transportChoice}
+                  disabled={isLocked}
+                  onChange={(e) => setTransportChoice(e.target.value as GeminiLiveTransportMode)}
+                  className="rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-2 py-1 text-sm text-gray-800 dark:text-gray-100 disabled:opacity-50"
+                >
+                  <option value="webrtc">WebRTC</option>
+                  <option value="websocket">WebSocket</option>
+                </select>
+              </label>
+            )}
+            <SessionTimer duration={sessionState.sessionDuration} isActive={isSessionActive} />
+          </div>
         </div>
 
         {/* Error display */}
@@ -181,6 +262,8 @@ export function VoicePage() {
             connectionState={sessionState.connection}
             onStartCall={handleStartCall}
             onEndCall={handleEndCall}
+            isMuted={isMuted}
+            onToggleMute={() => setMuted(!isMuted)}
           />
         </div>
 

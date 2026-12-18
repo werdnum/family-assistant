@@ -478,6 +478,11 @@ conversation_threads:
 gemini_live_config:
   # Model to use for Gemini Live voice sessions
   model: "gemini-4-live"
+  # Which Live API surface clients connect to: "auto", "bidi", or "interactions".
+  # "auto" uses Live Interactions for gemini-live-duplex-1 and BidiGenerateContent otherwise.
+  api_mode: "auto"
+  # Preferred Live Interactions transport for clients that support both ("webrtc" or "websocket").
+  transport: "webrtc"
   # How a voice session reaches the profile's tools
   tools:
     # A Live session's tool declarations are fixed when the session starts, so

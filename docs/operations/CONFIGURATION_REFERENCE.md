@@ -1687,13 +1687,13 @@ How much of a conversation's earlier turns a profile's prompt carries. Set under
 in `default_profile_settings` or on a profile; the `web_` variants apply on the web interface and
 fall back to the plain settings when unset.
 
-| Key                                                           | Default (shipped)   | Meaning                                                                   |
-| ------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------------- |
+| Key                                                           | Default (shipped)   | Meaning                                                                    |
+| ------------------------------------------------------------- | ------------------- | -------------------------------------------------------------------------- |
 | `history_compact_at_tokens` / `web_history_compact_at_tokens` | `100000` / `150000` | A prompt counted above this (whole prompt, tokens) compacts the next turn. |
-| `history_compact_to_tokens` / `web_history_compact_to_tokens` | `50000` / `75000`   | What an event brings the prompt down to; half the trigger when unset.     |
-| `history_min_turns` / `web_history_min_turns`                 | `2`                 | The newest turns that stay (reduced if need be) whatever their size.      |
-| `history_max_age_hours` / `web_history_max_age_hours`         | `8` / `720`         | A turn whose last activity is older than this leaves at the next event.   |
-| `history_idle_gap_minutes` / `web_history_idle_gap_minutes`   | `60` / `300`        | The first message after this much quiet is a compaction event; 0 is off.  |
+| `history_compact_to_tokens` / `web_history_compact_to_tokens` | `50000` / `75000`   | What an event brings the prompt down to; half the trigger when unset.      |
+| `history_min_turns` / `web_history_min_turns`                 | `2`                 | The newest turns that stay (reduced if need be) whatever their size.       |
+| `history_max_age_hours` / `web_history_max_age_hours`         | `8` / `720`         | A turn whose last activity is older than this leaves at the next event.    |
+| `history_idle_gap_minutes` / `web_history_idle_gap_minutes`   | `60` / `300`        | The first message after this much quiet is a compaction event; 0 is off.   |
 
 The window is made of whole turns — a request, every tool call and result it led to, and the answer.
 A turn is never split. Only the active profile's rows are loaded, on every path. A reply to a
@@ -1706,17 +1706,17 @@ event runs at the start of a turn when the window has to change: the provider co
 latest prompt here above `compact_at` (system prompt, tools and history together; without a count,
 the window's own estimated size stands in), a turn in it passed the age cap, the request points at a
 turn outside it, or the idle gap elapsed (provider caches have expired by then, so the change costs
-nothing extra). An event brings the prompt down to about `compact_to`, so the next one is many
-turns away. The part of the prompt that is not history is what the provider counted beyond the
-window's estimate (4 characters a token), and comes off the target first. Each step below runs only
-until the window fits:
+nothing extra). An event brings the prompt down to about `compact_to`, so the next one is many turns
+away. The part of the prompt that is not history is what the provider counted beyond the window's
+estimate (4 characters a token), and comes off the target first. Each step below runs only until the
+window fits:
 
 1. older turns' tool results are **masked** — each becomes a one-line stub naming the
    `get_message_history` lookup that returns it, while the user's messages, the assistant's text and
    every tool call with its arguments stay whole. A state-changing call keeps the start of its
    outcome, and a result that activated on-demand tools stays whole;
-2. the newest turns' very large tool results (over 20,000 characters) are **trimmed** to their
-   first 8,000 and last 2,000 characters, with the same lookup;
+2. the newest turns' very large tool results (over 20,000 characters) are **trimmed** to their first
+   8,000 and last 2,000 characters, with the same lookup;
 3. older turns are **compacted** — the user's words and the final answer stay, each tool used
    becomes a one-line stub naming the paths, ids and titles it was called with, attachments become
    references by id, and errors become one line; turns that cannot be compacted are dropped whole,
@@ -1750,15 +1750,15 @@ the latest message. A background sweep summarizes a conversation once it has bee
 `idle_seconds`, and again after new messages; until then, and wherever summarizing failed, the list
 shows the latest message.
 
-| Key                      | Default (shipped)  | Meaning                                                                               |
-| ------------------------ | ------------------ | ------------------------------------------------------------------------------------- |
-| `enabled`                | `true`             | `false` stops new summaries; stored ones keep being shown.                            |
+| Key                      | Default (shipped)                       | Meaning                                                                               |
+| ------------------------ | --------------------------------------- | ------------------------------------------------------------------------------------- |
+| `enabled`                | `true`                                  | `false` stops new summaries; stored ones keep being shown.                            |
 | `model`                  | `gemini-4-hydrogen` (`medium` thinking) | `provider` / `model` (and optional `llm_parameters`) of the summarizer.               |
-| `sweep_interval_minutes` | `2`                | How often the sweep runs.                                                             |
-| `idle_seconds`           | `60`               | Quiet time before a conversation is summarized.                                       |
-| `lookback_days`          | `30`               | Conversations quiet for longer than this are not summarized.                          |
-| `batch_size`             | `10`               | Summaries generated per sweep.                                                        |
-| `timeout_seconds`        | `60`               | Per attempt, at most 120. A timed-out attempt is retried once, then counts as failed. |
+| `sweep_interval_minutes` | `2`                                     | How often the sweep runs.                                                             |
+| `idle_seconds`           | `60`                                    | Quiet time before a conversation is summarized.                                       |
+| `lookback_days`          | `30`                                    | Conversations quiet for longer than this are not summarized.                          |
+| `batch_size`             | `10`                                    | Summaries generated per sweep.                                                        |
+| `timeout_seconds`        | `60`                                    | Per attempt, at most 120. A timed-out attempt is retried once, then counts as failed. |
 
 A sweep stops starting new summaries once it could not finish one more within four minutes, even if
 every attempt timed out; the rest wait for the next sweep.
@@ -3789,6 +3789,27 @@ The failure is only visible as a close code, so a session that dies this way is 
 
 ______________________________________________________________________
 
+## Voice Live API Mode and Transport (`gemini_live_config.api_mode`, `transport`)
+
+```yaml
+gemini_live_config:
+  model: "gemini-live-1"       # or "gemini-live-duplex-1"
+  api_mode: "auto"             # auto | bidi | interactions
+  transport: "webrtc"          # webrtc | websocket (for Live Interactions clients)
+```
+
+- `api_mode` — Selects which Gemini Live API surface clients connect to:
+  - `auto` (default) — Uses the **Live Interactions API** (`POST /api/gemini/live-interaction`) when
+    `model` is `gemini-live-duplex-1`, and `BidiGenerateContent`
+    (`POST /api/gemini/ephemeral-token`) otherwise.
+  - `interactions` — Forces the Live Interactions API for `gemini-live-1` or `gemini-live-duplex-1`
+    (unlocking native WebRTC in browsers and iOS, and full-duplex audio on `gemini-live-duplex-1`).
+  - `bidi` — Forces `BidiGenerateContent` WebSockets (invalid with `gemini-live-duplex-1`).
+- `transport` — Preferred Live Interactions transport for clients that support both (`webrtc` or
+  `websocket`; default `webrtc`). Apple Watch and Asterisk always use WebSocket.
+
+______________________________________________________________________
+
 ## Voice Background Thinking (`gemini_live_config.thinking`)
 
 ```yaml
@@ -4784,8 +4805,7 @@ service_profiles:
 
 A read-only diagnostic agent for the engineer — the cluster's own `k8s-agent`, say — is declared the
 same way, with `allowed_delegation_sources` naming the only profile that may reach it. It belongs in
-the deployment's `config.yaml` rather than `defaults.yaml`, because it is a property of one
-cluster:
+the deployment's `config.yaml` rather than `defaults.yaml`, because it is a property of one cluster:
 
 ```yaml
 service_profiles:
@@ -4816,11 +4836,11 @@ such as the Anthropic client's `max_tokens`.
 
 Settings currently shipped in `defaults.yaml`:
 
-| Key               | Setting                                                       | Why                                                                                                                                                                                                           |
-| ----------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `claude-opus-5`   | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The recipe Opus 5 gets wherever a deployment names it; no shipped tier runs Opus 5 itself. Thinking on for the long tool loops it suits. See the comment in `defaults.yaml`.                                  |
+| Key               | Setting                                                       | Why                                                                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude-opus-5`   | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The recipe Opus 5 gets wherever a deployment names it; no shipped tier runs Opus 5 itself. Thinking on for the long tool loops it suits. See the comment in `defaults.yaml`.                                   |
 | `claude-opus-5-5` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` and `engineer` run on and the assistant reaches by request. Restated rather than inherited from `claude-opus-5` because Opus 5.5 defaults to `medium` effort. |
-| `gpt-6.2-sol`     | `reasoning_effort: high`                                      | The `deep` tier's fallback, so it can afford to think longer. The `browser` tier sets `medium` on its own entry.                                                                                              |
+| `gpt-6.2-sol`     | `reasoning_effort: high`                                      | The `deep` tier's fallback, so it can afford to think longer. The `browser` tier sets `medium` on its own entry.                                                                                               |
 
 `reasoning_effort` accepts `none`, `low`, `medium`, `high`, `xhigh` or `max` on GPT-6 and GPT-5.6
 models (GPT-6.2 rejects `none`) and defaults to `medium` when unset. Raising it trades latency and
