@@ -5,7 +5,7 @@ import XCTest
 // MARK: - Fakes
 
 @MainActor
-private final class FakeVoiceLiveSession: VoiceLiveSession {
+private final class FakeVoiceLiveSession: BidiVoiceSession {
     let events: AsyncStream<GeminiLiveServerEvent>
     private let continuation: AsyncStream<GeminiLiveServerEvent>.Continuation
     var lastError: Error?
@@ -68,6 +68,8 @@ private final class FakeAudioIO: VoiceAudioIO {
     var routeSnapshot = VoiceAudioRouteSnapshot.unavailable
     var startError: Error?
     var beforeStart: (() async -> Void)?
+    private(set) var rtcActivated = false
+    func activateForWebRTC() async throws { rtcActivated = true }
     private(set) var started = false
     private(set) var stopped = false
     private(set) var enqueued: [Data] = []
@@ -154,6 +156,18 @@ private final class FakeTokenProvider: VoiceTokenProviding {
     var voiceReminderAfterSeconds: Int?
     var voiceSessionID: String?
     private(set) var requestedProfileIDs: [String?] = []
+
+    var config: VoiceLiveConfig?
+    var interaction: LiveInteractionSession?
+    var requestedVAD: String?
+
+    func fetchVoiceConfig() async throws -> VoiceLiveConfig? { config }
+
+    func fetchLiveInteraction(profileID: String?, model: String?, vadProfile: String) async throws -> LiveInteractionSession {
+        requestedVAD = vadProfile
+        guard let interaction else { throw ChatAPIError.server(statusCode: 404, detail: nil, retryAfter: nil) }
+        return interaction
+    }
 
     func fetchEphemeralToken(profileID: String?) async throws -> EphemeralToken {
         requestedProfileIDs.append(profileID)
@@ -293,6 +307,52 @@ final class VoiceSessionViewModelTests: XCTestCase {
             }
             try await Task.sleep(nanoseconds: 1_000_000)
         }
+    }
+
+    func testInteractions404FallsBackToBidi() async throws {
+        tokenProvider.config = try interactionFixture(.webrtc).config
+        let model = makeModel(profileID: "profile")
+        await model.start()
+        XCTAssertTrue(session.connected)
+        XCTAssertTrue(audio.started)
+        XCTAssertEqual(tokenProvider.requestedVAD, "default")
+        XCTAssertEqual(tokenProvider.requestedProfileIDs, ["profile"])
+        model.end()
+    }
+
+    func testCarPlayWebRTCUsesActivationAndSharedToolsWithoutPCMPump() async throws {
+        let peer = FakeInteractionPeer()
+        let interaction = try interactionFixture(.webrtc, duplex: true)
+        tokenProvider.config = interaction.config
+        tokenProvider.interaction = interaction
+        let model = VoiceSessionViewModel(
+            tokenProvider: tokenProvider, toolExecutor: toolExecutor, transcriptStore: store,
+            audio: audio, permission: FakePermission(granted: true), preferCarAudioVAD: true,
+            interactionFactory: { LiveInteractionsWebRTCClient(session: $0, peer: peer) },
+            diagnostics: VoiceDiagnosticRecorder().diagnostics
+        )
+        await model.start()
+        try await waitUntil { model.phase == .active }
+        XCTAssertEqual(tokenProvider.requestedVAD, "car")
+        XCTAssertTrue(tokenProvider.requestedProfileIDs.isEmpty)
+        XCTAssertTrue(audio.rtcActivated)
+        XCTAssertFalse(audio.started)
+        XCTAssertNil(audio.onCapturedAudio)
+        XCTAssertEqual(audio.playedCues.count, 1)
+        model.isMuted = true
+        XCTAssertTrue(peer.muted)
+        peer.push(#"{"event_type":"output.transcript.start","source":"model","transcript_id":"m"}"#)
+        peer.push(#"{"event_type":"output.transcript.delta","text":"hello","transcript_id":"m"}"#)
+        peer.push(#"{"event_type":"function_call","call_id":"c","name":"lookup","arguments":{}}"#)
+        try await waitUntil { peer.sent == ["function_result"] }
+        XCTAssertTrue(model.isAssistantSpeaking)
+        XCTAssertEqual(toolExecutor.profileIDs, ["resolved"])
+        XCTAssertEqual(toolExecutor.voiceSessionIDs, ["session"])
+        model.end()
+        try await waitUntil { self.store.saved.count == 1 && peer.detachCount == 1 }
+        XCTAssertEqual(store.saved.first?.map(\.speaker), [.assistant, .toolCall, .tool])
+        XCTAssertEqual(store.savedVoiceSessionIDs, ["session"])
+        XCTAssertEqual(peer.sent, ["function_result", "interaction.complete"])
     }
 
     func testPermissionDeniedStopsBeforeConnecting() async {

@@ -27,6 +27,34 @@ final class ChatAPIClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testVoiceStatusDefaultsAndInteractionRequest() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/gemini/status")
+            return .json(#"{"config":{}}"#)
+        }
+        let client = makeClient()
+        let config = try await client.fetchVoiceConfig()
+        XCTAssertEqual(config?.apiMode, .bidi)
+        XCTAssertEqual(config?.transport, .webrtc)
+        ChatMockBackendURLProtocol.respond { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/api/gemini/live-interaction")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(self.apiToken)")
+            XCTAssertEqual(try Self.jsonObject(from: request) as? [String: String], [
+                "vad_profile": "car", "profile_id": "test"
+            ])
+            return .json("""
+                {"interaction_id":"id","auth_token":"auth_tokens/test","api_version":"v1beta",
+                 "model":"gemini-live-1","transport":"websocket","is_duplex":false,
+                 "config":{"api_mode":"interactions","transport":"websocket"}}
+                """)
+        }
+        let interaction = try await client.fetchLiveInteraction(profileID: "test", vadProfile: "car")
+        XCTAssertEqual(interaction.effectiveTransport, .websocket)
+        XCTAssertEqual(interaction.config.apiMode, .interactions)
+    }
+
     func testListConversationsUsesWebInterfaceFilterAndAuthorization() async throws {
         ChatMockBackendURLProtocol.respond { request in
             XCTAssertEqual(request.httpMethod, "GET")

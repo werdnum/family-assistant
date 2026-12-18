@@ -1,27 +1,49 @@
 import Foundation
 
-/// Abstraction over ``GeminiLiveClient`` so the session view model can be tested
-/// with a fake live session.
+/// Shared media, tool, and lifecycle interface for both Gemini protocols.
 @MainActor
 protocol VoiceLiveSession: AnyObject {
     var events: AsyncStream<GeminiLiveServerEvent> { get }
     var lastError: Error? { get }
-    func connect(token: EphemeralToken, activityDetection: VoiceActivityDetectionConfig) async throws
+    func setMuted(_ value: Bool)
+    func setAudioActive(_ active: Bool)
     func sendAudio(_ pcm16: Data) async throws
     func endAudioStream() async throws
     func sendToolResponses(_ responses: [GeminiFunctionResponse]) async throws
     func close()
 }
 
-extension GeminiLiveClient: VoiceLiveSession {}
+protocol BidiVoiceSession: VoiceLiveSession {
+    func connect(token: EphemeralToken, activityDetection: VoiceActivityDetectionConfig) async throws
+}
 
-/// Supplies the Gemini ephemeral token. Abstracts ``ChatAPIClient``.
+extension BidiVoiceSession {
+    func setMuted(_: Bool) {}
+    func setAudioActive(_: Bool) {}
+}
+
+extension GeminiLiveClient: BidiVoiceSession {}
+
+/// Fetches voice mode and the matching credentials from Family Assistant.
 @MainActor
 protocol VoiceTokenProviding {
+    func fetchVoiceConfig() async throws -> VoiceLiveConfig?
+    func fetchLiveInteraction(profileID: String?, model: String?, vadProfile: String) async throws -> LiveInteractionSession
     func fetchEphemeralToken(profileID: String?) async throws -> EphemeralToken
 }
 
 extension ChatAPIClient: VoiceTokenProviding {}
+
+private protocol VoiceSessionMetadata {
+    var profileID: String? { get }
+    var voiceSessionID: String? { get }
+    var voiceReminderKey: String? { get }
+    var voiceReminderAfterSeconds: Int? { get }
+    var config: VoiceLiveConfig { get }
+}
+
+extension EphemeralToken: VoiceSessionMetadata {}
+extension LiveInteractionSession: VoiceSessionMetadata {}
 
 /// Persists a finished voice session as its own conversation. Abstracts
 /// ``ChatAPIClient``.
@@ -65,7 +87,10 @@ final class VoiceSessionViewModel {
     private(set) var inputLevel = 0.0
     private(set) var lastInputLevelAt: Date?
     var isMuted = false {
-        didSet { audio.setMuted(isMuted) }
+        didSet {
+            audio.setMuted(isMuted)
+            session?.setMuted(isMuted)
+        }
     }
 
     private let tokenProvider: VoiceTokenProviding
@@ -73,7 +98,10 @@ final class VoiceSessionViewModel {
     private let transcriptStore: VoiceTranscriptStoring?
     private let audio: VoiceAudioIO
     private let permission: VoiceMicrophonePermission
-    private let sessionFactory: @MainActor () -> VoiceLiveSession
+    private var usesRTC = false
+    private var duplex = false
+    private let interactionFactory: @MainActor (LiveInteractionSession) -> LiveInteractionsClient
+    private let sessionFactory: @MainActor () -> BidiVoiceSession
     /// The profile the session asks for. Nil means "whatever the backend calls
     /// default", which is only resolved to a name once the token comes back.
     private let requestedProfileID: String?
@@ -151,7 +179,8 @@ final class VoiceSessionViewModel {
         profileID: String? = nil,
         preferCarAudioVAD: Bool = false,
         playConnectChime: Bool = true,
-        sessionFactory: (@MainActor () -> VoiceLiveSession)? = nil,
+        interactionFactory: (@MainActor (LiveInteractionSession) -> LiveInteractionsClient)? = nil,
+        sessionFactory: (@MainActor () -> BidiVoiceSession)? = nil,
         sessionTimeoutOverride: Duration? = nil,
         connectionTimeout: Duration = .seconds(30),
         diagnostics: VoiceConnectionDiagnostics = VoiceConnectionDiagnostics(),
@@ -168,6 +197,14 @@ final class VoiceSessionViewModel {
         self.playConnectChime = playConnectChime
         self.diagnostics = diagnostics
         self.connectionTimeout = connectionTimeout
+        self.interactionFactory = interactionFactory ?? { interaction in
+            #if !os(watchOS)
+            if interaction.effectiveTransport == .webrtc {
+                return LiveInteractionsWebRTCClient(session: interaction, diagnostics: diagnostics)
+            }
+            #endif
+            return LiveInteractionsWebSocketClient(session: interaction, diagnostics: diagnostics)
+        }
         self.sessionFactory = sessionFactory ?? { GeminiLiveClient(diagnostics: diagnostics) }
         self.sessionTimeoutOverride = sessionTimeoutOverride
         self.reportError = reportError
@@ -186,7 +223,7 @@ final class VoiceSessionViewModel {
         audio.onPlaybackFinished = { [weak self] in
             Task { @MainActor in
                 // A reply that began after this was posted is still playing.
-                guard let self, !self.audio.isDucked else { return }
+                guard let self, !self.duplex, !self.audio.isDucked else { return }
                 self.isAssistantSpeaking = false
             }
         }
@@ -239,22 +276,63 @@ final class VoiceSessionViewModel {
             guard !Task.isCancelled else { return }
             self?.fail(VoiceConnectionTimeout())
         }
-        let token: EphemeralToken
         do {
-            token = try await tokenProvider.fetchEphemeralToken(profileID: requestedProfileID)
+            let config = try await tokenProvider.fetchVoiceConfig()
+            guard !isTerminal else { return }
+            if config?.apiMode == .interactions {
+                let vad = preferCarAudioVAD || audio.routeSnapshot.isCarAudio ? "car" : "default"
+                let interaction: LiveInteractionSession?
+                do {
+                    interaction = try await tokenProvider.fetchLiveInteraction(
+                        profileID: requestedProfileID, model: nil, vadProfile: vad
+                    )
+                } catch ChatAPIError.server(404, _, _) {
+                    // A rolling deployment may serve status and creation from different versions.
+                    diagnostics.record("interaction_unavailable")
+                    interaction = nil
+                }
+                if let interaction {
+                    guard !isTerminal else { return }
+                    activityDetectionProfile = vad
+                    duplex = interaction.isDuplex
+                    usesRTC = interaction.effectiveTransport == .webrtc
+                    diagnostics.setVoiceSessionID(interaction.voiceSessionID)
+                    diagnostics.record("interaction_received", fields: [
+                        "transport": interaction.effectiveTransport.rawValue,
+                        "duplex": String(duplex), "vad_profile": vad
+                    ])
+                    let client = interactionFactory(interaction)
+                    try await prepare(client, metadata: interaction)
+                    guard !isTerminal else { return }
+                    client.connect()
+                    return
+                }
+            }
+            guard !isTerminal else { return }
+            let token = try await tokenProvider.fetchEphemeralToken(profileID: requestedProfileID)
+            guard !isTerminal else { return }
+            diagnostics.setVoiceSessionID(token.voiceSessionID)
+            diagnostics.record("token_received", fields: ["function_count": String(token.tools.reduce(0) {
+                $0 + ($1["functionDeclarations"]?.arrayValue?.count ?? 0)
+            })])
+            let client = sessionFactory()
+            try await prepare(client, metadata: token)
+            guard !isTerminal else { return }
+            let detection = selectActivityDetection(config: token.config, route: audio.routeSnapshot)
+            try await client.connect(token: token, activityDetection: detection)
+            if isTerminal { client.close() }
         } catch {
             fail(error)
-            return
         }
-        guard !isTerminal else { return }
+    }
 
+    private func prepare(_ session: VoiceLiveSession, metadata token: VoiceSessionMetadata) async throws {
         // A server that predates `profile_id` reports none; it resolves the
         // requested profile the same way we asked for it, so keep that.
         resolvedProfileID = token.profileID ?? requestedProfileID
         toolRunner.profileID = resolvedProfileID
         voiceSessionID = token.voiceSessionID
         toolRunner.voiceSessionID = token.voiceSessionID
-        diagnostics.setVoiceSessionID(token.voiceSessionID)
         if let key = token.voiceReminderKey, let afterSeconds = token.voiceReminderAfterSeconds {
             voiceReminder = (key: key, afterSeconds: afterSeconds)
         } else {
@@ -262,48 +340,25 @@ final class VoiceSessionViewModel {
         }
         silenceBrokenAt = .now
 
-        diagnostics.record("token_received", fields: ["function_count": String(token.tools.reduce(0) {
-            $0 + ($1["functionDeclarations"]?.arrayValue?.count ?? 0)
-        })])
-        let session = sessionFactory()
         self.session = session
+        session.setMuted(isMuted)
         startEventLoop(session: session)
-        // Bound audio activation and socket setup as well as the conversation.
-        startTimeout(token: token)
-
-        // watchOS requires an active audio session before opening its socket.
-        // Start the audio engine now so assistant playback is ready immediately,
-        // but do NOT forward microphone audio yet: the Live API expects clients to
-        // wait for `setupComplete` before sending realtime input, so the capture
-        // pump is started from the setupComplete handler.
-        do {
-            startupStage = "audio"
-            diagnostics.record("audio_start")
+        startTimeout(config: token.config)
+        startupStage = "audio"
+        diagnostics.record("audio_start")
+        if usesRTC {
+            try await audio.activateForWebRTC()
+        } else {
+            audio.setDuplex(duplex)
             try await audio.start()
-        } catch {
-            fail(error)
-            return
         }
         guard !isTerminal else {
             audio.stop()
             session.close()
             return
         }
-        let route = audio.routeSnapshot
-        diagnostics.record("audio_ready", fields: route.telemetryFields)
-        let activityDetection = selectActivityDetection(config: token.config, route: route)
-
-        do {
-            startupStage = "setup"
-            try await session.connect(token: token, activityDetection: activityDetection)
-        } catch {
-            fail(error)
-            return
-        }
-        guard !isTerminal else {
-            session.close()
-            return
-        }
+        diagnostics.record("audio_ready", fields: audio.routeSnapshot.telemetryFields)
+        startupStage = "setup"
     }
 
     /// A car's microphone hears the assistant through the cabin speakers, which
@@ -342,6 +397,10 @@ final class VoiceSessionViewModel {
         ["stage": startupStage, "interruption_count": String(interruptionCount), "vad_profile": activityDetectionProfile]
     }
 
+    func callAudioActive(_ active: Bool) {
+        session?.setAudioActive(active)
+    }
+
     /// End the session at the user's request.
     func end() {
         guard !isTerminal else { return }
@@ -364,6 +423,19 @@ final class VoiceSessionViewModel {
 
     private func handle(_ event: GeminiLiveServerEvent, session: VoiceLiveSession) {
         switch event {
+        case .interactionCompleted, .interactionCancelled:
+            break // The client finishes the stream after the acknowledgement.
+        case let .caption(caption):
+            if let speaker = transcript.apply(caption) {
+                silenceBrokenAt = .now
+                if speaker == .assistant {
+                    turnHasAssistantTranscript = true
+                    turnProducedAudio = true
+                    if duplex { isAwaitingModelTurn = false }
+                    toolResultsSentAt = nil
+                }
+            }
+            if usesRTC || duplex { isAssistantSpeaking = transcript.modelCaptionActive }
         case .setupComplete:
             if phase == .connecting {
                 phase = .active
@@ -375,7 +447,7 @@ final class VoiceSessionViewModel {
                     audio.playCue(VoiceAudioCue.connectedChimePCM24k)
                 }
                 // The Live API is ready; begin forwarding captured microphone audio.
-                startAudioPump(session: session)
+                if !usesRTC { startAudioPump(session: session) }
             }
         case let .sessionInfo(geminiSessionID, modelVersion):
             outcome.geminiSessionID = geminiSessionID
@@ -385,6 +457,12 @@ final class VoiceSessionViewModel {
             fields["model_version"] = modelVersion
             diagnostics.record("session_info", fields: fields)
         case let .audio(data):
+            // Duplex also emits PCM during silence. Only final captions
+            // represent speech for the reminder and CarPlay indicators.
+            if duplex {
+                audio.enqueue(data)
+                return
+            }
             if let toolResultsSentAt {
                 diagnostics.record("audio_after_tool_results", fields: [
                     "silence_ms": Self.milliseconds(since: toolResultsSentAt)
@@ -418,6 +496,7 @@ final class VoiceSessionViewModel {
                 interactionStatus: interactionStatus
             )
         case let .interactionStatus(status):
+            if duplex && status == "IN_PROGRESS" { return }
             if Self.isActiveInteractionStatus(status) {
                 isAwaitingModelTurn = true
                 diagnostics.record("interaction_status", fields: ["interaction_status": status])
@@ -699,9 +778,9 @@ final class VoiceSessionViewModel {
         }
     }
 
-    private func startTimeout(token: EphemeralToken) {
+    private func startTimeout(config: VoiceLiveConfig) {
         let duration = sessionTimeoutOverride
-            ?? .seconds(max(1, token.config.maxSessionMinutes) * 60)
+            ?? .seconds(max(1, config.maxSessionMinutes) * 60)
         timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
@@ -781,10 +860,8 @@ final class VoiceSessionViewModel {
         audioOut = nil
         audioPumpTask?.cancel()
         audioPumpTask = nil
-        audio.stop()
-        // close() cancels the socket, which signals end-of-session to the server;
-        // a separate audioStreamEnd frame would race close() and never be sent.
         session?.close()
+        audio.stop()
         session = nil
         eventTask?.cancel()
         eventTask = nil

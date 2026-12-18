@@ -30,7 +30,43 @@ struct VoiceTranscript: Equatable {
     private(set) var entries: [VoiceTranscriptEntry] = []
     private var canCoalesce = true
 
+    private struct StreamKey: Hashable {
+        let id: String
+        let source: LiveCaption.Source
+    }
+
+    // Reserve a timestamp on start, even when the first final delta arrives
+    // after another speaker's entire interjection. Empty rows stay off screen.
+    private var open: [StreamKey: VoiceTranscriptEntry] = [:]
+
     var isEmpty: Bool { entries.isEmpty }
+    var modelCaptionActive: Bool { open.keys.contains { $0.source == .model } }
+
+    @discardableResult
+    mutating func apply(_ caption: LiveCaption) -> VoiceSpeaker? {
+        let source = caption.source ?? open.keys.first { $0.id == caption.id }?.source ?? .model
+        let key = StreamKey(id: caption.id, source: source)
+        let speaker: VoiceSpeaker = source == .model ? .assistant : .user
+        switch caption.phase {
+        case .start:
+            open[key] = VoiceTranscriptEntry(speaker: speaker, text: "")
+        case .stop:
+            open[key] = nil
+        case .delta:
+            guard !caption.interim, let text = caption.text, !text.isEmpty else { return nil }
+            var row = open[key] ?? VoiceTranscriptEntry(speaker: speaker, text: "")
+            if let index = entries.lastIndex(where: { $0.id == row.id }) {
+                entries[index].text += text
+            } else {
+                open[key] = row
+                row.text = text
+                let index = entries.firstIndex { $0.timestamp > row.timestamp } ?? entries.endIndex
+                entries.insert(row, at: index)
+            }
+            return speaker
+        }
+        return nil
+    }
 
     mutating func appendUser(_ text: String) {
         append(.user, text)

@@ -8,8 +8,13 @@ import os
 protocol VoiceCallSession: AnyObject {
     var phase: VoiceSessionViewModel.Phase { get }
     var isMuted: Bool { get set }
+    func callAudioActive(_ active: Bool)
     func start() async
     func end()
+}
+
+extension VoiceCallSession {
+    func callAudioActive(_: Bool) {}
 }
 
 extension VoiceSessionViewModel: VoiceCallSession {}
@@ -291,6 +296,7 @@ final class VoiceCallCoordinator: VoiceCallEventHandling {
         guard let uuid = callUUID else { return }
         if isAdmitted {
             activationSignal?.signalActivated()
+            session?.callAudioActive(true)
             return
         }
         if VoiceHandsFreeAccess.admitsCall(unlockedAtRequest: unlockedAtRequest, route: route) {
@@ -307,6 +313,7 @@ final class VoiceCallCoordinator: VoiceCallEventHandling {
 
     func audioSessionDeactivated() {
         activationSignal?.signalDeactivated()
+        session?.callAudioActive(false)
         // A wait that outlives the activation it began on would admit a call
         // whose audio is no longer live. The next activation starts it again.
         routeWaitTask?.cancel()

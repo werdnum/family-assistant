@@ -105,8 +105,61 @@ extension EphemeralToken: Decodable {
     }
 }
 
+enum VoiceTransport: String, Decodable {
+    case webrtc, websocket
+}
+
+struct LiveInteractionSession: Decodable {
+    let interactionID: String
+    let authToken: String
+    let expiresAt: String?
+    let model: String
+    let apiVersion: String
+    let transport: VoiceTransport
+    let isDuplex: Bool
+    let config: VoiceLiveConfig
+    let voiceReminderKey: String?
+    let voiceReminderAfterSeconds: Int?
+    let voiceSessionID: String?
+    let profileID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case interactionID = "interaction_id"
+        case authToken = "auth_token"
+        case expiresAt = "expires_at"
+        case model, transport, config
+        case apiVersion = "api_version"
+        case isDuplex = "is_duplex"
+        case voiceReminderKey = "voice_reminder_key"
+        case voiceReminderAfterSeconds = "voice_reminder_after_seconds"
+        case voiceSessionID = "voice_session_id"
+        case profileID = "profile_id"
+    }
+
+    var effectiveTransport: VoiceTransport {
+        #if os(watchOS)
+        .websocket
+        #else
+        transport
+        #endif
+    }
+
+    func endpoint(for transport: VoiceTransport) throws -> URL {
+        var components = URLComponents()
+        components.scheme = transport == .websocket ? "wss" : "https"
+        components.host = GeminiLiveClient.defaultHost
+        components.path = "/v1beta/interactions/" + (transport == .websocket ? "live" : "\(interactionID):webrtc")
+        components.queryItems = [URLQueryItem(name: "auth_token", value: authToken)]
+        guard let url = components.url else { throw GeminiLiveError.invalidEndpoint }
+        return url
+    }
+}
+
 /// The subset of the backend's `GeminiLiveConfig` the native client consumes.
 struct VoiceLiveConfig: Equatable, Decodable {
+    enum APIMode: String, Decodable { case bidi, interactions }
+    let apiMode: APIMode
+    let transport: VoiceTransport
     let voiceName: String
     /// BCP-47 code for the language and accent the assistant speaks in. Nil
     /// leaves it to Gemini.
@@ -151,6 +204,8 @@ struct VoiceLiveConfig: Equatable, Decodable {
         includeThoughts: Bool = false,
         thinkingLevel: String? = nil
     ) {
+        apiMode = .bidi
+        transport = .webrtc
         self.voiceName = voiceName
         self.voiceLanguageCode = voiceLanguageCode
         self.maxSessionMinutes = maxSessionMinutes
@@ -167,7 +222,8 @@ struct VoiceLiveConfig: Equatable, Decodable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case voice, session, transcription
+        case apiMode = "api_mode"
+        case voice, session, transcription, transport
         case vad
         case carAudioVAD = "car_audio_vad"
         case affectiveDialog = "affective_dialog"
@@ -199,6 +255,8 @@ struct VoiceLiveConfig: Equatable, Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
+        apiMode = try container.decodeIfPresent(APIMode.self, forKey: .apiMode) ?? .bidi
+        transport = try container.decodeIfPresent(VoiceTransport.self, forKey: .transport) ?? .webrtc
         if let voice = try? container.nestedContainer(keyedBy: VoiceKeys.self, forKey: .voice) {
             voiceName = try voice.decodeIfPresent(String.self, forKey: .name) ?? Self.defaultVoiceName
             voiceLanguageCode = try voice.decodeIfPresent(String.self, forKey: .languageCode)
@@ -363,6 +421,9 @@ struct GeminiFunctionResponse: Equatable {
 enum GeminiLiveServerEvent: Equatable {
     /// The session is established; safe to start streaming microphone audio.
     case setupComplete
+    case caption(LiveCaption)
+    case interactionCompleted
+    case interactionCancelled
     /// What `setupComplete` said about the session, emitted right after it when
     /// it said anything: Gemini's own session id, and the model version if it
     /// ever reports one (the configured model name can be an alias).
