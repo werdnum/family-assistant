@@ -477,7 +477,7 @@ conversation_threads:
 # See: https://ai.google.dev/gemini-api/docs/live
 gemini_live_config:
   # Model to use for Gemini Live voice sessions
-  model: "gemini-4-live"
+  model: "gemini-live-1"
   # How a voice session reaches the profile's tools
   tools:
     # A Live session's tool declarations are fixed when the session starts, so
@@ -597,9 +597,9 @@ gemini_live_config:
     proactive_audio: true
   # Thinking configuration for reasoning
   thinking:
-    # Include thought summaries in responses (for debugging)
+    # Include thought summaries in responses (for debugging; accepted and ignored on gemini-live-1)
     include_thoughts: false
-    # Background reasoning depth on gemini-4-live: "LOW", "MEDIUM", or "HIGH".
+    # Background reasoning depth on gemini-live-1 / gemini-4-live: "LOW", "MEDIUM", or "HIGH".
     # Leave null for fast default mode (~0.39s TTFA, blocking tools). Setting a
     # level marks tools NON_BLOCKING for capable clients and unlocks background
     # reasoning and spoken fillers while tools run.
