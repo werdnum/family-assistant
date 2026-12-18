@@ -56,6 +56,11 @@ MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
         cached_input_per_m=0.075,
         output_per_m=7.50,
     ),
+    "gemini-helium": ModelPrice(
+        input_per_m=1.50,
+        cached_input_per_m=0.075,
+        output_per_m=7.50,
+    ),
     "gemini-4-neon": ModelPrice(
         input_per_m=3.00,
         cached_input_per_m=0.15,
