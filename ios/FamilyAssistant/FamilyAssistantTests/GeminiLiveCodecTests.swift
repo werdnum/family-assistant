@@ -13,7 +13,7 @@ final class GeminiLiveCodecTests: XCTestCase {
     }
 
     private func makeToken(
-        model: String = "gemini-4-live",
+        model: String = "gemini-live-1",
         voiceName: String = "Puck",
         voiceLanguageCode: String? = nil,
         inputTranscription: Bool = true,
@@ -46,7 +46,7 @@ final class GeminiLiveCodecTests: XCTestCase {
         let root = try jsonObject(message)
         let setup = try XCTUnwrap(root["setup"] as? [String: Any])
 
-        XCTAssertEqual(setup["model"] as? String, "models/gemini-4-live")
+        XCTAssertEqual(setup["model"] as? String, "models/gemini-live-1")
 
         let generationConfig = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
         XCTAssertEqual(generationConfig["responseModalities"] as? [String], ["AUDIO"])
@@ -75,7 +75,7 @@ final class GeminiLiveCodecTests: XCTestCase {
         let token = EphemeralToken(
             token: "auth_tokens/abc",
             expiresAt: nil,
-            model: "gemini-4-live",
+            model: "gemini-live-1",
             systemInstruction: "You are helpful.",
             tools: [],
             config: VoiceLiveConfig(
@@ -103,7 +103,7 @@ final class GeminiLiveCodecTests: XCTestCase {
         let token = EphemeralToken(
             token: "auth_tokens/abc",
             expiresAt: nil,
-            model: "gemini-3.8-live",
+            model: "gemini-live-1",
             systemInstruction: "You are helpful.",
             tools: [],
             config: VoiceLiveConfig(
@@ -147,7 +147,7 @@ final class GeminiLiveCodecTests: XCTestCase {
         let token = EphemeralToken(
             token: "auth_tokens/abc",
             expiresAt: nil,
-            model: "gemini-4-live",
+            model: "gemini-live-1",
             systemInstruction: "You are helpful.",
             tools: [],
             config: VoiceLiveConfig(
@@ -170,7 +170,7 @@ final class GeminiLiveCodecTests: XCTestCase {
         let token = EphemeralToken(
             token: "auth_tokens/abc",
             expiresAt: nil,
-            model: "gemini-4-live",
+            model: "gemini-live-1",
             systemInstruction: "You are helpful.",
             tools: [],
             config: VoiceLiveConfig(

@@ -13,7 +13,7 @@ const defaultVad = {
 
 function liveConfig(overrides: Partial<GeminiLiveConfig> = {}): GeminiLiveConfig {
   return {
-    model: 'gemini-4-live',
+    model: 'gemini-live-1',
     voice: { name: 'Puck', language_code: null },
     session: { max_duration_minutes: 15 },
     transcription: { input_enabled: true, output_enabled: true, language_codes: [] },

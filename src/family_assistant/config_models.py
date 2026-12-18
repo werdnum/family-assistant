@@ -1445,7 +1445,7 @@ class GeminiLiveConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "gemini-4-live"
+    model: str = "gemini-live-1"
     api_mode: LiveApiMode = "auto"
     """Which Gemini Live API surface clients connect to.
 

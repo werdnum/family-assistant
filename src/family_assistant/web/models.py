@@ -115,7 +115,7 @@ class GeminiLiveToolsConfig(BaseModel):
 class GeminiLiveConfig(BaseModel):
     """Full Gemini Live Voice API configuration."""
 
-    model: str = "gemini-4-live"
+    model: str = "gemini-live-1"
     api_mode: Literal["auto", "bidi", "interactions"] = "auto"
     transport: Literal["webrtc", "websocket"] = "webrtc"
     tools: GeminiLiveToolsConfig = GeminiLiveToolsConfig()

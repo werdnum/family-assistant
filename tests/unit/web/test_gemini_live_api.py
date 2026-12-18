@@ -829,15 +829,15 @@ async def test_ephemeral_token_negotiates_api_version_with_v1alpha_default(
     assert _FakeGenAIClient.requested_api_versions == ["v1alpha", "v1beta"]
 
 
-def test_default_voice_model_is_gemini_4_live() -> None:
+def test_default_voice_model_is_gemini_live_1() -> None:
     shipped = load_config(
         config_file_path="nonexistent-so-only-defaults.yaml",
         defaults_file_path="defaults.yaml",
         load_dotenv_file=False,
     )
-    assert shipped.gemini_live_config.model == "gemini-4-live"
-    assert AppConfig().gemini_live_config.model == "gemini-4-live"
-    assert GeminiLiveConfig().model == "gemini-4-live"
+    assert shipped.gemini_live_config.model == "gemini-live-1"
+    assert AppConfig().gemini_live_config.model == "gemini-live-1"
+    assert GeminiLiveConfig().model == "gemini-live-1"
     assert shipped.gemini_live_config.api_mode == "auto"
     assert shipped.gemini_live_config.resolved_api_mode() == "bidi"
     assert shipped.gemini_live_config.transport == "webrtc"

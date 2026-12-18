@@ -3819,15 +3819,16 @@ gemini_live_config:
     thinking_level: "LOW" # null (default fast mode) | LOW | MEDIUM | HIGH
 ```
 
-- `thinking_level` — Controls background reasoning depth on `gemini-4-live`. Leave `null` (the
-  default) for fast default mode (~0.39s time-to-first-audio, blocking tools). Setting `LOW`,
-  `MEDIUM`, or `HIGH` enables background reasoning and native spoken fillers while tools run:
+- `thinking_level` — Controls background reasoning depth on `gemini-live-1` (and `gemini-4-live`).
+  Leave `null` (the default) for fast default mode (~0.39s time-to-first-audio, blocking tools).
+  Setting `LOW`, `MEDIUM`, or `HIGH` enables background reasoning and native spoken fillers while
+  tools run:
   - The backend automatically marks tool declarations `behavior: "NON_BLOCKING"` for clients that
     support `interactionStatus` lifecycle tracking (Web, Asterisk, and updated iOS builds).
   - Older installed iOS builds that do not advertise `supports_non_blocking_tools` are automatically
     kept in fast default blocking mode (`thinking_level: null`) so rollout is zero-downtime.
 - `include_thoughts` — Requests thought summaries in server frames (stripped from speech and
-  transcripts; useful for debugging).
+  transcripts; accepted and ignored on `gemini-live-1`, supported on `gemini-4-live`).
 
 ______________________________________________________________________
 
