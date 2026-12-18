@@ -62,6 +62,7 @@ from family_assistant.llm.messages import (
     message_to_json_dict,
 )
 from family_assistant.llm.utils.call_telemetry import LLMCallTelemetry
+from family_assistant.utils.otel_streams import iterate_in_span
 
 from ..base import (
     AuthenticationError,
@@ -1599,49 +1600,49 @@ class OpenAIClient(BaseLLMClient):
 
             if self._uses_responses_api():
                 stream_error: LLMStreamEvent | None = None
-                with trace.use_span(span, end_on_exit=False):
-                    async for event in self._generate_responses_stream(
+                async for event in iterate_in_span(
+                    span,
+                    self._generate_responses_stream(
                         processed_messages, tools, tool_choice
-                    ):
-                        if event.type == "error":
-                            stream_error = event
-                            telemetry.record_response_metadata(
-                                resolved_model=(event.metadata or {}).get(
-                                    "resolved_model"
-                                ),
-                                response_id=(event.metadata or {}).get("response_id"),
-                            )
-                            # Before finish_failure: a stream that failed or
-                            # ran out of output tokens was still billed for
-                            # what it generated, and finish_failure is what
-                            # writes the token counters.
-                            telemetry.record_usage(
-                                (event.metadata or {}).get("reasoning_info")
-                            )
-                            # Recorded before the yield, not after the loop: the
-                            # consumer raises on this event, which closes this
-                            # generator where it is suspended, so anything left
-                            # until afterwards never runs.
-                            telemetry.finish_failure(
-                                event.error or "OpenAI Responses stream failed",
-                                error_type=str(
-                                    (event.metadata or {}).get("error_id")
-                                    or "responses_stream_error"
-                                ),
-                            )
-                        if event.type == "done" and event.metadata:
-                            telemetry.record_response_metadata(
-                                resolved_model=event.metadata.get("resolved_model"),
-                                response_id=event.metadata.get("response_id"),
-                                finish_reason=event.metadata.get("finish_reason"),
-                            )
-                            # Stamped onto the event the caller is about to
-                            # receive, which is the copy that gets persisted.
-                            event.metadata["reasoning_info"] = telemetry.finalize_usage(
-                                event.metadata.get("reasoning_info")
-                            )
-                        telemetry.observe_event(event)
-                        yield event  # noqa: ASYNC119
+                    ),
+                ):
+                    if event.type == "error":
+                        stream_error = event
+                        telemetry.record_response_metadata(
+                            resolved_model=(event.metadata or {}).get("resolved_model"),
+                            response_id=(event.metadata or {}).get("response_id"),
+                        )
+                        # Before finish_failure: a stream that failed or
+                        # ran out of output tokens was still billed for
+                        # what it generated, and finish_failure is what
+                        # writes the token counters.
+                        telemetry.record_usage(
+                            (event.metadata or {}).get("reasoning_info")
+                        )
+                        # Recorded before the yield, not after the loop: the
+                        # consumer raises on this event, which closes this
+                        # generator where it is suspended, so anything left
+                        # until afterwards never runs.
+                        telemetry.finish_failure(
+                            event.error or "OpenAI Responses stream failed",
+                            error_type=str(
+                                (event.metadata or {}).get("error_id")
+                                or "responses_stream_error"
+                            ),
+                        )
+                    if event.type == "done" and event.metadata:
+                        telemetry.record_response_metadata(
+                            resolved_model=event.metadata.get("resolved_model"),
+                            response_id=event.metadata.get("response_id"),
+                            finish_reason=event.metadata.get("finish_reason"),
+                        )
+                        # Stamped onto the event the caller is about to
+                        # receive, which is the copy that gets persisted.
+                        event.metadata["reasoning_info"] = telemetry.finalize_usage(
+                            event.metadata.get("reasoning_info")
+                        )
+                    telemetry.observe_event(event)
+                    yield event
                 if stream_error is None:
                     telemetry.finish_success({"streaming": True})
                 return

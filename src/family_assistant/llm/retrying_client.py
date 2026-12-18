@@ -11,7 +11,8 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from opentelemetry import trace
@@ -20,6 +21,8 @@ from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from family_assistant.tools.types import ToolAttachment, ToolDefinition
+
+from family_assistant.utils.otel_streams import iterate_in_span
 
 from . import (
     JsonObject,
@@ -342,6 +345,26 @@ class RetryingLLMClient:
             )
             raise last_exception
 
+    @staticmethod
+    def _traced_stream(
+        span: trace.Span,
+        client: "LLMInterface",
+        messages: Sequence[LLMMessage],
+        tools: "list[ToolDefinition] | None",
+        tool_choice: str | None,
+    ) -> AsyncGenerator[LLMStreamEvent]:
+        # The span is current only while the provider produces each event.
+        # Errors are recorded by the callers, which know whether a failed
+        # attempt is followed by one that succeeds.
+        return iterate_in_span(
+            span,
+            client.generate_response_stream(
+                messages=messages, tools=tools, tool_choice=tool_choice
+            ),
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+
     async def generate_response_stream(
         self,
         messages: Sequence[LLMMessage],
@@ -362,156 +385,159 @@ class RetryingLLMClient:
         # then the second attempt rather than the third.
         attempts = 0
         try:
-            with trace.use_span(span, end_on_exit=False):
-                attempts += 1
-                _note_attempt(
-                    span,
-                    attempts=attempts,
-                    model=self.primary_model,
-                    is_fallback=False,
-                )
-                logger.info(f"Streaming from primary model ({self.primary_model})")
+            attempts += 1
+            _note_attempt(
+                span,
+                attempts=attempts,
+                model=self.primary_model,
+                is_fallback=False,
+            )
+            logger.info(f"Streaming from primary model ({self.primary_model})")
 
-                events_yielded = False
-                try:
-                    async for event in self.primary_client.generate_response_stream(
-                        messages=messages,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                    ):
-                        with trace.use_span(span, end_on_exit=False):
-                            stream_telemetry.observe(event)
-                            yield event  # noqa: ASYNC119
-                        events_yielded = True
-                    stream_telemetry.finish(model=self.primary_model)
-                except Exception as e:
-                    logger.exception(
-                        f"Streaming from primary model {self.primary_model} failed: {e}"
+            events_yielded = False
+            try:
+                async with aclosing(
+                    self._traced_stream(
+                        span, self.primary_client, messages, tools, tool_choice
                     )
+                ) as stream:
+                    async for event in stream:
+                        stream_telemetry.observe(event)
+                        yield event  # noqa: ASYNC119 - aclosing holds no context state
+                        events_yielded = True
+                stream_telemetry.finish(model=self.primary_model)
+            except Exception as e:
+                logger.exception(
+                    f"Streaming from primary model {self.primary_model} failed: {e}"
+                )
 
-                    # Only retry/fallback if no content has been sent to the client
-                    if not events_yielded:
-                        # For rate limits with a short retry_after, wait and retry on primary
-                        if (
-                            isinstance(e, RateLimitError)
-                            and e.retry_after is not None
-                            and e.retry_after <= 60
-                        ):
+                # Only retry/fallback if no content has been sent to the client
+                if not events_yielded:
+                    # For rate limits with a short retry_after, wait and retry on primary
+                    if (
+                        isinstance(e, RateLimitError)
+                        and e.retry_after is not None
+                        and e.retry_after <= 60
+                    ):
+                        span.add_event(
+                            "llm.rate_limit_retry",
+                            attributes={
+                                "retry_after_seconds": e.retry_after,
+                                "model": self.primary_model,
+                            },
+                        )
+                        logger.info(
+                            f"Rate limited. Waiting {e.retry_after:.0f}s before retrying primary model."
+                        )
+                        # ast-grep-ignore: no-asyncio-sleep-in-tests - Production retry delay, not test code
+                        await asyncio.sleep(e.retry_after)
+                        # Counted after the wait, not before it: a turn
+                        # cancelled during the backoff never issues this
+                        # call, and llm.attempts counts calls issued.
+                        attempts += 1
+                        _note_attempt(
+                            span,
+                            attempts=attempts,
+                            model=self.primary_model,
+                            is_fallback=False,
+                        )
+                        try:
+                            async with aclosing(
+                                self._traced_stream(
+                                    span,
+                                    self.primary_client,
+                                    messages,
+                                    tools,
+                                    tool_choice,
+                                )
+                            ) as stream:
+                                async for event in stream:
+                                    events_yielded = True
+                                    stream_telemetry.observe(event)
+                                    yield event  # noqa: ASYNC119 - aclosing holds no context state
+                            stream_telemetry.finish(model=self.primary_model)
+                            return
+                        except Exception as retry_err:
+                            logger.warning(
+                                f"Retry after rate limit delay also failed: {retry_err}"
+                            )
+                            if events_yielded:
+                                span.set_status(StatusCode.ERROR, str(retry_err))
+                                span.record_exception(retry_err)
+                                raise retry_err
                             span.add_event(
-                                "llm.rate_limit_retry",
+                                "llm.rate_limit_retry_failed",
                                 attributes={
-                                    "retry_after_seconds": e.retry_after,
+                                    "error": str(retry_err),
                                     "model": self.primary_model,
                                 },
                             )
-                            logger.info(
-                                f"Rate limited. Waiting {e.retry_after:.0f}s before retrying primary model."
-                            )
-                            # ast-grep-ignore: no-asyncio-sleep-in-tests - Production retry delay, not test code
-                            await asyncio.sleep(e.retry_after)
-                            # Counted after the wait, not before it: a turn
-                            # cancelled during the backoff never issues this
-                            # call, and llm.attempts counts calls issued.
-                            attempts += 1
-                            _note_attempt(
-                                span,
-                                attempts=attempts,
-                                model=self.primary_model,
-                                is_fallback=False,
-                            )
-                            try:
-                                async for (
-                                    event
-                                ) in self.primary_client.generate_response_stream(
-                                    messages=messages,
-                                    tools=tools,
-                                    tool_choice=tool_choice,
-                                ):
-                                    events_yielded = True
-                                    with trace.use_span(span, end_on_exit=False):
-                                        stream_telemetry.observe(event)
-                                        yield event  # noqa: ASYNC119
-                                stream_telemetry.finish(model=self.primary_model)
-                                return
-                            except Exception as retry_err:
-                                logger.warning(
-                                    f"Retry after rate limit delay also failed: {retry_err}"
-                                )
-                                if events_yielded:
-                                    span.set_status(StatusCode.ERROR, str(retry_err))
-                                    span.record_exception(retry_err)
-                                    raise retry_err
-                                span.add_event(
-                                    "llm.rate_limit_retry_failed",
-                                    attributes={
-                                        "error": str(retry_err),
-                                        "model": self.primary_model,
-                                    },
-                                )
-                                # Fall through to fallback logic below
+                            # Fall through to fallback logic below
 
-                        if self.fallback_client:
-                            # Check if fallback model is same as primary
-                            if self.fallback_model == self.primary_model:
-                                logger.warning(
-                                    f"Fallback model '{self.fallback_model}' is the same as the primary model '{self.primary_model}'. "
-                                    f"Skipping fallback."
-                                )
-                                span.set_status(StatusCode.ERROR, str(e))
-                                span.record_exception(e)
-                                raise
-
-                            attempts += 1
-                            _note_attempt(
-                                span,
-                                attempts=attempts,
-                                model=self.fallback_model or "",
-                                is_fallback=True,
-                            )
-                            span.add_event(
-                                "llm.fallback",
-                                attributes={
-                                    "fallback_model": self.fallback_model or "",
-                                    "original_error": str(e),
-                                },
-                            )
-                            logger.info(
-                                f"Falling back to {self.fallback_model} (no content emitted yet)"
-                            )
-                            try:
-                                async for (
-                                    event
-                                ) in self.fallback_client.generate_response_stream(
-                                    messages=messages,
-                                    tools=tools,
-                                    tool_choice=tool_choice,
-                                ):
-                                    with trace.use_span(span, end_on_exit=False):
-                                        stream_telemetry.observe(event)
-                                        yield event  # noqa: ASYNC119
-                                stream_telemetry.finish(model=self.fallback_model or "")
-                            except Exception as fallback_error:
-                                logger.exception(
-                                    f"Fallback streaming model {self.fallback_model} also failed: {fallback_error}"
-                                )
-                                # Raise the original error as it's likely more relevant
-                                span.set_status(StatusCode.ERROR, str(e))
-                                span.record_exception(e)
-                                raise e from fallback_error
-                        else:
+                    if self.fallback_client:
+                        # Check if fallback model is same as primary
+                        if self.fallback_model == self.primary_model:
                             logger.warning(
-                                "Cannot fallback: No fallback client configured."
+                                f"Fallback model '{self.fallback_model}' is the same as the primary model '{self.primary_model}'. "
+                                f"Skipping fallback."
                             )
                             span.set_status(StatusCode.ERROR, str(e))
                             span.record_exception(e)
                             raise
+
+                        attempts += 1
+                        _note_attempt(
+                            span,
+                            attempts=attempts,
+                            model=self.fallback_model or "",
+                            is_fallback=True,
+                        )
+                        span.add_event(
+                            "llm.fallback",
+                            attributes={
+                                "fallback_model": self.fallback_model or "",
+                                "original_error": str(e),
+                            },
+                        )
+                        logger.info(
+                            f"Falling back to {self.fallback_model} (no content emitted yet)"
+                        )
+                        try:
+                            async with aclosing(
+                                self._traced_stream(
+                                    span,
+                                    self.fallback_client,
+                                    messages,
+                                    tools,
+                                    tool_choice,
+                                )
+                            ) as stream:
+                                async for event in stream:
+                                    stream_telemetry.observe(event)
+                                    yield event  # noqa: ASYNC119 - aclosing holds no context state
+                            stream_telemetry.finish(model=self.fallback_model or "")
+                        except Exception as fallback_error:
+                            logger.exception(
+                                f"Fallback streaming model {self.fallback_model} also failed: {fallback_error}"
+                            )
+                            # Raise the original error as it's likely more relevant
+                            span.set_status(StatusCode.ERROR, str(e))
+                            span.record_exception(e)
+                            raise e from fallback_error
                     else:
                         logger.warning(
-                            "Cannot fallback: Content already emitted to stream."
+                            "Cannot fallback: No fallback client configured."
                         )
                         span.set_status(StatusCode.ERROR, str(e))
                         span.record_exception(e)
                         raise
+                else:
+                    logger.warning(
+                        "Cannot fallback: Content already emitted to stream."
+                    )
+                    span.set_status(StatusCode.ERROR, str(e))
+                    span.record_exception(e)
+                    raise
         finally:
             span.end()
 
