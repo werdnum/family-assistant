@@ -65,9 +65,20 @@ BUILTIN_CANDIDATES: dict[str, BrowserEvalCandidate] = {
     ),
     "hydrogen-medium": BrowserEvalCandidate(
         name="hydrogen-medium",
-        tier_id="browser",
-        entry_index=1,
-        description="Gemini 4 Hydrogen (medium thinking effort; current shipped browser tier fallback)",
+        tier_id="gemini_4_hydrogen",
+        llm_parameters_override={"thinking_config": {"thinking_level": "medium"}},
+        description="Gemini 4 Hydrogen (medium thinking effort; former shipped browser tier fallback)",
+    ),
+    "helium": BrowserEvalCandidate(
+        name="helium",
+        tier_id="gemini_helium",
+        description="Gemini Helium (default high thinking; shipped gemini_helium preset)",
+    ),
+    "helium-medium": BrowserEvalCandidate(
+        name="helium-medium",
+        tier_id="gemini_helium",
+        llm_parameters_override={"thinking_config": {"thinking_level": "medium"}},
+        description="Gemini Helium (medium thinking effort; current shipped browser tier fallback)",
     ),
     "neon": BrowserEvalCandidate(
         name="neon",
@@ -116,7 +127,14 @@ BUILTIN_CANDIDATES: dict[str, BrowserEvalCandidate] = {
         tier_id="gemini_4_hydrogen",
         mode="visual",
         llm_parameters_override={"thinking_config": {"thinking_level": "medium"}},
-        description="Shipped browser_visual_profile: Gemini 4 Hydrogen (medium thinking) with native Computer Use",
+        description="Former browser_visual_profile: Gemini 4 Hydrogen (medium thinking) with native Computer Use",
+    ),
+    "visual-helium-medium": BrowserEvalCandidate(
+        name="visual-helium-medium",
+        tier_id="gemini_helium",
+        mode="visual",
+        llm_parameters_override={"thinking_config": {"thinking_level": "medium"}},
+        description="Shipped browser_visual_profile: Gemini Helium (medium thinking) with native Computer Use",
     ),
     "visual-neon-medium": BrowserEvalCandidate(
         name="visual-neon-medium",

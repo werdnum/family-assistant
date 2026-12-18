@@ -563,6 +563,28 @@ async def test_visual_candidate_and_safety_decision_refusal(
     assert getattr(client, "enable_computer_use", False) is True
     assert params.get("thinking_config", {}).get("thinking_level") == "medium"
 
+    _, h_provider, h_model, h_params = build_candidate_client(
+        config, BUILTIN_CANDIDATES["hydrogen-medium"]
+    )
+    assert h_provider == "google"
+    assert h_model == "gemini-4-hydrogen"
+    assert h_params.get("thinking_config", {}).get("thinking_level") == "medium"
+
+    _, he_provider, he_model, he_params = build_candidate_client(
+        config, BUILTIN_CANDIDATES["helium-medium"]
+    )
+    assert he_provider == "google"
+    assert he_model == "gemini-helium"
+    assert he_params.get("thinking_config", {}).get("thinking_level") == "medium"
+
+    vhe_client, vhe_provider, vhe_model, vhe_params = build_candidate_client(
+        config, BUILTIN_CANDIDATES["visual-helium-medium"]
+    )
+    assert vhe_provider == "google"
+    assert vhe_model == "gemini-helium"
+    assert getattr(vhe_client, "enable_computer_use", False) is True
+    assert vhe_params.get("thinking_config", {}).get("thinking_level") == "medium"
+
     llm = _ScriptedBrowserLLM([
         LLMOutput(
             content=None,
