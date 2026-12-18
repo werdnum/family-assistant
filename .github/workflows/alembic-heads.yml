@@ -4,16 +4,12 @@ name: Alembic heads
 # runs, so two PRs that each add a migration on the same parent both pass and break main once both
 # land. Re-checking on every push to main fails the second PR as soon as the first merges.
 #
-# Uses pull_request (for same-repo and Dependabot PRs) plus a scheduled --missing backfill on main
-# (for fork PRs, whose pull_request token is read-only) rather than pull_request_target or
-# workflow_run, both of which the Actions event policy disallows. The job is named
-# `report-alembic-heads` rather than `alembic-heads` so pull_request runs do not create a check run
-# with the same context as the commit status updated when main advances. Every run checks out main
-# and never executes PR code: check_alembic_heads.py reads PR migration files as git objects and
-# parses them with `ast`.
+# Same-repo and Dependabot PRs are reported immediately by the `report-alembic-heads` job in
+# `ci-with-devcontainer.yml` (pull_request, workflow_run, and pull_request_target are disallowed by
+# the Actions event policy on this file). This workflow re-checks open migration PRs on every push
+# to main, backfills fork PRs on schedule (--missing), and supports full backfill via
+# workflow_dispatch (--all). Every run checks out main and never executes PR code.
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
   schedule:
@@ -21,15 +17,14 @@ on:
     - cron: '11,26,41,56 * * * *'
   workflow_dispatch:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 permissions:
   contents: read
   pull-requests: read
   statuses: write
 jobs:
-  report-alembic-heads:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  alembic-heads:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -42,12 +37,9 @@ jobs:
       - name: Report merged alembic heads
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            python3 scripts/check_alembic_heads.py statuses --head-sha "$HEAD_SHA"
-          elif [[ "$EVENT_NAME" == "schedule" ]]; then
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
             python3 scripts/check_alembic_heads.py statuses --missing
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             # Backfills every open PR, e.g. those opened before this check was required.
