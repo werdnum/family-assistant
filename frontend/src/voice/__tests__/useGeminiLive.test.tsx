@@ -36,10 +36,10 @@ const sampleTokenResponse: EphemeralTokenResponse = {
   expires_at: '2026-12-02T22:00:00Z',
   tools: [],
   system_instruction: 'Be helpful.',
-  model: 'gemini-4-live',
+  model: 'gemini-live-1',
   api_version: 'v1beta',
   config: {
-    model: 'gemini-4-live',
+    model: 'gemini-live-1',
     voice: { name: 'Leda', language_code: 'en-AU' },
     session: { max_duration_minutes: 15 },
     transcription: {
