@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { getProfileDisplayName } from './profileNames';
 import { ThreadStateDot, threadStatusText } from './ThreadStateDot';
-import type { ThreadSummary } from './types';
+import { type ThreadSummary, threadDisplayTitle } from './types';
 
 interface ThreadBannerProps {
   thread: ThreadSummary;
@@ -68,7 +68,7 @@ export const ThreadBanner: React.FC<ThreadBannerProps> = ({
                 className="min-w-0 truncate text-sm font-medium"
                 data-testid="thread-banner-title"
               >
-                {thread.title}
+                {threadDisplayTitle(thread)}
               </span>
             </>
           )}

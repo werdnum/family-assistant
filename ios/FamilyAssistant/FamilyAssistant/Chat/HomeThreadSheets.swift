@@ -440,7 +440,7 @@ private struct MoveDestinationRow: View {
             ThreadStateDot(state: destination.thread.presentationState)
                 .padding(.top, 3)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: destination.thread.title)
+                Text(verbatim: destination.thread.displayTitle)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(destination.isAvailable ? .primary : .secondary)
                     .lineLimit(1)
@@ -465,7 +465,7 @@ struct MovedTurnMarker: View {
     let store: HomeThreadsStore?
 
     var body: some View {
-        let title = store?.thread(conversationID: threadID)?.title
+        let title = store?.thread(conversationID: threadID)?.displayTitle
         let text = title.map { "Moved to \($0)" } ?? "Moved to a thread"
         Button {
             store?.open(threadID)

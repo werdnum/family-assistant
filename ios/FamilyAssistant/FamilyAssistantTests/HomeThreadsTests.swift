@@ -365,6 +365,34 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertFalse(try decoded("").isQuiet)
     }
 
+    func testSummaryDecodesGeneratedSummaryAndUsesItAsDisplayTitle() throws {
+        let summarized = try JSONDecoder.chatDecoder.decode(ChatThreadSummary.self, from: Data(threadJSON(
+            id: "t1",
+            state: "waiting",
+            preview: "Gas or heat pump?",
+            extra: #","summary":"Hot water quotes: gas vs heat pump needed""#
+        ).utf8))
+        let unsummarized = try JSONDecoder.chatDecoder.decode(ChatThreadSummary.self, from: Data(threadJSON(
+            id: "t2",
+            state: "waiting"
+        ).utf8))
+        let blankSummary = try JSONDecoder.chatDecoder.decode(ChatThreadSummary.self, from: Data(threadJSON(
+            id: "t3",
+            state: "waiting",
+            extra: #","summary":"   ""#
+        ).utf8))
+
+        XCTAssertEqual(summarized.summary, "Hot water quotes: gas vs heat pump needed")
+        XCTAssertEqual(summarized.displayTitle, "Hot water quotes: gas vs heat pump needed")
+        XCTAssertEqual(
+            summarized.accessibilitySummary,
+            "Hot water quotes: gas vs heat pump needed, Waiting on you, Gas or heat pump?"
+        )
+        XCTAssertNil(unsummarized.summary)
+        XCTAssertEqual(unsummarized.displayTitle, "Thread t2")
+        XCTAssertEqual(blankSummary.displayTitle, "Thread t3")
+    }
+
     func testUnreadCountIsInTheCardsSpokenSummaryOnlyWhenNonZero() {
         XCTAssertEqual(
             thread("Quotes", .waiting, preview: "Gas or electric?", unread: 2).accessibilitySummary,

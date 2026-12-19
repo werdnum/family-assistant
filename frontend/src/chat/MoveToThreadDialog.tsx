@@ -15,7 +15,7 @@ import { getProfileDisplayName } from './profileNames';
 import { type ServiceProfile, useProfiles } from './profilesContext';
 import { moveTurnToThread } from './threadsApi';
 import { ThreadStateDot, threadStatusText } from './ThreadStateDot';
-import type { ThreadSummary } from './types';
+import { type ThreadSummary, threadDisplayTitle } from './types';
 
 /**
  * Why a Home turn can't be moved into a thread right now, or null when it can.
@@ -144,7 +144,9 @@ export const MoveToThreadDialog: React.FC<MoveToThreadDialogProps> = ({
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <ThreadStateDot state={thread.state} />
-                    <span className="min-w-0 flex-1 truncate font-medium">{thread.title}</span>
+                    <span className="min-w-0 flex-1 truncate font-medium">
+                      {threadDisplayTitle(thread)}
+                    </span>
                     <span className="shrink-0 text-xs text-muted-foreground">
                       {getProfileDisplayName(thread.profile_id)}
                     </span>

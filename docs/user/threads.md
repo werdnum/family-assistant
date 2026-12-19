@@ -33,7 +33,8 @@ Every thread has a card in Home where it was started. The card updates in place 
 new message for every step, showing:
 
 - **State** (coloured dot): **Working**, **Waiting on you**, **Done**, or **Failed**
-- **Title** and which assistant is running it
+- **Title** (which updates to a generated one-line summary once the thread settles, just like
+  ordinary conversations) and which assistant is running it
 - **Latest message**, such as a question it needs you to answer
 - **Unread message count**
 

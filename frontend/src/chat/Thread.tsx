@@ -77,11 +77,12 @@ import { useTurnFeedback } from './turnFeedback';
 import { AskUserQuestionCard } from './AskUserQuestionCard';
 import { SuggestedResponseChips } from './SuggestedResponseChips';
 import { useUserQuestionContext } from './UserQuestionContext';
-import type {
-  MessageReasoningInfo,
-  ReviewRejectionNotice,
-  TurnRating,
-  UserQuestion,
+import {
+  type MessageReasoningInfo,
+  type ReviewRejectionNotice,
+  threadDisplayTitle,
+  type TurnRating,
+  type UserQuestion,
 } from './types';
 
 const messageContentComponents = {
@@ -503,7 +504,7 @@ const Composer: React.FC = () => {
         >
           <ReplyIcon size={12} className="shrink-0 text-primary" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate">
-            Replying to <span className="font-medium">{replyTarget.title}</span>
+            Replying to <span className="font-medium">{threadDisplayTitle(replyTarget)}</span>
           </span>
           <button
             type="button"
@@ -1030,9 +1031,10 @@ const AssistantMessage: React.FC = () => {
 const MovedTurnMarker: React.FC<{ threadConversationId: string }> = ({ threadConversationId }) => {
   const threads = useThreadsContext();
   const thread = threads?.threadsByConversationId.get(threadConversationId);
-  const label = thread ? (
+  const displayTitle = thread ? threadDisplayTitle(thread) : null;
+  const label = displayTitle ? (
     <>
-      Moved to <span className="font-medium text-foreground/90">{thread.title}</span>
+      Moved to <span className="font-medium text-foreground/90">{displayTitle}</span>
     </>
   ) : (
     'Moved to a thread'
@@ -1049,7 +1051,9 @@ const MovedTurnMarker: React.FC<{ threadConversationId: string }> = ({ threadCon
             type="button"
             onClick={() => threads.openConversation(threadConversationId)}
             className="flex min-w-0 items-center gap-1.5 rounded-full border border-dashed border-border/70 px-3 py-1 text-xs text-muted-foreground hover:text-foreground focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label={thread ? `Open thread: ${thread.title}` : 'Open the thread it moved to'}
+            aria-label={
+              displayTitle ? `Open thread: ${displayTitle}` : 'Open the thread it moved to'
+            }
             data-testid="moved-turn-link"
           >
             <FolderInputIcon size={12} className="shrink-0" aria-hidden="true" />

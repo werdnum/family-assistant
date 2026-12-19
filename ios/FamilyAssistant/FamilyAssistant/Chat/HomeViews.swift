@@ -170,7 +170,7 @@ private struct WorkingThreadsBar: View {
             } label: {
                 HStack(spacing: 8) {
                     ThreadStateDot(state: .working)
-                    Text(verbatim: threads.count == 1 ? threads[0].title : "\(threads.count) threads working")
+                    Text(verbatim: threads.count == 1 ? threads[0].displayTitle : "\(threads.count) threads working")
                         .font(.footnote.weight(.semibold))
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -185,7 +185,7 @@ private struct WorkingThreadsBar: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
-                threads.count == 1 ? "\(threads[0].title), Working" : "\(threads.count) threads working"
+                threads.count == 1 ? "\(threads[0].displayTitle), Working" : "\(threads.count) threads working"
             )
             .accessibilityIdentifier("home-working-threads")
         }
@@ -596,7 +596,7 @@ private struct PushedConversationView: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 ConversationLoadRetryBanner(viewModel: viewModel)
             }
-            .navigationTitle(thread?.title ?? "Chat")
+            .navigationTitle(thread?.displayTitle ?? "Chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if let thread {
@@ -654,7 +654,7 @@ private struct ThreadNavigationTitle: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text(thread.title)
+            Text(thread.displayTitle)
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
             Text("Thread · from Home \(thread.createdAt.formatted(date: .omitted, time: .shortened))")
@@ -763,7 +763,7 @@ struct EchoedThreadHeader: View {
     let store: HomeThreadsStore?
 
     var body: some View {
-        let title = store?.thread(conversationID: threadID)?.title
+        let title = store?.thread(conversationID: threadID)?.displayTitle
         let text = title.map { "From thread: \($0)" } ?? "From a thread"
         if let store {
             Button {
@@ -877,7 +877,7 @@ struct ThreadCardView: View {
 
     var body: some View {
         let thread = lookUp()
-        let title = thread?.title ?? requestedTitle ?? "New thread"
+        let title = thread?.displayTitle ?? requestedTitle ?? "New thread"
         Button {
             if let thread {
                 store.open(thread.conversationID)
@@ -1193,7 +1193,7 @@ private struct ThreadSwitcherRow: View {
                 .padding(.top, 3)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(thread.title)
+                    Text(thread.displayTitle)
                         .font(.body.weight(.semibold))
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)

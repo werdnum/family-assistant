@@ -23,6 +23,8 @@ export interface ThreadSummary {
   conversation_id: string;
   home_conversation_id: string;
   title: string;
+  /** Generated one-line summary; absent until the thread is summarized. */
+  summary?: string | null;
   profile_id: string;
   state: ThreadState;
   /** Who closed the thread, while that close is what `state` shows. */
@@ -54,6 +56,15 @@ export interface ThreadSummary {
   question?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * The label a thread shows to the user: its generated summary once it has one,
+ * otherwise its initial title.
+ */
+export function threadDisplayTitle(thread: Pick<ThreadSummary, 'title' | 'summary'>): string {
+  const summary = thread.summary?.trim();
+  return summary ? summary : thread.title;
 }
 
 /** Home and its threads, as the sidebar groups them. */

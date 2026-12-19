@@ -115,8 +115,20 @@ struct ChatThreadSummary: Equatable, Identifiable {
     var question: String? = nil
     /// Who wrote `preview`.
     var previewRole: ChatThreadPreviewRole? = nil
+    /// Generated one-line summary; absent until the server has summarized the
+    /// thread.
+    var summary: String? = nil
 
     var id: String { conversationID }
+
+    /// The label shown to the user: the generated summary once the server has
+    /// summarized the thread, otherwise its initial title.
+    var displayTitle: String {
+        if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return summary
+        }
+        return title
+    }
 
     /// The answer a one-shot shows: its latest message, once the assistant
     /// wrote it.
@@ -176,7 +188,7 @@ struct ChatThreadSummary: Equatable, Identifiable {
 
     /// The card and row label for VoiceOver, which reads them as one element.
     var accessibilitySummary: String {
-        var parts = [title, ThreadPresentationState.label(for: presentationState)]
+        var parts = [displayTitle, ThreadPresentationState.label(for: presentationState)]
         if let detailLine {
             parts.append(detailLine)
         }
@@ -192,6 +204,7 @@ extension ChatThreadSummary: Decodable {
         case conversationID = "conversation_id"
         case homeConversationID = "home_conversation_id"
         case title
+        case summary
         case profileID = "profile_id"
         case state
         case sourceToolCallID = "source_tool_call_id"
@@ -216,6 +229,7 @@ extension ChatThreadSummary: Decodable {
         conversationID = try container.decode(String.self, forKey: .conversationID)
         homeConversationID = try container.decode(String.self, forKey: .homeConversationID)
         title = try container.decode(String.self, forKey: .title)
+        summary = try container.decodeIfPresent(String.self, forKey: .summary)
         profileID = try container.decode(String.self, forKey: .profileID)
         state = try container.decode(ChatThreadState.self, forKey: .state)
         sourceToolCallID = try container.decodeIfPresent(String.self, forKey: .sourceToolCallID)

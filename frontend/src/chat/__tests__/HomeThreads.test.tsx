@@ -1128,4 +1128,53 @@ describe('The thread panel', () => {
       vi.useRealTimers();
     }
   });
+
+  it('shows a thread’s generated summary in place of its initial title on cards, sidebar, header, and echoes', async () => {
+    const user = userEvent.setup();
+    const summarized = {
+      ...QUOTES,
+      summary: 'Plumber quotes: gas vs heat pump needed',
+    };
+    const blankSummary = thread({
+      conversation_id: 'web_conv_blank',
+      title: 'Initial fallback title',
+      summary: '   ',
+      state: 'waiting',
+    });
+    const threads = serveThreads([summarized, blankSummary]);
+    threads.homeExtra = [
+      {
+        internal_id: 7,
+        role: 'assistant',
+        content: 'Acme quoted $1,850.',
+        timestamp: '2026-10-18T09:05:00Z',
+        processing_profile_id: 'default_assistant',
+        echoed_from_thread: summarized.conversation_id,
+      },
+    ];
+
+    await renderChatApp({ waitForReady: true });
+
+    const card = await screen.findByTestId('thread-card');
+    expect(within(card).getByTestId('thread-card-title')).toHaveTextContent(
+      'Plumber quotes: gas vs heat pump needed'
+    );
+    expect(screen.getByTestId(`thread-item-${summarized.conversation_id}`)).toHaveTextContent(
+      'Plumber quotes: gas vs heat pump needed'
+    );
+    expect(screen.getByTestId(`thread-item-${blankSummary.conversation_id}`)).toHaveTextContent(
+      'Initial fallback title'
+    );
+    expect(screen.getByTestId('thread-echo-header')).toHaveTextContent(
+      'From thread: Plumber quotes: gas vs heat pump needed'
+    );
+
+    await user.click(card);
+    await screen.findByTestId('thread-banner');
+    const threadPane = paneFor(summarized.conversation_id);
+    expect(threadPane).not.toBeNull();
+    expect(within(threadPane as HTMLElement).getByTestId('conversation-title')).toHaveTextContent(
+      'Plumber quotes: gas vs heat pump needed'
+    );
+  });
 });

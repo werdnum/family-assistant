@@ -11,6 +11,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -19,6 +20,7 @@ from family_assistant.conversation_summaries import (
     MAX_SUMMARY_CHARS,
     ConversationSummarizer,
     clean_summary,
+    make_conversation_summary_sweep_handler,
     run_conversation_summary_sweep,
 )
 from family_assistant.llm import LLMOutput
@@ -28,6 +30,10 @@ from family_assistant.services.turn_resumption import (
     TurnResumePayload,
 )
 from family_assistant.storage.database import Database
+from family_assistant.threads.listing import Viewer, list_home_threads
+from family_assistant.tools.types import ToolExecutionContext
+from family_assistant.utils.clock import MockClock
+from family_assistant.web.conversation_stream_hub import ConversationStreamHub
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
 
 if TYPE_CHECKING:
@@ -444,3 +450,181 @@ def test_clean_summary_truncates_an_overlong_answer_on_a_word() -> None:
     assert cleaned is not None
     assert len(cleaned) <= MAX_SUMMARY_CHARS
     assert cleaned.endswith("word…")
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_thread_is_summarized_for_viewers_but_hidden_from_homes_assistant(
+    db_engine: AsyncEngine,
+) -> None:
+    db = Database(engine=db_engine)
+    home_id = "home-1"
+    thread_id = "t-party"
+    await db.conversation_threads.designate_home(
+        user_id=OWNER,
+        interface_type="web",
+        conversation_id=home_id,
+        now=NOW - timedelta(hours=1),
+    )
+    await db.conversation_threads.create_thread(
+        conversation_id=thread_id,
+        home_conversation_id=home_id,
+        interface_type="web",
+        owner_user_id=OWNER,
+        profile_id="default_assistant",
+        title="Help me plan Sam's birthday party",
+        title_taint=None,
+        anchor_message_id=None,
+        delegation_id=None,
+        now=NOW - timedelta(minutes=10),
+    )
+    await _add_exchange(
+        db,
+        thread_id,
+        "Help me plan Sam's birthday party",
+        "Park Hall is booked for Saturday at 2pm. Ready to send invitations?",
+        at=NOW - timedelta(minutes=5),
+    )
+    llm = RuleBasedMockLLMClient(
+        rules=[
+            (
+                _transcript_contains("Park Hall"),
+                LLMOutput(content="Sam's birthday party: Park Hall booked"),
+            )
+        ]
+    )
+
+    await run_conversation_summary_sweep(
+        db, summarizer=_summarizer(llm), config=CONFIG, now_fn=lambda: NOW
+    )
+
+    viewer_threads = await list_home_threads(
+        db,
+        home_id,
+        turn_running=lambda _cid: False,
+        viewer=Viewer(user_id=OWNER, keys=frozenset({OWNER})),
+    )
+    assistant_threads = await list_home_threads(
+        db,
+        home_id,
+        turn_running=lambda _cid: False,
+        viewer=None,
+    )
+
+    assert len(viewer_threads) == 1
+    assert viewer_threads[0].title == "Help me plan Sam's birthday party"
+    assert viewer_threads[0].summary == "Sam's birthday party: Park Hall booked"
+    assert len(assistant_threads) == 1
+    assert assistant_threads[0].title == "Help me plan Sam's birthday party"
+    assert assistant_threads[0].summary is None
+
+
+@pytest.mark.asyncio
+async def test_summary_sweep_pings_owner_for_assistant_started_thread_without_user_reply(
+    db_engine: AsyncEngine,
+) -> None:
+    db = Database(engine=db_engine)
+    home_id = "web_conv_home"
+    thread_with_seed = "web_conv_seeded_thread"
+    thread_without_user_rows = "web_conv_wake_thread"
+    await db.conversation_threads.designate_home(
+        user_id=OWNER,
+        interface_type="web",
+        conversation_id=home_id,
+        now=NOW - timedelta(hours=1),
+    )
+    for conversation_id, title in (
+        (thread_with_seed, "Hot water quotes"),
+        (thread_without_user_rows, "Morning check · 8 Oct"),
+    ):
+        await db.conversation_threads.create_thread(
+            conversation_id=conversation_id,
+            home_conversation_id=home_id,
+            interface_type="web",
+            owner_user_id=OWNER,
+            profile_id="default_assistant",
+            title=title,
+            title_taint=None,
+            anchor_message_id=None,
+            delegation_id=None,
+            now=NOW - timedelta(minutes=10),
+        )
+    # Assistant-started thread: internal seed carries the login user_id, only
+    # the assistant reply is visible.
+    await db.message_history.add_message(
+        UserMessage.from_trusted_user(content="Get hot water quotes."),
+        interface_type="web",
+        conversation_id=thread_with_seed,
+        timestamp=NOW - timedelta(minutes=6),
+        turn_id="seed-turn",
+        processing_profile_id="default_assistant",
+        user_id="alice-web-login",
+        is_internal=True,
+    )
+    await db.message_history.add_message(
+        AssistantMessage(content="Acme quoted $1,850 for a heat pump."),
+        interface_type="web",
+        conversation_id=thread_with_seed,
+        timestamp=NOW - timedelta(minutes=5),
+        turn_id="seed-turn",
+        processing_profile_id="default_assistant",
+        user_id=None,
+    )
+    # Wake thread with no user_id on message rows: falls back to thread.owner_user_id.
+    await db.message_history.add_message(
+        AssistantMessage(content="Rain expected after 3pm today."),
+        interface_type="web",
+        conversation_id=thread_without_user_rows,
+        timestamp=NOW - timedelta(minutes=4),
+        turn_id="wake-turn",
+        processing_profile_id="default_assistant",
+        user_id=None,
+    )
+
+    hub = ConversationStreamHub()
+    seed_sub = hub.subscribe_activity(user_id="alice-web-login")
+    owner_sub = hub.subscribe_activity(user_id=OWNER)
+    llm = RuleBasedMockLLMClient(
+        rules=[
+            (
+                _transcript_contains("Acme quoted"),
+                LLMOutput(content="Hot water quotes: Acme $1,850"),
+            ),
+            (
+                _transcript_contains("Rain expected"),
+                LLMOutput(content="Afternoon rain forecast"),
+            ),
+        ]
+    )
+    handler = make_conversation_summary_sweep_handler(
+        summarizer=_summarizer(llm),
+        config=CONFIG,
+        stream_hub=hub,
+    )
+    exec_context = ToolExecutionContext(
+        interface_type="system",
+        conversation_id="system",
+        user_name="System",
+        turn_id="sweep-1",
+        db_context=db,
+        processing_service=None,
+        clock=MockClock(NOW),
+        event_sources=None,
+        plugins=None,
+        credential_resolvers=None,
+        attachment_registry=None,
+        api_backend=None,
+        timezone=ZoneInfo("UTC"),
+    )
+
+    try:
+        await handler(exec_context, {})
+        seed_event = seed_sub.queue.get_nowait()
+        owner_event = owner_sub.queue.get_nowait()
+    finally:
+        hub.unsubscribe_activity(seed_sub.queue)
+        hub.unsubscribe_activity(owner_sub.queue)
+
+    assert seed_event.conversation_id == thread_with_seed
+    assert seed_event.reason == "summary"
+    assert owner_event.conversation_id == thread_without_user_rows
+    assert owner_event.reason == "summary"
