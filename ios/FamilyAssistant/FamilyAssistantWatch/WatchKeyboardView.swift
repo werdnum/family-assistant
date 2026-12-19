@@ -100,6 +100,7 @@ struct WatchKeyboardView: View {
 
             let canSend = !engine.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             Button {
+                engine.finalizePendingWord()
                 text = engine.text
                 dismiss()
                 onSend()

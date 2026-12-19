@@ -206,4 +206,64 @@ final class WatchHexKeyboardTests: XCTestCase {
             "Expected >=85% watch spatial decoding accuracy on noisy taps, got \(exactWords)/\(totalWords)"
         )
     }
+
+    func testFinalizePendingWordAppliesAutocorrectBeforeSend() throws {
+        let (engine, geometry) = try makeEngine()
+
+        typeWord("im", into: engine, geometry: geometry)
+        XCTAssertEqual(engine.text, "Im")
+        XCTAssertTrue(engine.finalizePendingWord())
+        XCTAssertEqual(engine.text, "I'm")
+        XCTAssertFalse(engine.finalizePendingWord())
+    }
+
+    func testExplicitCrownSelectionOfCandidateZeroIsHonored() throws {
+        let (engine, geometry) = try makeEngine()
+
+        typeWord("im", into: engine, geometry: geometry)
+        XCTAssertGreaterThan(engine.candidates.count, 1)
+        let first = engine.candidates[0]
+        XCTAssertEqual(first, "I'm")
+
+        // Cycle forward then back to index 0, then commit with space and symbol.
+        XCTAssertTrue(engine.cycleCandidate(delta: 1))
+        XCTAssertTrue(engine.cycleCandidate(delta: -1))
+        XCTAssertEqual(engine.selectedCandidateIndex, 0)
+        engine.commitSpace()
+        XCTAssertEqual(engine.text, "\(first) ")
+
+        typeWord("im", into: engine, geometry: geometry)
+        XCTAssertTrue(engine.cycleCandidate(delta: 1))
+        XCTAssertTrue(engine.cycleCandidate(delta: -1))
+        XCTAssertEqual(engine.selectedCandidateIndex, 0)
+        let secondFirst = engine.candidates[0]
+        engine.tapSymbol("!")
+        XCTAssertEqual(engine.text, "\(first) \(secondFirst)!")
+    }
+
+    func testBackspaceAfterMultiWordCrownPreviewReconcilesTapHistory() throws {
+        let (engine, geometry) = try makeEngine()
+
+        typeWord("seehow", into: engine, geometry: geometry)
+        XCTAssertGreaterThan(engine.candidates.count, 1)
+        guard let splitIndex = engine.candidates.firstIndex(where: { $0.contains(" ") }) else {
+            XCTFail("Expected split candidate in \(engine.candidates)")
+            return
+        }
+        // Cycle with Crown onto the split candidate (matching "See how").
+        for _ in 0..<engine.candidates.count where engine.selectedCandidateIndex != splitIndex || engine.text != engine.candidates[splitIndex] {
+            _ = engine.cycleCandidate(delta: 1)
+            if engine.selectedCandidateIndex == splitIndex {
+                break
+            }
+        }
+        XCTAssertEqual(engine.text, "See how")
+
+        engine.backspace()
+        XCTAssertEqual(engine.text, "See ho")
+
+        engine.commitSpace()
+        XCTAssertTrue(engine.text.hasPrefix("See "), "Expected 'See ' prefix preserved, got '\(engine.text)'")
+        XCTAssertFalse(engine.text.lowercased().contains("servo"))
+    }
 }

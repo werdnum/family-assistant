@@ -145,6 +145,7 @@ final class WatchKeyboardEngine {
     @ObservationIgnored private var activeUppercaseMask: [Bool] = []
     @ObservationIgnored private var activeStartsAtSentenceStart = true
     @ObservationIgnored private var activeStartIndex: String.Index?
+    @ObservationIgnored private var hasExplicitCandidateSelection = false
 
     @ObservationIgnored private var lastCommittedStartOffset: Int?
     @ObservationIgnored private var lastCommittedLength = 0
@@ -271,6 +272,7 @@ final class WatchKeyboardEngine {
     }
 
     func tapLetter(_ letter: Character, at point: CGPoint? = nil) {
+        reconcilePreviewedActiveTextBeforeEdit()
         let lower = Character(letter.lowercased())
         let tapPoint = point ?? keys?.centres[lower] ?? .zero
         lastActionWasSpace = false
@@ -301,29 +303,7 @@ final class WatchKeyboardEngine {
         clearLastCommitted()
 
         if !activeTyped.isEmpty {
-            let chosen: String
-            if selectedCandidateIndex > 0, candidates.indices.contains(selectedCandidateIndex) {
-                chosen = candidates[selectedCandidateIndex]
-            } else {
-                chosen = preferredAutocorrectCandidate() ?? currentActiveSlice()
-            }
-
-            let startOffset = activeStartIndex.map { text.distance(from: text.startIndex, to: $0) }
-                ?? max(0, text.count - currentActiveSlice().count)
-            let committedCandidates = buildCommittedCandidates(chosen: chosen)
-            replaceActiveWord(with: chosen)
-
-            lastCommittedStartOffset = startOffset
-            lastCommittedLength = chosen.count
-            lastCommittedCandidates = committedCandidates
-            lastCommittedIndex = committedCandidates.firstIndex(of: chosen) ?? 0
-
-            clearActiveWord()
-            mutateText { $0.append(" ") }
-            lastActionWasSpace = true
-            updateShiftForContext()
-            candidates = committedCandidates
-            selectedCandidateIndex = lastCommittedIndex
+            commitActiveWord(chosen: resolvedActiveCandidate(), appendSpace: true, learnIfLiteral: false)
             return
         }
 
@@ -348,6 +328,14 @@ final class WatchKeyboardEngine {
         updateShiftForContext()
     }
 
+    @discardableResult
+    func finalizePendingWord() -> Bool {
+        clearLastCommitted()
+        guard !activeTyped.isEmpty else { return false }
+        commitActiveWord(chosen: resolvedActiveCandidate(), appendSpace: false, learnIfLiteral: false)
+        return true
+    }
+
     func tapSymbol(_ symbol: String) {
         lastActionWasSpace = false
         clearLastCommitted()
@@ -360,10 +348,7 @@ final class WatchKeyboardEngine {
         }
 
         if !activeTyped.isEmpty {
-            let chosen = (selectedCandidateIndex > 0 && candidates.indices.contains(selectedCandidateIndex))
-                ? candidates[selectedCandidateIndex]
-                : (preferredAutocorrectCandidate() ?? currentActiveSlice())
-            replaceActiveWord(with: chosen)
+            replaceActiveWord(with: resolvedActiveCandidate())
             clearActiveWord()
         }
 
@@ -374,6 +359,8 @@ final class WatchKeyboardEngine {
     func backspace() {
         lastActionWasSpace = false
         clearLastCommitted()
+
+        reconcilePreviewedActiveTextBeforeEdit()
 
         if !activeTyped.isEmpty {
             activeTaps.removeLast()
@@ -454,25 +441,11 @@ final class WatchKeyboardEngine {
 
         if !activeTyped.isEmpty {
             selectedCandidateIndex = index
-            replaceActiveWord(with: chosen)
+            hasExplicitCandidateSelection = true
             if commitWithSpace {
-                let startOffset = activeStartIndex.map { text.distance(from: text.startIndex, to: $0) }
-                    ?? max(0, text.count - chosen.count)
-                let committedCandidates = buildCommittedCandidates(chosen: chosen)
-                if chosen.caseInsensitiveCompare(activeTyped) == .orderedSame {
-                    learnUserWordIfCustom(chosen)
-                }
-                lastCommittedStartOffset = startOffset
-                lastCommittedLength = chosen.count
-                lastCommittedCandidates = committedCandidates
-                lastCommittedIndex = committedCandidates.firstIndex(of: chosen) ?? 0
-                clearActiveWord()
-                mutateText { $0.append(" ") }
-                lastActionWasSpace = true
-                updateShiftForContext()
-                candidates = committedCandidates
-                selectedCandidateIndex = lastCommittedIndex
+                commitActiveWord(chosen: chosen, appendSpace: true, learnIfLiteral: true)
             } else {
+                replaceActiveWord(with: chosen)
                 activeWordText = currentActiveSlice()
             }
             return true
@@ -497,6 +470,7 @@ final class WatchKeyboardEngine {
     }
 
     private func refreshActiveCandidates() {
+        hasExplicitCandidateSelection = false
         let literal = currentActiveSlice()
         guard !activeTyped.isEmpty else {
             candidates = []
@@ -535,18 +509,101 @@ final class WatchKeyboardEngine {
             }
         }
 
-        if !list.contains(where: { $0 == literal }) {
-            // Keep literal first unless there's an explicit autocorrect choice;
-            // candidates[0] when autocorrecting is the replacement, with literal next.
-            if let first = list.first, first != literal {
-                list.insert(literal, at: 1)
-            } else {
-                list.insert(literal, at: 0)
+        // Align candidates[0] with resolvedActiveCandidate() so Crown cycling and default commit agree.
+        if let preferred = preferredAutocorrectCandidate() {
+            if let existing = list.firstIndex(where: { $0 == preferred }) {
+                list.remove(at: existing)
             }
+            list.insert(preferred, at: 0)
+            if !list.contains(where: { $0 == literal }) {
+                list.insert(literal, at: min(1, list.count))
+            }
+        } else {
+            if let existing = list.firstIndex(where: { $0 == literal }) {
+                list.remove(at: existing)
+            }
+            list.insert(literal, at: 0)
         }
 
         candidates = Array(list.prefix(4))
         selectedCandidateIndex = 0
+    }
+
+    private func resolvedActiveCandidate() -> String {
+        if hasExplicitCandidateSelection, candidates.indices.contains(selectedCandidateIndex) {
+            return candidates[selectedCandidateIndex]
+        }
+        return preferredAutocorrectCandidate() ?? currentActiveSlice()
+    }
+
+    private func commitActiveWord(chosen: String, appendSpace: Bool, learnIfLiteral: Bool) {
+        let startOffset = activeStartIndex.map { text.distance(from: text.startIndex, to: $0) }
+            ?? max(0, text.count - currentActiveSlice().count)
+        let committedCandidates = buildCommittedCandidates(chosen: chosen)
+        let matchesTyped = chosen.caseInsensitiveCompare(activeTyped) == .orderedSame
+        replaceActiveWord(with: chosen)
+        if learnIfLiteral && matchesTyped {
+            learnUserWordIfCustom(chosen)
+        }
+
+        clearActiveWord()
+        if appendSpace {
+            mutateText { $0.append(" ") }
+            lastActionWasSpace = true
+        } else {
+            lastActionWasSpace = false
+        }
+        updateShiftForContext()
+
+        lastCommittedStartOffset = startOffset
+        lastCommittedLength = chosen.count
+        lastCommittedCandidates = committedCandidates
+        lastCommittedIndex = committedCandidates.firstIndex(of: chosen) ?? 0
+        candidates = committedCandidates
+        selectedCandidateIndex = lastCommittedIndex
+    }
+
+    /// Reconciles active tap/letter buffers if a multi-word or substituted Crown preview is edited.
+    private func reconcilePreviewedActiveTextBeforeEdit() {
+        guard !activeTyped.isEmpty, hasExplicitCandidateSelection else { return }
+        hasExplicitCandidateSelection = false
+
+        let previewed = currentActiveSlice()
+        if previewed.lowercased() == activeTyped {
+            // Same letters (at most case differed): keep original spatial taps intact.
+            activeUppercaseMask = previewed.map(\.isUppercase)
+            activeWordText = previewed
+            return
+        }
+
+        let tail: String
+        if let sepIdx = previewed.lastIndex(where: { !($0.isASCII && $0.isLetter) }) {
+            let tailStart = previewed.index(after: sepIdx)
+            let advance = previewed.distance(from: previewed.startIndex, to: tailStart)
+            if let currentStart = activeStartIndex {
+                activeStartIndex = text.index(currentStart, offsetBy: advance, limitedBy: text.endIndex)
+            }
+            tail = String(previewed[tailStart...])
+        } else {
+            tail = previewed
+        }
+
+        guard !tail.isEmpty else {
+            clearActiveWord()
+            return
+        }
+
+        let newTyped = tail.lowercased()
+        if activeTyped.hasSuffix(newTyped), activeTaps.count >= newTyped.count {
+            activeTaps = Array(activeTaps.suffix(newTyped.count))
+        } else {
+            activeTaps = newTyped.map { keys?.centres[$0] ?? .zero }
+        }
+        activeTyped = newTyped
+        activeUppercaseMask = tail.map(\.isUppercase)
+        activeStartsAtSentenceStart = activeStartIndex.map { isAtSentenceStart(String(text[..<$0])) }
+            ?? isAtSentenceStart(text)
+        activeWordText = tail
     }
 
     private func preferredAutocorrectCandidate() -> String? {
@@ -694,6 +751,7 @@ final class WatchKeyboardEngine {
         activeUppercaseMask.removeAll()
         activeStartIndex = nil
         activeWordText = ""
+        hasExplicitCandidateSelection = false
         candidates = []
         selectedCandidateIndex = 0
     }
