@@ -1261,20 +1261,47 @@ final class ChatAPIClientTests: XCTestCase {
         }
 
         let after = Date(timeIntervalSince1970: 1_780_920_000)
-        let (messages, _) = try await makeClient().fetchMessages(
+        let page = try await makeClient().fetchMessages(
             conversationID: "web_conv_page",
             afterID: 10,
             after: after,
             pageSize: 2
         )
 
-        XCTAssertEqual(messages.map(\.internalID), ["11", "12", "13"])
+        XCTAssertEqual(page.messages.map(\.internalID), ["11", "12", "13"])
+        XCTAssertFalse(page.reachedEnd, "Breaking early while has_more_after=true must report stalled pagination.")
         XCTAssertEqual(requests.count, 3)
         XCTAssertEqual(requests[0]["after_id"], "10")
         XCTAssertEqual(requests[1]["after_id"], "12")
         XCTAssertEqual(requests[2]["after_id"], "13")
         XCTAssertNotNil(requests[0]["after"])
         XCTAssertNotNil(requests[1]["after"])
+    }
+
+    func testFetchMessagesReportsReachedEndWhenHasMoreAfterIsFalse() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "conversation_id":"web_conv_done",
+                  "messages":[
+                    {"internal_id":14,"role":"assistant","content":"Done","timestamp":"2026-06-08T12:00:05Z"}
+                  ],
+                  "count":1,"total_messages":14,"has_more_before":false,"has_more_after":false
+                }
+                """
+            )
+        }
+
+        let page = try await makeClient().fetchMessages(
+            conversationID: "web_conv_done",
+            afterID: 13,
+            after: nil,
+            pageSize: 10
+        )
+
+        XCTAssertEqual(page.messages.map(\.internalID), ["14"])
+        XCTAssertTrue(page.reachedEnd)
     }
 
     func testGetMessagesDecodesActiveTurnSteerableFalseAndDefaultsTrue() async throws {

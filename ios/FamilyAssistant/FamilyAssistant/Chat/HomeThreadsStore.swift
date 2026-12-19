@@ -359,54 +359,126 @@ final class HomeThreadsStore {
         turnWatches.count
     }
 
-    /// Mark-read requests out for quick answers, so one is not sent twice.
+    /// Mark-read requests out for quick answers, so one is not sent twice concurrently.
     @ObservationIgnored private var markingAnswersRead: Set<String> = []
+    /// Newest visible quick-answer snapshot queued while a mark-read POST for
+    /// the same conversation was already in flight, so a newer message arriving
+    /// mid-request is never dropped.
+    @ObservationIgnored private var pendingAnswerMarkReadByConversationID: [String: ChatThreadSummary] = [:]
 
     /// A quick question's answer is on screen: mark its thread read through the
     /// rendered latest visible message ID, so it doesn't wait on the user for
     /// something they have seen. Only while Home is in front and uncovered, and
     /// only once an assistant answer is actually present.
     func answerShown(_ thread: ChatThreadSummary) async {
-        guard thread.presentationState != .working,
-              thread.quickAnswer != nil,
-              thread.unreadCount > 0,
-              !isHomeCoveredBySheet,
-              !isHomeCoveredByPushedConversation,
-              homeIsInFront(),
-              !markingAnswersRead.contains(thread.conversationID)
-        else {
+        guard canMarkAnswerShown(thread) else {
             return
         }
-        let markedThrough = thread.latestVisibleMessageID
-        markingAnswersRead.insert(thread.conversationID)
-        defer { markingAnswersRead.remove(thread.conversationID) }
-        do {
-            let read = try await apiClient.markConversationRead(
-                conversationID: thread.conversationID,
-                throughMessageID: markedThrough
-            )
-            // Guard against a late mark-read response zeroing out a newer reply
-            // that arrived while this POST was in flight.
-            if let current = self.thread(conversationID: thread.conversationID) {
-                if let markedThrough,
-                   let currentLatestID = current.latestVisibleMessageID,
-                   currentLatestID > markedThrough
-                {
-                    return
-                }
-                if markedThrough == nil,
-                   current.latestVisibleMessageID != nil || current.updatedAt > thread.updatedAt
-                {
-                    return
-                }
+        let conversationID = thread.conversationID
+        if markingAnswersRead.contains(conversationID) {
+            if Self.shouldReplacePendingAnswerMarkRead(
+                existing: pendingAnswerMarkReadByConversationID[conversationID],
+                candidate: thread
+            ) {
+                pendingAnswerMarkReadByConversationID[conversationID] = thread
             }
-            applyUnreadCount(read.unreadCount, for: thread.conversationID)
-        } catch {
-            guard !Self.isCancellation(error) else {
+            return
+        }
+        markingAnswersRead.insert(conversationID)
+        defer {
+            markingAnswersRead.remove(conversationID)
+            pendingAnswerMarkReadByConversationID.removeValue(forKey: conversationID)
+        }
+
+        var currentTarget: ChatThreadSummary? = thread
+        while let target = currentTarget, !Task.isCancelled {
+            guard canMarkAnswerShown(target) else {
                 return
             }
-            errorReporter.report(error, component: "Chat.markAnswerRead")
+            let markedThrough = target.latestVisibleMessageID
+            do {
+                let read = try await apiClient.markConversationRead(
+                    conversationID: conversationID,
+                    throughMessageID: markedThrough
+                )
+                // Guard against a late mark-read response zeroing out a newer reply
+                // that arrived while this POST was in flight.
+                if !isMarkReadResponseStale(for: target, markedThrough: markedThrough) {
+                    applyUnreadCount(read.unreadCount, for: conversationID)
+                }
+            } catch {
+                guard !Self.isCancellation(error) else {
+                    return
+                }
+                errorReporter.report(error, component: "Chat.markAnswerRead")
+                return
+            }
+
+            if let pending = pendingAnswerMarkReadByConversationID.removeValue(forKey: conversationID) {
+                let next = self.thread(conversationID: conversationID) ?? pending
+                if Self.isNewerMarkReadTarget(next, than: target) {
+                    currentTarget = next
+                    continue
+                }
+            }
+            currentTarget = nil
         }
+    }
+
+    private func canMarkAnswerShown(_ thread: ChatThreadSummary) -> Bool {
+        thread.presentationState != .working
+            && thread.quickAnswer != nil
+            && thread.unreadCount > 0
+            && !isHomeCoveredBySheet
+            && !isHomeCoveredByPushedConversation
+            && homeIsInFront()
+    }
+
+    private func isMarkReadResponseStale(
+        for target: ChatThreadSummary,
+        markedThrough: Int?
+    ) -> Bool {
+        guard let current = self.thread(conversationID: target.conversationID) else {
+            return false
+        }
+        if let markedThrough,
+           let currentLatestID = current.latestVisibleMessageID,
+           currentLatestID > markedThrough
+        {
+            return true
+        }
+        if markedThrough == nil,
+           current.latestVisibleMessageID != nil || current.updatedAt > target.updatedAt
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func shouldReplacePendingAnswerMarkRead(
+        existing: ChatThreadSummary?,
+        candidate: ChatThreadSummary
+    ) -> Bool {
+        guard let existing else {
+            return true
+        }
+        return isNewerMarkReadTarget(candidate, than: existing)
+    }
+
+    private static func isNewerMarkReadTarget(
+        _ candidate: ChatThreadSummary,
+        than previous: ChatThreadSummary
+    ) -> Bool {
+        if let candidateID = candidate.latestVisibleMessageID {
+            if let previousID = previous.latestVisibleMessageID {
+                return candidateID > previousID
+            }
+            return true
+        }
+        if previous.latestVisibleMessageID != nil {
+            return false
+        }
+        return candidate.updatedAt > previous.updatedAt
     }
 
     /// Move the Home turn `messageID` belongs to into `conversationID`. Home

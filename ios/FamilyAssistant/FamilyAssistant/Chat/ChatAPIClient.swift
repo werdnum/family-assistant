@@ -515,17 +515,28 @@ struct ChatAPIClient {
         return try JSONDecoder.chatDecoder.decode(ChatConversationMessagesResponse.self, from: data)
     }
 
+    /// Result of paging forward through delta messages.
+    struct MessagesDeltaPage {
+        let messages: [ChatBackendMessage]
+        let activeTurns: [ChatActiveTurnInfo]
+        /// `true` when pagination reached `has_more_after == false`; `false` when
+        /// pagination exited early due to a stalled/repeated anchor or a page
+        /// containing zero unseen message IDs while `has_more_after` remained `true`.
+        let reachedEnd: Bool
+    }
+
     /// Page forward through all persisted messages newer than `afterID` / `after`.
     /// Sends both `after_id` and `after` when both are provided so newer servers
     /// use exact ID pagination while older servers fall back to timestamp ordering.
     /// Guards against repeated anchors and zero-new-ID pages so non-advancing
-    /// responses can never loop infinitely.
+    /// responses can never loop infinitely, and reports `reachedEnd == false`
+    /// whenever pagination breaks out early while `has_more_after` is still true.
     func fetchMessages(
         conversationID id: String,
         afterID: Int? = nil,
         after: Date? = nil,
         pageSize: Int = 100
-    ) async throws -> (messages: [ChatBackendMessage], activeTurns: [ChatActiveTurnInfo]) {
+    ) async throws -> MessagesDeltaPage {
         struct Anchor: Hashable {
             let afterID: Int?
             let after: Date?
@@ -552,8 +563,19 @@ struct ChatAPIClient {
                 collected.append(message)
                 addedNewMessage = true
             }
-            guard page.hasMoreAfter, let last = page.messages.last, addedNewMessage else {
-                return (collected, page.activeTurns)
+            if !page.hasMoreAfter {
+                return MessagesDeltaPage(
+                    messages: collected,
+                    activeTurns: page.activeTurns,
+                    reachedEnd: true
+                )
+            }
+            guard let last = page.messages.last, addedNewMessage else {
+                return MessagesDeltaPage(
+                    messages: collected,
+                    activeTurns: page.activeTurns,
+                    reachedEnd: false
+                )
             }
             let nextAfterID: Int?
             if let currentAfterID = cursorAfterID {
@@ -568,7 +590,11 @@ struct ChatAPIClient {
             let nextAfterDate = cursorAfterDate != nil ? last.timestamp : nil
             let nextAnchor = Anchor(afterID: nextAfterID, after: nextAfterDate)
             guard !visitedAnchors.contains(nextAnchor) else {
-                return (collected, page.activeTurns)
+                return MessagesDeltaPage(
+                    messages: collected,
+                    activeTurns: page.activeTurns,
+                    reachedEnd: false
+                )
             }
             cursorAfterID = nextAfterID
             cursorAfterDate = nextAfterDate

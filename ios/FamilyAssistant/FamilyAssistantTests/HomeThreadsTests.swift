@@ -3664,6 +3664,72 @@ final class HomeThreadsTests: XCTestCase {
         )
     }
 
+    func testAnswerShownDrainsNewerMessageRequestedWhilePreviousMarkReadInFlight() async throws {
+        let firstReadInFlight = HangingStream()
+        defer { firstReadInFlight.finish() }
+        let firstReadStarted = LockedFlag()
+        let newerArrived = LockedFlag()
+        let markReadPayloads = LockedPayloads()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/conversations/t-drain/read" {
+                let body = Self.jsonObject(of: request)
+                markReadPayloads.append(body)
+                if markReadPayloads.values.count == 1 {
+                    firstReadStarted.set()
+                    return .hangingStream(#"{"conversation_id":"t-drain","unread_count":0}"#, controller: firstReadInFlight)
+                }
+                return .json(#"{"conversation_id":"t-drain","unread_count":0}"#)
+            }
+            if path == "/api/v1/chat/home/threads" {
+                let latestID = newerArrived.isSet ? 11 : 10
+                let preview = newerArrived.isSet ? "Updated answer" : "Initial answer"
+                return .json("""
+                {"home_conversation_id":"home","threads":[
+                  \(self.threadJSON(
+                      id: "t-drain",
+                      state: "waiting",
+                      preview: preview,
+                      extra: #","one_shot":true,"unread_count":1,"preview_role":"assistant","latest_visible_message_id":\#(latestID)"#
+                  ))
+                ]}
+                """)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+        let store = makeStore()
+        store.homeIsInFront = { true }
+        let initialRefreshed = await store.refreshThreads()
+        XCTAssertTrue(initialRefreshed)
+        let thread10 = try XCTUnwrap(store.thread(conversationID: "t-drain"))
+        XCTAssertEqual(thread10.latestVisibleMessageID, 10)
+
+        let markTask10 = Task { await store.answerShown(thread10) }
+        try await waitUntil { firstReadStarted.isSet }
+
+        newerArrived.set()
+        let newerRefreshed = await store.refreshThreads()
+        XCTAssertTrue(newerRefreshed)
+        let thread11 = try XCTUnwrap(store.thread(conversationID: "t-drain"))
+        XCTAssertEqual(thread11.latestVisibleMessageID, 11)
+        XCTAssertEqual(thread11.unreadCount, 1)
+
+        // Request mark-read for message 11 while message 10's POST is still in flight.
+        await store.answerShown(thread11)
+        XCTAssertEqual(markReadPayloads.values.count, 1)
+
+        // Finishing message 10's POST must automatically drain the queued mark-read for message 11.
+        firstReadInFlight.finish()
+        await markTask10.value
+
+        XCTAssertEqual(
+            markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
+            [10, 11],
+            "A newer visible answer requested while a prior mark-read is in flight must be drained after it completes."
+        )
+        XCTAssertEqual(store.thread(conversationID: "t-drain")?.unreadCount, 0)
+    }
+
     func testWatchTurnEndDefersAckUntilRefreshThreadsSucceeds() async throws {
         let events = LockedStrings()
         ChatMockBackendURLProtocol.respond { request in
