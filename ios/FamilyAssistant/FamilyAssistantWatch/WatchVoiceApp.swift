@@ -17,7 +17,7 @@ struct WatchVoiceApp: App {
 
     var body: some Scene {
         WindowGroup {
-            WatchVoiceView()
+            WatchRootView()
                 .environment(auth)
                 .environment(watchAuthentication)
                 .task {

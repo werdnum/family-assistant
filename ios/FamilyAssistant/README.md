@@ -32,9 +32,11 @@ and complication bundle identifiers and `WKCompanionAppBundleIdentifier` in the 
 The shipped identifiers are `dev.andrewgarrett.assistant.watchkitapp` and
 `dev.andrewgarrett.assistant.watchkitapp.complications`.
 
-The watch shares native auth, backend API and voice-session sources with iOS; both targets use
-`URLSessionGeminiLiveSocket` for voice. The watch uses its own Keychain credentials and asynchronous
-audio activation. Setup uses WatchConnectivity to request a separate credential pair through the
+The watch shares native auth, backend API, Home/thread models, chat streaming, and voice-session
+sources with iOS; it provides a native Chat screen (dictation/Scribble/keyboard input, streaming
+replies, Home & thread switching, inline tool confirmations, and optional `AVSpeechSynthesizer`
+reply playback) alongside the live voice mode (`URLSessionGeminiLiveSocket`). The watch uses its own
+Keychain credentials and asynchronous audio activation. Setup uses WatchConnectivity to request a separate credential pair through the
 signed-in iPhone; deploy the backend with `POST /api/auth/watch-credentials` before distributing
 this client. No shared Keychain, App Groups or additional portal capabilities are required. The
 phone's refresh token is used only with the backend, never transferred to the watch. See

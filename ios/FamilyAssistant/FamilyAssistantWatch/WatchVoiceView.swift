@@ -2,10 +2,13 @@ import SwiftUI
 
 struct WatchVoiceView: View {
     @Environment(AuthManager.self) private var auth
-    @Environment(WatchAuthentication.self) private var watchAuthentication
     @Environment(\.scenePhase) private var scenePhase
+    @Binding var startRequested: Bool
     @State private var session: VoiceSessionViewModel?
-    @State private var startRequested = false
+
+    init(startRequested: Binding<Bool> = .constant(false)) {
+        _startRequested = startRequested
+    }
 
     private var canStartRequestedSession: Bool {
         startRequested && auth.isAuthenticated && !auth.authRequired
@@ -13,29 +16,24 @@ struct WatchVoiceView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    if auth.isBootstrapping {
-                        ProgressView("Signing in…")
-                    } else if !auth.isAuthenticated || auth.authRequired {
-                        setup
-                    } else if let session {
-                        voiceControls(session)
-                    } else {
-                        Button("Start Voice", systemImage: "mic.fill") { begin() }
-                            .buttonStyle(.borderedProminent)
-                        Text("Voice chats are saved to Chat.")
-                            .font(.footnote)
-                    }
+        ScrollView {
+            VStack(spacing: 12) {
+                if auth.isBootstrapping {
+                    ProgressView("Signing in…")
+                } else if !auth.isAuthenticated || auth.authRequired {
+                    WatchSetupView()
+                } else if let session {
+                    voiceControls(session)
+                } else {
+                    Button("Start Voice", systemImage: "mic.fill") { begin() }
+                        .buttonStyle(.borderedProminent)
+                    Text("Voice chats are saved to Chat.")
+                        .font(.footnote)
                 }
-                .padding(.horizontal)
             }
-            .navigationTitle("Voice")
+            .padding(.horizontal)
         }
-        .onOpenURL { url in
-            if WatchVoiceLaunch.opensVoice(url) { startRequested = true }
-        }
+        .navigationTitle("Voice")
         .task(id: canStartRequestedSession) {
             if canStartRequestedSession {
                 startRequested = false
@@ -48,22 +46,12 @@ struct WatchVoiceView: View {
                 session?.end()
             }
         }
+        .onDisappear {
+            startRequested = false
+            session?.end()
+        }
         .onChange(of: auth.authRequired) { _, required in
             if required { session?.end(); session = nil }
-        }
-    }
-
-    private var setup: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "iphone.and.arrow.forward").font(.title)
-            Text("Sign in to Family Assistant on your paired iPhone.")
-                .font(.footnote)
-            Button("Set up with iPhone") { watchAuthentication.connect() }
-                .disabled(watchAuthentication.isConnecting)
-            if watchAuthentication.isConnecting { ProgressView("Connecting to iPhone…") }
-            if let message = watchAuthentication.message {
-                Text(message).font(.footnote)
-            }
         }
     }
 
