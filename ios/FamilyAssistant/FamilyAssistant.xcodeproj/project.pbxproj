@@ -180,6 +180,24 @@
 		WCH00009 /* WatchConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00008 /* WatchConversationsView.swift */; };
 		WCH00011 /* WatchRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00010 /* WatchRootView.swift */; };
 		WCH00013 /* WatchChatViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00012 /* WatchChatViewModelTests.swift */; };
+		HEX00004 /* CompactValidWords.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00003 /* CompactValidWords.swift */; };
+		HEX00005 /* CompactValidWords.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00003 /* CompactValidWords.swift */; };
+		HEX00007 /* HexWordList.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00006 /* HexWordList.swift */; };
+		HEX00008 /* HexWordList.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00006 /* HexWordList.swift */; };
+		HEX00010 /* TypingDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00009 /* TypingDecoder.swift */; };
+		HEX00011 /* TypingDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00009 /* TypingDecoder.swift */; };
+		HEX00013 /* WatchKeyboardEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00012 /* WatchKeyboardEngine.swift */; };
+		HEX00014 /* WatchKeyboardEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00012 /* WatchKeyboardEngine.swift */; };
+		HEX00016 /* WatchKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00015 /* WatchKeyboardView.swift */; };
+		HEX00018 /* WatchHexKeyboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HEX00017 /* WatchHexKeyboardTests.swift */; };
+		HEX00020 /* en.hextm in Resources */ = {isa = PBXBuildFile; fileRef = HEX00019 /* en.hextm */; };
+		HEX00021 /* en.hextm in Resources */ = {isa = PBXBuildFile; fileRef = HEX00019 /* en.hextm */; };
+		HEX00023 /* en.valid in Resources */ = {isa = PBXBuildFile; fileRef = HEX00022 /* en.valid */; };
+		HEX00024 /* en.valid in Resources */ = {isa = PBXBuildFile; fileRef = HEX00022 /* en.valid */; };
+		HEX00026 /* en.names in Resources */ = {isa = PBXBuildFile; fileRef = HEX00025 /* en.names */; };
+		HEX00027 /* en.names in Resources */ = {isa = PBXBuildFile; fileRef = HEX00025 /* en.names */; };
+		HEX00029 /* LICENSE-HEX.txt in Resources */ = {isa = PBXBuildFile; fileRef = HEX00028 /* LICENSE-HEX.txt */; };
+		HEX00030 /* LICENSE-HEX.txt in Resources */ = {isa = PBXBuildFile; fileRef = HEX00028 /* LICENSE-HEX.txt */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -415,6 +433,16 @@
 		WCH00008 /* WatchConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConversationsView.swift; sourceTree = "<group>"; };
 		WCH00010 /* WatchRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRootView.swift; sourceTree = "<group>"; };
 		WCH00012 /* WatchChatViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchChatViewModelTests.swift; sourceTree = "<group>"; };
+		HEX00003 /* CompactValidWords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompactValidWords.swift; sourceTree = "<group>"; };
+		HEX00006 /* HexWordList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HexWordList.swift; sourceTree = "<group>"; };
+		HEX00009 /* TypingDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TypingDecoder.swift; sourceTree = "<group>"; };
+		HEX00012 /* WatchKeyboardEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchKeyboardEngine.swift; sourceTree = "<group>"; };
+		HEX00015 /* WatchKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchKeyboardView.swift; sourceTree = "<group>"; };
+		HEX00017 /* WatchHexKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchHexKeyboardTests.swift; sourceTree = "<group>"; };
+		HEX00019 /* en.hextm */ = {isa = PBXFileReference; lastKnownFileType = file; path = en.hextm; sourceTree = "<group>"; };
+		HEX00022 /* en.valid */ = {isa = PBXFileReference; lastKnownFileType = text; path = en.valid; sourceTree = "<group>"; };
+		HEX00025 /* en.names */ = {isa = PBXFileReference; lastKnownFileType = text; path = en.names; sourceTree = "<group>"; };
+		HEX00028 /* LICENSE-HEX.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = LICENSE-HEX.txt; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -517,6 +545,7 @@
 				CD8CC65944118C6E3E926B2B /* WatchVoiceLaunch.swift */,
 				AA000003 /* WatchAuthentication.swift */,
 				WCH00001 /* WatchChatViewModel.swift */,
+				HEX00001 /* HexTyping */,
 			);
 			name = WatchShared;
 			path = WatchShared;
@@ -800,6 +829,7 @@
 				B20023 /* ResyncOrchestratorTests.swift */,
 				B20024 /* ChatErrorClassifierTests.swift */,
 				WCH00012 /* WatchChatViewModelTests.swift */,
+				HEX00017 /* WatchHexKeyboardTests.swift */,
 			);
 			path = FamilyAssistantTests;
 			sourceTree = "<group>";
@@ -824,9 +854,33 @@
 				WCH00006 /* WatchChatView.swift */,
 				WCH00008 /* WatchConversationsView.swift */,
 				WCH00010 /* WatchRootView.swift */,
+				HEX00015 /* WatchKeyboardView.swift */,
 			);
 			name = FamilyAssistantWatch;
 			path = FamilyAssistantWatch;
+			sourceTree = "<group>";
+		};
+		HEX00001 /* HexTyping */ = {
+			isa = PBXGroup;
+			children = (
+				HEX00002 /* Resources */,
+				HEX00003 /* CompactValidWords.swift */,
+				HEX00006 /* HexWordList.swift */,
+				HEX00009 /* TypingDecoder.swift */,
+				HEX00012 /* WatchKeyboardEngine.swift */,
+				HEX00028 /* LICENSE-HEX.txt */,
+			);
+			path = HexTyping;
+			sourceTree = "<group>";
+		};
+		HEX00002 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				HEX00019 /* en.hextm */,
+				HEX00022 /* en.valid */,
+				HEX00025 /* en.names */,
+			);
+			path = Resources;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -1044,6 +1098,10 @@
 			files = (
 				404C176C1E45A62B8FC2758C /* PrivacyInfo.xcprivacy in Resources */,
 				9F903112B24B7DFD3FABA731 /* Assets.xcassets in Resources */,
+				HEX00020 /* en.hextm in Resources */,
+				HEX00023 /* en.valid in Resources */,
+				HEX00026 /* en.names in Resources */,
+				HEX00029 /* LICENSE-HEX.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1068,6 +1126,10 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				HEX00021 /* en.hextm in Resources */,
+				HEX00024 /* en.valid in Resources */,
+				HEX00027 /* en.names in Resources */,
+				HEX00030 /* LICENSE-HEX.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1121,6 +1183,10 @@
 				A10001 /* FamilyAssistantApp.swift in Sources */,
 				AA000001 /* WatchAuthentication.swift in Sources */,
 				WCH00002 /* WatchChatViewModel.swift in Sources */,
+				HEX00004 /* CompactValidWords.swift in Sources */,
+				HEX00007 /* HexWordList.swift in Sources */,
+				HEX00010 /* TypingDecoder.swift in Sources */,
+				HEX00013 /* WatchKeyboardEngine.swift in Sources */,
 				A10002 /* ContentView.swift in Sources */,
 				A10003 /* KeychainHelper.swift in Sources */,
 				A10004 /* AuthManager.swift in Sources */,
@@ -1239,6 +1305,7 @@
 				369AFB32F99C2B9FB565EEE3 /* ChatLayoutBudgetTests.swift in Sources */,
 				2BBE7129F35F936A06F86C4E /* WatchVoiceLaunch.swift in Sources */,
 				WCH00013 /* WatchChatViewModelTests.swift in Sources */,
+				HEX00018 /* WatchHexKeyboardTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1265,6 +1332,11 @@
 				WCH00007 /* WatchChatView.swift in Sources */,
 				WCH00009 /* WatchConversationsView.swift in Sources */,
 				WCH00011 /* WatchRootView.swift in Sources */,
+				HEX00005 /* CompactValidWords.swift in Sources */,
+				HEX00008 /* HexWordList.swift in Sources */,
+				HEX00011 /* TypingDecoder.swift in Sources */,
+				HEX00014 /* WatchKeyboardEngine.swift in Sources */,
+				HEX00016 /* WatchKeyboardView.swift in Sources */,
 				74326E9F6665A624A2FA75E4 /* WatchVoiceLaunch.swift in Sources */,
 				70F3914DA7B408BFA3ED8A1E /* AuthManager.swift in Sources */,
 				3978075EB8BA2ED6AC63E7FC /* KeychainHelper.swift in Sources */,
