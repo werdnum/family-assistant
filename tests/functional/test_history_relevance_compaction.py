@@ -282,3 +282,32 @@ async def test_a_system_triggered_turn_is_offered_by_its_trigger(
     )
 
     assert "The quote comparison finished." in relevance.seen_turns
+
+
+async def test_empty_request_skips_relevance_and_compacts_oldest_first(
+    db_engine: AsyncEngine, mock_clock: MockClock
+) -> None:
+    db = Database(db_engine)
+    await _seed_history(db, mock_clock)
+    recorder = Recorder()
+    relevance = FakeTurnRelevance(active=True)
+    service = make_service(
+        mock_clock,
+        recorder,
+        budget_chars=10_000,
+        tools=HISTORY_TOOLS,
+        turn_relevance=relevance,
+    )
+
+    await run_turn(service, db, "   ")
+
+    assert relevance.requests == []
+    text = texts(recorder.requests[0])
+    assert "older-detail " * 300 not in text
+    assert "newer-detail " * 300 in text
+    event = await db.history_compaction.latest(SCOPE)
+    assert event is not None
+    table = history_compaction_events_table
+    row = await db.fetch_one(select(table.c.details).where(table.c.id == event.id))
+    assert row is not None
+    assert "relevance" not in row["details"]
