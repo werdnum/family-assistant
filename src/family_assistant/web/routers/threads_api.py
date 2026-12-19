@@ -335,7 +335,10 @@ async def get_home_threads(
     )
     return HomeThreadsResponse(
         home_conversation_id=home,
-        threads=[thread_summary_response(thread, home) for thread in threads],
+        threads=[
+            thread_summary_response(thread, home, truncate_preview=True)
+            for thread in threads
+        ],
     )
 
 

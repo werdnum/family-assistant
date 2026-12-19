@@ -3381,6 +3381,17 @@ class MessageHistoryRepository(BaseRepository):
         before_id: int | None = None,
         after_id: int | None = None,
     ) -> tuple[list[MessageHistoryRow], bool, bool]:
+        """Paginate visible messages for a conversation or subconversation.
+
+        When ``after_id`` is supplied, filtering uses ``internal_id > after_id``
+        ordered by ``internal_id`` ascending. This assumes monotonically
+        increasing ``internal_id`` values: guaranteed in PostgreSQL, whereas
+        SQLite without ``AUTOINCREMENT`` can reuse the highest deleted ROWID.
+        """
+        if after_id is not None and (before_id is not None or before is not None):
+            msg = "after_id cannot be combined with before_id or before"
+            raise ValueError(msg)
+
         conditions = [
             message_history_table.c.conversation_id == conversation_id,
             _visible_message_condition(),

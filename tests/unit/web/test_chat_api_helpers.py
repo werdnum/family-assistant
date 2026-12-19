@@ -251,21 +251,27 @@ def test_thread_summary_response_truncates_non_one_shot_preview_only() -> None:
     long_preview = "a" * 800
     long_seed = "s" * 800
     exact_preview = "b" * 500
+    long_summary = _thread_summary(
+        preview=long_preview,
+        seed_request=long_seed,
+        one_shot=False,
+        latest_visible_message_id=77,
+    )
 
+    untruncated = thread_summary_response(long_summary, "web_conv_home")
     truncated = thread_summary_response(
-        _thread_summary(
-            preview=long_preview,
-            seed_request=long_seed,
-            one_shot=False,
-            latest_visible_message_id=77,
-        ),
+        long_summary,
         "web_conv_home",
+        truncate_preview=True,
     )
     at_limit = thread_summary_response(
         _thread_summary(preview=exact_preview, one_shot=False),
         "web_conv_home",
+        truncate_preview=True,
     )
 
+    assert untruncated.preview == long_preview
+    assert untruncated.latest_visible_message_id == 77
     assert truncated.preview is not None
     assert len(truncated.preview) == 500
     assert truncated.preview == ("a" * 499) + "…"
@@ -286,6 +292,7 @@ def test_thread_summary_response_preserves_full_one_shot_preview() -> None:
             latest_visible_message_id=108,
         ),
         "web_conv_home",
+        truncate_preview=True,
     )
 
     assert response.preview == long_preview

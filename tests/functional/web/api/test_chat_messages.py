@@ -1253,3 +1253,49 @@ async def test_messages_after_id_returns_later_inserted_row_with_earlier_timesta
         anchor_id,
         backdated_id,
     ]
+
+
+@pytest.mark.asyncio
+async def test_messages_after_id_rejects_conflicting_cursors_and_zero_limit(
+    test_client: AsyncClient,
+    app_fixture: FastAPI,
+    db_context: Database,
+    tmp_path: Path,
+) -> None:
+    """Conflicting cursors or limit=0 with after_id return 400 and raise ValueError."""
+    app_fixture.state.attachment_registry = AttachmentRegistry(
+        str(tmp_path), db_context.engine
+    )
+    conversation_id = str(uuid.uuid4())
+    base = datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC)
+    first_id = await db_context.message_history.add_message(
+        UserMessage.from_trusted_user(content="hello"),
+        interface_type="web",
+        conversation_id=conversation_id,
+        timestamp=base,
+        user_id="test_user",
+    )
+    assert first_id is not None
+
+    url = f"/api/v1/chat/conversations/{conversation_id}/messages"
+    for params in (
+        {"after_id": first_id, "before_id": first_id + 10},
+        {"after_id": first_id, "before": (base + timedelta(minutes=1)).isoformat()},
+        {"after_id": first_id, "limit": 0},
+    ):
+        response = await test_client.get(url, params=params)
+        assert response.status_code == 400, (params, response.text)
+
+    with pytest.raises(ValueError, match="after_id cannot be combined"):
+        await db_context.message_history.get_conversation_messages_paginated(
+            conversation_id=conversation_id,
+            after_id=first_id,
+            before_id=first_id + 10,
+        )
+
+    with pytest.raises(ValueError, match="after_id cannot be combined"):
+        await db_context.message_history.get_conversation_messages_paginated(
+            conversation_id=conversation_id,
+            after_id=first_id,
+            before=base + timedelta(minutes=1),
+        )

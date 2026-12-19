@@ -887,9 +887,17 @@ def _truncate_thread_preview(preview: str | None, *, one_shot: bool) -> str | No
 
 
 def thread_summary_response(
-    summary: ThreadSummary, home_conversation_id: str
+    summary: ThreadSummary,
+    home_conversation_id: str,
+    *,
+    truncate_preview: bool = False,
 ) -> ThreadSummaryResponse:
     """The API shape of a thread summary."""
+    preview = (
+        _truncate_thread_preview(summary.preview, one_shot=summary.one_shot)
+        if truncate_preview
+        else summary.preview
+    )
     return ThreadSummaryResponse(
         conversation_id=summary.conversation_id,
         home_conversation_id=home_conversation_id,
@@ -905,7 +913,7 @@ def thread_summary_response(
         source_tool_call_id=summary.source_tool_call_id,
         anchor_message_id=summary.anchor_message_id,
         seed_request=summary.seed_request,
-        preview=_truncate_thread_preview(summary.preview, one_shot=summary.one_shot),
+        preview=preview,
         preview_role=summary.preview_role,
         latest_visible_message_id=summary.latest_visible_message_id,
         one_shot=summary.one_shot,
@@ -4165,6 +4173,16 @@ async def get_conversation_messages(
     user_id = await _ensure_user_owns_conversation(
         request, current_user, conversation_id, allow_new=True
     )
+    if after_id is not None and (before_id is not None or before is not None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="after_id cannot be combined with before_id or before",
+        )
+    if after_id is not None and limit == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="after_id cannot be combined with limit=0",
+        )
     # Parse timestamp parameters
     before_dt = None
     after_dt = None
