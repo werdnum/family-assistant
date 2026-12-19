@@ -797,22 +797,19 @@ interactions:
       UUID of the attachment containing JSON data to query."},"jq_program":{"type":"string","description":"The
       jq program/query to run on the JSON data. Examples: ''length'' (count items),
       ''.[0]'' (first item), ''map(.field)'' (extract field from all items), ''[.[0].date,
-      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"description":"Generates
+      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"type":"function","name":"generate_video","description":"Generates
       a video from a text prompt (and optional reference images) using Google''s video
       models. The operation is asynchronous and may take some time (usually a few
-      minutes). Returns the generated video as an attachment.","name":"generate_video","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
+      minutes). Returns the generated video as an attachment.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
       text description for the video. Supports audio cues, camera motion, style, etc."},"images":{"type":"array","items":{"type":"string","description":"UUID
       of an attachment"},"description":"Optional list of up to 3 reference images
       (style/content guide).","maxItems":3},"first_frame_image":{"type":"string","description":"UUID
       of the attachment. The initial image to animate (for Image-to-Video or Interpolation)."},"last_frame_image":{"type":"string","description":"UUID
-      of the attachment. The final image for interpolation. Must be used with `first_frame_image`.
-      (Veo only.)"},"negative_prompt":{"type":"string","description":"Text describing
-      what not to include in the video. (Veo only.)"},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
+      of the attachment. The final image for interpolation. Must be used with `first_frame_image`
+      (supports durations up to 10 seconds)."},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
       video''s aspect ratio. Default is 16:9."},"duration_seconds":{"type":"string","enum":["4","6","8"],"default":"8","description":"Length
       of the generated video in seconds. Default is 8."},"model":{"type":"string","description":"Optional
-      model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast
-      conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image`
-      without a model override, selects Veo for cinematic, higher-quality clips instead."}},"required":["prompt"]},"type":"function"},{"description":"Downloads
+      model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)."}},"required":["prompt"]}},{"description":"Downloads
       video or audio from a URL using yt-dlp. Supports YouTube and 1000+ other sites.
       Returns the downloaded file as an attachment. Use metadata_only=true to get
       information without downloading.","name":"download_media","parameters":{"type":"object","properties":{"url":{"type":"string","description":"The
@@ -2345,22 +2342,19 @@ interactions:
       UUID of the attachment containing JSON data to query."},"jq_program":{"type":"string","description":"The
       jq program/query to run on the JSON data. Examples: ''length'' (count items),
       ''.[0]'' (first item), ''map(.field)'' (extract field from all items), ''[.[0].date,
-      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"description":"Generates
+      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"type":"function","name":"generate_video","description":"Generates
       a video from a text prompt (and optional reference images) using Google''s video
       models. The operation is asynchronous and may take some time (usually a few
-      minutes). Returns the generated video as an attachment.","name":"generate_video","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
+      minutes). Returns the generated video as an attachment.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
       text description for the video. Supports audio cues, camera motion, style, etc."},"images":{"type":"array","items":{"type":"string","description":"UUID
       of an attachment"},"description":"Optional list of up to 3 reference images
       (style/content guide).","maxItems":3},"first_frame_image":{"type":"string","description":"UUID
       of the attachment. The initial image to animate (for Image-to-Video or Interpolation)."},"last_frame_image":{"type":"string","description":"UUID
-      of the attachment. The final image for interpolation. Must be used with `first_frame_image`.
-      (Veo only.)"},"negative_prompt":{"type":"string","description":"Text describing
-      what not to include in the video. (Veo only.)"},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
+      of the attachment. The final image for interpolation. Must be used with `first_frame_image`
+      (supports durations up to 10 seconds)."},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
       video''s aspect ratio. Default is 16:9."},"duration_seconds":{"type":"string","enum":["4","6","8"],"default":"8","description":"Length
       of the generated video in seconds. Default is 8."},"model":{"type":"string","description":"Optional
-      model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast
-      conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image`
-      without a model override, selects Veo for cinematic, higher-quality clips instead."}},"required":["prompt"]},"type":"function"},{"description":"Downloads
+      model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)."}},"required":["prompt"]}},{"description":"Downloads
       video or audio from a URL using yt-dlp. Supports YouTube and 1000+ other sites.
       Returns the downloaded file as an attachment. Use metadata_only=true to get
       information without downloading.","name":"download_media","parameters":{"type":"object","properties":{"url":{"type":"string","description":"The
@@ -3937,22 +3931,19 @@ interactions:
       UUID of the attachment containing JSON data to query."},"jq_program":{"type":"string","description":"The
       jq program/query to run on the JSON data. Examples: ''length'' (count items),
       ''.[0]'' (first item), ''map(.field)'' (extract field from all items), ''[.[0].date,
-      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"description":"Generates
+      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"type":"function","name":"generate_video","description":"Generates
       a video from a text prompt (and optional reference images) using Google''s video
       models. The operation is asynchronous and may take some time (usually a few
-      minutes). Returns the generated video as an attachment.","name":"generate_video","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
+      minutes). Returns the generated video as an attachment.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
       text description for the video. Supports audio cues, camera motion, style, etc."},"images":{"type":"array","items":{"type":"string","description":"UUID
       of an attachment"},"description":"Optional list of up to 3 reference images
       (style/content guide).","maxItems":3},"first_frame_image":{"type":"string","description":"UUID
       of the attachment. The initial image to animate (for Image-to-Video or Interpolation)."},"last_frame_image":{"type":"string","description":"UUID
-      of the attachment. The final image for interpolation. Must be used with `first_frame_image`.
-      (Veo only.)"},"negative_prompt":{"type":"string","description":"Text describing
-      what not to include in the video. (Veo only.)"},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
+      of the attachment. The final image for interpolation. Must be used with `first_frame_image`
+      (supports durations up to 10 seconds)."},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
       video''s aspect ratio. Default is 16:9."},"duration_seconds":{"type":"string","enum":["4","6","8"],"default":"8","description":"Length
       of the generated video in seconds. Default is 8."},"model":{"type":"string","description":"Optional
-      model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast
-      conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image`
-      without a model override, selects Veo for cinematic, higher-quality clips instead."}},"required":["prompt"]},"type":"function"},{"description":"Downloads
+      model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)."}},"required":["prompt"]}},{"description":"Downloads
       video or audio from a URL using yt-dlp. Supports YouTube and 1000+ other sites.
       Returns the downloaded file as an attachment. Use metadata_only=true to get
       information without downloading.","name":"download_media","parameters":{"type":"object","properties":{"url":{"type":"string","description":"The
@@ -5560,22 +5551,19 @@ interactions:
       UUID of the attachment containing JSON data to query."},"jq_program":{"type":"string","description":"The
       jq program/query to run on the JSON data. Examples: ''length'' (count items),
       ''.[0]'' (first item), ''map(.field)'' (extract field from all items), ''[.[0].date,
-      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"description":"Generates
+      .[-1].date]'' (get date range)."}},"required":["attachment_id","jq_program"]},"type":"function"},{"type":"function","name":"generate_video","description":"Generates
       a video from a text prompt (and optional reference images) using Google''s video
       models. The operation is asynchronous and may take some time (usually a few
-      minutes). Returns the generated video as an attachment.","name":"generate_video","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
+      minutes). Returns the generated video as an attachment.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The
       text description for the video. Supports audio cues, camera motion, style, etc."},"images":{"type":"array","items":{"type":"string","description":"UUID
       of an attachment"},"description":"Optional list of up to 3 reference images
       (style/content guide).","maxItems":3},"first_frame_image":{"type":"string","description":"UUID
       of the attachment. The initial image to animate (for Image-to-Video or Interpolation)."},"last_frame_image":{"type":"string","description":"UUID
-      of the attachment. The final image for interpolation. Must be used with `first_frame_image`.
-      (Veo only.)"},"negative_prompt":{"type":"string","description":"Text describing
-      what not to include in the video. (Veo only.)"},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
+      of the attachment. The final image for interpolation. Must be used with `first_frame_image`
+      (supports durations up to 10 seconds)."},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
       video''s aspect ratio. Default is 16:9."},"duration_seconds":{"type":"string","enum":["4","6","8"],"default":"8","description":"Length
       of the generated video in seconds. Default is 8."},"model":{"type":"string","description":"Optional
-      model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast
-      conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image`
-      without a model override, selects Veo for cinematic, higher-quality clips instead."}},"required":["prompt"]},"type":"function"},{"description":"Downloads
+      model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)."}},"required":["prompt"]}},{"description":"Downloads
       video or audio from a URL using yt-dlp. Supports YouTube and 1000+ other sites.
       Returns the downloaded file as an attachment. Use metadata_only=true to get
       information without downloading.","name":"download_media","parameters":{"type":"object","properties":{"url":{"type":"string","description":"The
@@ -7232,14 +7220,11 @@ interactions:
       of an attachment"},"description":"Optional list of up to 3 reference images
       (style/content guide).","maxItems":3},"first_frame_image":{"type":"string","description":"UUID
       of the attachment. The initial image to animate (for Image-to-Video or Interpolation)."},"last_frame_image":{"type":"string","description":"UUID
-      of the attachment. The final image for interpolation. Must be used with `first_frame_image`.
-      (Veo only.)"},"negative_prompt":{"type":"string","description":"Text describing
-      what not to include in the video. (Veo only.)"},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
+      of the attachment. The final image for interpolation. Must be used with `first_frame_image`
+      (supports durations up to 10 seconds)."},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
       video''s aspect ratio. Default is 16:9."},"duration_seconds":{"type":"string","enum":["4","6","8"],"default":"8","description":"Length
       of the generated video in seconds. Default is 8."},"model":{"type":"string","description":"Optional
-      model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast
-      conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image`
-      without a model override, selects Veo for cinematic, higher-quality clips instead."}},"required":["prompt"]}},{"type":"function","name":"download_media","description":"Downloads
+      model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)."}},"required":["prompt"]}},{"type":"function","name":"download_media","description":"Downloads
       video or audio from a URL using yt-dlp. Supports YouTube and 1000+ other sites.
       Returns the downloaded file as an attachment. Use metadata_only=true to get
       information without downloading.","parameters":{"type":"object","properties":{"url":{"type":"string","description":"The
@@ -8912,14 +8897,11 @@ interactions:
       of an attachment"},"description":"Optional list of up to 3 reference images
       (style/content guide).","maxItems":3},"first_frame_image":{"type":"string","description":"UUID
       of the attachment. The initial image to animate (for Image-to-Video or Interpolation)."},"last_frame_image":{"type":"string","description":"UUID
-      of the attachment. The final image for interpolation. Must be used with `first_frame_image`.
-      (Veo only.)"},"negative_prompt":{"type":"string","description":"Text describing
-      what not to include in the video. (Veo only.)"},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
+      of the attachment. The final image for interpolation. Must be used with `first_frame_image`
+      (supports durations up to 10 seconds)."},"aspect_ratio":{"type":"string","enum":["16:9","9:16"],"default":"16:9","description":"The
       video''s aspect ratio. Default is 16:9."},"duration_seconds":{"type":"string","enum":["4","6","8"],"default":"8","description":"Length
       of the generated video in seconds. Default is 8."},"model":{"type":"string","description":"Optional
-      model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast
-      conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image`
-      without a model override, selects Veo for cinematic, higher-quality clips instead."}},"required":["prompt"]},"type":"function"},{"description":"Downloads
+      model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash)."}},"required":["prompt"]},"type":"function"},{"description":"Downloads
       video or audio from a URL using yt-dlp. Supports YouTube and 1000+ other sites.
       Returns the downloaded file as an attachment. Use metadata_only=true to get
       information without downloading.","name":"download_media","parameters":{"type":"object","properties":{"url":{"type":"string","description":"The
@@ -9718,34 +9700,33 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - '159816'
+      - '159683'
       content-type:
       - application/json
       host:
       - generativelanguage.googleapis.com
       user-agent:
-      - google-genai-sdk/3.6.1 gl-python/3.14.6
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
       x-goog-api-client:
-      - google-genai-sdk/3.6.1 gl-python/3.14.6
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
     method: POST
     uri: https://generativelanguage.googleapis.com/v1beta/interactions
   response:
     body:
       string: !!binary |
-        H4sIAAAAAAAC/3xTa4+iSBT9Ky5ftVfkJZhsNoAKCCi2iOhm0ymgBORRCAU2dvq/D7jTMyY7mY/3
-        1D3n3jq554OoMMB1RcwIH2VFCjEMiBFRVyCExOyDwAiD9A2jBOZdD81zLDX6DsZ5UeOnJ1bgR8Qz
-        +Oa1bxkKQBrjlpj980H8LAgM3zHRKz2xP//9kvaBH8Hghzb5haMaP88URj/2Q+lbXcH/M3CE6jD6
-        SWHYfscYx7/+wOeI8EsIehNmBEVS3MuEepkw9oSdkdyMEU69N0Xw+4YKlk3sd8vEsOy6OoPzAJS9
-        rRWGRfWwoorDvPO97EwmFk0iy81RFp2LI9HV9ibx8TmuNFcKbWmla5dI3pt2AFwj8Qy0y2GBcZZv
-        cHMX+K0hxhnPTdXt8MqSEzyVFSFoo7W7kErayb372Sz2G6zc1d1GY5BslXtzWBorJ3Ad6/0w9tTp
-        tVy/7s5CK9z9442LCp/b43hrjynJ0ATbo29kFisRtzuV9Ta8WQm4issdysZMNTzepxvfsJB7YItz
-        GpyUbrkds5kUKFGX691aly8Uv59LmHYa1cOsD5NrBBgdSgd+Yydy46rng7Rsah2ISsEkhqHOl6/U
-        Kh/ar6UzVGkrt461a4bW9Fr5u6oKdaduOj/rtTdBXlRQWJDjNNjfzSNHgoWSJPyBNMeWE0/z8Awj
-        UW2L7VFfLThLs2vBJ/PLO7sQy4Yl7ZykT6GogSzaIKS6Lh8cmiJNowNS+evepHXG0sDyxC+y+Vaj
-        yQRToWnsJ+KQa2XvwrVKWVdtsI7wfKmdhHlZ+ieG4i+6CE41szjcWiXJc3Nb66+GWfkiON5W11RT
-        KgBtGSZwOqYW/l99Btqiv4Lvl0p8jj66KOYY5vhxKY+kzAgVpin6Y6Ci28AH+UAbRDAtBi2qB7hL
-        Vfv3k1BPeGTpv7pLHfyKzgNH3gX6vWbcTSmBj2OUd/RHX4eGMOsS8kL/yb+cU1BFxOc3AAAA//8D
-        ANgCQVclBAAA
+        H4sIAAAAAAAC/3xTa4+aQBT9K3a+qkXAB5hsGpBdFXyD+GiazQAjr+E9KGj87wW725q0aTJf5sy9
+        Z+4999wbyAgkeQaGwIyCGCOCLNACeQZtBIY3QCIC8TuJfBRWMSzXZ9jWB+iGcU6ennoc3QLP4LtR
+        vgeRBbFLSjD8fgN/LoCggoCa6Sn7/uOT2oSmg6zf3J1PPMrJ859863d9EX7PM/R3BnGi3HaeymTr
+        Gl3i/ruBewuYKYK1CEPAdJh+m2baNK912GF1aPZYaxNb/w/IUHp2zaoYF6VVVCVwaMG0ljUjKM4e
+        UmSuHVa6p5XI4DXlRqP0MhJ0TxfZXBG5ade1latCHenVCDIxlrO3q9FVNjSnMvzpYmyp5ViStteC
+        YgVTG7+GcJzIB7LFC92x4jkmOeN2VYnl6X0cN3EuBmt9pzG8M58iRT1PvJ0vhDDLk+tY8kSYzVfH
+        POnC2Qn5ibvPGeFwwA6r8SfnfNJyVZxadJJuLLw6DlargyjQhrxiB9qu6TkkvFqd3NiJabIYCz7H
+        oQAyp4LVp57P9qAg40K72swMnnVMabbheaWqHCErB9vzUk7nVGhv3i5esSyCtbjQtI594onhcOyU
+        6c/jUqEP/evrYK1KA2NqHvqdtH8SR6aUDorQmkiyvpz1VFlxVHkb664RSdqm9PlMWnDJtgiWYypo
+        asdODw9cn7oMCr6kRgMxOU9m+5WpqPv18WKJ54kxP2bjjXXmaepSpm7VZHO0z0ZKN+oE/sRv9g6p
+        4E+otzRa2S8vtW/LuJ7ch7vAvXWr1ickKCSP6T7cPQQThHH0pTGJLg0Tho1pw0E4bpRR3iDVJpTf
+        nojqhIf/f92rTUGfdn/gkeEhs+Z0q19SaBI3Cqv0R1yF2iioXN1mv3LtE4aZA+4/AQAA//8DAISS
+        rpHZAwAA
     headers:
       alt-svc:
       - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
@@ -9754,11 +9735,11 @@ interactions:
       content-type:
       - application/json
       date:
-      - Mon, 14 Dec 2026 15:06:49 GMT
+      - Sat, 19 Dec 2026 03:03:13 GMT
       server:
       - scaffolding on HTTPServer2
       server-timing:
-      - gfet4t7; dur=4397
+      - gfet4t7; dur=3271
       transfer-encoding:
       - chunked
       vary:

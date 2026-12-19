@@ -523,7 +523,7 @@ class TestOpenAIImageBackend:
 
         assert len(generate.calls) == 1
         call_kwargs = generate.calls[0]
-        assert call_kwargs["model"] == "gpt-image-2.5-sunburst"
+        assert call_kwargs["model"] == "gpt-image-2.6-sunburst"
         prompt = call_kwargs["prompt"]
         assert isinstance(prompt, str)
         assert "photorealistic" in prompt
@@ -589,7 +589,7 @@ class TestOpenAIImageBackend:
 
         assert len(edit.calls) == 1
         call_kwargs = edit.calls[0]
-        assert call_kwargs["model"] == "gpt-image-2.5-sunburst"
+        assert call_kwargs["model"] == "gpt-image-2.6-sunburst"
         assert call_kwargs["prompt"] == "make it red"
         assert call_kwargs["quality"] == "high"
         assert "input_fidelity" not in call_kwargs
@@ -810,7 +810,7 @@ class TestGeminiImageBackend:
         assert result == png_bytes
         assert len(generate_content.calls) == 1
         call_kwargs = generate_content.calls[0]
-        assert call_kwargs["model"] == "gemini-3-pro-image"
+        assert call_kwargs["model"] == "gemini-nano-banana-3"
         contents = call_kwargs["contents"]
         assert isinstance(contents, list)
         contents = cast("list[object]", contents)
@@ -896,7 +896,7 @@ class TestBackendSelection:
 
         assert isinstance(backend, OpenAIImageBackend)
         assert backend.api_key == "test-openai-key"
-        assert backend.model == "gpt-image-2.5-sunburst"
+        assert backend.model == "gpt-image-2.6-sunburst"
         assert backend.generate_config.quality == "high"
         assert backend.edit_config.quality == "high"
         assert backend.edit_config.input_fidelity == "high"
@@ -914,7 +914,7 @@ class TestBackendSelection:
 
         assert isinstance(backend, GeminiImageBackend)
         assert backend.api_key == "test-gemini-key"
-        assert backend.model == "gemini-3-pro-image"
+        assert backend.model == "gemini-nano-banana-3"
 
     def test_mock_backend_selected(self) -> None:
         """When image_generation_backend is 'mock', mock backend is used."""
@@ -937,7 +937,7 @@ class TestBackendSelection:
 
         assert isinstance(backend, OpenAIImageBackend)
         assert backend.api_key == "test-key"
-        assert backend.model == "gpt-image-2.5-sunburst"
+        assert backend.model == "gpt-image-2.6-sunburst"
         assert backend.generate_config.output_format == "png"
         assert backend.edit_config.output_format == "png"
 
@@ -954,7 +954,7 @@ class TestBackendSelection:
 
         assert isinstance(backend, GeminiImageBackend)
         assert backend.api_key == "test-key"
-        assert backend.model == "gemini-3-pro-image"
+        assert backend.model == "gemini-nano-banana-3"
 
     def test_no_backend_configured_uses_mock(self) -> None:
         """When image_generation_backend is None and no API keys, use mock."""

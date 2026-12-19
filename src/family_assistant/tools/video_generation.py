@@ -1,4 +1,4 @@
-"""Tools for generating videos using Google's Veo and Gemini Omni Flash models."""
+"""Tools for generating videos using Google's Gemini Omni Flash model."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from family_assistant.tools.types import (
 from family_assistant.tools.video_backends import (
     GeminiOmniVideoBackend,
     MockVideoBackend,
-    VeoVideoBackend,
     VideoGenerationBackend,
     VideoGenerationError,
     VideoGenerationRequest,
@@ -54,11 +53,7 @@ VIDEO_GENERATION_TOOLS_DEFINITION: list[ToolDefinition] = [
                     },
                     "last_frame_image": {
                         "type": "attachment",
-                        "description": "The final image for interpolation. Must be used with `first_frame_image`. (Veo only.)",
-                    },
-                    "negative_prompt": {
-                        "type": "string",
-                        "description": "Text describing what not to include in the video. (Veo only.)",
+                        "description": "The final image for interpolation. Must be used with `first_frame_image` (supports durations up to 10 seconds).",
                     },
                     "aspect_ratio": {
                         "type": "string",
@@ -74,7 +69,7 @@ VIDEO_GENERATION_TOOLS_DEFINITION: list[ToolDefinition] = [
                     },
                     "model": {
                         "type": "string",
-                        "description": "Optional model override. Defaults to Gemini Omni Flash (gemini-omni-1.1-flash) for fast conversational video. A `veo-*` id, or use of `negative_prompt` or `last_frame_image` without a model override, selects Veo for cinematic, higher-quality clips instead.",
+                        "description": "Optional model override. Defaults to Gemini Omni 1.2 Flash (gemini-omni-1.2-flash).",
                     },
                 },
                 "required": ["prompt"],
@@ -126,17 +121,11 @@ def _resolve_app_config(exec_context: ToolExecutionContext) -> AppConfig | None:
     return None
 
 
-def _is_veo_model(model: str | None) -> bool:
-    return model is not None and model.lower().startswith("veo")
-
-
 def _create_video_backend(
     exec_context: ToolExecutionContext,
     model_override: str | None,
-    *,
-    requires_veo_features: bool = False,
 ) -> VideoGenerationBackend:
-    """Select a video generation backend from config (or infer from the model)."""
+    """Select a video generation backend from config."""
     if hasattr(exec_context, "video_backend"):
         return exec_context.video_backend  # type: ignore[attr-defined,no-any-return]
 
@@ -152,16 +141,6 @@ def _create_video_backend(
     if backend_choice == "mock":
         return MockVideoBackend()
 
-    if backend_choice == "veo":
-        if not api_key:
-            raise ValueError(
-                "video_generation_backend is 'veo' but GEMINI_API_KEY is not set"
-            )
-        veo_model = model_override or (
-            app_config.veo_video.model if app_config else None
-        )
-        return VeoVideoBackend(api_key, model=veo_model)
-
     if backend_choice == "gemini_omni":
         if not api_key:
             raise ValueError(
@@ -172,24 +151,11 @@ def _create_video_backend(
         )
         return GeminiOmniVideoBackend(api_key, model=omni_model)
 
-    # No explicit backend — infer from the requested model, defaulting to
-    # Gemini Omni Flash.
     if not api_key:
         logger.info(
             "No video_generation_backend or GEMINI_API_KEY configured, using mock"
         )
         return MockVideoBackend()
-
-    if model_override and _is_veo_model(model_override):
-        logger.info("Inferring Veo backend from model %s", model_override)
-        return VeoVideoBackend(api_key, model=model_override)
-
-    if requires_veo_features and model_override is None:
-        logger.info("Auto-selecting Veo backend for Veo-only request features")
-        return VeoVideoBackend(
-            api_key,
-            model=app_config.veo_video.model if app_config else None,
-        )
 
     logger.info("Auto-selecting Gemini Omni Flash video backend")
     return GeminiOmniVideoBackend(
@@ -205,21 +171,19 @@ async def generate_video_tool(
     images: list[ScriptAttachment] | None = None,
     first_frame_image: ScriptAttachment | None = None,
     last_frame_image: ScriptAttachment | None = None,
-    negative_prompt: str | None = None,
     aspect_ratio: str = "16:9",
     duration_seconds: str = "8",
     model: str | None = None,
 ) -> ToolResult:
     """
-    Generates a video using Google's Veo or Gemini Omni Flash models.
+    Generates a video using Google's Gemini Omni Flash model.
 
     Args:
         exec_context: The tool execution context.
         prompt: The text prompt for video generation.
         images: Optional list of reference images.
         first_frame_image: Optional first frame image.
-        last_frame_image: Optional last frame image (Veo interpolation).
-        negative_prompt: Optional negative prompt (Veo only).
+        last_frame_image: Optional last frame image for interpolation (with first_frame_image).
         aspect_ratio: Aspect ratio ("16:9" or "9:16").
         duration_seconds: Duration in seconds ("4", "6", or "8").
         model: Optional model identifier override.
@@ -228,13 +192,7 @@ async def generate_video_tool(
         ToolResult containing the video attachment.
     """
     try:
-        backend = _create_video_backend(
-            exec_context,
-            model,
-            requires_veo_features=(
-                last_frame_image is not None or negative_prompt is not None
-            ),
-        )
+        backend = _create_video_backend(exec_context, model)
     except ValueError as e:
         # ast-grep-ignore: toolresult-text-literal-with-data - Error message is sufficient
         return ToolResult(text=f"Error: {e}", data={"error": str(e)})
@@ -268,7 +226,6 @@ async def generate_video_tool(
         reference_images=reference_images,
         first_frame=first_frame,
         last_frame=last_frame,
-        negative_prompt=negative_prompt,
         aspect_ratio=aspect_ratio,
         duration_seconds=int(duration_seconds) if duration_seconds else None,
     )

@@ -8,14 +8,12 @@ from typing import TYPE_CHECKING, Literal, Self, cast
 from unittest.mock import patch
 
 import pytest
-from google.genai import types as genai_types
 from pydantic import SecretStr
 
 from family_assistant.config_models import AppConfig
 from family_assistant.tools.video_backends import (
     GeminiOmniVideoBackend,
     MockVideoBackend,
-    VeoVideoBackend,
     VideoGenerationError,
     VideoGenerationRequest,
     VideoReferenceImage,
@@ -30,7 +28,7 @@ if TYPE_CHECKING:
 
     from family_assistant.tools.types import ToolExecutionContext
 
-_BackendChoice = Literal["veo", "gemini_omni", "mock"]
+_BackendChoice = Literal["gemini_omni", "mock"]
 
 
 # --------------------------------------------------------------------------- #
@@ -46,7 +44,6 @@ def _ctx_with_config(config: AppConfig | None) -> ToolExecutionContext:
 @pytest.mark.parametrize(
     ("backend_choice", "expected"),
     [
-        ("veo", VeoVideoBackend),
         ("gemini_omni", GeminiOmniVideoBackend),
         ("mock", MockVideoBackend),
     ],
@@ -62,7 +59,7 @@ def test_explicit_backend_choice(
 
 
 def test_explicit_backend_requires_api_key() -> None:
-    config = AppConfig(video_generation_backend="veo")
+    config = AppConfig(video_generation_backend="gemini_omni")
     with (
         patch.dict("os.environ", {}, clear=True),
         pytest.raises(ValueError, match="GEMINI_API_KEY"),
@@ -74,46 +71,16 @@ def test_auto_select_defaults_to_gemini_omni() -> None:
     config = AppConfig(gemini_api_key=SecretStr("key"))
     backend = _create_video_backend(_ctx_with_config(config), model_override=None)
     assert isinstance(backend, GeminiOmniVideoBackend)
-    assert backend.model == "gemini-omni-1.1-flash"
+    assert backend.model == "gemini-omni-1.2-flash"
 
 
-def test_auto_select_infers_omni_from_model() -> None:
+def test_auto_select_passes_model_override_to_omni() -> None:
     config = AppConfig(gemini_api_key=SecretStr("key"))
     backend = _create_video_backend(
-        _ctx_with_config(config), model_override="gemini-omni-1.1-flash"
+        _ctx_with_config(config), model_override="gemini-omni-1.2-flash"
     )
     assert isinstance(backend, GeminiOmniVideoBackend)
-    assert backend.model == "gemini-omni-1.1-flash"
-
-
-def test_auto_select_infers_veo_from_model() -> None:
-    config = AppConfig(gemini_api_key=SecretStr("key"))
-    backend = _create_video_backend(
-        _ctx_with_config(config), model_override="veo-3.1-fast"
-    )
-    assert isinstance(backend, VeoVideoBackend)
-    assert backend.model == "veo-3.1-fast"
-
-
-def test_auto_select_uses_veo_for_veo_only_features() -> None:
-    config = AppConfig(gemini_api_key=SecretStr("key"))
-    backend = _create_video_backend(
-        _ctx_with_config(config),
-        model_override=None,
-        requires_veo_features=True,
-    )
-    assert isinstance(backend, VeoVideoBackend)
-    assert backend.model == "veo-3.1-generate-preview"
-
-
-def test_omni_model_override_remains_authoritative_for_veo_only_features() -> None:
-    config = AppConfig(gemini_api_key=SecretStr("key"))
-    backend = _create_video_backend(
-        _ctx_with_config(config),
-        model_override="gemini-omni-1.1-flash",
-        requires_veo_features=True,
-    )
-    assert isinstance(backend, GeminiOmniVideoBackend)
+    assert backend.model == "gemini-omni-1.2-flash"
 
 
 def test_auto_select_falls_back_to_mock_without_key() -> None:
@@ -156,8 +123,6 @@ class FakeGenaiClient:
     """
 
     def __init__(self) -> None:
-        self.models = SimpleNamespace(generate_videos=RecordingAsyncCall[object]())
-        self.operations = SimpleNamespace(get=RecordingAsyncCall[object]())
         self.files = SimpleNamespace(download=RecordingAsyncCall[bytes]())
         self.interactions = SimpleNamespace(
             create=RecordingAsyncCall[object](), get=RecordingAsyncCall[object]()
@@ -204,142 +169,6 @@ def fake_genai() -> Generator[FakeGenaiClient]:
 
 
 # --------------------------------------------------------------------------- #
-# Veo backend
-# --------------------------------------------------------------------------- #
-
-
-def _veo_operation(
-    *, name: str = "operation/123", done: bool = True
-) -> genai_types.GenerateVideosOperation:
-    return genai_types.GenerateVideosOperation.model_validate({
-        "name": name,
-        "done": done,
-        "response": (
-            genai_types.GenerateVideosResponse(
-                generated_videos=[
-                    genai_types.GeneratedVideo(
-                        video=genai_types.Video(uri="files/file-ref")
-                    )
-                ]
-            )
-            if done
-            else None
-        ),
-    })
-
-
-@pytest.fixture
-def veo_client(fake_genai: FakeGenaiClient) -> FakeGenaiClient:
-    fake_genai.models.generate_videos = RecordingAsyncCall[object](_veo_operation())
-    fake_genai.files.download = RecordingAsyncCall(b"video-content")
-    return fake_genai
-
-
-@pytest.mark.asyncio
-async def test_veo_generate_returns_downloaded_bytes(
-    veo_client: FakeGenaiClient,
-) -> None:
-    backend = VeoVideoBackend("key")
-    result = await backend.generate_video(
-        VideoGenerationRequest(prompt="A cat", duration_seconds=8)
-    )
-
-    assert result.content == b"video-content"
-    assert result.mime_type == "video/mp4"
-    assert result.model == "veo-3.1-generate-preview"
-
-    assert veo_client.api_keys == ["key"]
-    assert veo_client.open_sessions == 0
-    kwargs = veo_client.models.generate_videos.last_call.kwargs
-    assert kwargs["model"] == "veo-3.1-generate-preview"
-    source = kwargs["source"]
-    assert isinstance(source, genai_types.GenerateVideosSource)
-    assert source.prompt == "A cat"
-    assert [call.kwargs for call in veo_client.files.download.calls] == [
-        {"file": genai_types.Video(uri="files/file-ref")}
-    ]
-
-
-@pytest.mark.asyncio
-async def test_veo_forces_duration_with_reference_images(
-    veo_client: FakeGenaiClient,
-) -> None:
-    backend = VeoVideoBackend("key")
-    await backend.generate_video(
-        VideoGenerationRequest(
-            prompt="ref video",
-            reference_images=[
-                VideoReferenceImage(content=b"img", mime_type="image/png")
-            ],
-            first_frame=VideoReferenceImage(content=b"first", mime_type="image/jpeg"),
-            last_frame=VideoReferenceImage(content=b"last", mime_type="image/jpeg"),
-            duration_seconds=4,  # should be forced to 8
-        )
-    )
-
-    kwargs = veo_client.models.generate_videos.last_call.kwargs
-    config = kwargs["config"]
-    assert isinstance(config, genai_types.GenerateVideosConfig)
-    assert config.duration_seconds == 8
-    assert config.reference_images is not None
-    reference_image = config.reference_images[0].image
-    assert reference_image is not None
-    assert reference_image.image_bytes == b"img"
-    assert config.last_frame is not None
-    assert config.last_frame.image_bytes == b"last"
-    source = kwargs["source"]
-    assert isinstance(source, genai_types.GenerateVideosSource)
-    assert source.image is not None
-    assert source.image.image_bytes == b"first"
-
-
-@pytest.mark.asyncio
-async def test_veo_polls_until_done(veo_client: FakeGenaiClient) -> None:
-    pending = _veo_operation(name="op/pending", done=False)
-    veo_client.models.generate_videos = RecordingAsyncCall[object](pending)
-    veo_client.operations.get = RecordingAsyncCall[object](pending, _veo_operation())
-
-    backend = VeoVideoBackend("key")
-    result = await backend.generate_video(VideoGenerationRequest(prompt="dog"))
-
-    assert len(veo_client.operations.get.calls) == 2
-    assert veo_client.operations.get.calls[0].args == (pending,)
-    assert result.content == b"video-content"
-
-
-@pytest.mark.asyncio
-async def test_veo_raises_on_operation_error(veo_client: FakeGenaiClient) -> None:
-    veo_client.models.generate_videos = RecordingAsyncCall[object](
-        genai_types.GenerateVideosOperation.model_validate({
-            "name": "operation/123",
-            "done": True,
-            "error": {"message": "Safety violation", "code": 400},
-        })
-    )
-
-    backend = VeoVideoBackend("key")
-    with pytest.raises(VideoGenerationError, match=r"Safety violation \(code: 400\)"):
-        await backend.generate_video(VideoGenerationRequest(prompt="unsafe"))
-
-
-@pytest.mark.asyncio
-async def test_veo_raises_on_timeout(veo_client: FakeGenaiClient) -> None:
-    veo_client.models.generate_videos = RecordingAsyncCall[object](
-        _veo_operation(name="op/pending", done=False)
-    )
-
-    backend = VeoVideoBackend("key")
-    with (
-        patch(
-            "family_assistant.tools.video_backends.time.time",
-            new=iter([1000.0, 1700.0]).__next__,
-        ),
-        pytest.raises(VideoGenerationError, match="timed out"),
-    ):
-        await backend.generate_video(VideoGenerationRequest(prompt="slow"))
-
-
-# --------------------------------------------------------------------------- #
 # Gemini Omni Flash backend
 # --------------------------------------------------------------------------- #
 
@@ -376,10 +205,10 @@ async def test_omni_returns_video_bytes(omni_client: FakeGenaiClient) -> None:
 
     assert result.content == b"omni-video"
     assert result.mime_type == "video/mp4"
-    assert result.model == "gemini-omni-1.1-flash"
+    assert result.model == "gemini-omni-1.2-flash"
 
     kwargs = omni_client.interactions.create.last_call.kwargs
-    assert kwargs["model"] == "gemini-omni-1.1-flash"
+    assert kwargs["model"] == "gemini-omni-1.2-flash"
     assert kwargs["input"] == "a dancing robot"
     assert kwargs["response_format"] == {
         "type": "video",
@@ -410,9 +239,11 @@ async def test_omni_builds_image_input_blocks(omni_client: FakeGenaiClient) -> N
         VideoGenerationRequest(
             prompt="animate this",
             first_frame=VideoReferenceImage(content=b"first", mime_type="image/jpeg"),
+            last_frame=VideoReferenceImage(content=b"last", mime_type="image/jpeg"),
             reference_images=[
                 VideoReferenceImage(content=b"ref", mime_type="image/png")
             ],
+            duration_seconds=8,
         )
     )
 
@@ -421,6 +252,11 @@ async def test_omni_builds_image_input_blocks(omni_client: FakeGenaiClient) -> N
         {
             "type": "image",
             "data": base64.b64encode(b"first").decode("ascii"),
+            "mime_type": "image/jpeg",
+        },
+        {
+            "type": "image",
+            "data": base64.b64encode(b"last").decode("ascii"),
             "mime_type": "image/jpeg",
         },
         {
@@ -475,21 +311,36 @@ async def test_omni_downloads_uri_when_no_inline_data(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "video_request",
+    ("video_request", "match"),
     [
-        VideoGenerationRequest(
-            prompt="interpolate",
-            last_frame=VideoReferenceImage(content=b"last"),
+        (
+            VideoGenerationRequest(prompt="exclude rain", negative_prompt="rain"),
+            "negative_prompt",
         ),
-        VideoGenerationRequest(prompt="exclude rain", negative_prompt="rain"),
+        (
+            VideoGenerationRequest(
+                prompt="interpolate",
+                last_frame=VideoReferenceImage(content=b"last"),
+            ),
+            "last_frame requires first_frame",
+        ),
+        (
+            VideoGenerationRequest(
+                prompt="interpolate too long",
+                first_frame=VideoReferenceImage(content=b"first"),
+                last_frame=VideoReferenceImage(content=b"last"),
+                duration_seconds=12,
+            ),
+            "up to 10 seconds",
+        ),
     ],
 )
-async def test_omni_rejects_unsupported_veo_features(
-    omni_client: FakeGenaiClient, video_request: VideoGenerationRequest
+async def test_omni_rejects_unsupported_features(
+    omni_client: FakeGenaiClient, video_request: VideoGenerationRequest, match: str
 ) -> None:
     backend = GeminiOmniVideoBackend("key")
 
-    with pytest.raises(VideoGenerationError, match="use a Veo model"):
+    with pytest.raises(VideoGenerationError, match=match):
         await backend.generate_video(video_request)
 
     assert omni_client.interactions.create.calls == []

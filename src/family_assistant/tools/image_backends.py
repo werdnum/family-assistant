@@ -482,7 +482,7 @@ class MockImageBackend:
 class GeminiImageBackend:
     """Gemini API backend for production image generation."""
 
-    DEFAULT_MODEL = "gemini-3-pro-image"
+    DEFAULT_MODEL = "gemini-nano-banana-3"
 
     def __init__(
         self,
@@ -712,7 +712,7 @@ class OpenAIImageBackend:
         api_key: str,
         generate_config: OpenAIImageRequestConfig,
         edit_config: OpenAIImageRequestConfig,
-        model: str = "gpt-image-2.5-sunburst",
+        model: str = "gpt-image-2.6-sunburst",
     ) -> None:
         """Initialize the OpenAI backend with API key."""
         self.api_key = api_key

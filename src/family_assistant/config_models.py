@@ -2351,7 +2351,7 @@ class OpenAIImageConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "gpt-image-2.5-sunburst"
+    model: str = "gpt-image-2.6-sunburst"
     default_generate: OpenAIImageRequestConfig = Field(
         default_factory=OpenAIImageRequestConfig
     )
@@ -2363,23 +2363,15 @@ class OpenAIImageConfig(BaseModel):
 class GeminiImageConfig(BaseModel):
     """Gemini image configuration for generation and transformation.
 
-    ``model`` selects the Gemini image model. Examples: ``gemini-3-pro-image``
-    (highest quality, the default), ``gemini-3.1-flash-image`` (Nano Banana 2,
-    high-efficiency) and ``gemini-3.1-flash-lite-image`` (Nano Banana Lite,
+    ``model`` selects the Gemini image model. Examples: ``gemini-nano-banana-3``
+    (Nano Banana 3, the default), ``gemini-3-pro-image`` (Nano Banana Pro,
+    studio 4K layouts), and ``gemini-3.1-flash-lite-image`` (Nano Banana 2 Lite,
     fastest and cheapest).
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "gemini-3-pro-image"
-
-
-class VeoVideoConfig(BaseModel):
-    """Veo video-generation configuration (long-running ``generateVideos`` API)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    model: str = "veo-3.1-generate-preview"
+    model: str = "gemini-nano-banana-3"
 
 
 class GeminiOmniVideoConfig(BaseModel):
@@ -2387,7 +2379,7 @@ class GeminiOmniVideoConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "gemini-omni-1.1-flash"
+    model: str = "gemini-omni-1.2-flash"
 
 
 class AppConfig(BaseSettings):
@@ -2468,11 +2460,8 @@ class AppConfig(BaseSettings):
     openai_image: OpenAIImageConfig = Field(default_factory=OpenAIImageConfig)
     gemini_image: GeminiImageConfig = Field(default_factory=GeminiImageConfig)
 
-    # Video generation. When backend is None it is inferred from the requested
-    # model (``veo-*`` -> Veo, otherwise Gemini Omni Flash), defaulting to
-    # Gemini Omni Flash.
-    video_generation_backend: Literal["veo", "gemini_omni", "mock"] | None = None
-    veo_video: VeoVideoConfig = Field(default_factory=VeoVideoConfig)
+    # Video generation. Defaults to Gemini Omni Flash when GEMINI_API_KEY is set.
+    video_generation_backend: Literal["gemini_omni", "mock"] | None = None
     gemini_omni_video: GeminiOmniVideoConfig = Field(
         default_factory=GeminiOmniVideoConfig
     )
