@@ -101,14 +101,11 @@ def test_resolve_live_llm_fallback_model_strips_google_prefix() -> None:
 
 
 def test_resolve_live_llm_fallback_model_returns_none_when_no_fallback_client() -> None:
-    """RetryingLLMClient sets ``fallback_model`` to a default string even when no
-    ``fallback_client`` is configured, so the default would otherwise leak."""
+    """Ignore a stray ``fallback_model`` string when no ``fallback_client`` is wired."""
 
     class _PrimaryOnlyRetrying:
         fallback_client = None  # no real fallback is wired
-        fallback_model = (
-            "openai/gpt-5.6-terra"  # default from RetryingLLMClient.__init__
-        )
+        fallback_model = "openai/gpt-6.1-terra"
 
     assert resolve_live_llm_fallback_model(_PrimaryOnlyRetrying()) is None
 
