@@ -83,7 +83,9 @@ iPhone first and try again.
 
 Once set up, the watch app opens to **Chat**, where you can:
 
-- Send messages via Apple Watch dictation, Scribble, or keyboard, and watch replies stream in live
+- Send messages via the built-in spatial QWERTY watch keyboard (tap the keyboard icon: swipe right
+  to commit a word and insert a space, swipe left to delete a word, turn the Digital Crown to cycle
+  alternatives) or Apple Watch dictation/Scribble, and watch replies stream in live
 - Open **Chats** to switch between **Home**, recent threads, or earlier conversations, or start a
   new chat
 - Approve or reject pending tool confirmations directly on your wrist
