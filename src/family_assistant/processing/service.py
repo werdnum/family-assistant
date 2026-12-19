@@ -354,9 +354,9 @@ class ProcessingService:
 
         ``turn_relevance`` ranks the window's turns at a compaction event; with
         none, compaction proceeds oldest-first. ``decision_models`` holds the
-        per-task decision model clients (used by search filters, camera frame
-        judging, and scripts' ``classify()``); when omitted, no decision model
-        is configured for those tasks.
+        per-task decision model clients (used by search filters, attachment
+        selection, camera frame judging, and scripts' ``classify()``); when
+        omitted, no decision model is configured for those tasks.
 
         ``home_activity_publisher`` is the live stream open clients follow,
         told when a turn here echoes a finished thread into its Home.
@@ -366,7 +366,7 @@ class ProcessingService:
         can be stopped from another; with none, a running turn cannot be
         stopped mid-turn.
         """
-        self.decision_models: DecisionModels = decision_models or DecisionModels({})
+        self._decision_models: DecisionModels = decision_models or DecisionModels({})
         self.home_activity_publisher = home_activity_publisher
         self.browser_live_view_publisher = browser_live_view_publisher
         self.delegation_turns = delegation_turns
@@ -396,7 +396,10 @@ class ProcessingService:
         # passed to the calls that need one, so which model a turn talks to is
         # a property of that turn rather than of the shared service.
         self.attachment_processor = AttachmentProcessor(
-            attachment_registry, app_config, self.clock
+            attachment_registry,
+            app_config,
+            self.clock,
+            decision_models=self._decision_models,
         )
         self.context_preparer = ContextPreparer(
             context_providers, service_config, self.clock
@@ -1134,6 +1137,15 @@ class ProcessingService:
         self._attachment_registry = value
         self.attachment_processor.attachment_registry = value
         self.tool_executor.attachment_registry = value
+
+    @property
+    def decision_models(self) -> DecisionModels:
+        return self._decision_models
+
+    @decision_models.setter
+    def decision_models(self, value: DecisionModels) -> None:
+        self._decision_models = value
+        self.attachment_processor.decision_models = value
 
     async def _resolve_thread_root_id(
         self,

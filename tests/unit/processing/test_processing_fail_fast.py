@@ -19,6 +19,7 @@ from family_assistant.llm import (
     ToolCallFunction,
     ToolCallItem,
 )
+from family_assistant.llm.decision_factory import DecisionModels
 from family_assistant.llm.messages import (
     AssistantMessage,
     ErrorMessage,
@@ -33,12 +34,10 @@ from family_assistant.llm.model_selection import (
     ResolvedModelSelection,
 )
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
-from family_assistant.processing.attachments import (
-    AttachmentProcessor,
-    AttachmentSelectionError,
-)
+from family_assistant.processing.attachments import AttachmentProcessor
 from family_assistant.processing.context import ContextPreparer
 from family_assistant.processing.types import ToolExecutionResult
+from family_assistant.security.taint import TurnTaintState
 from family_assistant.services.attachment_registry import (
     AttachmentMetadata,
     AttachmentRegistry,
@@ -50,6 +49,7 @@ from family_assistant.tools.types import (
     ToolResult,
 )
 from family_assistant.utils.clock import SystemClock
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 from tests.mocks.mock_llm import (  # pylint: disable=no-name-in-module
     RuleBasedMockLLMClient,
 )
@@ -65,7 +65,6 @@ if TYPE_CHECKING:
 
     from family_assistant.interfaces import ChatInterface
     from family_assistant.llm.messages import ContentPartDict
-    from family_assistant.security.taint import TurnTaintState
     from family_assistant.storage.database import DatabaseExecutor
     from family_assistant.tools.types import ToolDefinition, ToolExecutionContext
 
@@ -1401,7 +1400,7 @@ async def test_denial_escalation_ends_after_complete_tool_result_batch_without_m
 
 @pytest.mark.asyncio
 async def test_stream_attachment_selection_failure_uses_capped_auto_queue(
-    db_engine: AsyncEngine,
+    db_engine: AsyncEngine, tmp_path: Path
 ) -> None:
     class TwoStepToolThenContentLLM:
         def __init__(self) -> None:
@@ -1438,12 +1437,30 @@ async def test_stream_attachment_selection_failure_uses_capped_auto_queue(
             yield LLMStreamEvent(type="content", content="final answer")
             yield LLMStreamEvent(type="done", metadata={})
 
+    registry = AttachmentRegistry(storage_path=str(tmp_path), db_engine=db_engine)
+    db_context = Database(db_engine)
+    stored_ids: list[str] = []
+    for index in (1, 2):
+        metadata = await registry.store_and_register_tool_attachment(
+            file_content=f"image-{index}".encode(),
+            filename=f"att-{index}.jpg",
+            content_type="image/jpeg",
+            tool_name="example_tool",
+            description=f"Attachment {index}",
+            db_context=db_context,
+            taint_state=TurnTaintState.empty(),
+        )
+        stored_ids.append(metadata.attachment_id)
+
+    decision_client = FakeDecisionModelClient(fail=True)
     service = _make_service(llm_client=cast("Any", TwoStepToolThenContentLLM()))
+    service.attachment_registry = registry
+    service.decision_models = DecisionModels.single(decision_client)
     service.app_config.attachment_selection_threshold = 0
     service.app_config.max_response_attachments = 1
     results_by_call_id = {
-        "call-1": _tool_result("call-1", ["att-1"]),
-        "call-2": _tool_result("call-2", ["att-2"]),
+        "call-1": _tool_result("call-1", [stored_ids[0]]),
+        "call-2": _tool_result("call-2", [stored_ids[1]]),
     }
 
     async def execute_by_call_id(
@@ -1453,11 +1470,6 @@ async def test_stream_attachment_selection_failure_uses_capped_auto_queue(
         return results_by_call_id[tool_call.id]
 
     service.tool_executor.execute = execute_by_call_id  # type: ignore[method-assign]
-    selection = RecordingAsyncCall[list[str]](
-        AttachmentSelectionError("selection failed")
-    )
-    service.attachment_processor.select_for_response = selection  # type: ignore[method-assign]
-    db_context = Database(db_engine)
 
     done_event = None
     async for event, _message in service.llm_loop.run_stream(
@@ -1481,8 +1493,8 @@ async def test_stream_attachment_selection_failure_uses_capped_auto_queue(
     assert done_event is not None
     assert done_event.metadata is not None
     attachment_ids = done_event.metadata.get("attachment_ids")
-    assert attachment_ids == ["att-1"]
-    assert len(selection.calls) == 1
+    assert attachment_ids == [sorted(stored_ids)[0]]
+    assert len(decision_client.calls) == 1
 
 
 @pytest.mark.asyncio

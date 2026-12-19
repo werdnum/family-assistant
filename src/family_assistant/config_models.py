@@ -241,6 +241,7 @@ DecisionTask = Literal[
     "calendar_search",
     "document_search",
     "continue_selection",
+    "attachment_selection",
     "camera_frames",
     "scripting",
 ]
@@ -252,6 +253,7 @@ ALL_DECISION_TASKS: tuple[DecisionTask, ...] = (
     "calendar_search",
     "document_search",
     "continue_selection",
+    "attachment_selection",
     "camera_frames",
     "scripting",
 )
@@ -370,6 +372,10 @@ class DecisionModelConfig(DecisionModelTargetConfig):
         default_factory=lambda: DecisionFilterConfig(mode="active", timeout_seconds=2.0)
     )
     """Which Home turns "Continue in a thread" ticks to bring along."""
+    attachment_selection: DecisionFilterConfig = Field(
+        default_factory=lambda: DecisionFilterConfig(mode="active", timeout_seconds=2.0)
+    )
+    """Which queued attachments to include when a turn queues more than ``attachment_selection_threshold``."""
     camera_frames: CameraFrameJudgeConfig = Field(
         default_factory=CameraFrameJudgeConfig
     )
@@ -395,6 +401,8 @@ class DecisionModelConfig(DecisionModelTargetConfig):
                 return self.document_search
             case "continue_selection":
                 return self.continue_selection
+            case "attachment_selection":
+                return self.attachment_selection
             case "camera_frames":
                 return self.camera_frames
             case "scripting":

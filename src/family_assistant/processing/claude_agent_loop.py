@@ -580,7 +580,6 @@ class _TurnSession:
             messages=self.turn.messages,
             db_context=self.turn.db_context,
             user_id=self.turn.user_id,
-            llm_client=self.turn.llm_client,
         )
         if suggested_responses:
             metadata["suggested_responses"] = suggested_responses

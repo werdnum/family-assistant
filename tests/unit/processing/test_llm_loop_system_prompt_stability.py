@@ -19,6 +19,8 @@ from family_assistant.config_models import AppConfig, ToolsConfig
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import LLMOutput
 from family_assistant.llm.base import ContextLengthError
+from family_assistant.llm.decision_factory import DecisionModels
+from family_assistant.llm.decisions import DecisionAnswers
 from family_assistant.llm.messages import AssistantMessage, SystemMessage, UserMessage
 from family_assistant.llm.tool_call import ToolCallFunction, ToolCallItem
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
@@ -26,6 +28,7 @@ from family_assistant.security.taint import TurnTaintState
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage.database import Database
 from family_assistant.tools.types import ToolAttachment, ToolResult
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 from tests.mocks.mock_llm import (  # pylint: disable=no-name-in-module
     RuleBasedMockLLMClient,
 )
@@ -279,6 +282,15 @@ async def test_attachment_selection_uses_the_users_request_not_the_scaffolding(
     last iteration. Selecting attachments against it would match boilerplate
     instead of what the user actually asked for."""
     llm_client = _SnapshottingMockLLMClient(tool_call_rounds=1)
+    decision_client = FakeDecisionModelClient(
+        respond=lambda _state, questions: DecisionAnswers(
+            model="gemini-decision-2",
+            nouls=dict.fromkeys(questions, 0.1),
+            choices={},
+            input_tokens=50,
+            output_tokens=0,
+        )
+    )
     service = _make_service(
         llm_client, max_iterations=2, tools_provider=_AttachingToolsProvider()
     )
@@ -286,6 +298,7 @@ async def test_attachment_selection_uses_the_users_request_not_the_scaffolding(
     service.attachment_registry = AttachmentRegistry(
         storage_path=str(tmp_path), db_engine=db_engine
     )
+    service.decision_models = DecisionModels.single(decision_client)
 
     db_context = Database(db_engine)
     await service.handle_chat_interaction(
@@ -299,10 +312,17 @@ async def test_attachment_selection_uses_the_users_request_not_the_scaffolding(
         user_name="Test User",
     )
 
-    assert llm_client.selection_prompts, "attachment selection never ran"
-    for prompt in llm_client.selection_prompts:
-        assert "final processing iteration" not in prompt.lower()
-    assert "Show me the pictures of the cat" in llm_client.selection_prompts[0]
+    assert llm_client.selection_prompts == [], (
+        "attachment selection must not run an extra chat LLM turn"
+    )
+    assert decision_client.calls, "decision-model attachment selection never ran"
+    for state, _ in decision_client.calls:
+        assert isinstance(state, dict)
+        query = str(state["query"])
+        assert "final processing iteration" not in query.lower()
+    first_state = decision_client.calls[0][0]
+    assert isinstance(first_state, dict)
+    assert "Show me the pictures of the cat" in str(first_state["query"])
 
 
 class _ContextLimitOnceMockLLMClient(_SnapshottingMockLLMClient):

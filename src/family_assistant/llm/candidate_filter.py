@@ -39,7 +39,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-FilterSurface = Literal["calendar_duplicates", "calendar_search", "document_search"]
+FilterSurface = Literal[
+    "calendar_duplicates",
+    "calendar_search",
+    "document_search",
+    "attachment_selection",
+]
 FilterOutcomeKind = Literal["decided", "timeout", "error"]
 
 _BATCH_SIZE = 30
@@ -257,6 +262,8 @@ def candidate_filter_for(
             config = dm.calendar_search
         case "document_search":
             config = dm.document_search
+        case "attachment_selection":
+            config = dm.attachment_selection
     if config.mode == "off":
         return None
     return DecisionCandidateFilter(client, surface=surface, config=config)

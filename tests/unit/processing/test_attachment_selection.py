@@ -1,23 +1,34 @@
 """
-Unit tests for attachment selection logic in ProcessingService.
+Unit tests for attachment selection logic in AttachmentProcessor / LLMStreamingLoop.
 
-Tests the _select_attachments_for_response method and related threshold logic.
+Tests the decision-model-backed select_for_response method, fallback behavior,
+and threshold extraction logic.
 """
 
 from __future__ import annotations
 
-import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from family_assistant.config_models import AppConfig, ToolsConfig
+from family_assistant.config_models import (
+    AppConfig,
+    DecisionFilterConfig,
+    DecisionModelConfig,
+    ToolsConfig,
+)
 from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import (
     LLMOutput,
     ToolCallFunction,
     ToolCallItem,
+)
+from family_assistant.llm.decision_factory import DecisionModels
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionAnswers,
+    NoulQuestion,
 )
 from family_assistant.llm.messages import (
     AssistantMessage,
@@ -26,7 +37,6 @@ from family_assistant.llm.messages import (
     UserMessage,
 )
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
-from family_assistant.processing.attachments import AttachmentSelectionError
 from family_assistant.security.taint import TurnTaintState
 from family_assistant.services.attachment_registry import (
     AttachmentMetadata,
@@ -38,6 +48,7 @@ from family_assistant.tools.types import (
     ToolAttachment,
     ToolResult,
 )
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 from tests.mocks.mock_llm import (  # pylint: disable=no-name-in-module
     MatcherArgs,
     RuleBasedMockLLMClient,
@@ -47,32 +58,10 @@ from tests.mocks.mock_tools_provider import (  # pylint: disable=no-name-in-modu
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from sqlalchemy.ext.asyncio import AsyncEngine
-
-    from family_assistant.llm import LLMMessage
-    from family_assistant.tools.types import ToolDefinition
-
-
-class _FailingLLMClient(RuleBasedMockLLMClient):
-    """LLM client whose every response fails."""
-
-    def __init__(self, error: Exception) -> None:
-        super().__init__(rules=[])
-        self.error = error
-
-    async def generate_response(
-        self,
-        messages: list[LLMMessage],
-        tools: list[ToolDefinition] | None = None,
-        tool_choice: str | None = "auto",
-    ) -> LLMOutput:
-        self._record_call(
-            "generate_response",
-            {"messages": messages, "tools": tools, "tool_choice": tool_choice},
-        )
-        raise self.error
 
 
 class _FailingMetadataRegistry(AttachmentRegistry):
@@ -87,30 +76,44 @@ class _FailingMetadataRegistry(AttachmentRegistry):
         raise RuntimeError("Registry error")
 
 
-def _respond_with(output: LLMOutput) -> RuleBasedMockLLMClient:
-    def _always(_kwargs: MatcherArgs) -> bool:
-        return True
+def _score_by_description(
+    scores_by_substring: Mapping[str, float],
+    default: float = 0.1,
+) -> FakeDecisionModelClient:
+    """Decision model fake that scores each candidate by matching its description."""
 
-    return RuleBasedMockLLMClient(rules=[(_always, output)])
+    def _respond(
+        state: str | Mapping[str, object],
+        questions: Mapping[str, NoulQuestion | ChoiceQuestion],
+    ) -> DecisionAnswers:
+        assert isinstance(state, dict)
+        candidates = cast("dict[str, dict[str, object]]", state["candidates"])
+        nouls: dict[str, float] = {}
+        for label in questions:
+            description = str(candidates[label].get("description", ""))
+            score = default
+            for needle, value in scores_by_substring.items():
+                if needle in description:
+                    score = value
+                    break
+            nouls[label] = score
+        return DecisionAnswers(
+            model="gemini-decision-2",
+            nouls=nouls,
+            choices={},
+            input_tokens=100,
+            output_tokens=0,
+        )
 
-
-def _attach_call(arguments: dict[str, object] | str) -> LLMOutput:
-    return LLMOutput(
-        content="",
-        tool_calls=[
-            ToolCallItem(
-                id="call_123",
-                type="function",
-                function=ToolCallFunction(
-                    name="attach_to_response", arguments=arguments
-                ),
-            )
-        ],
+    return FakeDecisionModelClient(
+        provider="google",
+        model="gemini-decision-2",
+        respond=_respond,
     )
 
 
 class TestSelectAttachmentsForResponse:
-    """Test the _select_attachments_for_response method."""
+    """Test AttachmentProcessor.select_for_response and build_done_metadata integration."""
 
     @pytest.fixture
     def app_config(self) -> AppConfig:
@@ -134,6 +137,7 @@ class TestSelectAttachmentsForResponse:
         app_config: AppConfig,
         attachment_registry: AttachmentRegistry | None,
         tools_provider: ToolsProvider | None = None,
+        decision_client: FakeDecisionModelClient | None = None,
     ) -> ProcessingService:
         service_config = ProcessingServiceConfig(
             id="test_profile",
@@ -153,6 +157,11 @@ class TestSelectAttachmentsForResponse:
             server_url=None,
             app_config=app_config,
             attachment_registry=attachment_registry,
+            decision_models=(
+                DecisionModels.single(decision_client)
+                if decision_client is not None
+                else None
+            ),
         )
         service.attachment_processor.attachment_registry = attachment_registry
         return service
@@ -176,115 +185,48 @@ class TestSelectAttachmentsForResponse:
         return ids
 
     @pytest.mark.asyncio
-    async def test_select_attachments_returns_llm_selection(
+    async def test_select_attachments_returns_decision_model_selection_ranked_by_probability(
         self,
         app_config: AppConfig,
         attachment_registry: AttachmentRegistry,
         db_engine: AsyncEngine,
     ) -> None:
-        """Test that _select_attachments_for_response extracts attachment IDs from LLM tool call."""
+        """Decision model scores each candidate; those at or above threshold are returned highest-first."""
         pending_ids = await self._store_attachments(attachment_registry, db_engine, 5)
-        selected = [pending_ids[1], pending_ids[3], pending_ids[4]]
-        llm_client = _respond_with(_attach_call({"attachment_ids": selected}))
-        service = self._make_service(llm_client, app_config, attachment_registry)
+        decision_client = _score_by_description({
+            "Test attachment 2": 0.72,
+            "Test attachment 4": 0.95,
+            "Test attachment 5": 0.60,
+        })
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
 
         result = await service.attachment_processor.select_for_response(
             pending_attachment_ids=pending_ids,
             original_query="Show me the most relevant images",
             acting_user_id=None,
-            llm_client=service.llm_client,
         )
 
-        assert result == selected
-        calls = llm_client.get_calls()
-        assert len(calls) == 1
-        prompt = calls[0]["kwargs"]["messages"][0].content
-        for i, att_id in enumerate(pending_ids, start=1):
-            assert f"- {att_id}: Test attachment {i} (image/jpeg)" in prompt
-
-    @pytest.mark.asyncio
-    async def test_select_attachments_with_json_string_arguments(
-        self,
-        app_config: AppConfig,
-        attachment_registry: AttachmentRegistry,
-        db_engine: AsyncEngine,
-    ) -> None:
-        """Test that _select_attachments_for_response handles JSON string arguments from LLM."""
-        pending_ids = await self._store_attachments(attachment_registry, db_engine, 3)
-        selected = [pending_ids[0], pending_ids[2]]
-        # LLM returns arguments as JSON string (common with some LLM providers)
-        llm_client = _respond_with(
-            _attach_call(json.dumps({"attachment_ids": selected}))
-        )
-        service = self._make_service(llm_client, app_config, attachment_registry)
-
-        result = await service.attachment_processor.select_for_response(
-            pending_attachment_ids=pending_ids,
-            original_query="Select images",
-            acting_user_id=None,
-            llm_client=service.llm_client,
-        )
-
-        assert result == selected
-
-    @pytest.mark.asyncio
-    async def test_select_attachments_errors_on_no_tool_call(
-        self,
-        app_config: AppConfig,
-        attachment_registry: AttachmentRegistry,
-        db_engine: AsyncEngine,
-    ) -> None:
-        """Selection fails explicitly when LLM returns no tool call."""
-        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
-        llm_client = _respond_with(
-            LLMOutput(
-                content="I would select the most relevant attachments",
-                tool_calls=None,
-            )
-        )
-        service = self._make_service(llm_client, app_config, attachment_registry)
-
-        with pytest.raises(AttachmentSelectionError):
-            await service.attachment_processor.select_for_response(
-                pending_attachment_ids=pending_ids,
-                original_query="Select images",
-                acting_user_id=None,
-                llm_client=service.llm_client,
-            )
-
-    @pytest.mark.asyncio
-    async def test_select_attachments_errors_on_wrong_tool_name(
-        self,
-        app_config: AppConfig,
-        attachment_registry: AttachmentRegistry,
-        db_engine: AsyncEngine,
-    ) -> None:
-        """Selection fails explicitly when LLM calls a wrong tool."""
-        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
-        llm_client = _respond_with(
-            LLMOutput(
-                content="",
-                tool_calls=[
-                    ToolCallItem(
-                        id="call_123",
-                        type="function",
-                        function=ToolCallFunction(
-                            name="wrong_tool_name",
-                            arguments={"attachment_ids": [pending_ids[0]]},
-                        ),
-                    )
-                ],
-            )
-        )
-        service = self._make_service(llm_client, app_config, attachment_registry)
-
-        with pytest.raises(AttachmentSelectionError):
-            await service.attachment_processor.select_for_response(
-                pending_attachment_ids=pending_ids,
-                original_query="Select images",
-                acting_user_id=None,
-                llm_client=service.llm_client,
-            )
+        assert result == [pending_ids[3], pending_ids[1], pending_ids[4]]
+        assert llm_client.get_calls() == []
+        assert len(decision_client.calls) == 1
+        state, questions = decision_client.calls[0]
+        assert isinstance(state, dict)
+        assert state["query"] == "Show me the most relevant images"
+        candidates = cast("dict[str, dict[str, object]]", state["candidates"])
+        assert len(candidates) == 5
+        assert len(questions) == 5
+        descriptions = [entry["description"] for entry in candidates.values()]
+        assert descriptions == [f"Test attachment {i}" for i in range(1, 6)]
+        assert all(entry["mime_type"] == "image/jpeg" for entry in candidates.values())
+        assert [entry["filename"] for entry in candidates.values()] == [
+            f"att{i}.jpg" for i in range(1, 6)
+        ]
 
     @pytest.mark.asyncio
     async def test_select_attachments_respects_max_limit(
@@ -293,22 +235,180 @@ class TestSelectAttachmentsForResponse:
         attachment_registry: AttachmentRegistry,
         db_engine: AsyncEngine,
     ) -> None:
-        """Test that selected attachments are truncated to max_response_attachments."""
-        # max_response_attachments is 6, so we provide more than that
+        """Selected attachments are capped at max_response_attachments, keeping highest probabilities."""
         pending_ids = await self._store_attachments(attachment_registry, db_engine, 10)
-        # LLM selects all 10, but should be truncated to max (6)
-        llm_client = _respond_with(_attach_call({"attachment_ids": pending_ids}))
+        # Higher-numbered attachments receive higher probabilities so top 6 are att10..att5.
+        decision_client = _score_by_description({
+            f"Test attachment {i}": 0.5 + i * 0.04 for i in range(10, 0, -1)
+        })
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
+
+        result = await service.attachment_processor.select_for_response(
+            pending_attachment_ids=pending_ids,
+            original_query="Select images",
+            acting_user_id=None,
+        )
+
+        assert len(result) == 6
+        assert result == list(reversed(pending_ids[4:]))
+
+    @pytest.mark.asyncio
+    async def test_select_attachments_falls_back_on_decision_model_error(
+        self,
+        app_config: AppConfig,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """Decision model failures fall back to deterministic ID-sorted cap."""
+        app_config.max_response_attachments = 3
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 5)
+        decision_client = FakeDecisionModelClient(fail=True)
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
+
+        result = await service.attachment_processor.select_for_response(
+            pending_attachment_ids=pending_ids,
+            original_query="Select images",
+            acting_user_id=None,
+        )
+
+        assert result == sorted(pending_ids)[:3]
+        assert len(decision_client.calls) == 1
+        assert llm_client.get_calls() == []
+
+    @pytest.mark.asyncio
+    async def test_select_attachments_falls_back_on_decision_model_timeout(
+        self,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """Decision model timeouts fall back to deterministic ID-sorted cap."""
+        app_config = AppConfig(
+            attachment_selection_threshold=3,
+            max_response_attachments=2,
+            decision_model=DecisionModelConfig(
+                attachment_selection=DecisionFilterConfig(
+                    mode="active", timeout_seconds=0.05
+                )
+            ),
+        )
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
+        decision_client = FakeDecisionModelClient(stall=True)
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
+
+        result = await service.attachment_processor.select_for_response(
+            pending_attachment_ids=pending_ids,
+            original_query="Select images",
+            acting_user_id=None,
+        )
+
+        assert result == sorted(pending_ids)[:2]
+        assert len(decision_client.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_select_attachments_shadow_mode_calls_model_but_keeps_fallback(
+        self,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """In shadow mode the decision model runs for observation while the fallback applies."""
+        app_config = AppConfig(
+            attachment_selection_threshold=2,
+            max_response_attachments=3,
+            decision_model=DecisionModelConfig(
+                attachment_selection=DecisionFilterConfig(mode="shadow")
+            ),
+        )
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 5)
+        decision_client = _score_by_description({"Test attachment 5": 0.99})
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
+
+        result = await service.attachment_processor.select_for_response(
+            pending_attachment_ids=pending_ids,
+            original_query="Show me attachment 5",
+            acting_user_id=None,
+        )
+
+        assert len(decision_client.calls) == 1
+        assert result == sorted(pending_ids)[:3]
+
+    @pytest.mark.asyncio
+    async def test_select_attachments_off_mode_skips_decision_model(
+        self,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """When mode is off, no decision model call is made and deterministic cap applies."""
+        app_config = AppConfig(
+            attachment_selection_threshold=2,
+            max_response_attachments=3,
+            decision_model=DecisionModelConfig(
+                attachment_selection=DecisionFilterConfig(mode="off")
+            ),
+        )
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 5)
+        decision_client = _score_by_description({"Test attachment 5": 0.99})
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
+
+        result = await service.attachment_processor.select_for_response(
+            pending_attachment_ids=pending_ids,
+            original_query="Show me attachment 5",
+            acting_user_id=None,
+        )
+
+        assert decision_client.calls == []
+        assert result == sorted(pending_ids)[:3]
+
+    @pytest.mark.asyncio
+    async def test_select_attachments_without_decision_model_uses_deterministic_cap(
+        self,
+        app_config: AppConfig,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """Without a configured decision model, deterministic ID-sorted cap applies without LLM calls."""
+        app_config.max_response_attachments = 3
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 5)
+        llm_client = RuleBasedMockLLMClient(rules=[])
         service = self._make_service(llm_client, app_config, attachment_registry)
 
         result = await service.attachment_processor.select_for_response(
             pending_attachment_ids=pending_ids,
             original_query="Select images",
             acting_user_id=None,
-            llm_client=service.llm_client,
         )
 
-        assert len(result) == 6
-        assert result == pending_ids[:6]
+        assert result == sorted(pending_ids)[:3]
+        assert llm_client.get_calls() == []
 
     @pytest.mark.asyncio
     async def test_select_attachments_raises_on_metadata_error(
@@ -321,40 +421,23 @@ class TestSelectAttachmentsForResponse:
         registry = _FailingMetadataRegistry(
             storage_path=str(tmp_path), db_engine=db_engine, config=None
         )
-        llm_client = _respond_with(_attach_call({"attachment_ids": ["att1"]}))
-        service = self._make_service(llm_client, app_config, registry)
+        decision_client = _score_by_description({"Test": 0.9})
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            registry,
+            decision_client=decision_client,
+        )
 
         with pytest.raises(RuntimeError, match="Registry error"):
             await service.attachment_processor.select_for_response(
                 pending_attachment_ids=["att1", "att2", "att3"],
                 original_query="Select images",
                 acting_user_id=None,
-                llm_client=service.llm_client,
             )
+        assert decision_client.calls == []
         assert llm_client.get_calls() == []
-
-    @pytest.mark.asyncio
-    async def test_select_attachments_raises_on_llm_error(
-        self,
-        app_config: AppConfig,
-        attachment_registry: AttachmentRegistry,
-        db_engine: AsyncEngine,
-    ) -> None:
-        """LLM failures surface as explicit selection errors."""
-        pending_ids = await self._store_attachments(attachment_registry, db_engine, 5)
-        llm_client = _FailingLLMClient(RuntimeError("LLM error"))
-        service = self._make_service(llm_client, app_config, attachment_registry)
-
-        with pytest.raises(
-            AttachmentSelectionError,
-            match="Failed to run LLM-based attachment selection",
-        ):
-            await service.attachment_processor.select_for_response(
-                pending_attachment_ids=pending_ids,
-                original_query="Select images",
-                acting_user_id=None,
-                llm_client=service.llm_client,
-            )
 
     @pytest.mark.asyncio
     async def test_select_attachments_empty_input(
@@ -362,18 +445,24 @@ class TestSelectAttachmentsForResponse:
         app_config: AppConfig,
         attachment_registry: AttachmentRegistry,
     ) -> None:
-        """Test that empty input list is handled gracefully."""
+        """Empty input list is handled without invoking any model."""
+        decision_client = _score_by_description({"Test": 0.9})
         llm_client = RuleBasedMockLLMClient(rules=[])
-        service = self._make_service(llm_client, app_config, attachment_registry)
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
 
         result = await service.attachment_processor.select_for_response(
             pending_attachment_ids=[],
             original_query="Select images",
             acting_user_id=None,
-            llm_client=service.llm_client,
         )
 
         assert result == []
+        assert decision_client.calls == []
         assert llm_client.get_calls() == []
 
     @pytest.mark.asyncio
@@ -382,9 +471,15 @@ class TestSelectAttachmentsForResponse:
         self,
         app_config: AppConfig,
     ) -> None:
-        """Test that method handles missing attachment registry gracefully."""
+        """Missing attachment registry returns the original list unchanged."""
+        decision_client = _score_by_description({"Test": 0.9})
         llm_client = RuleBasedMockLLMClient(rules=[])
-        service = self._make_service(llm_client, app_config, None)
+        service = self._make_service(
+            llm_client,
+            app_config,
+            None,
+            decision_client=decision_client,
+        )
 
         pending_ids = ["att1", "att2", "att3"]
 
@@ -392,33 +487,11 @@ class TestSelectAttachmentsForResponse:
             pending_attachment_ids=pending_ids,
             original_query="Select images",
             acting_user_id=None,
-            llm_client=service.llm_client,
         )
 
-        # Should return original list when no registry
         assert result == pending_ids
+        assert decision_client.calls == []
         assert llm_client.get_calls() == []
-
-    @pytest.mark.asyncio
-    async def test_select_attachments_errors_on_malformed_arguments(
-        self,
-        app_config: AppConfig,
-        attachment_registry: AttachmentRegistry,
-        db_engine: AsyncEngine,
-    ) -> None:
-        """Test handling of malformed tool arguments from LLM."""
-        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
-        # LLM returns malformed arguments (not a dict, not a list)
-        llm_client = _respond_with(_attach_call("invalid_arguments"))
-        service = self._make_service(llm_client, app_config, attachment_registry)
-
-        with pytest.raises(AttachmentSelectionError):
-            await service.attachment_processor.select_for_response(
-                pending_attachment_ids=pending_ids,
-                original_query="Select images",
-                acting_user_id=None,
-                llm_client=service.llm_client,
-            )
 
     @pytest.mark.asyncio
     async def test_multimodal_user_message_triggers_attachment_selection(
@@ -427,9 +500,8 @@ class TestSelectAttachmentsForResponse:
         attachment_registry: AttachmentRegistry,
         db_engine: AsyncEngine,
     ) -> None:
-        """Multimodal UserMessage content (ImageUrlContentPart + TextContentPart)
-        must extract original_query and run select_for_response when pending
-        attachments exceed attachment_selection_threshold."""
+        """Multimodal UserMessage content extracts original_query and runs decision-model selection
+        without making an additional chat LLM turn."""
         app_config.attachment_selection_threshold = 2
         pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
         selected_id = pending_ids[1]
@@ -461,18 +533,11 @@ class TestSelectAttachmentsForResponse:
             implementations={"fetch_receipts": _fetch_receipts},
         )
 
-        def _is_selection_call(kwargs: MatcherArgs) -> bool:
-            tools = kwargs.get("tools") or []
-            return any(
-                t.get("function", {}).get("name") == "attach_to_response" for t in tools
-            )
-
         def _has_tool_result(kwargs: MatcherArgs) -> bool:
             return any(m.role == "tool" for m in kwargs.get("messages", []))
 
         llm_client = RuleBasedMockLLMClient(
             rules=[
-                (_is_selection_call, _attach_call({"attachment_ids": [selected_id]})),
                 (
                     _has_tool_result,
                     LLMOutput(content="Here is the matching receipt."),
@@ -494,11 +559,13 @@ class TestSelectAttachmentsForResponse:
                 ),
             ]
         )
+        decision_client = _score_by_description({"Test attachment 2": 0.92})
         service = self._make_service(
             llm_client,
             app_config,
             attachment_registry,
             tools_provider=receipt_tools,
+            decision_client=decision_client,
         )
 
         db_context = Database(engine=db_engine)
@@ -521,17 +588,12 @@ class TestSelectAttachmentsForResponse:
         )
 
         assert result.attachment_ids == [selected_id]
-        selection_calls = [
-            call
-            for call in llm_client.get_calls()
-            if _is_selection_call(call["kwargs"])
-        ]
-        assert len(selection_calls) == 1
-        selection_messages = selection_calls[0]["kwargs"]["messages"]
-        selection_prompt = "\n".join(
-            msg.content for msg in selection_messages if isinstance(msg.content, str)
-        )
-        assert "Find the receipt matching this photo" in selection_prompt
+        # Only the two normal turn calls (tool call + final answer), no extra selection turn.
+        assert len(llm_client.get_calls()) == 2
+        assert len(decision_client.calls) == 1
+        state, _ = decision_client.calls[0]
+        assert isinstance(state, dict)
+        assert "Find the receipt matching this photo" in str(state["query"])
 
     @pytest.mark.asyncio
     async def test_build_done_metadata_multimodal_multiple_parts_and_image_only_fallback(
@@ -545,8 +607,14 @@ class TestSelectAttachmentsForResponse:
         app_config.attachment_selection_threshold = 2
         pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
         selected = [pending_ids[0]]
-        llm_client = _respond_with(_attach_call({"attachment_ids": selected}))
-        service = self._make_service(llm_client, app_config, attachment_registry)
+        decision_client = _score_by_description({"Test attachment 1": 0.95})
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(
+            llm_client,
+            app_config,
+            attachment_registry,
+            decision_client=decision_client,
+        )
         db_context = Database(engine=db_engine)
 
         # Multiple TextContentParts interleaved with an image and whitespace-only part
@@ -569,15 +637,11 @@ class TestSelectAttachmentsForResponse:
             ],
             db_context=db_context,
             user_id=None,
-            llm_client=llm_client,
         )
         assert returned_ids == selected
-        first_prompt = "\n".join(
-            msg.content
-            for msg in llm_client.get_calls()[-1]["kwargs"]["messages"]
-            if isinstance(msg.content, str)
-        )
-        assert "First part Second part" in first_prompt
+        first_state = decision_client.calls[-1][0]
+        assert isinstance(first_state, dict)
+        assert first_state["query"] == "First part Second part"
 
         # Image-only newest UserMessage falls back to the earlier text UserMessage
         _, fallback_ids = await service.llm_loop.build_done_metadata(
@@ -597,12 +661,32 @@ class TestSelectAttachmentsForResponse:
             ],
             db_context=db_context,
             user_id=None,
-            llm_client=llm_client,
         )
         assert fallback_ids == selected
-        second_prompt = "\n".join(
-            msg.content
-            for msg in llm_client.get_calls()[-1]["kwargs"]["messages"]
-            if isinstance(msg.content, str)
+        second_state = decision_client.calls[-1][0]
+        assert isinstance(second_state, dict)
+        assert second_state["query"] == "Earlier text request"
+        assert llm_client.get_calls() == []
+
+    @pytest.mark.asyncio
+    async def test_service_decision_models_setter_updates_attachment_processor(
+        self,
+        app_config: AppConfig,
+        attachment_registry: AttachmentRegistry,
+        db_engine: AsyncEngine,
+    ) -> None:
+        """Assigning service.decision_models after construction wires select_for_response."""
+        pending_ids = await self._store_attachments(attachment_registry, db_engine, 4)
+        llm_client = RuleBasedMockLLMClient(rules=[])
+        service = self._make_service(llm_client, app_config, attachment_registry)
+        decision_client = _score_by_description({"Test attachment 3": 0.9})
+        service.decision_models = DecisionModels.single(decision_client)
+
+        result = await service.attachment_processor.select_for_response(
+            pending_attachment_ids=pending_ids,
+            original_query="Show attachment 3",
+            acting_user_id=None,
         )
-        assert "Earlier text request" in second_prompt
+
+        assert result == [pending_ids[2]]
+        assert len(decision_client.calls) == 1
