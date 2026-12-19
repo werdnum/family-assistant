@@ -117,7 +117,7 @@ struct WatchConversationsView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.accentColor, in: Capsule())
+                            .background(Color.blue, in: Capsule())
                     }
                 }
                 if let preview = thread.quickAnswer ?? thread.preview, !preview.isEmpty {

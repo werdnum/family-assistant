@@ -120,6 +120,7 @@ struct WatchChatView: View {
                     } label: {
                         Label("Home", systemImage: "house")
                             .font(.caption2)
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
                 }
@@ -129,11 +130,13 @@ struct WatchChatView: View {
                         showConversations = true
                     } label: {
                         if viewModel.waitingThreadCount > 0 {
-                            Label("\(viewModel.waitingThreadCount) waiting", systemImage: "bubble.left.and.bubble.right")
+                            Label("\(viewModel.waitingThreadCount) open", systemImage: "bubble.left.and.bubble.right")
                                 .font(.caption2)
+                                .lineLimit(1)
                         } else {
                             Label("Recent", systemImage: "clock")
                                 .font(.caption2)
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.bordered)
@@ -154,7 +157,7 @@ struct WatchChatView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(Color.blue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
         case .assistant:
@@ -311,7 +314,7 @@ struct WatchChatView: View {
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(canSend ? Color.blue : Color.secondary)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
