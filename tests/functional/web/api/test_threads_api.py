@@ -17,6 +17,7 @@ from family_assistant.processing import ProcessingService
 from family_assistant.services.user_identity import UserIdentityResolver
 from family_assistant.storage import conversation_threads_table, message_history_table
 from family_assistant.storage.database import Database
+from family_assistant.threads.listing import summarize_threads
 from family_assistant.web.dependencies import get_current_user
 from tests.mocks.mock_llm import LLMOutput, MatcherArgs, RuleBasedMockLLMClient
 
@@ -976,3 +977,122 @@ async def test_a_one_shot_that_grows_becomes_a_thread(
         (entry["one_shot"], entry["question"])
         for entry in await _one_shot_fields(api_test_client)
     ] == [(False, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("threads_enabled")
+async def test_home_threads_exposes_latest_visible_message_id_and_truncates_non_one_shot_preview(
+    api_test_client: AsyncClient, db_engine: AsyncEngine
+) -> None:
+    db = Database(engine=db_engine)
+    home = (await api_test_client.get("/api/v1/chat/home")).json()["conversation_id"]
+    long_reply = "R" * 900
+    long_seed = "S" * 700
+
+    # Non-one-shot thread (started by assistant tool call) with long reply & seed.
+    thread_id = "web_conv_long_thread"
+    await db.conversation_threads.create_thread(
+        conversation_id=thread_id,
+        home_conversation_id=home,
+        interface_type="web",
+        owner_user_id=CALLER,
+        profile_id="browser_profile",
+        title="Long reply thread",
+        title_taint=None,
+        anchor_message_id=None,
+        delegation_id=None,
+        now=NOW,
+        source_tool_call_id="call_long",
+    )
+    seed_id = await db.message_history.add_message(
+        UserMessage.from_trusted_user(content=long_seed),
+        interface_type="web",
+        conversation_id=thread_id,
+        timestamp=NOW,
+        processing_profile_id="browser_profile",
+        user_id=CALLER,
+        is_internal=True,
+    )
+    await db.conversation_threads.set_seed_message(thread_id, seed_id, NOW)
+    thread_reply_id = await db.message_history.add_message(
+        AssistantMessage(content=long_reply),
+        interface_type="web",
+        conversation_id=thread_id,
+        timestamp=NOW + timedelta(seconds=1),
+        processing_profile_id="browser_profile",
+    )
+
+    # One-shot thread with an equally long reply.
+    one_shot_id = "web_conv_long_one_shot"
+    await db.conversation_threads.create_thread(
+        conversation_id=one_shot_id,
+        home_conversation_id=home,
+        interface_type="web",
+        owner_user_id=CALLER,
+        profile_id="default_assistant",
+        title="Quick long answer",
+        title_taint=None,
+        anchor_message_id=None,
+        delegation_id=None,
+        now=NOW + timedelta(seconds=2),
+        source_tool_call_id=None,
+    )
+    await db.message_history.add_message(
+        UserMessage.from_trusted_user(content="Explain everything."),
+        interface_type="web",
+        conversation_id=one_shot_id,
+        timestamp=NOW + timedelta(seconds=2),
+        processing_profile_id="default_assistant",
+        user_id=CALLER,
+    )
+    one_shot_reply_id = await db.message_history.add_message(
+        AssistantMessage(content=long_reply),
+        interface_type="web",
+        conversation_id=one_shot_id,
+        timestamp=NOW + timedelta(seconds=3),
+        processing_profile_id="default_assistant",
+    )
+
+    # Thread with no visible messages yet.
+    empty_thread_id = "web_conv_empty_thread"
+    await db.conversation_threads.create_thread(
+        conversation_id=empty_thread_id,
+        home_conversation_id=home,
+        interface_type="web",
+        owner_user_id=CALLER,
+        profile_id="browser_profile",
+        title="Not started yet",
+        title_taint=None,
+        anchor_message_id=None,
+        delegation_id=None,
+        now=NOW - timedelta(seconds=10),
+        source_tool_call_id="call_empty",
+    )
+
+    # Listing layer itself keeps untruncated preview for non-HTTP callers.
+    raw_threads = await db.conversation_threads.list_for_home(home)
+    raw_by_id = {
+        item.conversation_id: item
+        for item in await summarize_threads(
+            db, raw_threads, turn_running=lambda _: False, viewer=None
+        )
+    }
+    assert raw_by_id[thread_id].preview == long_reply
+    assert raw_by_id[thread_id].latest_visible_message_id == thread_reply_id
+    assert raw_by_id[empty_thread_id].latest_visible_message_id is None
+
+    # HTTP serializer truncates non-one-shot preview, preserves one-shot & seed_request.
+    body = (await api_test_client.get("/api/v1/chat/home/threads")).json()
+    by_id = {entry["conversation_id"]: entry for entry in body["threads"]}
+
+    assert by_id[thread_id]["one_shot"] is False
+    assert by_id[thread_id]["preview"] == ("R" * 499) + "…"
+    assert by_id[thread_id]["seed_request"] == long_seed
+    assert by_id[thread_id]["latest_visible_message_id"] == thread_reply_id
+
+    assert by_id[one_shot_id]["one_shot"] is True
+    assert by_id[one_shot_id]["preview"] == long_reply
+    assert by_id[one_shot_id]["latest_visible_message_id"] == one_shot_reply_id
+
+    assert by_id[empty_thread_id]["preview"] is None
+    assert by_id[empty_thread_id]["latest_visible_message_id"] is None

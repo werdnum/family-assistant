@@ -34,7 +34,7 @@ from family_assistant.llm.messages import (
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.security.taint import TurnTaintState
 from family_assistant.services.attachment_registry import AttachmentRegistry
-from family_assistant.storage import init_db
+from family_assistant.storage import init_db, message_history_table
 from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.tools.catalog import (
@@ -1039,3 +1039,217 @@ async def test_history_tool_calls_carry_display_phrases(
         "done": "Saved note “Groceries”",
         "changes": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_messages_after_id_paginates_microsecond_spaced_rows_without_overlap(
+    test_client: AsyncClient,
+    app_fixture: FastAPI,
+    db_context: Database,
+    tmp_path: Path,
+) -> None:
+    """Paging with after_id walks 105 microsecond-spaced rows cleanly with zero overlap."""
+    app_fixture.state.attachment_registry = AttachmentRegistry(
+        str(tmp_path), db_context.engine
+    )
+    conversation_id = str(uuid.uuid4())
+    start = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
+    inserted_ids: list[int] = []
+    for index in range(105):
+        msg_id = await db_context.message_history.add_message(
+            UserMessage.from_trusted_user(content=f"msg-{index}")
+            if index == 0
+            else AssistantMessage(content=f"msg-{index}"),
+            interface_type="web",
+            conversation_id=conversation_id,
+            timestamp=start + timedelta(microseconds=index),
+            user_id="test_user" if index == 0 else None,
+        )
+        assert msg_id is not None
+        inserted_ids.append(msg_id)
+
+    url = f"/api/v1/chat/conversations/{conversation_id}/messages"
+    collected_ids: list[int] = []
+    cursor = 0
+    page_sizes: list[int] = []
+
+    while True:
+        response = await test_client.get(url, params={"after_id": cursor, "limit": 30})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        page_ids = [msg["internal_id"] for msg in body["messages"]]
+        page_sizes.append(len(page_ids))
+        assert page_ids == sorted(page_ids)
+        assert not (set(collected_ids) & set(page_ids))
+        collected_ids.extend(page_ids)
+
+        if cursor == 0:
+            assert body["has_more_before"] is False
+        else:
+            assert body["has_more_before"] is True
+
+        if not body["has_more_after"]:
+            break
+        cursor = page_ids[-1]
+
+    assert page_sizes == [30, 30, 30, 15]
+    assert collected_ids == inserted_ids
+
+    # Polling past the last row yields no rows and reports history exists before it.
+    tail = (
+        await test_client.get(url, params={"after_id": inserted_ids[-1], "limit": 30})
+    ).json()
+    assert tail["messages"] == []
+    assert tail["has_more_before"] is True
+    assert tail["has_more_after"] is False
+
+
+@pytest.mark.asyncio
+async def test_messages_after_id_handles_deleted_anchor_row(
+    test_client: AsyncClient,
+    app_fixture: FastAPI,
+    db_context: Database,
+    tmp_path: Path,
+) -> None:
+    """Deleting the anchor row still returns rows with internal_id > after_id."""
+    app_fixture.state.attachment_registry = AttachmentRegistry(
+        str(tmp_path), db_context.engine
+    )
+    conversation_id = str(uuid.uuid4())
+    base = datetime(2026, 12, 1, 11, 0, 0, tzinfo=UTC)
+    ids: list[int] = []
+    for index in range(4):
+        msg_id = await db_context.message_history.add_message(
+            UserMessage.from_trusted_user(content=f"row-{index}")
+            if index in {0, 2}
+            else AssistantMessage(content=f"row-{index}"),
+            interface_type="web",
+            conversation_id=conversation_id,
+            timestamp=base + timedelta(seconds=index),
+            user_id="test_user" if index in {0, 2} else None,
+        )
+        assert msg_id is not None
+        ids.append(msg_id)
+
+    await db_context.execute(
+        message_history_table.delete().where(
+            message_history_table.c.internal_id == ids[1]
+        )
+    )
+    url = f"/api/v1/chat/conversations/{conversation_id}/messages"
+    body = (await test_client.get(url, params={"after_id": ids[1], "limit": 10})).json()
+
+    assert [msg["internal_id"] for msg in body["messages"]] == [ids[2], ids[3]]
+    assert body["has_more_before"] is True
+    assert body["has_more_after"] is False
+
+    # Deleting the only remaining row <= after_id flips has_more_before to False.
+    await db_context.execute(
+        message_history_table.delete().where(
+            message_history_table.c.internal_id == ids[0]
+        )
+    )
+    after_deleting_earlier = (
+        await test_client.get(url, params={"after_id": ids[1], "limit": 10})
+    ).json()
+    assert [msg["internal_id"] for msg in after_deleting_earlier["messages"]] == [
+        ids[2],
+        ids[3],
+    ]
+    assert after_deleting_earlier["has_more_before"] is False
+    assert after_deleting_earlier["has_more_after"] is False
+
+
+@pytest.mark.asyncio
+async def test_messages_after_id_takes_precedence_over_after_timestamp(
+    test_client: AsyncClient,
+    app_fixture: FastAPI,
+    db_context: Database,
+    tmp_path: Path,
+) -> None:
+    """When both after_id and after are supplied, after_id governs the query."""
+    app_fixture.state.attachment_registry = AttachmentRegistry(
+        str(tmp_path), db_context.engine
+    )
+    conversation_id = str(uuid.uuid4())
+    base = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    ids: list[int] = []
+    for index in range(3):
+        msg_id = await db_context.message_history.add_message(
+            UserMessage.from_trusted_user(content=f"msg-{index}")
+            if index == 0
+            else AssistantMessage(content=f"msg-{index}"),
+            interface_type="web",
+            conversation_id=conversation_id,
+            timestamp=base + timedelta(seconds=index),
+            user_id="test_user" if index == 0 else None,
+        )
+        assert msg_id is not None
+        ids.append(msg_id)
+
+    url = f"/api/v1/chat/conversations/{conversation_id}/messages"
+    # Timestamp far in the future would return nothing if `after` were used.
+    future_after = (base + timedelta(hours=1)).isoformat()
+    response = await test_client.get(
+        url,
+        params={"after_id": ids[0], "after": future_after, "limit": 10},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert [msg["internal_id"] for msg in body["messages"]] == [ids[1], ids[2]]
+    assert body["has_more_before"] is True
+    assert body["has_more_after"] is False
+
+
+@pytest.mark.asyncio
+async def test_messages_after_id_returns_later_inserted_row_with_earlier_timestamp(
+    test_client: AsyncClient,
+    app_fixture: FastAPI,
+    db_context: Database,
+    tmp_path: Path,
+) -> None:
+    """A row inserted after the anchor with an earlier timestamp is still returned."""
+    app_fixture.state.attachment_registry = AttachmentRegistry(
+        str(tmp_path), db_context.engine
+    )
+    conversation_id = str(uuid.uuid4())
+    base = datetime(2026, 12, 1, 13, 0, 0, tzinfo=UTC)
+    first_id = await db_context.message_history.add_message(
+        UserMessage.from_trusted_user(content="first"),
+        interface_type="web",
+        conversation_id=conversation_id,
+        timestamp=base,
+        user_id="test_user",
+    )
+    anchor_id = await db_context.message_history.add_message(
+        AssistantMessage(content="anchor"),
+        interface_type="web",
+        conversation_id=conversation_id,
+        timestamp=base + timedelta(seconds=10),
+    )
+    # Inserted later (higher internal_id) but stamped earlier than the anchor.
+    backdated_id = await db_context.message_history.add_message(
+        UserMessage.from_trusted_user(content="steer-backdated"),
+        interface_type="web",
+        conversation_id=conversation_id,
+        timestamp=base - timedelta(seconds=30),
+        user_id="test_user",
+    )
+    assert first_id is not None and anchor_id is not None and backdated_id is not None
+
+    url = f"/api/v1/chat/conversations/{conversation_id}/messages"
+    body = (
+        await test_client.get(url, params={"after_id": anchor_id, "limit": 10})
+    ).json()
+    assert [msg["internal_id"] for msg in body["messages"]] == [backdated_id]
+    assert body["has_more_before"] is True
+    assert body["has_more_after"] is False
+
+    from_first = (
+        await test_client.get(url, params={"after_id": first_id, "limit": 10})
+    ).json()
+    assert [msg["internal_id"] for msg in from_first["messages"]] == [
+        anchor_id,
+        backdated_id,
+    ]

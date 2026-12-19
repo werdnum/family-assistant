@@ -3313,14 +3313,17 @@ class MessageHistoryRepository(BaseRepository):
         limit: int = 50,
         include_subconversations: bool = True,
         before_id: int | None = None,
+        after_id: int | None = None,
     ) -> tuple[list[MessageHistoryRow], bool, bool]:
         """
-        Get messages for a conversation with timestamp-based pagination.
+        Get messages for a conversation with cursor/timestamp-based pagination.
 
         Args:
             conversation_id: The conversation identifier
             before_id: Get messages older than this message (for loading
                 earlier by id, which a client holding the message knows exactly)
+            after_id: Get messages written after this message id (takes
+                precedence over ``after`` when both are supplied)
             before: Get messages before this timestamp (for loading earlier)
             after: Get messages after this timestamp (for loading newer)
             limit: Maximum number of messages to return
@@ -3341,6 +3344,7 @@ class MessageHistoryRepository(BaseRepository):
             after=after,
             limit=limit,
             before_id=before_id,
+            after_id=after_id,
         )
 
     async def get_subconversation_messages_paginated(
@@ -3351,6 +3355,7 @@ class MessageHistoryRepository(BaseRepository):
         after: datetime | None = None,
         limit: int = 50,
         before_id: int | None = None,
+        after_id: int | None = None,
     ) -> tuple[list[MessageHistoryRow], bool, bool]:
         """Get paginated visible messages belonging to a single subconversation."""
         return await self._get_messages_paginated(
@@ -3362,6 +3367,7 @@ class MessageHistoryRepository(BaseRepository):
             after=after,
             limit=limit,
             before_id=before_id,
+            after_id=after_id,
         )
 
     async def _get_messages_paginated(
@@ -3373,6 +3379,7 @@ class MessageHistoryRepository(BaseRepository):
         after: datetime | None = None,
         limit: int = 50,
         before_id: int | None = None,
+        after_id: int | None = None,
     ) -> tuple[list[MessageHistoryRow], bool, bool]:
         conditions = [
             message_history_table.c.conversation_id == conversation_id,
@@ -3381,7 +3388,7 @@ class MessageHistoryRepository(BaseRepository):
         if subconversation_condition is not None:
             conditions.append(subconversation_condition)
 
-        # Add timestamp conditions
+        order_by: tuple[ColumnElement[Any], ...]
         if before_id is not None:
             # Page in the same (timestamp, internal_id) order as the latest page,
             # so a message whose timestamp is out of insertion order is neither
@@ -3403,26 +3410,45 @@ class MessageHistoryRepository(BaseRepository):
                         ),
                     )
                 )
-            timestamp_order = message_history_table.c.timestamp.desc()
-            internal_id_order = message_history_table.c.internal_id.desc()
+            order_by = (
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+            fetched_desc = True
         elif before:
             conditions.append(message_history_table.c.timestamp < before)
-            timestamp_order = message_history_table.c.timestamp.desc()
-            internal_id_order = message_history_table.c.internal_id.desc()
+            order_by = (
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+            fetched_desc = True
+        elif after_id is not None:
+            # Filter and order strictly by internal_id so rows inserted later
+            # with an earlier timestamp (e.g. steers) are never skipped, and a
+            # deleted anchor row still pages forward cleanly.
+            conditions.append(message_history_table.c.internal_id > after_id)
+            order_by = (message_history_table.c.internal_id.asc(),)
+            fetched_desc = False
         elif after:
             conditions.append(message_history_table.c.timestamp > after)
-            timestamp_order = message_history_table.c.timestamp.asc()
-            internal_id_order = message_history_table.c.internal_id.asc()
+            order_by = (
+                message_history_table.c.timestamp.asc(),
+                message_history_table.c.internal_id.asc(),
+            )
+            fetched_desc = False
         else:
             # Default: most recent messages
-            timestamp_order = message_history_table.c.timestamp.desc()
-            internal_id_order = message_history_table.c.internal_id.desc()
+            order_by = (
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+            fetched_desc = True
 
         # Fetch one extra message to determine if there are more
         stmt = (
             select(message_history_table)
             .where(*conditions)
-            .order_by(timestamp_order, internal_id_order)
+            .order_by(*order_by)
             .limit(limit + 1)
         )
 
@@ -3436,7 +3462,7 @@ class MessageHistoryRepository(BaseRepository):
             messages = messages[:limit]
 
         # If we fetched in DESC order (before or default), reverse for chronological display
-        if before_id is not None or before or not after:
+        if fetched_desc:
             messages.reverse()
 
         # Determine has_more_before and has_more_after flags
@@ -3444,6 +3470,22 @@ class MessageHistoryRepository(BaseRepository):
             has_more_before = has_more
             # If we're loading "before", there are newer messages only if we found any messages
             has_more_after = len(messages) > 0
+        elif after_id is not None:
+            before_conditions = [
+                message_history_table.c.conversation_id == conversation_id,
+                message_history_table.c.internal_id <= after_id,
+                _visible_message_condition(),
+            ]
+            if subconversation_condition is not None:
+                before_conditions.append(subconversation_condition)
+            check_before_stmt = (
+                select(message_history_table.c.internal_id)
+                .where(*before_conditions)
+                .limit(1)
+            )
+            before_rows = await self._db.fetch_all(check_before_stmt)
+            has_more_before = len(before_rows) > 0
+            has_more_after = has_more
         elif after:
             # Check if there are actually messages before the 'after' timestamp
             before_conditions = [

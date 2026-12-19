@@ -182,6 +182,7 @@ class ThreadSummary:
     seed_request: str | None
     preview: str | None
     preview_role: str | None
+    latest_visible_message_id: int | None
     one_shot: bool
     question: str | None
     created_at: datetime
@@ -326,6 +327,7 @@ async def summarize_threads(
                 ),
                 preview=message.content if message else None,
                 preview_role=message.role if message else None,
+                latest_visible_message_id=message.internal_id if message else None,
                 one_shot=one_shot,
                 question=tally.first_content if one_shot and tally else None,
                 created_at=_as_utc(thread.created_at),
