@@ -421,18 +421,24 @@ class ConversationStreamHub:
                     buffer=deque(maxlen=self._buffer_max_events),
                 )
                 self._conversations[conversation_id] = state
-                self._evict_idle_conversations()
+                self._evict_idle_conversations(exclude_conversation_id=conversation_id)
             else:
                 # Mark as most-recently-used (insertion-ordered dict → move to
                 # end) so eviction prefers genuinely idle conversations.
                 self._conversations.move_to_end(conversation_id)
             return state
 
-    def _evict_idle_conversations(self) -> None:
+    def _evict_idle_conversations(
+        self, *, exclude_conversation_id: str | None = None
+    ) -> None:
         """Bound the number of retained conversations. Evict the oldest
         conversations that are idle — no live subscribers, no running turn, and
         no live producer task — once the cap is exceeded. Caller holds
         ``self._registry_lock``.
+
+        ``exclude_conversation_id`` protects a newly created state that has not
+        yet attached its first turn or subscriber from being immediately evicted
+        and returned detached when every existing conversation is busy.
         """
         if len(self._conversations) <= self._max_conversations:
             return
@@ -441,6 +447,8 @@ class ConversationStreamHub:
         for conversation_id, state in list(self._conversations.items()):
             if excess <= 0:
                 break
+            if conversation_id == exclude_conversation_id:
+                continue
             # A turn whose producer task is still alive (e.g. a just-completed
             # turn inside its ack-grace / disconnect-push window) must keep its
             # conversation: the hub holds the task's only strong reference, and

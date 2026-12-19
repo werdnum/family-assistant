@@ -847,3 +847,76 @@ async def test_publishing_wakes_change_waiters() -> None:
     await hub.publish("conv", "message", turn_id=None, payload={})
 
     assert await hub.changes.wait_beyond(generation, timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.no_db
+async def test_new_conversation_not_evicted_at_200_state_cap_when_all_busy() -> None:
+    """Creating a 201st conversation when all 200 existing states are busy must
+    not immediately evict the brand-new empty state and return it detached."""
+    hub = ConversationStreamHub()  # default max_conversations=200
+    subs = []
+    try:
+        for i in range(100):
+            await hub.start_turn(
+                f"busy_turn_{i}",
+                turn_id=f"t_{i}",
+                user_id="u1",
+                started_at=_now(),
+            )
+        for i in range(100):
+            handle = await hub.subscribe(f"busy_sub_{i}", from_seq=0)
+            subs.append((f"busy_sub_{i}", handle.queue))
+
+        # 201st conversation: none of the first 200 are evictable, so the newly
+        # created state must remain attached in the hub registry.
+        created = await hub.start_turn(
+            "conv_201",
+            turn_id="t_201",
+            user_id="u1",
+            started_at=_now(),
+        )
+        assert created.status == "running"
+
+        retrieved = hub.get_turn("conv_201", "t_201")
+        assert retrieved is created
+        assert [t.turn_id for t in hub.active_turns("conv_201")] == ["t_201"]
+
+        # A subscriber attaches to the same state and receives both replay and
+        # live events published afterwards.
+        sub_201 = await hub.subscribe("conv_201", from_seq=0)
+        subs.append(("conv_201", sub_201.queue))
+        assert [e.type for e in sub_201.replayed_events] == ["turn_started"]
+
+        await hub.publish(
+            "conv_201", "text", turn_id="t_201", payload={"content": "hello"}
+        )
+        live = sub_201.queue.get_nowait()
+        assert live.type == "text"
+        assert live.payload == {"content": "hello"}
+    finally:
+        for conv_id, queue in subs:
+            hub.unsubscribe(conv_id, queue)
+
+
+@pytest.mark.asyncio
+@pytest.mark.no_db
+async def test_subscribe_new_conversation_not_evicted_when_cap_all_busy() -> None:
+    """Subscribing to a brand-new conversation past the cap when all existing
+    conversations are busy must keep the new state attached in the hub."""
+    hub = ConversationStreamHub(max_conversations=2)
+    h0 = await hub.subscribe("c0", from_seq=0)
+    h1 = await hub.subscribe("c1", from_seq=0)
+    h2 = await hub.subscribe("c2", from_seq=0)
+    try:
+        assert hub.subscriber_count("c2") == 1
+        assert hub.is_subscribed("c2", h2.queue)
+
+        await hub.publish("c2", "text", turn_id=None, payload={"content": "ping"})
+        ev = h2.queue.get_nowait()
+        assert ev.type == "text"
+        assert ev.payload == {"content": "ping"}
+    finally:
+        hub.unsubscribe("c0", h0.queue)
+        hub.unsubscribe("c1", h1.queue)
+        hub.unsubscribe("c2", h2.queue)

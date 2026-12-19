@@ -293,18 +293,32 @@ class TurnLeaseRegistry:
             return
         await self._release(entry)
 
+    async def release_untracked(self, db: Database, lease: TurnLease) -> None:
+        """Delete a lease that was armed before a producer task was ever tracked.
+
+        Used when turn launch fails after the prompt and lease committed but
+        before producer ownership was handed to :meth:`track`. Skips deletion if
+        the turn is already tracked live.
+        """
+        if self.is_live(lease.payload.turn_id):
+            return
+        await self._delete_lease(db, lease)
+
+    @classmethod
+    async def _release(cls, entry: _TrackedTurn) -> None:
+        await cls._delete_lease(entry.database, entry.lease)
+
     @staticmethod
-    async def _release(entry: _TrackedTurn) -> None:
+    async def _delete_lease(db: Database, lease: TurnLease) -> None:
         # A failed delete leaves the lease to come due; the resume handler then
-        # finds the turn's terminal reply and does nothing, so this degrades to
-        # one wasted task run rather than a resumed turn.
+        # checks durable state rather than crashing the caller's cleanup path.
         try:
-            await entry.database.tasks.delete_pending(entry.lease.task_id)
+            await db.tasks.delete_pending(lease.task_id)
         except Exception:
             logger.warning(
                 "Failed to release lease %s for turn %s",
-                entry.lease.task_id,
-                entry.lease.payload.turn_id,
+                lease.task_id,
+                lease.payload.turn_id,
                 exc_info=True,
             )
 
