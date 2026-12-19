@@ -1833,6 +1833,38 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(events.first?.toolResult, largeResult)
     }
 
+    func testChatDecoderParsesWholeSecondFractionalAndOffsetISO8601DatesConcurrently() async throws {
+        struct TimestampEnvelope: Decodable, Sendable {
+            let timestamp: Date
+        }
+
+        let cases: [(String, TimeInterval)] = [
+            ("2026-06-08T12:00:00Z", 1_780_920_000.0),
+            ("2026-06-08T12:00:00.25Z", 1_780_920_000.25),
+            ("2026-06-08T12:00:00.125000Z", 1_780_920_000.125),
+            ("2026-06-08T14:00:00+02:00", 1_780_920_000.0),
+            ("2026-06-08T07:00:00.500000-05:00", 1_780_920_000.5),
+        ]
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    for (raw, expectedEpoch) in cases {
+                        let data = Data(#"{"timestamp":"\#(raw)"}"#.utf8)
+                        let decoded = try JSONDecoder.chatDecoder.decode(TimestampEnvelope.self, from: data)
+                        XCTAssertEqual(
+                            decoded.timestamp.timeIntervalSince1970,
+                            expectedEpoch,
+                            accuracy: 0.0005,
+                            "failed to parse ISO-8601 timestamp: \(raw)"
+                        )
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
     private func makeClient() -> ChatAPIClient {
         ChatAPIClient(authManager: makeAuthManager())
     }
