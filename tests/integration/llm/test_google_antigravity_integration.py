@@ -208,10 +208,10 @@ async def test_poll_delivers_report_with_a_credential_bound_environment(
 @pytest.mark.integration
 @pytest.mark.llm_integration
 @pytest.mark.vcr(before_record_response=sanitize_response)
-async def test_the_agent_runs_to_completion_reasoning_with_gemini_4_argon(
+async def test_the_agent_runs_to_completion_reasoning_with_gemini_4_neon(
     llm_record_mode: str,
 ) -> None:
-    """The shipped `coder` admits Argon as a tier; only the API can say it is accepted.
+    """The shipped `coder` admits Neon as a tier; only the API can say it is accepted.
 
     An unsupported reasoning model is refused at submit or fails the run, so a
     completed run carrying the computed answer is the evidence.
@@ -219,7 +219,7 @@ async def test_the_agent_runs_to_completion_reasoning_with_gemini_4_argon(
     client = GoogleGenAIClient(
         api_key=os.getenv("GEMINI_API_KEY", "test-gemini-key"),
         model="antigravity-preview-09-2026",
-        antigravity_model="gemini-4-argon",
+        antigravity_model="gemini-4-neon",
     )
     interaction_id: str | None = None
     try:

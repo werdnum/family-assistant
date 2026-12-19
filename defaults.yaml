@@ -454,14 +454,14 @@ model_routing:
 # is only ever displayed, never read back into a prompt.
 conversation_summaries:
   enabled: true
-  # Helium at medium thinking keeps list labels cheap relative to the
+  # Helium at minimal thinking keeps list labels cheap relative to the
   # conversation.
   model:
     provider: "google"
     model: "gemini-helium"
     llm_parameters:
       thinking_config:
-        thinking_level: "medium"
+        thinking_level: "minimal"
   sweep_interval_minutes: 2
   idle_seconds: 60
   # Conversations quiet for longer than this are not summarized, which also

@@ -277,19 +277,19 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
     }
 
 
-def test_remaining_gemini_workhorse_surfaces_use_helium_medium(
+def test_remaining_gemini_workhorse_surfaces_use_helium(
     shipped_config: AppConfig,
     provider_api_keys: None,
 ) -> None:
-    """Every Gemini workhorse surface runs Gemini Helium at medium thinking."""
+    """Remaining Gemini workhorse surfaces run Gemini Helium with expected thinking."""
     medium = {"thinking_config": {"thinking_level": "medium"}}
+    minimal = {"thinking_config": {"thinking_level": "minimal"}}
 
-    for entry in (
-        shipped_config.model_routing.classifier,
-        shipped_config.conversation_summaries.model,
-    ):
-        assert entry.model == "gemini-helium"
-        assert entry.llm_parameters == medium
+    assert shipped_config.model_routing.classifier.model == "gemini-helium"
+    assert shipped_config.model_routing.classifier.llm_parameters == medium
+
+    assert shipped_config.conversation_summaries.model.model == "gemini-helium"
+    assert shipped_config.conversation_summaries.model.llm_parameters == minimal
 
     assert shipped_config.tool_call_review is not None
     assert shipped_config.tool_call_review.retry_config is not None

@@ -28,7 +28,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.assistant import Assistant
 from family_assistant.config_loader import load_config
-from family_assistant.config_models import ModelTierConfig, RetryModelConfig
 from family_assistant.llm.content_parts import ContentPartDict
 from family_assistant.llm.model_selection import ModelSelectionRequest
 from family_assistant.llm.providers.google_genai_client import (
@@ -115,21 +114,6 @@ async def coder_fixture(
         config_file_path="nonexistent-so-only-defaults.yaml", load_dotenv_file=False
     )
     config.service_profiles = [p for p in config.service_profiles if p.id == "coder"]
-    # Keep the retired gemini_4_argon preset available in this test config so
-    # the recorded `[argon]` VCR cassette continues to replay without a live key.
-    config.model_tiers["gemini_4_argon"] = ModelTierConfig(
-        label="Gemini 4 Argon",
-        chain=[RetryModelConfig(provider="google", model="gemini-4-argon")],
-    )
-    coder_profile = config.service_profiles[0]
-    coder_profile.allowed_model_tiers = [
-        *(coder_profile.allowed_model_tiers or []),
-        "gemini_4_argon",
-    ]
-    coder_profile.delegation_model_tiers = [
-        *(coder_profile.delegation_model_tiers or []),
-        "gemini_4_argon",
-    ]
     config.default_service_profile_id = "coder"
     config.telegram_enabled = False
     config.mcp_config.mcpServers = {}
@@ -208,8 +192,8 @@ async def _run_to_completion(
 @pytest.mark.vcr(before_record_response=sanitize_response)
 @pytest.mark.parametrize(
     ("model_tier", "reasoning_model"),
-    [(None, "gemini-3.8-flash"), ("gemini_4_argon", "gemini-4-argon")],
-    ids=["default", "argon"],
+    [(None, "gemini-3.8-flash"), ("gemini_4_neon", "gemini-4-neon")],
+    ids=["default", "neon"],
 )
 async def test_a_delegated_run_is_reasoned_with_its_tiers_model(
     coder: InteractionsAgentProcessingService,
@@ -218,7 +202,7 @@ async def test_a_delegated_run_is_reasoned_with_its_tiers_model(
     model_tier: str | None,
     reasoning_model: str,
 ) -> None:
-    """The default is Flash; a delegation that asks for Argon is run on Argon."""
+    """The default is Flash; a delegation that asks for Neon is run on Neon."""
     interaction = await _run_to_completion(
         coder, db_engine, model_tier=model_tier, llm_record_mode=llm_record_mode
     )
