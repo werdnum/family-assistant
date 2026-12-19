@@ -17,7 +17,7 @@ import {
   ThreadUnreadBadge,
   threadStatusText,
 } from './ThreadStateDot';
-import { Conversation, ConversationSidebarProps, ThreadSummary } from './types';
+import { Conversation, ConversationSidebarProps, ThreadSummary, threadDisplayTitle } from './types';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_PAGE_SIZE = 50;
@@ -314,61 +314,64 @@ const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
               </h3>
             )}
             <div className="space-y-0.5" hidden={collapsed}>
-              {threads.map((thread) => (
-                <div key={thread.conversation_id} className="group relative">
-                  <button
-                    className={`w-full rounded-lg py-2 pl-3 pr-8 text-left transition-all duration-150 ${
-                      thread.conversation_id === currentConversationId
-                        ? 'bg-primary/10 text-primary'
-                        : 'hover:bg-muted/60 text-foreground'
-                    }`}
-                    onClick={() => onConversationSelect(thread.conversation_id)}
-                    data-testid={`thread-item-${thread.conversation_id}`}
-                    data-conversation-id={thread.conversation_id}
-                    data-thread-state={thread.state}
-                    data-closed-by={thread.closed_by ?? undefined}
-                  >
-                    <span className="flex min-w-0 items-center gap-2 text-sm">
-                      <ThreadStateDot state={thread.state} quiet={thread.quiet} />
-                      <span
-                        className={`min-w-0 flex-1 truncate ${
-                          thread.state === 'done' ? 'text-muted-foreground' : ''
-                        }`}
-                      >
-                        {thread.title}
-                      </span>
-                      <ThreadUnreadBadge count={thread.unread_count} />
-                    </span>
-                    {thread.state === 'done' && thread.closed_by === 'user' ? (
-                      <span
-                        className="mt-0.5 block truncate pl-4 text-xs italic text-muted-foreground"
-                        data-testid="thread-item-status"
-                      >
-                        {threadStatusText(thread)}
-                      </span>
-                    ) : (
-                      thread.preview && (
+              {threads.map((thread) => {
+                const displayTitle = threadDisplayTitle(thread);
+                return (
+                  <div key={thread.conversation_id} className="group relative">
+                    <button
+                      className={`w-full rounded-lg py-2 pl-3 pr-8 text-left transition-all duration-150 ${
+                        thread.conversation_id === currentConversationId
+                          ? 'bg-primary/10 text-primary'
+                          : 'hover:bg-muted/60 text-foreground'
+                      }`}
+                      onClick={() => onConversationSelect(thread.conversation_id)}
+                      data-testid={`thread-item-${thread.conversation_id}`}
+                      data-conversation-id={thread.conversation_id}
+                      data-thread-state={thread.state}
+                      data-closed-by={thread.closed_by ?? undefined}
+                    >
+                      <span className="flex min-w-0 items-center gap-2 text-sm">
+                        <ThreadStateDot state={thread.state} quiet={thread.quiet} />
                         <span
-                          className={`mt-0.5 block truncate pl-4 text-xs ${
-                            group === 'failed' ? 'text-destructive/80' : 'text-muted-foreground'
+                          className={`min-w-0 flex-1 truncate ${
+                            thread.state === 'done' ? 'text-muted-foreground' : ''
                           }`}
                         >
-                          {thread.preview}
+                          {displayTitle}
                         </span>
-                      )
-                    )}
-                  </button>
-                  <ThreadActionsMenu
-                    threadId={thread.conversation_id}
-                    canShare
-                    triggerClassName="absolute right-1 top-1.5 h-6 w-6 text-muted-foreground opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 data-[state=open]:opacity-100"
-                    triggerSize="icon"
-                    iconSize={14}
-                    triggerAriaLabel={`Thread actions: ${thread.title}`}
-                    triggerTestId={`thread-item-menu-${thread.conversation_id}`}
-                  />
-                </div>
-              ))}
+                        <ThreadUnreadBadge count={thread.unread_count} />
+                      </span>
+                      {thread.state === 'done' && thread.closed_by === 'user' ? (
+                        <span
+                          className="mt-0.5 block truncate pl-4 text-xs italic text-muted-foreground"
+                          data-testid="thread-item-status"
+                        >
+                          {threadStatusText(thread)}
+                        </span>
+                      ) : (
+                        thread.preview && (
+                          <span
+                            className={`mt-0.5 block truncate pl-4 text-xs ${
+                              group === 'failed' ? 'text-destructive/80' : 'text-muted-foreground'
+                            }`}
+                          >
+                            {thread.preview}
+                          </span>
+                        )
+                      )}
+                    </button>
+                    <ThreadActionsMenu
+                      threadId={thread.conversation_id}
+                      canShare
+                      triggerClassName="absolute right-1 top-1.5 h-6 w-6 text-muted-foreground opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 data-[state=open]:opacity-100"
+                      triggerSize="icon"
+                      iconSize={14}
+                      triggerAriaLabel={`Thread actions: ${displayTitle}`}
+                      triggerTestId={`thread-item-menu-${thread.conversation_id}`}
+                    />
+                  </div>
+                );
+              })}
             </div>
           </section>
         );

@@ -68,6 +68,7 @@ import {
   MessageContent,
   MessageReasoningInfo,
   ThreadSummary,
+  threadDisplayTitle,
   TurnRating,
   type UserQuestion,
 } from './types';
@@ -3668,7 +3669,11 @@ export const ConversationPane: React.FC<ConversationPaneProps> = ({
     };
   }, [homeConversationId, homeThreads, openConversation, setViewportAtBottom]);
 
-  const conversationTitle = isHome ? 'Home' : (currentThread?.title ?? null);
+  const conversationTitle = isHome
+    ? 'Home'
+    : currentThread
+      ? threadDisplayTitle(currentThread)
+      : null;
 
   const anchorId = currentThread?.anchor_message_id;
   const threadBanner = currentThread && (

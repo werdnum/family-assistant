@@ -160,7 +160,13 @@ class ConversationSummariesRepository(BaseRepository):
         return [by_id[internal_id] for internal_id in sorted(by_id)]
 
     async def latest_user_id(self, conversation_id: str) -> str | None:
-        """Who most recently wrote in the conversation, for the activity ping."""
+        """Who most recently wrote in the conversation, for the activity ping.
+
+        Checks visible user rows first and falls back to any top-level row
+        carrying a ``user_id`` (such as an assistant-started thread's seed or
+        a wake prompt), so threads that have not had a direct user reply yet
+        still notify their owner when summarized.
+        """
         row = await self._db.fetch_one(
             select(message_history_table.c.user_id)
             .where(
@@ -172,7 +178,19 @@ class ConversationSummariesRepository(BaseRepository):
             .order_by(message_history_table.c.internal_id.desc())
             .limit(1)
         )
-        return str(row["user_id"]) if row is not None else None
+        if row is not None:
+            return str(row["user_id"])
+        fallback = await self._db.fetch_one(
+            select(message_history_table.c.user_id)
+            .where(
+                message_history_table.c.conversation_id == conversation_id,
+                message_history_table.c.subconversation_id.is_(None),
+                message_history_table.c.user_id.isnot(None),
+            )
+            .order_by(message_history_table.c.internal_id.desc())
+            .limit(1)
+        )
+        return str(fallback["user_id"]) if fallback is not None else None
 
     async def record(
         self,
@@ -217,3 +235,24 @@ class ConversationSummariesRepository(BaseRepository):
             )
         )
         return row["summary"] if row is not None else None
+
+    async def get_summaries(self, conversation_ids: Collection[str]) -> dict[str, str]:
+        """Stored non-empty summaries for ``conversation_ids``, keyed by conversation id."""
+        if not conversation_ids:
+            return {}
+        rows = await self._db.fetch_all(
+            select(
+                conversation_summaries_table.c.conversation_id,
+                conversation_summaries_table.c.summary,
+            ).where(
+                conversation_summaries_table.c.conversation_id.in_(
+                    list(conversation_ids)
+                ),
+                conversation_summaries_table.c.summary.isnot(None),
+            )
+        )
+        return {
+            str(row["conversation_id"]): str(row["summary"])
+            for row in rows
+            if row["summary"]
+        }

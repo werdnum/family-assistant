@@ -280,6 +280,10 @@ def make_conversation_summary_sweep_handler(
                 return
             user_id = await db.conversation_summaries.latest_user_id(conversation_id)
             if user_id is None:
+                thread = await db.conversation_threads.get_thread(conversation_id)
+                if thread is not None:
+                    user_id = thread.owner_user_id
+            if user_id is None:
                 return
             await stream_hub.publish_activity(
                 conversation_id, user_id=user_id, reason="summary"

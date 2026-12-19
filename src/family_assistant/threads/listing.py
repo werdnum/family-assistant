@@ -159,6 +159,10 @@ class ThreadSummary:
     ``closed_by``, ``closed_at`` and ``echo_message_id`` describe the explicit
     close the state comes from, and are None while no close is in effect.
     ``unread_count`` is None when the summary was made for no viewer.
+    ``summary`` is the generated one-line summary from
+    ``conversation_summaries`` when built for a viewer, and is always None
+    when ``viewer`` is None (e.g. Home's assistant) so untainted generated text
+    never reaches a model prompt.
     ``one_shot`` is true while the thread is still a single exchange the user
     started: see :func:`_is_one_shot`. ``question`` is the message the user
     opened it with, and is None unless it is one.
@@ -166,6 +170,7 @@ class ThreadSummary:
 
     conversation_id: str
     title: str
+    summary: str | None
     profile_id: str
     state: ThreadState
     closed_by: ClosedBy | None
@@ -267,6 +272,14 @@ async def summarize_threads(
         if viewer is not None
         else None
     )
+    # Generated summaries derive from arbitrary thread content and carry no
+    # taint, so only a human viewer's list reads them -- never Home's assistant
+    # (viewer=None). See docs/design/conversation-list-summaries.md.
+    generated_summaries = (
+        await db.conversation_summaries.get_summaries(conversation_ids)
+        if viewer is not None
+        else {}
+    )
     summaries: list[ThreadSummary] = []
     for thread in threads:
         run = runs.get(thread.delegation_id) if thread.delegation_id else None
@@ -291,6 +304,7 @@ async def summarize_threads(
             ThreadSummary(
                 conversation_id=thread.conversation_id,
                 title=thread.title,
+                summary=generated_summaries.get(thread.conversation_id),
                 profile_id=thread.profile_id,
                 state=derived.state,
                 closed_by=derived.close.closed_by if derived.close else None,

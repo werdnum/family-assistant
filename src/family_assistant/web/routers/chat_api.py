@@ -776,6 +776,13 @@ class ThreadSummaryResponse(BaseModel):
     conversation_id: str
     home_conversation_id: str
     title: str
+    summary: str | None = Field(
+        default=None,
+        description=(
+            "Generated one-line summary of the thread, shown in place of "
+            "title once the conversation has been summarized"
+        ),
+    )
     profile_id: str
     state: Literal["working", "waiting", "done", "failed"] = Field(
         ...,
@@ -873,6 +880,7 @@ def thread_summary_response(
         conversation_id=summary.conversation_id,
         home_conversation_id=home_conversation_id,
         title=summary.title,
+        summary=summary.summary,
         profile_id=summary.profile_id,
         state=summary.state,
         closed_by=summary.closed_by,

@@ -246,6 +246,44 @@ async def test_a_thread_reports_its_kind_and_card(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("threads_enabled")
+async def test_home_threads_and_thread_messages_include_generated_summary(
+    api_test_client: AsyncClient, db_engine: AsyncEngine
+) -> None:
+    home = (await api_test_client.get("/api/v1/chat/home")).json()["conversation_id"]
+    db = Database(engine=db_engine)
+    thread = await _add_thread(db, home)
+
+    before = (await api_test_client.get("/api/v1/chat/home/threads")).json()
+    assert before["threads"][0]["summary"] is None
+
+    await db.conversation_summaries.record(
+        thread,
+        summary="Hot water quotes: waiting on gas vs heat pump",
+        through_id=1,
+        now=NOW,
+    )
+
+    after = (await api_test_client.get("/api/v1/chat/home/threads")).json()
+    assert after["threads"][0]["title"] == "Hot water system quotes"
+    assert (
+        after["threads"][0]["summary"]
+        == "Hot water quotes: waiting on gas vs heat pump"
+    )
+
+    messages_body = (
+        await api_test_client.get(
+            f"/api/v1/chat/conversations/{thread}/messages",
+            params={"include_conversation_profile": "true"},
+        )
+    ).json()
+    assert (
+        messages_body["thread"]["summary"]
+        == "Hot water quotes: waiting on gas vs heat pump"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("threads_enabled")
 async def test_home_reports_its_kind(api_test_client: AsyncClient) -> None:
     home = (await api_test_client.get("/api/v1/chat/home")).json()["conversation_id"]
 

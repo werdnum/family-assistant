@@ -3938,7 +3938,7 @@ private struct HomeReplyTargetBar: View {
                 .font(.caption)
                 .foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
-            Text("Replying to \(Text(thread.question ?? thread.title).fontWeight(.medium))")
+            Text("Replying to \(Text(thread.question ?? thread.displayTitle).fontWeight(.medium))")
                 .font(.caption)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -4015,7 +4015,7 @@ struct QuickAnswerCardView: View {
                             .font(.footnote)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Open thread: \(thread.title)")
+                    .accessibilityLabel("Open thread: \(thread.displayTitle)")
                     .accessibilityIdentifier("quick-answer-open")
                 }
             }

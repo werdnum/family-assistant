@@ -6,7 +6,7 @@ import { getProfileDisplayName } from './profileNames';
 import { ThreadActionsMenu } from './ThreadActionsMenu';
 import { ThreadStateDot, ThreadUnreadBadge, threadStatusText } from './ThreadStateDot';
 import { useThreadsContext } from './threadsContext';
-import type { ThreadSummary } from './types';
+import { type ThreadSummary, threadDisplayTitle } from './types';
 
 interface StartThreadCardProps {
   toolCallId?: string;
@@ -35,6 +35,7 @@ export const StartThreadCard: React.FC<StartThreadCardProps> = ({ toolCallId, fa
  */
 export const ThreadCard: React.FC<{ thread: ThreadSummary }> = ({ thread }) => {
   const threads = useThreadsContext();
+  const displayTitle = threadDisplayTitle(thread);
   const detail = thread.preview || thread.seed_request;
   const status = threadStatusText(thread);
   const isDone = thread.state === 'done';
@@ -53,7 +54,7 @@ export const ThreadCard: React.FC<{ thread: ThreadSummary }> = ({ thread }) => {
               ? 'border-border/50 bg-muted/30 shadow-none'
               : 'border-border/70 bg-background'
         )}
-        aria-label={`Open thread: ${thread.title} (${status}${unread ? `, ${unread} unread` : ''})`}
+        aria-label={`Open thread: ${displayTitle} (${status}${unread ? `, ${unread} unread` : ''})`}
         data-testid="thread-card"
         data-thread-state={thread.state}
         data-closed-by={thread.closed_by ?? undefined}
@@ -65,7 +66,7 @@ export const ThreadCard: React.FC<{ thread: ThreadSummary }> = ({ thread }) => {
             className={cn('min-w-0 flex-1 truncate font-medium', isDone && 'text-muted-foreground')}
             data-testid="thread-card-title"
           >
-            {thread.title}
+            {displayTitle}
           </span>
           <ThreadUnreadBadge count={unread} />
           <Badge
@@ -123,7 +124,7 @@ export const ThreadCard: React.FC<{ thread: ThreadSummary }> = ({ thread }) => {
         triggerClassName="absolute bottom-2 right-2 h-6 w-6 text-muted-foreground"
         triggerSize="icon"
         iconSize={14}
-        triggerAriaLabel={`Thread actions: ${thread.title}`}
+        triggerAriaLabel={`Thread actions: ${displayTitle}`}
         triggerTestId="thread-card-menu"
       />
     </div>

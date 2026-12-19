@@ -17,7 +17,11 @@ about.
 **A generated one-line summary per conversation, shown in place of the preview.** The list API
 returns `summary` beside `last_message`; clients show the summary where there is one and the latest
 message otherwise. Keeping `last_message` means a conversation that has not been summarized yet, or
-could not be, still reads as it did before.
+could not be, still reads as it did before. Home's threads are conversations too, so the same sweep
+summarizes them and the thread APIs return `summary` beside `title` for human viewers; web and iOS
+show `summary` in place of the initial `title` on cards, sidebar/switcher rows, and headers once it
+exists, while `list_threads` for Home's assistant never loads generated summaries (keeping the taint
+rule below intact).
 
 **Summaries are scheduled from state, not from events.** A recurring sweep selects conversations
 whose latest visible message is newer than the stored summary's watermark and that have been quiet

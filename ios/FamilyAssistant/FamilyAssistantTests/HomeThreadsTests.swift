@@ -365,6 +365,34 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertFalse(try decoded("").isQuiet)
     }
 
+    func testSummaryDecodesGeneratedSummaryAndUsesItAsDisplayTitle() throws {
+        let summarized = try JSONDecoder.chatDecoder.decode(ChatThreadSummary.self, from: Data(threadJSON(
+            id: "t1",
+            state: "waiting",
+            preview: "Gas or heat pump?",
+            extra: #","summary":"Hot water quotes: gas vs heat pump needed""#
+        ).utf8))
+        let unsummarized = try JSONDecoder.chatDecoder.decode(ChatThreadSummary.self, from: Data(threadJSON(
+            id: "t2",
+            state: "waiting"
+        ).utf8))
+        let blankSummary = try JSONDecoder.chatDecoder.decode(ChatThreadSummary.self, from: Data(threadJSON(
+            id: "t3",
+            state: "waiting",
+            extra: #","summary":"   ""#
+        ).utf8))
+
+        XCTAssertEqual(summarized.summary, "Hot water quotes: gas vs heat pump needed")
+        XCTAssertEqual(summarized.displayTitle, "Hot water quotes: gas vs heat pump needed")
+        XCTAssertEqual(
+            summarized.accessibilitySummary,
+            "Hot water quotes: gas vs heat pump needed, Waiting on you, Gas or heat pump?"
+        )
+        XCTAssertNil(unsummarized.summary)
+        XCTAssertEqual(unsummarized.displayTitle, "Thread t2")
+        XCTAssertEqual(blankSummary.displayTitle, "Thread t3")
+    }
+
     func testUnreadCountIsInTheCardsSpokenSummaryOnlyWhenNonZero() {
         XCTAssertEqual(
             thread("Quotes", .waiting, preview: "Gas or electric?", unread: 2).accessibilitySummary,
@@ -2244,14 +2272,19 @@ final class HomeThreadsTests: XCTestCase {
         await model.bootstrap()
 
         await model.sendPromptInPlace("Book the plumber")
+        // Wait for at least one failed attempt before flipping `accepts`: a
+        // follow-stream 404 catch-up load from `bootstrap()` can overlap
+        // `sendPromptInPlace` and defer the first attempt until it finishes.
+        try await waitUntil { !starts.isEmpty }
+        let failedAttempts = starts.count
         accepts = true
         await model.reloadMessages()
-        try await waitUntil { starts.count == 2 }
-        guard starts.count == 2 else {
+        try await waitUntil { starts.count > failedAttempts && model.heldRoutedPrompts.isEmpty }
+        guard starts.count >= 2 else {
             return
         }
 
-        XCTAssertEqual(starts[0].turnID, starts[1].turnID)
+        XCTAssertEqual(Set(starts.map(\.turnID)).count, 1)
         XCTAssertTrue(model.heldRoutedPrompts.isEmpty)
     }
 

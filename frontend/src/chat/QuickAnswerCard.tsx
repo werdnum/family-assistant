@@ -8,7 +8,7 @@ import { MarkdownText } from './MarkdownText';
 import { getProfileDisplayName } from './profileNames';
 import { markConversationRead } from './threadsApi';
 import { useThreadsContext } from './threadsContext';
-import type { ThreadSummary } from './types';
+import { type ThreadSummary, threadDisplayTitle } from './types';
 
 /**
  * A question asked from Home that is still one exchange: the question, then
@@ -148,7 +148,7 @@ export const QuickAnswerCard: React.FC<{ thread: ThreadSummary }> = ({ thread })
               size="sm"
               className="h-7 gap-1 px-2 text-xs"
               onClick={() => threads.openConversation(thread.conversation_id)}
-              aria-label={`Open thread: ${thread.title}`}
+              aria-label={`Open thread: ${threadDisplayTitle(thread)}`}
               data-testid="quick-answer-open"
             >
               Open
