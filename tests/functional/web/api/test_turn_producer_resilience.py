@@ -31,8 +31,11 @@ from family_assistant.services.turn_resumption import (
     TurnLeaseRegistry,
 )
 from family_assistant.storage import init_db
-from family_assistant.storage.database import Database
+from family_assistant.storage.database import Database, DatabaseTransaction
 from family_assistant.web.routers import chat_api
+from family_assistant.web.routers.threads_api import (
+    _at_rest,  # noqa: PLC2701
+)
 from family_assistant.web.web_chat_interface import WebChatInterface
 from tests.helpers import wait_for_condition
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
@@ -236,6 +239,51 @@ async def _seed_pending_question(
     return question["id"]
 
 
+async def _wait_for_turn_complete_and_lease_released(
+    api_test_client: AsyncClient,
+    hub: ConversationStreamHub,
+    db: Database,
+    conversation_id: str,
+    turn_id: str,
+) -> None:
+    """Wait for turn completion, ack delivery, and wait for producer & lease cleanup."""
+    await wait_for_condition(
+        lambda: (
+            (t := hub.get_turn(conversation_id, turn_id)) is not None
+            and t.status == "complete"
+        ),
+        description=f"turn {turn_id} completes",
+    )
+    completed = hub.get_turn(conversation_id, turn_id)
+    assert completed is not None
+    ack_seq = (
+        completed.ended_seq if completed.ended_seq is not None else completed.latest_seq
+    )
+    ack_resp = await api_test_client.post(
+        "/api/v1/chat/ack",
+        json={"conversation_id": conversation_id, "ack_seq": ack_seq},
+    )
+    assert ack_resp.status_code == 200, ack_resp.text
+
+    async def cleaned_up() -> bool:
+        turn = hub.get_turn(conversation_id, turn_id)
+        if turn is not None and turn.task is not None and not turn.task.done():
+            return False
+        pending = await db.tasks.get_all(
+            task_type=TURN_RESUME_TASK_TYPE, status="pending"
+        )
+        return not any(
+            isinstance((row_payload := row.get("payload")), dict)
+            and row_payload.get("turn_id") == turn_id
+            for row in pending
+        )
+
+    await wait_for_condition(
+        cleaned_up,
+        description=f"producer finished and lease released for turn {turn_id}",
+    )
+
+
 async def test_failed_prompt_persistence_ends_and_discards_turn_allowing_same_turn_id_retry(
     app_fixture: FastAPI,
     api_test_client: AsyncClient,
@@ -331,12 +379,8 @@ async def test_failed_prompt_persistence_ends_and_discards_turn_allowing_same_tu
     assert retry_body["turn_id"] == turn_id
     assert retry_body["already_complete"] is False
 
-    await wait_for_condition(
-        lambda: (
-            (t := hub.get_turn(conversation_id, turn_id)) is not None
-            and t.status == "complete"
-        ),
-        description="retried turn completes",
+    await _wait_for_turn_complete_and_lease_released(
+        api_test_client, hub, db, conversation_id, turn_id
     )
     assert await db.message_history.has_terminal_reply_for_turn(turn_id)
 
@@ -403,12 +447,8 @@ async def test_user_question_supersede_rolls_back_atomically_on_persist_failure(
     assert retry_resp.status_code == 200, retry_resp.text
     assert retry_resp.json()["already_complete"] is False
 
-    await wait_for_condition(
-        lambda: (
-            (t := hub.get_turn(conversation_id, turn_id)) is not None
-            and t.status == "complete"
-        ),
-        description="retried turn completes after atomic rollback",
+    await _wait_for_turn_complete_and_lease_released(
+        api_test_client, hub, db, conversation_id, turn_id
     )
 
     assert await db.message_history.has_terminal_reply_for_turn(turn_id)
@@ -426,8 +466,9 @@ async def test_post_commit_failure_before_producer_launch_ends_turn_and_releases
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failure after persist_user_message() commits but before producer launch
-    must end the hub turn as failed (without discarding the committed turn),
-    delete the untracked recovery lease, and leave the conversation unwedged.
+    must persist a durable terminal failure marker, end the hub turn as failed
+    (without discarding the committed turn), delete the untracked recovery lease,
+    and leave the conversation unwedged and at rest.
     """
     _add_simple_llm_rule(
         api_mock_llm_client, prompt_marker="Follow-up turn", reply="Unwedged!"
@@ -487,9 +528,11 @@ async def test_post_commit_failure_before_producer_launch_ends_turn_and_releases
     assert failed_turn.status == "failed"
     assert not hub.has_running_turn(conversation_id)
 
-    # Prompt and question superseding committed atomically.
+    # Prompt, question superseding, and durable terminal failure marker are committed.
     db = Database(db_engine)
     assert await db.message_history.get_user_row_by_turn_id(turn_id) is not None
+    assert await db.message_history.has_terminal_reply_for_turn(turn_id)
+    assert await _at_rest(db, hub, conversation_id)
     question = await db.user_questions.get(question_id)
     assert question is not None
     assert question["status"] == "superseded"
@@ -500,6 +543,38 @@ async def test_post_commit_failure_before_producer_launch_ends_turn_and_releases
         task_type=TURN_RESUME_TASK_TYPE, status="pending"
     )
     assert pending_leases == []
+
+    # Same-ID retry while retained in the hub returns the failed turn identity.
+    same_id_hub = await api_test_client.post(
+        "/api/v1/chat/turns",
+        json={
+            "turn_id": turn_id,
+            "conversation_id": conversation_id,
+            "prompt": "Committed before boom",
+            "interface_type": "web",
+        },
+    )
+    assert same_id_hub.status_code == 200, same_id_hub.text
+    assert same_id_hub.json()["turn_id"] == turn_id
+    assert same_id_hub.json()["already_complete"] is False
+
+    # Same-ID retry after hub eviction sees the durable terminal failure marker
+    # (already_complete=True, incomplete=False) rather than an unfinished turn.
+    await hub.discard_turn(conversation_id, turn_id)
+    same_id_durable = await api_test_client.post(
+        "/api/v1/chat/turns",
+        json={
+            "turn_id": turn_id,
+            "conversation_id": conversation_id,
+            "prompt": "Committed before boom",
+            "interface_type": "web",
+        },
+    )
+    assert same_id_durable.status_code == 200, same_id_durable.text
+    durable_body = same_id_durable.json()
+    assert durable_body["turn_id"] == turn_id
+    assert durable_body["already_complete"] is True
+    assert durable_body["incomplete"] is False
 
     # The conversation is not wedged: a new turn immediately succeeds (not 409).
     follow_up_id = str(uuid.uuid4())
@@ -513,12 +588,8 @@ async def test_post_commit_failure_before_producer_launch_ends_turn_and_releases
         },
     )
     assert follow_up.status_code == 200, follow_up.text
-    await wait_for_condition(
-        lambda: (
-            (t := hub.get_turn(conversation_id, follow_up_id)) is not None
-            and t.status == "complete"
-        ),
-        description="follow-up turn completes",
+    await _wait_for_turn_complete_and_lease_released(
+        api_test_client, hub, db, conversation_id, follow_up_id
     )
 
 
@@ -530,7 +601,8 @@ async def test_post_commit_cancellation_before_producer_launch_ends_turn_and_rel
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A CancelledError after commit but before producer launch (e.g. client
-    disconnect) must still end the hub turn and release the untracked lease."""
+    disconnect) must close the durable turn, end the hub turn, and release the
+    untracked lease."""
     _add_simple_llm_rule(
         api_mock_llm_client, prompt_marker="After cancel", reply="Still alive!"
     )
@@ -571,6 +643,8 @@ async def test_post_commit_cancellation_before_producer_launch_ends_turn_and_rel
 
     db = Database(db_engine)
     assert await db.message_history.get_user_row_by_turn_id(turn_id) is not None
+    assert await db.message_history.has_terminal_reply_for_turn(turn_id)
+    assert await _at_rest(db, hub, conversation_id)
     pending_leases = await db.tasks.get_all(
         task_type=TURN_RESUME_TASK_TYPE, status="pending"
     )
@@ -587,10 +661,199 @@ async def test_post_commit_cancellation_before_producer_launch_ends_turn_and_rel
         },
     )
     assert follow_up.status_code == 200, follow_up.text
-    await wait_for_condition(
-        lambda: (
-            (t := hub.get_turn(conversation_id, follow_up_id)) is not None
-            and t.status == "complete"
-        ),
-        description="follow-up turn completes after cancellation",
+    await _wait_for_turn_complete_and_lease_released(
+        api_test_client, hub, db, conversation_id, follow_up_id
     )
+
+
+async def test_cancel_during_transaction_exit_after_commit_does_not_duplicate_prompt_or_lease(
+    app_fixture: FastAPI,
+    api_test_client: AsyncClient,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation arriving inside DatabaseTransaction.__aexit__ AFTER commit
+    must NOT discard the hub reservation, so an overlapping identical POST that
+    already passed durable idempotency cannot insert a second user row or arm a
+    second recovery lease for the same turn_id."""
+    conversation_id = f"conv_aexitcancel_{uuid.uuid4().hex[:8]}"
+    turn_id = str(uuid.uuid4())
+    post_payload = {
+        "turn_id": turn_id,
+        "conversation_id": conversation_id,
+        "prompt": "Commit then cancel on exit",
+        "interface_type": "web",
+    }
+
+    registry = TurnLeaseRegistry()
+    app_fixture.state.turn_lease_registry = registry
+    hub: ConversationStreamHub = app_fixture.state.conversation_stream_hub
+
+    arm_count = 0
+    original_arm = registry.arm
+
+    async def counting_arm(*args: object, **kwargs: object) -> object:
+        nonlocal arm_count
+        arm_count += 1
+        return await original_arm(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(registry, "arm", counting_arm)
+
+    # Gate the overlapping identical POST right after it misses both hub.get_turn
+    # and durable get_user_row_by_turn_id (inside turn_was_moved_out), before it
+    # reaches the running-turn check / start_turn.
+    req2_past_idem = asyncio.Event()
+    release_req2 = asyncio.Event()
+    original_moved_out = chat_api.turn_was_moved_out
+    park_first_moved_out = True
+
+    async def gated_moved_out(db_context: Database, cid: str, tid: str) -> bool:
+        nonlocal park_first_moved_out
+        result = await original_moved_out(db_context, cid, tid)
+        if park_first_moved_out and tid == turn_id:
+            park_first_moved_out = False
+            req2_past_idem.set()
+            await release_req2.wait()
+        return result
+
+    monkeypatch.setattr(chat_api, "turn_was_moved_out", gated_moved_out)
+
+    # Start the overlapping POST first and park it past DB idempotency.
+    overlapping_task = asyncio.create_task(
+        api_test_client.post("/api/v1/chat/turns", json=post_payload)
+    )
+    await asyncio.wait_for(req2_past_idem.wait(), timeout=5.0)
+
+    # Now arm the post-commit cancellation on DatabaseTransaction.__aexit__ for
+    # the first request's persist_user_message() commit.
+    original_aexit = DatabaseTransaction.__aexit__
+    cancel_after_commit_once = True
+
+    async def cancel_after_commit_aexit(
+        self: DatabaseTransaction,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: object,
+    ) -> None:
+        nonlocal cancel_after_commit_once
+        await original_aexit(self, exc_type, exc_val, exc_tb)  # type: ignore[arg-type]
+        if cancel_after_commit_once and exc_type is None and arm_count == 1:
+            cancel_after_commit_once = False
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(DatabaseTransaction, "__aexit__", cancel_after_commit_aexit)
+
+    # Request 1 commits the user row + lease, then cancels during __aexit__.
+    with pytest.raises(asyncio.CancelledError):
+        await api_test_client.post("/api/v1/chat/turns", json=post_payload)
+
+    # Release Request 2: it must hit the retained TurnRecord (200 idempotent),
+    # NEVER re-acquiring the reservation or persisting a duplicate prompt/lease.
+    release_req2.set()
+    overlapping_resp = await asyncio.wait_for(overlapping_task, timeout=5.0)
+    assert overlapping_resp.status_code == 200, overlapping_resp.text
+    assert overlapping_resp.json()["turn_id"] == turn_id
+
+    db = Database(db_engine)
+    turn_rows = await db.message_history.get_rows_by_turn_id(turn_id)
+    user_rows = [row for row in turn_rows if row["role"] == "user"]
+    assert len(user_rows) == 1, f"Expected exactly 1 user row, got {len(user_rows)}"
+    assert arm_count == 1, f"Expected exactly 1 lease armed, got {arm_count}"
+
+    pending_leases = await db.tasks.get_all(
+        task_type=TURN_RESUME_TASK_TYPE, status="pending"
+    )
+    assert pending_leases == []
+
+    retained = hub.get_turn(conversation_id, turn_id)
+    assert retained is not None
+    assert retained.status == "failed"
+    assert await db.message_history.has_terminal_reply_for_turn(turn_id)
+    assert await _at_rest(db, hub, conversation_id)
+
+
+async def test_identical_concurrent_posts_do_not_return_misleading_409(
+    app_fixture: FastAPI,
+    api_test_client: AsyncClient,
+    api_mock_llm_client: RuleBasedMockLLMClient,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two identical concurrent POSTs where the second misses the initial hub
+    lookup must both return 200 for the same turn_id — never a misleading 409
+    from the early running-turn check."""
+    user_prompt = "Concurrent identical kickoff"
+    _add_simple_llm_rule(
+        api_mock_llm_client, prompt_marker=user_prompt, reply="Single reply"
+    )
+
+    conversation_id = f"conv_sameidrace_{uuid.uuid4().hex[:8]}"
+    turn_id = str(uuid.uuid4())
+    post_payload = {
+        "turn_id": turn_id,
+        "conversation_id": conversation_id,
+        "prompt": user_prompt,
+        "interface_type": "web",
+    }
+
+    registry = TurnLeaseRegistry()
+    app_fixture.state.turn_lease_registry = registry
+    hub: ConversationStreamHub = app_fixture.state.conversation_stream_hub
+
+    llm_started = asyncio.Event()
+    llm_release = asyncio.Event()
+    original_generate = api_mock_llm_client.generate_response
+
+    async def gated_generate(*args: object, **kwargs: object) -> LLMOutput:
+        llm_started.set()
+        await llm_release.wait()
+        return await original_generate(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(api_mock_llm_client, "generate_response", gated_generate)
+
+    # Park the second POST inside turn_was_moved_out after it missed hub.get_turn
+    # and before it reaches the early running-turn check.
+    req2_parked = asyncio.Event()
+    release_req2 = asyncio.Event()
+    original_moved_out = chat_api.turn_was_moved_out
+    park_first = True
+
+    async def park_second_post(db_context: Database, cid: str, tid: str) -> bool:
+        nonlocal park_first
+        result = await original_moved_out(db_context, cid, tid)
+        if park_first and tid == turn_id:
+            park_first = False
+            req2_parked.set()
+            await release_req2.wait()
+        return result
+
+    monkeypatch.setattr(chat_api, "turn_was_moved_out", park_second_post)
+
+    req2_task = asyncio.create_task(
+        api_test_client.post("/api/v1/chat/turns", json=post_payload)
+    )
+    await asyncio.wait_for(req2_parked.wait(), timeout=5.0)
+
+    try:
+        # First POST registers and starts running the turn.
+        req1_resp = await api_test_client.post("/api/v1/chat/turns", json=post_payload)
+        assert req1_resp.status_code == 200, req1_resp.text
+        await asyncio.wait_for(llm_started.wait(), timeout=5.0)
+
+        # Release second POST while turn_id is running in the hub.
+        release_req2.set()
+        req2_resp = await asyncio.wait_for(req2_task, timeout=5.0)
+        assert req2_resp.status_code == 200, req2_resp.text
+        assert req2_resp.json()["turn_id"] == turn_id
+        assert req2_resp.json()["first_seq"] == req1_resp.json()["first_seq"]
+    finally:
+        release_req2.set()
+        llm_release.set()
+
+    db = Database(db_engine)
+    await _wait_for_turn_complete_and_lease_released(
+        api_test_client, hub, db, conversation_id, turn_id
+    )
+    turn_rows = await db.message_history.get_rows_by_turn_id(turn_id)
+    user_rows = [row for row in turn_rows if row["role"] == "user"]
+    assert len(user_rows) == 1

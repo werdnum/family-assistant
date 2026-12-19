@@ -64,6 +64,7 @@ from family_assistant.services.turn_resumption import (
     TurnLease,
     TurnLeaseRegistry,
     TurnResumePayload,
+    persist_interrupted_marker,
 )
 from family_assistant.services.user_identity import (
     UserIdentityResolver,
@@ -2106,6 +2107,20 @@ async def start_chat_turn(
         None,
     )
     if running_turn is not None:
+        if running_turn.turn_id == payload.turn_id:
+            if running_turn.user_id != user_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+            log_turn_event(
+                "retry_matched",
+                conversation_id=conversation_id,
+                turn_id=payload.turn_id,
+                source="hub",
+            )
+            return ChatTurnResponse(
+                turn_id=running_turn.turn_id,
+                conversation_id=conversation_id,
+                first_seq=running_turn.first_seq,
+            )
         raise _running_turn_conflict(conversation_id, payload.turn_id, running_turn)
 
     # Resolve processing service profile.
@@ -2219,6 +2234,145 @@ async def start_chat_turn(
     lease_registry: TurnLeaseRegistry | None = getattr(
         request.app.state, "turn_lease_registry", None
     )
+    resume_payload = TurnResumePayload(
+        resumer=WEB_STREAM_RESUMER,
+        interface_type=interface_type,
+        conversation_id=conversation_id,
+        turn_id=payload.turn_id,
+        user_id=user_id,
+        user_name=user_name,
+        processing_profile_id=selected_processing_service.service_config.id,
+        model_selection=resolved_model_selection.to_json(),
+    )
+
+    entered_commit = False
+    armed_lease: TurnLease | None = None
+
+    async def _persist_failed_turn_marker(db: Database) -> None:
+        if await db.message_history.has_terminal_reply_for_turn(payload.turn_id):
+            return
+        await persist_interrupted_marker(
+            db,
+            resume_payload,
+            content=(
+                "_Failed: an internal error occurred before the assistant could "
+                "respond. Ask again if you still need it._"
+            ),
+        )
+
+    async def _cleanup_failed_post_commit_launch(
+        lease_to_release: TurnLease | None,
+    ) -> None:
+        # The prompt is already durable in the DB, so do NOT discard_turn (a
+        # retry with the same turn_id must not re-run persistence). Persist a
+        # terminal failure marker before publishing turn_ended (matching the
+        # commit-before-turn_ended contract so history reloads and _at_rest()
+        # see a finished turn), end the hub turn so the conversation never
+        # wedges at 'running', and release the untracked recovery lease.
+        cleanup_db = Database(request.app.state.database_engine)
+        try:
+            try:
+                await asyncio.wait_for(
+                    _persist_failed_turn_marker(cleanup_db),
+                    timeout=5.0,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist failed-turn marker for turn %s in conv=%s",
+                    payload.turn_id,
+                    conversation_id,
+                )
+        finally:
+            try:
+                await hub.end_turn(
+                    conversation_id,
+                    turn_id=payload.turn_id,
+                    status="failed",
+                    error="An internal error occurred.",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to end turn %s after post-commit launch failure in conv=%s",
+                    payload.turn_id,
+                    conversation_id,
+                )
+            finally:
+                if lease_registry is not None and lease_to_release is not None:
+                    try:
+                        await asyncio.wait_for(
+                            lease_registry.release_untracked(
+                                cleanup_db, lease_to_release
+                            ),
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to release untracked lease %s for turn %s",
+                            lease_to_release.task_id,
+                            payload.turn_id,
+                            exc_info=True,
+                        )
+
+    async def _end_and_discard_uncommitted_turn() -> None:
+        try:
+            await hub.end_turn(
+                conversation_id,
+                turn_id=payload.turn_id,
+                status="failed",
+                error="An internal error occurred.",
+            )
+        finally:
+            await hub.discard_turn(conversation_id, payload.turn_id)
+
+    async def _cleanup_failed_persist() -> None:
+        if not entered_commit:
+            # Exception/cancellation occurred before transaction __aexit__
+            # attempted commit, so rollback is guaranteed. End the turn to wake
+            # any subscriber / concurrent same-id POST that saw turn_started,
+            # then discard the record so retries can re-drive persistence.
+            await _end_and_discard_uncommitted_turn()
+            return
+
+        # Failure or cancellation happened inside transaction.__aexit__ (during
+        # commit or post-commit connection check-in). Verify whether the prompt
+        # committed before deciding whether the turn_id reservation can be
+        # discarded; discarding a committed turn lets a racing retry duplicate
+        # the prompt and recovery lease.
+        check_db = Database(request.app.state.database_engine)
+        try:
+            persisted = (
+                await asyncio.wait_for(
+                    check_db.message_history.get_user_row_by_turn_id(payload.turn_id),
+                    timeout=5.0,
+                )
+                is not None
+            )
+        except BaseException:
+            logger.exception(
+                "Could not verify commit outcome for turn %s in conv=%s; keeping reservation",
+                payload.turn_id,
+                conversation_id,
+            )
+            try:
+                await hub.end_turn(
+                    conversation_id,
+                    turn_id=payload.turn_id,
+                    status="failed",
+                    error="An internal error occurred.",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to end turn %s after uncertain commit outcome in conv=%s",
+                    payload.turn_id,
+                    conversation_id,
+                )
+            return
+
+        if persisted:
+            await _cleanup_failed_post_commit_launch(armed_lease)
+            return
+
+        await _end_and_discard_uncommitted_turn()
 
     async def persist_user_message() -> tuple[
         "TaintMetadata",
@@ -2227,6 +2381,7 @@ async def start_chat_turn(
         TurnLease | None,
         list[UserQuestionRow],
     ]:
+        nonlocal entered_commit, armed_lease
         user_msg_db = Database(request.app.state.database_engine)
         # Read the pre-turn history and context taint BEFORE the prompt is
         # committed. Anything failing after that write strands the prompt: the
@@ -2246,7 +2401,6 @@ async def start_chat_turn(
         # The prompt, pending question superseding, and lease commit together:
         # a failure rolls all three back cleanly, and a committed prompt can
         # always be resumed if this process goes away mid-turn.
-        lease: TurnLease | None = None
         superseded: list[UserQuestionRow] = []
         async with user_msg_db.transaction() as txn:
             # A message sent into a thread before its first turn has started
@@ -2283,27 +2437,14 @@ async def start_chat_turn(
                 answer_turn_id=payload.turn_id,
             )
             if lease_registry is not None:
-                lease = await lease_registry.arm(
-                    txn.tasks,
-                    TurnResumePayload(
-                        resumer=WEB_STREAM_RESUMER,
-                        interface_type=interface_type,
-                        conversation_id=conversation_id,
-                        turn_id=payload.turn_id,
-                        user_id=user_id,
-                        user_name=user_name,
-                        processing_profile_id=(
-                            selected_processing_service.service_config.id
-                        ),
-                        model_selection=resolved_model_selection.to_json(),
-                    ),
-                )
+                armed_lease = await lease_registry.arm(txn.tasks, resume_payload)
+            entered_commit = True
 
         return (
             initial_taint.history,
             initial_taint.context,
             initial_taint.live,
-            lease,
+            armed_lease,
             superseded,
         )
 
@@ -2316,21 +2457,7 @@ async def start_chat_turn(
             superseded_questions,
         ) = await persist_user_message()
     except BaseException:
-        # The turn is registered in the hub but nothing was committed and no
-        # producer task exists yet (so no done-callback safety net). End the
-        # turn to wake any subscriber / concurrent same-id POST that saw
-        # turn_started, then discard the record so a retry with the same
-        # turn_id can re-drive persistence and execution instead of replaying
-        # a synthetic failed turn.
-        try:
-            await hub.end_turn(
-                conversation_id,
-                turn_id=payload.turn_id,
-                status="failed",
-                error="An internal error occurred.",
-            )
-        finally:
-            await hub.discard_turn(conversation_id, payload.turn_id)
+        await _cleanup_failed_persist()
         raise
 
     log_turn_event(
@@ -2399,36 +2526,10 @@ async def start_chat_turn(
             lease=turn_lease,
         )
 
-    async def _cleanup_failed_post_commit_launch() -> None:
-        # The prompt is already durable in the DB, so do NOT discard_turn (a
-        # retry with the same turn_id must not re-run persistence). End the hub
-        # turn so the conversation never wedges at 'running' without a producer,
-        # and release the untracked recovery lease so the background worker does
-        # not later try to resume a failed turn.
-        try:
-            await hub.end_turn(
-                conversation_id,
-                turn_id=payload.turn_id,
-                status="failed",
-                error="An internal error occurred.",
-            )
-        except Exception:
-            logger.exception(
-                "Failed to end turn %s after post-commit launch failure in conv=%s",
-                payload.turn_id,
-                conversation_id,
-            )
-        finally:
-            if lease_registry is not None and turn_lease is not None:
-                await lease_registry.release_untracked(
-                    Database(request.app.state.database_engine),
-                    turn_lease,
-                )
-
     try:
         await _finish_turn_launch()
     except BaseException:
-        await _cleanup_failed_post_commit_launch()
+        await _cleanup_failed_post_commit_launch(turn_lease)
         raise
 
     return ChatTurnResponse(
