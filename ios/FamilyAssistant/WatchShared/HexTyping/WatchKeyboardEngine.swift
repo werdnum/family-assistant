@@ -211,6 +211,10 @@ final class WatchKeyboardEngine {
         "whens": "when's",
         "whys": "why's",
         "lets": "let's",
+        "i'm": "I'm",
+        "i've": "I've",
+        "i'd": "I'd",
+        "i'll": "I'll",
     ]
 
     init(
@@ -341,9 +345,19 @@ final class WatchKeyboardEngine {
         clearLastCommitted()
 
         if symbol == "'" {
-            // Keep apostrophe flow lightweight (commit active tracking cleanly or append).
-            clearActiveWord()
-            mutateText { $0.append(symbol) }
+            reconcilePreviewedActiveTextBeforeEdit()
+            if !activeTyped.isEmpty {
+                // Keep contractions/possessives together so the suffix isn't decoded as a separate word.
+                activeTaps.append(.zero)
+                activeTyped.append("'")
+                activeUppercaseMask.append(false)
+                mutateText { $0.append("'") }
+                activeWordText = currentActiveSlice()
+                refreshActiveCandidates()
+            } else {
+                clearActiveWord()
+                mutateText { $0.append("'") }
+            }
             return
         }
 
@@ -577,7 +591,7 @@ final class WatchKeyboardEngine {
         }
 
         let tail: String
-        if let sepIdx = previewed.lastIndex(where: { !($0.isASCII && $0.isLetter) }) {
+        if let sepIdx = previewed.lastIndex(where: { !(($0.isASCII && $0.isLetter) || $0 == "'") }) {
             let tailStart = previewed.index(after: sepIdx)
             let advance = previewed.distance(from: previewed.startIndex, to: tailStart)
             if let currentStart = activeStartIndex {

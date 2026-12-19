@@ -266,4 +266,31 @@ final class WatchHexKeyboardTests: XCTestCase {
         XCTAssertTrue(engine.text.hasPrefix("See "), "Expected 'See ' prefix preserved, got '\(engine.text)'")
         XCTAssertFalse(engine.text.lowercased().contains("servo"))
     }
+
+    func testExplicitApostropheKeepsContractionTogetherOnSpaceAndSend() throws {
+        let (engine, geometry) = try makeEngine()
+
+        typeWord("you", into: engine, geometry: geometry)
+        engine.tapSymbol("'")
+        typeWord("ll", into: engine, geometry: geometry)
+        engine.commitSpace()
+        XCTAssertEqual(engine.text, "You'll ")
+
+        typeWord("i", into: engine, geometry: geometry)
+        engine.tapSymbol("'")
+        typeWord("ll", into: engine, geometry: geometry)
+        XCTAssertTrue(engine.finalizePendingWord())
+        XCTAssertEqual(engine.text, "You'll I'll")
+
+        // Backspacing back through the apostrophe keeps the prefix active cleanly.
+        engine.commitSpace()
+        typeWord("you", into: engine, geometry: geometry)
+        engine.tapSymbol("'")
+        typeWord("ll", into: engine, geometry: geometry)
+        engine.backspace()
+        engine.backspace()
+        engine.backspace()
+        engine.commitSpace()
+        XCTAssertEqual(engine.text, "You'll I'll you ")
+    }
 }
