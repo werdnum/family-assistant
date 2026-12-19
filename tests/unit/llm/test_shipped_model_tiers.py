@@ -229,7 +229,7 @@ def test_deep_profiles_run_the_opus_sol_chain(
     }
 
 
-@pytest.mark.parametrize("preset", ["gemini_4_argon", "gemini_4_neon"])
+@pytest.mark.parametrize("preset", ["gemini_4_carbon", "gemini_4_neon"])
 def test_complex_tasks_can_run_the_deep_candidate_presets(
     shipped_config: AppConfig, preset: str
 ) -> None:
@@ -277,19 +277,19 @@ def test_a_profile_inheriting_the_default_tier_keeps_the_default_chain(
     }
 
 
-def test_remaining_gemini_workhorse_surfaces_use_helium_medium(
+def test_remaining_gemini_workhorse_surfaces_use_helium(
     shipped_config: AppConfig,
     provider_api_keys: None,
 ) -> None:
-    """Every Gemini workhorse surface runs Gemini Helium at medium thinking."""
+    """Remaining Gemini workhorse surfaces run Gemini Helium with expected thinking."""
     medium = {"thinking_config": {"thinking_level": "medium"}}
+    minimal = {"thinking_config": {"thinking_level": "minimal"}}
 
-    for entry in (
-        shipped_config.model_routing.classifier,
-        shipped_config.conversation_summaries.model,
-    ):
-        assert entry.model == "gemini-helium"
-        assert entry.llm_parameters == medium
+    assert shipped_config.model_routing.classifier.model == "gemini-helium"
+    assert shipped_config.model_routing.classifier.llm_parameters == medium
+
+    assert shipped_config.conversation_summaries.model.model == "gemini-helium"
+    assert shipped_config.conversation_summaries.model.llm_parameters == minimal
 
     assert shipped_config.tool_call_review is not None
     assert shipped_config.tool_call_review.retry_config is not None
@@ -412,7 +412,7 @@ def test_any_tiered_profile_can_be_pinned_to_a_shipped_preset(
     complex_tasks = shipped_profile(shipped_config, "complex_tasks")
     media_analyst = shipped_profile(shipped_config, "media_analyst")
 
-    assert "gemini_4_argon" in (complex_tasks.delegation_model_tiers or [])
+    assert "gemini_4_neon" in (complex_tasks.delegation_model_tiers or [])
     assert validate_profile_model_tier(complex_tasks, shipped_config.model_tiers)
     assert media_analyst.delegation_model_tiers is None
 
@@ -444,7 +444,7 @@ def test_profiles_share_one_client_per_tier(
     assistant_clients = clients_for("default_assistant")
     complex_clients = clients_for("complex_tasks")
 
-    assert complex_clients["gemini_4_argon"] is assistant_clients["gemini_4_argon"]
+    assert complex_clients["gemini_4_neon"] is assistant_clients["gemini_4_neon"]
     assert complex_clients["deep"] is assistant_clients["deep"]
 
 

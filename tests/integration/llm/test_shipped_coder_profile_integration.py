@@ -192,8 +192,8 @@ async def _run_to_completion(
 @pytest.mark.vcr(before_record_response=sanitize_response)
 @pytest.mark.parametrize(
     ("model_tier", "reasoning_model"),
-    [(None, "gemini-3.8-flash"), ("gemini_4_argon", "gemini-4-argon")],
-    ids=["default", "argon"],
+    [(None, "gemini-3.8-flash"), ("gemini_4_neon", "gemini-4-neon")],
+    ids=["default", "neon"],
 )
 async def test_a_delegated_run_is_reasoned_with_its_tiers_model(
     coder: InteractionsAgentProcessingService,
@@ -202,7 +202,7 @@ async def test_a_delegated_run_is_reasoned_with_its_tiers_model(
     model_tier: str | None,
     reasoning_model: str,
 ) -> None:
-    """The default is Flash; a delegation that asks for Argon is run on Argon."""
+    """The default is Flash; a delegation that asks for Neon is run on Neon."""
     interaction = await _run_to_completion(
         coder, db_engine, model_tier=model_tier, llm_record_mode=llm_record_mode
     )

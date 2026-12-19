@@ -371,12 +371,6 @@ model_tiers:
       # `moonshotai/kimi-k3`, which is what goes on the wire.
       - provider: "openai"
         model: "openrouter/moonshotai/kimi-k3"
-  gemini_4_argon:
-    label: "Gemini 4 Argon"
-    description: "Google's efficient Gemini 4 reasoning model, at its default thinking level."
-    chain:
-      - provider: "google"
-        model: "gemini-4-argon"
   # Google's fast frontier reasoning model, at its default `high` thinking
   # level, at $3 / $15 per million input / output tokens. Trialled as an
   # experiment arm on complex_tasks before it replaces anything.
@@ -404,9 +398,8 @@ model_tiers:
     chain:
       - provider: "google"
         model: "gemini-4-hydrogen"
-  # Carbon spends more thinking per turn than Argon at the same per-token
-  # price, so it is slower and costs more per answer: a choice for the hardest
-  # problems, not a replacement for Argon.
+  # Google's strongest Gemini 4 reasoning model ($4 / $20 per million tokens):
+  # slower and costlier per answer than Neon, chosen for the hardest problems.
   gemini_4_carbon:
     label: "Gemini 4 Carbon"
     description: "Google's strongest Gemini 4 model, at its default thinking level."
@@ -461,14 +454,14 @@ model_routing:
 # is only ever displayed, never read back into a prompt.
 conversation_summaries:
   enabled: true
-  # Helium at medium thinking keeps list labels cheap relative to the
+  # Helium at minimal thinking keeps list labels cheap relative to the
   # conversation.
   model:
     provider: "google"
     model: "gemini-helium"
     llm_parameters:
       thinking_config:
-        thinking_level: "medium"
+        thinking_level: "minimal"
   sweep_interval_minutes: 2
   idle_seconds: 60
   # Conversations quiet for longer than this are not summarized, which also
@@ -1151,7 +1144,7 @@ default_profile_settings:
   # intelligence control's "Specific model" submenu. Auto never routes to these.
   # A profile that names an inline model drops
   # this list, and one that declares its own replaces it.
-  delegation_model_tiers: ["gpt_6_3_astra", "gpt_6_2_sol", "gpt_6_1_terra", "claude_opus_5_5", "claude_sonnet_5_5", "claude_haiku_5_5", "claude_fable_5_2", "kimi_k3", "gemini_4_argon", "gemini_4_carbon", "gemini_4_hydrogen", "gemini_helium", "gemini_4_neon"]
+  delegation_model_tiers: ["gpt_6_3_astra", "gpt_6_2_sol", "gpt_6_1_terra", "claude_opus_5_5", "claude_sonnet_5_5", "claude_haiku_5_5", "claude_fable_5_2", "kimi_k3", "gemini_4_carbon", "gemini_4_hydrogen", "gemini_helium", "gemini_4_neon"]
   processing_config:
     # Inherited by every profile that does not select its own tier or name an
     # inline model.
@@ -1631,10 +1624,10 @@ service_profiles:
     user_selectable: true
     description: "Coding agent. Writes and runs code, works with files, and reads the web to get a self-contained programming or computation task DONE — write and test a script, transform or analyse data, debug a snippet, work out a result — returning the finished output rather than instructions. Runs on the Google Antigravity managed agent in a throwaway Google-hosted Linux sandbox,, so it sees nothing but the text of the request: no notes, calendar, documents, Home Assistant or other Family Assistant tools, and no shared workspace. Attachments you pass are mounted as files in its sandbox under /workspace, so hand it the file rather than pasting the contents; files it saves under /workspace/outputs come back to you as attachments on its result (up to 20 files, 50 MB), so ask for a model, image or document as a file when that is what the user wants. Choose it over spawn_worker when the task needs no files from the shared workspace and you want the result back in the conversation; choose spawn_worker when the agent must read or write shared workspace files, and complex_tasks when the task needs the family's own data. It reasons with a fast, inexpensive model by default; ask for a stronger model_tier only for a problem the default has failed at or is plainly not up to, since it costs many times more."
     # The tier is the model the agent reasons with. Flash is the default
-    # because it is a fraction of Argon's cost and enough for most requests;
-    # Hydrogen, Argon and Neon are a choice someone makes, never Auto's.
-    allowed_model_tiers: ["gemini_3_8_flash", "gemini_4_hydrogen", "gemini_4_argon", "gemini_4_neon"]
-    delegation_model_tiers: ["gemini_4_hydrogen", "gemini_4_argon", "gemini_4_neon"]
+    # because it is cheaper and enough for most requests; Hydrogen and Neon
+    # are a choice someone makes, never Auto's.
+    allowed_model_tiers: ["gemini_3_8_flash", "gemini_4_hydrogen", "gemini_4_neon"]
+    delegation_model_tiers: ["gemini_4_hydrogen", "gemini_4_neon"]
     processing_config:
       model_tier: "gemini_3_8_flash"
       antigravity_config:
@@ -3065,7 +3058,7 @@ service_profiles:
     # The seats. A profile admits presets for itself -- default_assistant's
     # list does not reach here -- and every one is a single model with no
     # fallback, so a seat answers as the model it names or fails visibly.
-    delegation_model_tiers: ["gpt_6_3_astra", "gpt_6_2_sol", "claude_opus_5_5", "claude_fable_5_2", "kimi_k3", "gemini_4_argon", "gemini_4_carbon"]
+    delegation_model_tiers: ["gpt_6_3_astra", "gpt_6_2_sol", "claude_opus_5_5", "claude_fable_5_2", "kimi_k3", "gemini_4_neon", "gemini_4_carbon"]
     tools_policy:
       default_decision: "deny"
       rules:

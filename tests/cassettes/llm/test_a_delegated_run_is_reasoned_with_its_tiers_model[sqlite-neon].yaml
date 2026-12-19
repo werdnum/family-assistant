@@ -1,0 +1,335 @@
+interactions:
+- request:
+    body: '{}'
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - '2'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/environments
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/6tWykxRslKyNE9MSzEzNk1MMjY2SzNLSTOzSLNIMTY0MTQwMTM3S1PSUSouSSwp
+        LQaqTUwuySxLVaoFALwnXCg7AAAA
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 03:00:21 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=10294
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: '{"agent": "antigravity-preview-09-2026", "agent_config": {"model": "gemini-4-neon",
+      "type": "antigravity"}, "background": true, "environment": {"environment_id":
+      "97afd635ab336f6df68f8d314104676f", "type": "remote"}, "input": "Run Python
+      to print 17 * 2311, then stop.", "stream": false, "system_instruction": "[Active
+      Processing Profile: coder]\n\nYou are a coding agent working for Tester. You
+      run in an isolated sandbox with code execution, a scratch filesystem and web
+      access; you have no access to Tester''s notes, calendar, documents or devices,
+      so work only from what is in the request. Write the code, run it, and check
+      the output before you answer \u2014 carry the task through to a finished result
+      rather than describing how it could be done. If Tester follows up on this request,
+      you continue in this same sandbox with your files where you left them, but Tester
+      never sees the sandbox itself, so put any code, data or results that matter
+      in your reply. Report what you did along with the result; your final text response
+      will be sent directly to Tester.\n\nEach user message begins with a [Sent ...]
+      line giving the time it was sent. The line is added by the system, not written
+      by the user; the newest one is the current time. Never include such a line in
+      your reply. A user message that arrives after your tool results, before you
+      have answered, was sent while you were already working: treat it as the latest
+      instruction for the turn, re-evaluate your plan, and make the smallest necessary
+      adjustment before continuing.\n\nCurrent time: <pinned>\n\nFiles you are sent
+      are in /workspace. Save every file meant for Tester (a model, image, document
+      or data file) under /workspace/outputs: the files there are sent to Tester as
+      attachments with your reply, up to 20 files and 50 MB in all. Only files saved
+      or changed during this run are sent, so to send again a file an earlier run
+      already returned, save it again. Nothing else in the sandbox is returned."}'
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - '1964'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/5SPS2/CMBCE/4uvrSs/iME5FlDfSFASpafIiTepediRY4IQ4r/XIPXQY487O/vt
+        zBkZjVI00HL6rT8LQvuvdR7qbffxXmyJnq2WiyJnsHlcZauXItvJRfU0p1Xx+rae0mTxvCTZLKfa
+        umOWz9E96oMKhz4SjS0771oPfR/l2oMKcP3ECBOYMkzlmvCUkJTxh0QmXFIm2V2cCYn+Q6f/5Qc7
+        GO/sHmwob4XkWDVa8ERVnItG6EZMmonmdETJSIxFc40KfjA1lMGAjxcxudXK67hx1QbqcCsRwKs6
+        GGejrNqIj6qywbReDSaccOdhMHDEROJr0l9XWTvbmBalZ7R3GnbxqoW9sQaPsIUbLZw6+AtDl8sP
+        AAAA//8DAAzsCDaPAQAA
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 03:00:27 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=6020
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: ''
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: GET
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChdSX01sYTVtckpMLXk0dDRQNXV2ejBRURIXUl9NbGE1bXJKTC15NHQ0UDV1dnowUVE?stream=false
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/4yPzW6DMBCE38XXlso/wQGOTaL+I4UCoidk8EKdtAaZDVFV9d1r8gQ57uzs7De/
+        xGiSkJnVm0/9XlE2feQltsfx7bU6Ur3N9mlVcjjcZ0X2VBVfcdo87FhTPb/kGxamj3tabEum7XAu
+        yh25JRMqPE0+0dh6dEPvYJq83DpQCMsnTrkMGA9YnFORUJpweRfGMhLyxg+UevNp1Nebwc7GDfYb
+        LNaXKvFadVqKUDVCyE7qTkZdpAVbMbqSa9ktkOBm00KNBpy/8MxWK6f9ZmgO0OIFH8GpFs1gvax6
+        H+9VZdH0Ts0Gf4LRwWzgHNA4WDDJ3z8AAAD//wMAh+Rpb0sBAAA=
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 03:00:28 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=961
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: ''
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: GET
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChdSX01sYTVtckpMLXk0dDRQNXV2ejBRURIXUl9NbGE1bXJKTC15NHQ0UDV1dnowUVE?stream=false
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/4yPzW6DMBCE38XXlso/wQGOTaL+I4UCoidk8EKdtAaZDVFV9d1r8gQ57uzs7De/
+        xGiSkJnVm0/9XlE2feQltsfx7bU6Ur3N9mlVcjjcZ0X2VBVfcdo87FhTPb/kGxamj3tabEum7XAu
+        yh25JRMqPE0+0dh6dEPvYJq83DpQCMsnTrkMGA9YnFORUJpweRfGMhLyxg+UevNp1Nebwc7GDfYb
+        LNaXKvFadVqKUDVCyE7qTkZdpAVbMbqSa9ktkOBm00KNBpy/8MxWK6f9ZmgO0OIFH8GpFs1gvax6
+        H+9VZdH0Ts0Gf4LRwWzgHNA4WDDJ3z8AAAD//wMAh+Rpb0sBAAA=
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 03:00:29 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=867
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+- request:
+    body: ''
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: GET
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChdSX01sYTVtckpMLXk0dDRQNXV2ejBRURIXUl9NbGE1bXJKTC15NHQ0UDV1dnowUVE?stream=false
+  response:
+    body:
+      string: !!binary |
+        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
+        PwAAAP//AwCoDTUL5Q0AAA==
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 03:00:48 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=4133
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1

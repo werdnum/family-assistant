@@ -46,6 +46,7 @@ class ModelPrice:
 # Standard list API prices (USD / 1M tokens) for short-context requests. Used for eval cost
 # comparisons and spend-cap guards, not billing reconciliation.
 MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
+    # $0.75 / $3.75 through 2026-12-31; doubles to $1.50 / $7.50 starting 2027-01-01.
     "gemini-3.8-flash": ModelPrice(
         input_per_m=0.75,
         cached_input_per_m=0.0375,
@@ -66,15 +67,17 @@ MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
         cached_input_per_m=0.15,
         output_per_m=15.00,
     ),
+    # Deprecated Dec 15, 2026: auto-routes to gemini-4-carbon at Carbon rates.
+    # Retained so historical eval JSONL logs still price accurately.
     "gemini-4-argon": ModelPrice(
-        input_per_m=2.00,
-        cached_input_per_m=0.10,
-        output_per_m=12.00,
+        input_per_m=4.00,
+        cached_input_per_m=0.20,
+        output_per_m=20.00,
     ),
     "gemini-4-carbon": ModelPrice(
-        input_per_m=2.00,
-        cached_input_per_m=0.10,
-        output_per_m=12.00,
+        input_per_m=4.00,
+        cached_input_per_m=0.20,
+        output_per_m=20.00,
     ),
     "gpt-6.2-sol": ModelPrice(
         input_per_m=2.00,
@@ -100,11 +103,11 @@ MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
         output_per_m=5.00,
     ),
     "claude-haiku-5-5": ModelPrice(
-        input_per_m=0.80,
-        cached_input_per_m=0.08,
-        output_per_m=4.00,
-        cache_write_per_m=1.00,
-        cache_write_1h_per_m=1.60,
+        input_per_m=0.10,
+        cached_input_per_m=0.01,
+        output_per_m=0.50,
+        cache_write_per_m=0.125,
+        cache_write_1h_per_m=0.20,
     ),
     "claude-sonnet-5-5": ModelPrice(
         input_per_m=2.00,
@@ -114,18 +117,18 @@ MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
         cache_write_1h_per_m=4.00,
     ),
     "claude-opus-5-5": ModelPrice(
-        input_per_m=5.00,
-        cached_input_per_m=0.50,
-        output_per_m=25.00,
-        cache_write_per_m=6.25,
-        cache_write_1h_per_m=10.00,
+        input_per_m=4.00,
+        cached_input_per_m=0.20,
+        output_per_m=20.00,
+        cache_write_per_m=5.00,
+        cache_write_1h_per_m=8.00,
     ),
     "claude-fable-5-2": ModelPrice(
-        input_per_m=15.00,
-        cached_input_per_m=1.50,
-        output_per_m=75.00,
-        cache_write_per_m=18.75,
-        cache_write_1h_per_m=30.00,
+        input_per_m=8.00,
+        cached_input_per_m=0.20,
+        output_per_m=40.00,
+        cache_write_per_m=10.00,
+        cache_write_1h_per_m=16.00,
     ),
 }
 
