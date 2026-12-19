@@ -242,12 +242,12 @@ enum ChatErrorClassifier {
 
     // MARK: - Error inspection
 
-    /// The HTTP status of a `ChatAPIError.server`, or nil for non-HTTP errors.
+    /// The HTTP status of a `ChatAPIError`, or nil for non-HTTP errors.
     static func serverStatusCode(_ error: Error?) -> Int? {
-        guard let error, case ChatAPIError.server(let statusCode, _, _) = error else {
+        guard let apiError = error as? ChatAPIError else {
             return nil
         }
-        return statusCode
+        return apiError.httpStatusCode
     }
 
     /// Whether the error is the terminal auth failure that already latched

@@ -1698,6 +1698,141 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(conversations.map(\.conversationID), ["c1", "c2", "c3", "c4", "c5", "c6"])
     }
 
+    func testAuthorizedGET401RetryPreservesTimeoutAndTimingDelegate() async throws {
+        final class TimingRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ChatRequestTiming] = []
+
+            func append(_ timing: ChatRequestTiming) -> Int {
+                lock.withLock {
+                    items.append(timing)
+                    return items.count
+                }
+            }
+
+            var values: [ChatRequestTiming] {
+                lock.withLock { items }
+            }
+        }
+
+        seedRefreshToken()
+        let recordedTimeoutsLock = NSLock()
+        var recordedTimeouts: [TimeInterval] = []
+        let recordedTimings = TimingRecorder()
+        let messagesRequests = AtomicCounter()
+        let refreshRequests = AtomicCounter()
+
+        ChatMockBackendURLProtocol.respond { request in
+            switch request.url?.path {
+            case "/api/auth/refresh":
+                _ = refreshRequests.increment()
+                return .json(#"{"api_token":"rotated-token","refresh_token":"rotated-refresh","expires_in":7200}"#)
+            case "/api/v1/chat/conversations/web_conv_retry_timeout/messages":
+                recordedTimeoutsLock.withLock {
+                    recordedTimeouts.append(request.timeoutInterval)
+                }
+                if messagesRequests.increment() == 1 {
+                    return .json(#"{"detail":"expired"}"#, statusCode: 401)
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_retry_timeout",
+                      "messages":[],
+                      "count":0,
+                      "total_messages":0,
+                      "has_more_before":false,
+                      "has_more_after":false
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let twoTimingsRecorded = expectation(description: "timing delegate invoked for initial and retry GET")
+        var client = makeClient()
+        client.requestTimingObserver = { timing in
+            if recordedTimings.append(timing) == 2 {
+                twoTimingsRecorded.fulfill()
+            }
+        }
+
+        let response = try await client.getMessagesPage(
+            conversationID: "web_conv_retry_timeout",
+            after: nil,
+            limit: 50,
+            timeout: 5,
+            timedOperation: "messages_poll"
+        )
+
+        await fulfillment(of: [twoTimingsRecorded], timeout: 2)
+
+        XCTAssertEqual(response.conversationID, "web_conv_retry_timeout")
+        XCTAssertEqual(refreshRequests.value, 1)
+        XCTAssertEqual(messagesRequests.value, 2)
+        XCTAssertEqual(
+            recordedTimeoutsLock.withLock { recordedTimeouts },
+            [5, 5],
+            "both the initial request and the 401 retry must keep the 5s timeout"
+        )
+        XCTAssertEqual(recordedTimings.values.map(\.operation), ["messages_poll", "messages_poll"])
+    }
+
+    func testEventStream401And403CaptureRejectedAccessToken() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"detail":"expired"}"#, statusCode: 401)
+        }
+
+        do {
+            _ = try await makeClient().connectEvents(conversationID: "web_conv_401")
+            XCTFail("Expected connectEvents 401 to throw")
+        } catch let error as ChatAPIError {
+            XCTAssertEqual(error.httpStatusCode, 401)
+            XCTAssertEqual(error.rejectedAccessToken, apiToken)
+            XCTAssertEqual(error.errorDescription, "expired")
+        }
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"detail":"forbidden"}"#, statusCode: 403)
+        }
+
+        do {
+            _ = try await makeClient().connectActivityStream()
+            XCTFail("Expected connectActivityStream 403 to throw")
+        } catch let error as ChatAPIError {
+            XCTAssertEqual(error.httpStatusCode, 403)
+            XCTAssertEqual(error.rejectedAccessToken, apiToken)
+            XCTAssertEqual(error.errorDescription, "forbidden")
+        }
+    }
+
+    func testEventStreamDecodesLargeSingleLineToolResultAndMultiByteUTF8() async throws {
+        let largeResult = String(repeating: "x", count: 36_000) + "🎉世界"
+        ChatMockBackendURLProtocol.respond { _ in
+            .text(
+                """
+                event: tool_result
+                data: {"turn_id":"turn-big","tool_call_id":"call-big","result":"\(largeResult)","seq":1}
+
+                event: turn_ended
+                data: {"turn_id":"turn-big","status":"complete","seq":2}
+
+                """
+            )
+        }
+
+        let stream = try await makeClient().subscribeToTurn(conversationID: "web_conv_big", fromSeq: 0)
+        var events: [ChatStreamEvent] = []
+        for try await event in stream {
+            events.append(event)
+        }
+
+        XCTAssertEqual(events.map(\.type), [.toolResult, .turnEnded])
+        XCTAssertEqual(events.first?.toolResult, largeResult)
+    }
+
     private func makeClient() -> ChatAPIClient {
         ChatAPIClient(authManager: makeAuthManager())
     }

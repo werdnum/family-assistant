@@ -5022,6 +5022,129 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
     }
 
+    func testSlowConnectTimeoutsDoNotResetSendStreamResumeBudget() async throws {
+        // A slow pre-connect failure (e.g. a 504 gateway timeout taking longer
+        // than `streamResumeLivenessSeconds`) never established an SSE stream
+        // (`connectedAt == nil`). It must NOT count as a held-open stream and
+        // reset `noProgressResumes` — otherwise repeated slow 504s loop forever.
+        let streamRequests = AtomicCounter()
+        var streamedTurnID = "turn-slow-504"
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                streamedTurnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(
+                    #"{"turn_id":"\#(streamedTurnID)","conversation_id":"web_conv_slow_504","first_seq":0}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_slow_504/messages"):
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_slow_504","messages":[{"internal_id":1,"role":"user","content":"Hi","timestamp":"2026-06-08T12:00:00Z"},{"internal_id":2,"role":"assistant","content":"Recovered after 504s","timestamp":"2026-06-08T12:00:01Z"}],"count":2,"total_messages":2,"has_more_before":false,"has_more_after":false}
+                    """
+                )
+            default:
+                if request.httpMethod == "GET", path == "/api/v1/chat/conversations/web_conv_slow_504/stream" {
+                    let query = Self.queryItems(from: request)
+                    guard query["follow"] == "false" else {
+                        return .text("")
+                    }
+                    _ = streamRequests.increment()
+                    // Exceed `streamResumeLivenessSeconds` (0.02s) before failing
+                    // with 504 so headers never establish a live stream.
+                    Thread.sleep(forTimeInterval: 0.05)
+                    return .json(#"{"detail":"gateway timeout"}"#, statusCode: 504)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_slow_504",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001,
+            maxConsecutiveStreamResumes: 2,
+            streamResumeLivenessSeconds: 0.02
+        )
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        // 1 initial subscribe + 2 no-progress resumes = 3 total attempts, then
+        // gives up and reloads persisted history instead of looping forever.
+        XCTAssertEqual(streamRequests.value, 3)
+        XCTAssertEqual(model.messages.map(\.text), ["Hi", "Recovered after 504s"])
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testSlowConnectTimeoutsDoNotResetFailedSendRecoveryResumeBudget() async throws {
+        // Same liveness guard in `reconcileFailedSend`: slow pre-connect failures
+        // during retry reconciliation must exhaust `maxConsecutiveStreamResumes`
+        // and fall back to history reload instead of resetting the retry budget.
+        let sendStreamRequests = AtomicCounter()
+        var streamedTurnID = "turn-reconcile-504"
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                streamedTurnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(
+                    #"{"turn_id":"\#(streamedTurnID)","conversation_id":"web_conv_reconcile_504","first_seq":0}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_reconcile_504/messages"):
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_reconcile_504","messages":[{"internal_id":1,"role":"user","content":"Hi","timestamp":"2026-06-08T12:00:00Z"},{"internal_id":2,"role":"assistant","content":"Recovered on reconcile","timestamp":"2026-06-08T12:00:01Z"}],"count":2,"total_messages":2,"has_more_before":false,"has_more_after":false}
+                    """
+                )
+            default:
+                if request.httpMethod == "GET", path == "/api/v1/chat/conversations/web_conv_reconcile_504/stream" {
+                    let query = Self.queryItems(from: request)
+                    guard query["follow"] == "false" else {
+                        return .text("")
+                    }
+                    let attempt = sendStreamRequests.increment()
+                    if attempt == 1 {
+                        // Trigger an inline postAccepted failed-send state.
+                        return .json(#"{"detail":"unprocessable"}"#, statusCode: 422)
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                    return .json(#"{"detail":"gateway timeout"}"#, statusCode: 504)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_reconcile_504",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001,
+            maxConsecutiveStreamResumes: 2,
+            streamResumeLivenessSeconds: 0.02
+        )
+        model.draftText = "Hi"
+        await model.sendDraft()
+        await model.sendTaskForTesting?.value
+
+        let failedAssistant = try XCTUnwrap(model.messages.last { $0.role == .assistant })
+        let retryPayload = try XCTUnwrap(model.failedSend(for: failedAssistant))
+        XCTAssertTrue(retryPayload.postAccepted)
+
+        await model.retryFailedSend(turnID: retryPayload.turnID)
+        await model.sendTaskForTesting?.value
+
+        // 1 initial 422 + 1 reconcile initial subscribe + 2 reconcile resumes = 4.
+        XCTAssertEqual(sendStreamRequests.value, 4)
+        XCTAssertTrue(model.messages.contains { $0.text == "Recovered on reconcile" })
+        XCTAssertNil(model.errorMessage)
+    }
+
     func testSend410ReloadsHistoryWithoutError() async throws {
         // The turn's events rotated out of the hub buffer (410). There is nothing
         // to replay, but the reply is durably persisted — reload history rather

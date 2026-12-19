@@ -210,4 +210,82 @@ final class SSEParserTests: XCTestCase {
         XCTAssertEqual(parser.decode(ServerSentEvent(event: "heartbeat", data: "{}")).type, .heartbeat)
         XCTAssertEqual(parser.decode(ServerSentEvent(event: "stream_dropped", data: "{}")).type, .streamDropped)
     }
+
+    func testDataAppendHandlesSplitCRLFAndMixedLineEndings() {
+        let parser = SSEParser()
+        let raw = Data(
+            (
+                "event: text\r\ndata: {\"content\":\"One\"}\r\n\r\n"
+                    + "event: text\r\ndata: {\"content\":\"Two\"}\r\n\n"
+                    + "event: text\ndata: {\"content\":\"Three\"}\n\r\n"
+            ).utf8
+        )
+
+        var events: [ServerSentEvent] = []
+        for byte in raw {
+            events.append(contentsOf: parser.append(Data([byte])))
+        }
+        events.append(contentsOf: parser.flush())
+
+        XCTAssertEqual(events.map { parser.decode($0).text }, ["One", "Two", "Three"])
+    }
+
+    func testDataAppendHandlesSplitMultiByteUTF8AcrossChunkBoundaries() {
+        let parser = SSEParser()
+        let message = "Hello 🎉 世界 café — résumé"
+        let frame = Data("event: text\ndata: {\"content\":\"\(message)\"}\n\n".utf8)
+
+        // Feed 1 byte at a time so every 2-, 3-, and 4-byte UTF-8 sequence is
+        // split across consecutive Data chunks.
+        var events: [ServerSentEvent] = []
+        for index in frame.indices {
+            events.append(contentsOf: parser.append(frame[index ..< frame.index(after: index)]))
+        }
+        events.append(contentsOf: parser.flush())
+
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(parser.decode(events[0]).text, message)
+    }
+
+    func testSmallFramesEmitImmediatelyWithoutExtraBuffering() {
+        let parser = SSEParser()
+
+        XCTAssertTrue(parser.append(Data("event: heartbeat\n".utf8)).isEmpty)
+        XCTAssertTrue(parser.append(Data("data: {}\n".utf8)).isEmpty)
+        let heartbeat = parser.append(Data("\n".utf8))
+        XCTAssertEqual(heartbeat, [ServerSentEvent(event: "heartbeat", data: "{}")])
+
+        // Verify CRLF terminator also emits immediately on the final LF byte.
+        XCTAssertTrue(parser.append(Data("event: text\r\ndata: {\"content\":\"Hi\"}\r\n\r".utf8)).isEmpty)
+        let token = parser.append(Data("\n".utf8))
+        XCTAssertEqual(token.count, 1)
+        XCTAssertEqual(parser.decode(token[0]).text, "Hi")
+    }
+
+    func testLargeEventThroughputAndCorrectnessInSmallChunks() {
+        let parser = SSEParser()
+        // 64 KiB single-line JSON tool result fed in 64-byte chunks (1024+ appends).
+        // With O(N^2) buffer rescanning this did ~64 MiB of work; incremental byte
+        // framing finishes in a few milliseconds.
+        let largePayload = String(repeating: "a", count: 65_536)
+        let raw = Data("event: tool_result\ndata: {\"tool_call_id\":\"call_big\",\"result\":\"\(largePayload)\"}\n\n".utf8)
+
+        let started = Date()
+        var events: [ServerSentEvent] = []
+        var offset = raw.startIndex
+        while offset < raw.endIndex {
+            let end = raw.index(offset, offsetBy: 64, limitedBy: raw.endIndex) ?? raw.endIndex
+            events.append(contentsOf: parser.append(raw[offset..<end]))
+            offset = end
+        }
+        events.append(contentsOf: parser.flush())
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(events.count, 1)
+        let decoded = parser.decode(events[0])
+        XCTAssertEqual(decoded.type, .toolResult)
+        XCTAssertEqual(decoded.toolCallID, "call_big")
+        XCTAssertEqual(decoded.toolResult, largePayload)
+        XCTAssertLessThan(elapsed, 1.0, "64 KiB incremental SSE framing should be O(N) and sub-second")
+    }
 }
