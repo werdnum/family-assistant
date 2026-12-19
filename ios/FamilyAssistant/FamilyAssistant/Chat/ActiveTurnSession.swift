@@ -52,6 +52,16 @@ final class ActiveTurnSession {
     /// is gated on the view model's `currentStreamToken` still matching this.
     let streamToken: UUID
 
+    /// Whether this send originated from a routed prompt (`?q=` / App Intent)
+    /// rather than the composer. Routed prompts never steer a running turn and
+    /// return to `heldRoutedPrompts` if a 409 conflict reports one.
+    let isRouted: Bool
+
+    /// Number of conflict→steer→409→resend hops already spent by this send
+    /// attempt. Caps recovery against older backends that omit `steerable` /
+    /// `X-Steer-Error-Code` so a non-steerable turn can never loop indefinitely.
+    let conflictSteerHopsUsed: Int
+
     init(
         turnID: String,
         conversationID: String,
@@ -62,7 +72,9 @@ final class ActiveTurnSession {
         modelTier: String?,
         previousSummary: ChatConversationSummary?,
         streamToken: UUID,
-        lastAppliedSeq: Int? = nil
+        lastAppliedSeq: Int? = nil,
+        isRouted: Bool = false,
+        conflictSteerHopsUsed: Int = 0
     ) {
         self.turnID = turnID
         self.conversationID = conversationID
@@ -74,5 +86,7 @@ final class ActiveTurnSession {
         self.previousSummary = previousSummary
         self.streamToken = streamToken
         self.lastAppliedSeq = lastAppliedSeq
+        self.isRouted = isRouted
+        self.conflictSteerHopsUsed = conflictSteerHopsUsed
     }
 }

@@ -1534,6 +1534,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
     let firstSeq: Int?
     let latestSeq: Int
     let status: String
+    let steerable: Bool
     let pendingSteers: [ChatPendingSteerInfo]
 
     enum CodingKeys: String, CodingKey {
@@ -1542,6 +1543,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         case firstSeq = "first_seq"
         case latestSeq = "latest_seq"
         case status
+        case steerable
         case pendingSteers = "pending_steers"
     }
 
@@ -1551,6 +1553,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         firstSeq: Int? = nil,
         latestSeq: Int,
         status: String,
+        steerable: Bool = true,
         pendingSteers: [ChatPendingSteerInfo] = []
     ) {
         self.turnID = turnID
@@ -1558,6 +1561,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         self.firstSeq = firstSeq
         self.latestSeq = latestSeq
         self.status = status
+        self.steerable = steerable
         self.pendingSteers = pendingSteers
     }
 
@@ -1568,6 +1572,7 @@ struct ChatActiveTurnInfo: Decodable, Equatable {
         firstSeq = try container.decodeIfPresent(Int.self, forKey: .firstSeq)
         latestSeq = try container.decode(Int.self, forKey: .latestSeq)
         status = try container.decode(String.self, forKey: .status)
+        steerable = try container.decodeIfPresent(Bool.self, forKey: .steerable) ?? true
         pendingSteers = try container.decodeIfPresent([ChatPendingSteerInfo].self, forKey: .pendingSteers) ?? []
     }
 }

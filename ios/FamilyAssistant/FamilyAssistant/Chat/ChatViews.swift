@@ -1216,11 +1216,11 @@ struct ChatMessageListLayoutProbe: View {
 }
 #endif
 
-/// Reports whether the bottom sentinel is actually in the viewport. An eager
-/// child of a `ScrollView` stays mounted when scrolled out of view, so its
-/// appearance alone cannot say the reader is at the bottom; iOS 18's scroll
-/// visibility can. iOS 17 falls back to appearance.
-private struct BottomVisibilityReporter: ViewModifier {
+/// Reports whether a view inside a `ScrollView` is actually in the viewport.
+/// An eager child of a `ScrollView` stays mounted when scrolled out of view, so
+/// its appearance alone cannot prove it is visible; iOS 18's scroll visibility
+/// can. iOS 17 falls back to appearance.
+private struct ScrollViewportVisibilityReporter: ViewModifier {
     let report: ((Bool) -> Void)?
 
     func body(content: Content) -> some View {
@@ -1322,7 +1322,7 @@ struct StickyBottomScroll<Content: View>: View {
                     .accessibilityHidden(true)
                     .onAppear { isNearBottom = true }
                     .onDisappear { isNearBottom = false }
-                    .modifier(BottomVisibilityReporter(report: onNearBottomChange))
+                    .modifier(ScrollViewportVisibilityReporter(report: onNearBottomChange))
             }
             .onAppear {
                 // The list can mount already populated (a restored thread, or
@@ -3982,6 +3982,7 @@ struct QuickAnswerCardView: View {
     let store: HomeThreadsStore
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var isInScrollViewport = false
 
     private var isWorking: Bool { thread.presentationState == .working }
     private var isFailed: Bool { thread.presentationState == .failed }
@@ -4044,14 +4045,23 @@ struct QuickAnswerCardView: View {
                     .strokeBorder(isReplyTarget ? Color.accentColor.opacity(0.5) : Color(.separator))
             }
         }
-        // The answer is read once it is on screen, so the thread doesn't wait
-        // on the user for something they have seen.
+        // The answer is read once it is actually visible in the viewport on an
+        // uncovered, active Home screen, scoped to `latestVisibleMessageID` so
+        // a newer reply arriving later re-triggers if still visible.
+        .modifier(ScrollViewportVisibilityReporter { isInScrollViewport = $0 })
         .task(id: AnswerVisibility(
             unread: thread.unreadCount,
+            hasAnswer: thread.quickAnswer != nil,
+            latestVisibleMessageID: thread.latestVisibleMessageID,
             isWorking: isWorking,
             sceneActive: scenePhase == .active,
-            covered: store.isHomeCoveredBySheet
+            coveredBySheet: store.isHomeCoveredBySheet,
+            coveredByPushed: store.isHomeCoveredByPushedConversation,
+            inViewport: isInScrollViewport
         )) {
+            guard isInScrollViewport else {
+                return
+            }
             await store.answerShown(thread)
         }
     }
@@ -4086,9 +4096,13 @@ struct QuickAnswerCardView: View {
 
     private struct AnswerVisibility: Equatable {
         let unread: Int
+        let hasAnswer: Bool
+        let latestVisibleMessageID: Int?
         let isWorking: Bool
         let sceneActive: Bool
-        let covered: Bool
+        let coveredBySheet: Bool
+        let coveredByPushed: Bool
+        let inViewport: Bool
     }
 }
 
