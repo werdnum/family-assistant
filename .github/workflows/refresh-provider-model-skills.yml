@@ -10,8 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   refresh:
@@ -19,6 +18,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
 
       # Allowed to fail so that a provider whose page moved or whose host is
       # down does not discard the mirrors that did refresh: the pull request
@@ -28,19 +30,41 @@ jobs:
         continue-on-error: true
         run: python scripts/refresh-provider-model-skills.py
 
-      - name: Open refresh pull request
-        env:
-          GH_TOKEN: '${{ github.token }}'
-          REPOSITORY: '${{ github.repository }}'
+      - name: Check for mirror changes
+        id: changes
         run: |-
           if git diff --quiet -- .agents/skills; then
+            echo 'changed=false' >> "${GITHUB_OUTPUT}"
             echo 'Provider model documentation mirrors are current.'
-            exit 0
+          else
+            echo 'changed=true' >> "${GITHUB_OUTPUT}"
           fi
 
+      # Repository settings forbid GITHUB_TOKEN from creating pull requests, and
+      # PRs opened with GITHUB_TOKEN do not trigger CI checks. Minting an App
+      # token from the existing agent App solves both.
+      - name: Mint agent token
+        id: agent
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          app-id: ${{ secrets.AUTOMERGE_REVIEW_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_REVIEW_PRIVATE_KEY }}
+          owner: werdnum
+          repositories: family-assistant
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open refresh pull request
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: '${{ steps.agent.outputs.token }}'
+          REPOSITORY: '${{ github.repository }}'
+        run: |-
           branch='automation/provider-model-skills'
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          gh auth setup-git --hostname github.com
           git switch -c "${branch}"
           git add .agents/skills/*/references/current-models.md
           git commit -m 'Refresh provider model documentation mirrors'
