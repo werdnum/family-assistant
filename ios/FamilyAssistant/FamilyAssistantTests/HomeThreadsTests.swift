@@ -2272,14 +2272,19 @@ final class HomeThreadsTests: XCTestCase {
         await model.bootstrap()
 
         await model.sendPromptInPlace("Book the plumber")
+        // Wait for at least one failed attempt before flipping `accepts`: a
+        // follow-stream 404 catch-up load from `bootstrap()` can overlap
+        // `sendPromptInPlace` and defer the first attempt until it finishes.
+        try await waitUntil { !starts.isEmpty }
+        let failedAttempts = starts.count
         accepts = true
         await model.reloadMessages()
-        try await waitUntil { starts.count == 2 }
-        guard starts.count == 2 else {
+        try await waitUntil { starts.count > failedAttempts && model.heldRoutedPrompts.isEmpty }
+        guard starts.count >= 2 else {
             return
         }
 
-        XCTAssertEqual(starts[0].turnID, starts[1].turnID)
+        XCTAssertEqual(Set(starts.map(\.turnID)).count, 1)
         XCTAssertTrue(model.heldRoutedPrompts.isEmpty)
     }
 
