@@ -359,69 +359,95 @@ final class HomeThreadsStore {
         turnWatches.count
     }
 
-    /// Mark-read requests out for quick answers, so one is not sent twice concurrently.
-    @ObservationIgnored private var markingAnswersRead: Set<String> = []
-    /// Newest visible quick-answer snapshot queued while a mark-read POST for
-    /// the same conversation was already in flight, so a newer message arriving
-    /// mid-request is never dropped.
-    @ObservationIgnored private var pendingAnswerMarkReadByConversationID: [String: ChatThreadSummary] = [:]
+    private final class AnswerMarkReadSlot {
+        private var finished = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func wait() async {
+            guard !finished else {
+                return
+            }
+            await withCheckedContinuation { continuation in
+                if finished {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+
+        func finish() {
+            guard !finished else {
+                return
+            }
+            finished = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+    }
+
+    /// Tail of the per-conversation serialization chain for `answerShown`.
+    /// Each invocation chains behind the previous slot and only clears its own
+    /// tail entry, so SwiftUI `.task(id:)` cancellation of an earlier mark-read
+    /// never wipes a newer visible task's pending work.
+    @ObservationIgnored private var activeAnswerMarkReadTailByConversationID: [String: AnswerMarkReadSlot] = [:]
 
     /// A quick question's answer is on screen: mark its thread read through the
     /// rendered latest visible message ID, so it doesn't wait on the user for
     /// something they have seen. Only while Home is in front and uncovered, and
     /// only once an assistant answer is actually present.
     func answerShown(_ thread: ChatThreadSummary) async {
-        guard canMarkAnswerShown(thread) else {
+        guard !Task.isCancelled, canMarkAnswerShown(thread) else {
             return
         }
         let conversationID = thread.conversationID
-        if markingAnswersRead.contains(conversationID) {
-            if Self.shouldReplacePendingAnswerMarkRead(
-                existing: pendingAnswerMarkReadByConversationID[conversationID],
-                candidate: thread
-            ) {
-                pendingAnswerMarkReadByConversationID[conversationID] = thread
+        let previousSlot = activeAnswerMarkReadTailByConversationID[conversationID]
+        let mySlot = AnswerMarkReadSlot()
+        activeAnswerMarkReadTailByConversationID[conversationID] = mySlot
+        defer {
+            mySlot.finish()
+            if activeAnswerMarkReadTailByConversationID[conversationID] === mySlot {
+                activeAnswerMarkReadTailByConversationID.removeValue(forKey: conversationID)
             }
+        }
+
+        if let previousSlot {
+            await previousSlot.wait()
+        }
+
+        // Re-check cancellation, visibility, and whether an earlier serialized
+        // request already cleared unread state for this target. Always send
+        // `thread.latestVisibleMessageID` (the rendered message passed to
+        // `answerShown`), never substituting a newer, potentially unseen snapshot.
+        guard !Task.isCancelled, canMarkAnswerShown(thread) else {
             return
         }
-        markingAnswersRead.insert(conversationID)
-        defer {
-            markingAnswersRead.remove(conversationID)
-            pendingAnswerMarkReadByConversationID.removeValue(forKey: conversationID)
+        if let current = self.thread(conversationID: conversationID),
+           current.unreadCount == 0,
+           !Self.isNewerMarkReadTarget(thread, than: current)
+        {
+            return
         }
 
-        var currentTarget: ChatThreadSummary? = thread
-        while let target = currentTarget, !Task.isCancelled {
-            guard canMarkAnswerShown(target) else {
+        let markedThrough = thread.latestVisibleMessageID
+        do {
+            let read = try await apiClient.markConversationRead(
+                conversationID: conversationID,
+                throughMessageID: markedThrough
+            )
+            // Guard against a late mark-read response zeroing out a newer reply
+            // that arrived while this POST was in flight.
+            if !isMarkReadResponseStale(for: thread, markedThrough: markedThrough) {
+                applyUnreadCount(read.unreadCount, for: conversationID)
+            }
+        } catch {
+            guard !Self.isCancellation(error) else {
                 return
             }
-            let markedThrough = target.latestVisibleMessageID
-            do {
-                let read = try await apiClient.markConversationRead(
-                    conversationID: conversationID,
-                    throughMessageID: markedThrough
-                )
-                // Guard against a late mark-read response zeroing out a newer reply
-                // that arrived while this POST was in flight.
-                if !isMarkReadResponseStale(for: target, markedThrough: markedThrough) {
-                    applyUnreadCount(read.unreadCount, for: conversationID)
-                }
-            } catch {
-                guard !Self.isCancellation(error) else {
-                    return
-                }
-                errorReporter.report(error, component: "Chat.markAnswerRead")
-                return
-            }
-
-            if let pending = pendingAnswerMarkReadByConversationID.removeValue(forKey: conversationID) {
-                let next = self.thread(conversationID: conversationID) ?? pending
-                if Self.isNewerMarkReadTarget(next, than: target) {
-                    currentTarget = next
-                    continue
-                }
-            }
-            currentTarget = nil
+            errorReporter.report(error, component: "Chat.markAnswerRead")
         }
     }
 
@@ -453,16 +479,6 @@ final class HomeThreadsStore {
             return true
         }
         return false
-    }
-
-    private static func shouldReplacePendingAnswerMarkRead(
-        existing: ChatThreadSummary?,
-        candidate: ChatThreadSummary
-    ) -> Bool {
-        guard let existing else {
-            return true
-        }
-        return isNewerMarkReadTarget(candidate, than: existing)
     }
 
     private static func isNewerMarkReadTarget(

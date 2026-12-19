@@ -16557,6 +16557,55 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertNil(model.failedSends[failedTurnID])
     }
 
+    func testFailedSendWithRunningActiveTurnReplacesFailedBubbleWithoutDuplicatingAssistant() async throws {
+        let postedTurnID = AtomicString()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                postedTurnID.set(payload["turn_id"] as? String)
+                return .json(#"{"detail":"gateway timeout after server accepted turn"}"#, statusCode: 504)
+            case ("GET", "/api/v1/chat/conversations/web_conv_running_recovery/messages"):
+                let turnID = postedTurnID.value ?? "missing"
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_running_recovery",
+                      "messages":[
+                        {"internal_id":20,"role":"user","content":"Recovering turn","timestamp":"2026-08-01T12:00:00Z","turn_id":"\(turnID)"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false,
+                      "active_turns":[
+                        {"turn_id":"\(turnID)","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}
+                      ]
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_running_recovery")
+        model.draftText = "Recovering turn"
+        await model.sendDraft()
+        try await waitUntil { !model.failedSends.isEmpty && !model.isStreaming }
+        let failedTurnID = try XCTUnwrap(postedTurnID.value)
+
+        await model.loadMessages()
+
+        let assistantBubbles = model.messages.filter { $0.role == .assistant && $0.turnID == failedTurnID }
+        XCTAssertEqual(
+            assistantBubbles.count,
+            1,
+            "Reloading a user-only history with a running active_turn must replace the failed placeholder with a single live-follow bubble."
+        )
+        XCTAssertTrue(assistantBubbles.first?.id.hasPrefix("local_follow_") == true)
+        XCTAssertFalse(model.messages.contains(where: { $0.id.hasPrefix("local_assistant_") && $0.turnID == failedTurnID }))
+        XCTAssertNil(model.failedSends[failedTurnID])
+    }
+
     private func waitUntil(
         timeout: TimeInterval = 4,
         predicate: @escaping @MainActor () -> Bool

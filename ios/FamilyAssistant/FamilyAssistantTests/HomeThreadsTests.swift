@@ -3715,19 +3715,107 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertEqual(thread11.unreadCount, 1)
 
         // Request mark-read for message 11 while message 10's POST is still in flight.
-        await store.answerShown(thread11)
+        let markTask11 = Task { await store.answerShown(thread11) }
+        await Task.yield()
         XCTAssertEqual(markReadPayloads.values.count, 1)
 
-        // Finishing message 10's POST must automatically drain the queued mark-read for message 11.
+        // Finishing message 10's POST lets serialized task 11 send mark-read for message 11.
         firstReadInFlight.finish()
         await markTask10.value
+        await markTask11.value
 
         XCTAssertEqual(
             markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
             [10, 11],
-            "A newer visible answer requested while a prior mark-read is in flight must be drained after it completes."
+            "A newer visible answer requested while a prior mark-read is in flight must be sent once the prior request finishes."
         )
         XCTAssertEqual(store.thread(conversationID: "t-drain")?.unreadCount, 0)
+    }
+
+    func testAnswerShownCancellationOfOlderTaskStillMarksNewerVisibleAnswerReadWithoutSubstitutingUnseenSnapshot() async throws {
+        let firstReadInFlight = HangingStream()
+        defer { firstReadInFlight.finish() }
+        let firstReadStarted = LockedFlag()
+        let latestServerMessageID = LockedInt(10)
+        let markReadPayloads = LockedPayloads()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/conversations/t-cancel/read" {
+                let body = Self.jsonObject(of: request)
+                markReadPayloads.append(body)
+                if markReadPayloads.values.count == 1 {
+                    firstReadStarted.set()
+                    return .hangingStream(#"{"conversation_id":"t-cancel","unread_count":0}"#, controller: firstReadInFlight)
+                }
+                return .json(#"{"conversation_id":"t-cancel","unread_count":0}"#)
+            }
+            if path == "/api/v1/chat/home/threads" {
+                let latestID = latestServerMessageID.value
+                return .json("""
+                {"home_conversation_id":"home","threads":[
+                  \(self.threadJSON(
+                      id: "t-cancel",
+                      state: "waiting",
+                      preview: "Answer \(latestID)",
+                      extra: #","one_shot":true,"unread_count":1,"preview_role":"assistant","latest_visible_message_id":\#(latestID)"#
+                  ))
+                ]}
+                """)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let store = makeStore()
+        store.homeIsInFront = { true }
+        let refreshed10 = await store.refreshThreads()
+        XCTAssertTrue(refreshed10)
+        let thread10 = try XCTUnwrap(store.thread(conversationID: "t-cancel"))
+        XCTAssertEqual(thread10.latestVisibleMessageID, 10)
+
+        let markTask10 = Task { await store.answerShown(thread10) }
+        try await waitUntil { firstReadStarted.isSet }
+
+        latestServerMessageID.set(11)
+        let refreshed11 = await store.refreshThreads()
+        XCTAssertTrue(refreshed11)
+        let thread11 = try XCTUnwrap(store.thread(conversationID: "t-cancel"))
+        XCTAssertEqual(thread11.latestVisibleMessageID, 11)
+
+        // Simulate SwiftUI `.task(id:)` cancelling task 10 and immediately starting task 11
+        // before task 10's cancelled POST has finished unwinding.
+        markTask10.cancel()
+        let markTask11 = Task { await store.answerShown(thread11) }
+        await Task.yield()
+
+        // Also advance the store to an unseen message 12 while task 11 is queued behind task 10:
+        // task 11 must still send through_message_id=11 (what was actually visible), not 12!
+        latestServerMessageID.set(12)
+        let refreshed12 = await store.refreshThreads()
+        XCTAssertTrue(refreshed12)
+
+        firstReadInFlight.finish()
+        await markTask10.value
+        await markTask11.value
+
+        XCTAssertEqual(
+            markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
+            [10, 11],
+            "Cancelling task 10 must not drop task 11, and task 11 must send its own visible message ID (11) rather than an unseen store snapshot (12)."
+        )
+        XCTAssertEqual(
+            store.thread(conversationID: "t-cancel")?.unreadCount,
+            1,
+            "Marking message 11 read must not zero unreadCount while unseen message 12 is already in the store."
+        )
+
+        // Now message 12 itself becomes visible -> mark-read sends 12 and clears unreadCount to 0.
+        let thread12 = try XCTUnwrap(store.thread(conversationID: "t-cancel"))
+        await store.answerShown(thread12)
+        XCTAssertEqual(
+            markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
+            [10, 11, 12]
+        )
+        XCTAssertEqual(store.thread(conversationID: "t-cancel")?.unreadCount, 0)
     }
 
     func testWatchTurnEndDefersAckUntilRefreshThreadsSucceeds() async throws {
@@ -3828,5 +3916,22 @@ private final class LockedStrings: @unchecked Sendable {
 
     func reset() {
         lock.withLock { stored.removeAll() }
+    }
+}
+
+private final class LockedInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Int
+
+    init(_ initial: Int) {
+        stored = initial
+    }
+
+    var value: Int {
+        lock.withLock { stored }
+    }
+
+    func set(_ newValue: Int) {
+        lock.withLock { stored = newValue }
     }
 }

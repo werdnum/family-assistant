@@ -1872,11 +1872,16 @@ final class ChatViewModel {
             hasMoreEarlierMessagesOnServer = response.hasMoreBefore
             persistedBackendMessages = response.messages
             oldestLoadedPersistedMessageID = persistedBackendMessages.compactMap { Int($0.internalID) }.first
+            let runningTurnIDs = Self.runningTurnIDs(in: effectiveActiveTurns)
             let rendered = Self.renderMessages(
                 from: persistedBackendMessages,
-                runningTurnIDs: Self.runningTurnIDs(in: effectiveActiveTurns)
+                runningTurnIDs: runningTurnIDs
             )
-            let combined = withLiveFollowBubbles(rendered, conversationID: id)
+            let combined = withLiveFollowBubbles(
+                rendered,
+                conversationID: id,
+                runningTurnIDs: runningTurnIDs
+            )
             reconcileUserQuestions(from: combined, authoritative: rendered, replace: true)
             replaceMessagesPreservingPagedBackWindow(combined)
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
@@ -2011,6 +2016,12 @@ final class ChatViewModel {
             if endedTurnIDs.contains(turn.turnID) {
                 endedTurnIDs.remove(turn.turnID)
             }
+            // If this turn previously failed locally before the server reported
+            // it running (e.g. POST timed out after server acceptance), retire
+            // its failed placeholder/retry state before attaching live-follow so
+            // the turn never renders duplicate assistant bubbles.
+            failedSends.removeValue(forKey: turn.turnID)
+            messages.removeAll { $0.id.hasPrefix("local_assistant_") && $0.turnID == turn.turnID }
             _ = makeLiveFollowBubble(for: turn.turnID)
         }
         // Hydrate any steering messages queued server-side on running turns so
@@ -2294,11 +2305,19 @@ final class ChatViewModel {
     /// the same turn is kept before its assistant bubble even when its timestamp
     /// is newer because it arrived after the first token. The index tiebreaker
     /// keeps a stable order for equal timestamps (preserving backend order).
-    private func withLiveFollowBubbles(_ base: [ChatMessage], conversationID id: String) -> [ChatMessage] {
+    private func withLiveFollowBubbles(
+        _ base: [ChatMessage],
+        conversationID id: String,
+        runningTurnIDs: Set<String> = []
+    ) -> [ChatMessage] {
         reconcileLiveFollowBubbles(against: base)
         let heldMessages = heldLocalUserInputEchoes(against: base)
             + heldLiveFollowBubbles()
-            + reconcileAndHoldFailedSendBubbles(against: base, conversationID: id)
+            + reconcileAndHoldFailedSendBubbles(
+                against: base,
+                conversationID: id,
+                runningTurnIDs: runningTurnIDs
+            )
         guard !heldMessages.isEmpty else {
             return base
         }
@@ -2335,7 +2354,8 @@ final class ChatViewModel {
     /// its Retry affordance (`failedSends[turnID]`).
     private func reconcileAndHoldFailedSendBubbles(
         against persisted: [ChatMessage],
-        conversationID id: String
+        conversationID id: String,
+        runningTurnIDs: Set<String>
     ) -> [ChatMessage] {
         guard !failedSends.isEmpty else {
             return []
@@ -2355,13 +2375,16 @@ final class ChatViewModel {
                 .filter { $0.id.hasPrefix("msg_") && $0.role == .assistant && $0.status == .failed }
                 .compactMap(\.turnID)
         )
-        for (turnID, failed) in failedSends
-            where failed.conversationID == id
-                && !failed.postAccepted
+        let activeRunningTurnIDs = runningTurnIDs
+            .union(liveFollowBubbleByTurnID.keys)
+        for (turnID, failed) in failedSends where failed.conversationID == id {
+            let isActivelyRunning = activeRunningTurnIDs.contains(turnID)
+            let hasAuthoritativeAssistant = !failed.postAccepted
                 && persistedAssistantTurnIDs.contains(turnID)
                 && !persistedFailedAssistantTurnIDs.contains(turnID)
-        {
-            failedSends.removeValue(forKey: turnID)
+            if isActivelyRunning || hasAuthoritativeAssistant {
+                failedSends.removeValue(forKey: turnID)
+            }
         }
         let activeFailedTurnIDs = Set(
             failedSends.values
@@ -2385,7 +2408,7 @@ final class ChatViewModel {
             }
             if message.role == .assistant {
                 return !persistedAssistantTurnIDs.contains(turnID)
-                    && liveFollowBubbleByTurnID[turnID] == nil
+                    && !activeRunningTurnIDs.contains(turnID)
             }
             return false
         }
@@ -2546,7 +2569,9 @@ final class ChatViewModel {
             ).map { Self.reconcilingToolCalls(in: $0, with: renderedByID[$0.id]) }
             let existingIDs = Set(merged.map(\.id))
             merged.append(contentsOf: renderedAll.filter { !existingIDs.contains($0.id) })
-            replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(merged, conversationID: id))
+            replaceMessagesPreservingPagedBackWindow(
+                withLiveFollowBubbles(merged, conversationID: id, runningTurnIDs: runningIDs)
+            )
             let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
             await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
             persistedMessagesConversationID = id
