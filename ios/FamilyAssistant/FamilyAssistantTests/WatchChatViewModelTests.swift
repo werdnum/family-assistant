@@ -119,19 +119,115 @@ final class WatchChatViewModelTests: XCTestCase {
         XCTAssertNotNil(model.errorMessage)
     }
 
-    func testTurnAlreadyRunningSteersExistingTurn() async {
+    func testTurnAlreadyRunningSteersAndReattaches() async {
         let api = FakeWatchChatAPI()
         api.homeResponse = ChatHomeResponse(enabled: false, conversationID: nil)
         api.startTurnError = ChatAPIError.turnAlreadyRunning(activeTurnID: "running_turn_1")
+        api.activeTurnsByConversation["web_conv_9"] = [
+            [
+                "turn_id": "running_turn_1",
+                "started_at": "2026-12-19T10:00:00Z",
+                "latest_seq": 3,
+                "status": "running",
+            ],
+        ]
+        api.streamEvents = [
+            streamEvent(.text, turnID: "running_turn_1", seq: 3, text: "Updated for Friday."),
+            streamEvent(.turnEnded, turnID: "running_turn_1", seq: 4, status: "completed"),
+        ]
 
         let model = WatchChatViewModel(api: api)
         await model.openConversation(id: "web_conv_9", title: "Chat", profileID: "default_assistant")
         model.draft = "Actually check Friday instead"
         await model.sendDraft()
+        await model.waitForActiveStream()
 
         XCTAssertEqual(api.steeredTurns.count, 1)
         XCTAssertEqual(api.steeredTurns.first?.turnID, "running_turn_1")
         XCTAssertEqual(api.steeredTurns.first?.prompt, "Actually check Friday instead")
+        XCTAssertEqual(api.subscribeFromSeqs, [3])
+        XCTAssertEqual(api.acknowledgedSeqs.first?.seq, 4)
+        XCTAssertFalse(model.isStreaming)
+    }
+
+    func testOpeningThreadWithRunningTurnAttachesStreamAndReceivesReply() async {
+        let api = FakeWatchChatAPI()
+        api.homeResponse = ChatHomeResponse(enabled: true, conversationID: "home_1")
+        let workingThread = makeThread(id: "thread_work", title: "Research", state: .working, unreadCount: 0)
+        api.threadsResponse = ChatHomeThreadsResponse(homeConversationID: "home_1", threads: [workingThread])
+        api.messagesJSONByConversation["thread_work"] = [
+            messageJSON(id: "10", role: .user, text: "Check flights"),
+        ]
+        api.activeTurnsByConversation["thread_work"] = [
+            [
+                "turn_id": "turn_remote",
+                "started_at": "2026-12-19T10:00:00Z",
+                "latest_seq": 5,
+                "status": "running",
+            ],
+        ]
+        api.streamHandler = { _, _ in
+            api.activeTurnsByConversation["thread_work"] = []
+            api.messagesJSONByConversation["thread_work"] = [
+                self.messageJSON(id: "10", role: .user, text: "Check flights"),
+                self.messageJSON(id: "11", role: .assistant, text: "Found two non-stop flights."),
+            ]
+            return [
+                self.streamEvent(.text, turnID: "turn_remote", seq: 5, text: "Found two "),
+                self.streamEvent(.text, turnID: "turn_remote", seq: 6, text: "non-stop flights."),
+                self.streamEvent(.turnEnded, turnID: "turn_remote", seq: 7, status: "completed"),
+            ]
+        }
+
+        let model = WatchChatViewModel(api: api)
+        await model.loadIfNeeded()
+        await model.openThread(workingThread)
+
+        XCTAssertTrue(model.isStreaming)
+        XCTAssertEqual(model.activeTurnID, "turn_remote")
+
+        await model.waitForActiveStream()
+
+        XCTAssertFalse(model.isStreaming)
+        XCTAssertNil(model.activeTurnID)
+        XCTAssertEqual(api.subscribeFromSeqs, [5])
+        XCTAssertEqual(model.messages.last?.text, "Found two non-stop flights.")
+    }
+
+    func testReturningToWatchStartedConversationReattachesToRunningTurn() async {
+        let api = FakeWatchChatAPI()
+        api.homeResponse = ChatHomeResponse(enabled: true, conversationID: "home_1")
+        let threadA = makeThread(id: "thread_a", title: "Thread A", state: .working)
+        let threadB = makeThread(id: "thread_b", title: "Thread B", state: .waiting)
+        api.threadsResponse = ChatHomeThreadsResponse(homeConversationID: "home_1", threads: [threadA, threadB])
+        api.activeTurnsByConversation["thread_a"] = [
+            [
+                "turn_id": "turn_a",
+                "started_at": "2026-12-19T10:00:00Z",
+                "latest_seq": 2,
+                "status": "running",
+            ],
+        ]
+        api.streamHandler = { _, _ in
+            api.activeTurnsByConversation["thread_a"] = []
+            api.messagesJSONByConversation["thread_a"] = [
+                self.messageJSON(id: "20", role: .user, text: "Question A"),
+                self.messageJSON(id: "21", role: .assistant, text: "Answer A"),
+            ]
+            return [
+                self.streamEvent(.text, turnID: "turn_a", seq: 2, text: "Answer A"),
+                self.streamEvent(.turnEnded, turnID: "turn_a", seq: 3, status: "completed"),
+            ]
+        }
+
+        let model = WatchChatViewModel(api: api)
+        await model.loadIfNeeded()
+        await model.openThread(threadB)
+        await model.openThread(threadA)
+        await model.waitForActiveStream()
+
+        XCTAssertEqual(api.subscribeFromSeqs, [2])
+        XCTAssertEqual(model.messages.last?.text, "Answer A")
     }
 
     func testToolConfirmationCanBeApprovedDuringTurn() async {
@@ -313,11 +409,13 @@ private final class FakeWatchChatAPI: WatchChatAPIService {
     var threadsResponse = ChatHomeThreadsResponse(homeConversationID: nil, threads: [])
     var ordinaryConversations: [ChatConversationSummary] = []
     var messagesJSONByConversation: [String: [[String: Any]]] = [:]
+    var activeTurnsByConversation: [String: [[String: Any]]] = [:]
     var startThreadResult: ChatStartThreadResult?
     var startTurnResult: ChatTurnStart?
     var startTurnError: Error?
     var streamEvents: [ChatStreamEvent] = []
     var streamSequences: [[ChatStreamEvent]] = []
+    var streamHandler: ((String, Int) -> [ChatStreamEvent])?
 
     var getHomeCallCount = 0
     var startedTurns: [(turnID: String, prompt: String, conversationID: String)] = []
@@ -346,11 +444,13 @@ private final class FakeWatchChatAPI: WatchChatAPIService {
         limit _: Int
     ) async throws -> ChatConversationMessagesResponse {
         let rows = messagesJSONByConversation[conversationID] ?? []
+        let activeTurns = activeTurnsByConversation[conversationID] ?? []
         var payload: [String: Any] = [
             "conversation_id": conversationID,
             "messages": rows,
             "count": rows.count,
             "total_messages": rows.count,
+            "active_turns": activeTurns,
             "conversation_kind": conversationID == homeResponse.conversationID ? "home" : "thread",
             "latest_user_profile_id": "default_assistant",
         ]
@@ -407,13 +507,15 @@ private final class FakeWatchChatAPI: WatchChatAPIService {
     }
 
     func subscribeToTurn(
-        conversationID _: String,
+        conversationID: String,
         fromSeq: Int,
         ackSeq _: Int?,
         eventTypes _: [String]?
     ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
         subscribeFromSeqs.append(fromSeq)
-        let batch: [ChatStreamEvent] = if !streamSequences.isEmpty {
+        let batch: [ChatStreamEvent] = if let streamHandler {
+            streamHandler(conversationID, fromSeq)
+        } else if !streamSequences.isEmpty {
             streamSequences.removeFirst()
         } else {
             streamEvents

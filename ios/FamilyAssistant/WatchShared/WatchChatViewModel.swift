@@ -108,7 +108,8 @@ final class WatchChatViewModel {
     @ObservationIgnored var onCompletedReply: (@MainActor (String) -> Void)?
 
     @ObservationIgnored private let api: WatchChatAPIService
-    @ObservationIgnored private var activeTurnID: String?
+    @ObservationIgnored private(set) var activeTurnID: String?
+    @ObservationIgnored private var activeStreamID: UUID?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var hasLoadedOnce = false
 
@@ -259,7 +260,11 @@ final class WatchChatViewModel {
         await loadMessages(for: id, markRead: true)
     }
 
-    func loadMessages(for conversationID: String, markRead: Bool) async {
+    func loadMessages(
+        for conversationID: String,
+        markRead: Bool,
+        attachActiveTurns: Bool = true
+    ) async {
         do {
             let response = try await api.getMessages(
                 conversationID: conversationID,
@@ -296,10 +301,18 @@ final class WatchChatViewModel {
                     }
                 }
             }
+
+            if attachActiveTurns {
+                attachToRunningTurnIfNeeded(in: response.activeTurns, conversationID: conversationID)
+            }
         } catch {
             guard !Task.isCancelled, activeConversationID == conversationID else { return }
             errorMessage = error.localizedDescription
         }
+    }
+
+    func waitForActiveStream() async {
+        await streamTask?.value
     }
 
     func sendDraft() async {
@@ -417,14 +430,14 @@ final class WatchChatViewModel {
             upsertThread(result.thread)
 
             if let turn = result.turn, !turn.alreadyComplete {
-                await runStreamLoop(
+                await startStreamingTurn(
                     conversationID: result.thread.conversationID,
                     turnID: turn.turnID,
                     fromSeq: turn.firstSeq,
                     assistantMessageID: assistantMessageID
-                )
+                ).value
             } else {
-                await loadMessages(for: result.thread.conversationID, markRead: true)
+                await loadMessages(for: result.thread.conversationID, markRead: true, attachActiveTurns: false)
                 await refreshLists()
             }
         } catch {
@@ -461,20 +474,21 @@ final class WatchChatViewModel {
             activeConversationID = start.conversationID
 
             if start.alreadyComplete {
-                await loadMessages(for: start.conversationID, markRead: true)
+                await loadMessages(for: start.conversationID, markRead: true, attachActiveTurns: false)
                 await refreshLists()
             } else {
-                await runStreamLoop(
+                await startStreamingTurn(
                     conversationID: start.conversationID,
                     turnID: turnID,
                     fromSeq: start.firstSeq,
                     assistantMessageID: assistantMessageID
-                )
+                ).value
             }
         } catch ChatAPIError.turnAlreadyRunning(let runningTurnID) {
             isSending = false
             messages.removeAll { $0.id == assistantMessageID }
             await steerRunningTurn(prompt: prompt, turnID: runningTurnID, conversationID: targetConversationID)
+            await loadMessages(for: targetConversationID, markRead: true, attachActiveTurns: true)
         } catch {
             isSending = false
             if wasUnassigned {
@@ -502,29 +516,73 @@ final class WatchChatViewModel {
         }
     }
 
-    private func runStreamLoop(
+    private func attachToRunningTurnIfNeeded(
+        in activeTurns: [ChatActiveTurnInfo],
+        conversationID: String
+    ) {
+        guard let runningTurn = activeTurns
+            .filter({ $0.status == "running" })
+            .max(by: { $0.startedAt < $1.startedAt })
+        else {
+            return
+        }
+        if isStreaming, activeTurnID == runningTurn.turnID, streamTask != nil {
+            return
+        }
+        let assistantMessageID = "local_assistant_\(runningTurn.turnID)"
+        if !messages.contains(where: { $0.id == assistantMessageID }) {
+            messages.append(WatchChatMessage(
+                id: assistantMessageID,
+                role: .assistant,
+                text: "",
+                timestamp: runningTurn.startedAt,
+                isStreaming: true,
+                turnID: runningTurn.turnID
+            ))
+        }
+        let resumeSeq = runningTurn.firstSeq ?? max(0, runningTurn.latestSeq)
+        _ = startStreamingTurn(
+            conversationID: conversationID,
+            turnID: runningTurn.turnID,
+            fromSeq: resumeSeq,
+            assistantMessageID: assistantMessageID
+        )
+    }
+
+    @discardableResult
+    private func startStreamingTurn(
         conversationID: String,
         turnID: String,
         fromSeq: Int,
         assistantMessageID: String
-    ) async {
+    ) -> Task<Void, Never> {
+        streamTask?.cancel()
+        let streamID = UUID()
+        activeStreamID = streamID
         isStreaming = true
         activeTurnID = turnID
         activeToolLabel = nil
-        defer {
-            isStreaming = false
-            activeTurnID = nil
-            activeToolLabel = nil
-            streamTask = nil
-        }
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.activeStreamID == streamID {
+                    self.isStreaming = false
+                    self.activeTurnID = nil
+                    self.activeToolLabel = nil
+                    self.activeStreamID = nil
+                    self.streamTask = nil
+                }
+            }
+
             var highestSeq = fromSeq - 1
             var retries = 0
             var reachedTurnEnd = false
 
-            while !reachedTurnEnd && !Task.isCancelled && self.activeConversationID == conversationID {
+            while !reachedTurnEnd && !Task.isCancelled
+                && self.activeConversationID == conversationID
+                && self.activeStreamID == streamID
+            {
                 let nextSeq = max(fromSeq, highestSeq + 1)
                 let ack = highestSeq >= fromSeq ? highestSeq : nil
                 var sawStreamDrop = false
@@ -537,7 +595,9 @@ final class WatchChatViewModel {
                         eventTypes: nil
                     )
                     for try await event in events {
-                        if Task.isCancelled || self.activeConversationID != conversationID {
+                        if Task.isCancelled || self.activeConversationID != conversationID
+                            || self.activeStreamID != streamID
+                        {
                             break
                         }
                         if let seq = event.seq {
@@ -592,7 +652,9 @@ final class WatchChatViewModel {
                         break
                     }
                 } catch {
-                    if Task.isCancelled || self.activeConversationID != conversationID {
+                    if Task.isCancelled || self.activeConversationID != conversationID
+                        || self.activeStreamID != streamID
+                    {
                         break
                     }
                     if retries >= Self.maxStreamRetries {
@@ -609,23 +671,33 @@ final class WatchChatViewModel {
                     try? await Task.sleep(for: .milliseconds(300))
                 }
             }
+
+            guard !Task.isCancelled, self.activeConversationID == conversationID,
+                  self.activeStreamID == streamID
+            else {
+                return
+            }
+
+            let streamedText = self.messages.first(where: { $0.id == assistantMessageID })?.text ?? ""
+            self.markAssistantFinished(messageID: assistantMessageID)
+            self.isStreaming = false
+            self.activeTurnID = nil
+            self.activeToolLabel = nil
+            self.activeStreamID = nil
+            self.streamTask = nil
+
+            await self.loadMessages(for: conversationID, markRead: true, attachActiveTurns: false)
+            await self.refreshLists()
+
+            let finalReply = self.latestAssistantReply(forTurnID: turnID) ?? streamedText
+            let trimmedReply = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedReply.isEmpty {
+                self.onCompletedReply?(trimmedReply)
+            }
         }
 
         streamTask = task
-        await task.value
-
-        guard !Task.isCancelled, activeConversationID == conversationID else { return }
-
-        let streamedText = messages.first(where: { $0.id == assistantMessageID })?.text ?? ""
-        markAssistantFinished(messageID: assistantMessageID)
-        await loadMessages(for: conversationID, markRead: true)
-        await refreshLists()
-
-        let finalReply = latestAssistantReply(forTurnID: turnID) ?? streamedText
-        let trimmedReply = finalReply.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedReply.isEmpty {
-            onCompletedReply?(trimmedReply)
-        }
+        return task
     }
 
     private func appendAssistantDelta(_ delta: String, messageID: String) {
@@ -662,6 +734,7 @@ final class WatchChatViewModel {
     }
 
     private func cancelLocalStreamTracking() {
+        activeStreamID = nil
         streamTask?.cancel()
         streamTask = nil
         isStreaming = false
