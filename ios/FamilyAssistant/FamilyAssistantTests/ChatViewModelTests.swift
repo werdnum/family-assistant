@@ -15047,6 +15047,202 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    func testDelayedFullLoadDoesNotEraseCompletedReplyMergedAfterTurnEnded() async throws {
+        // P2 #1 (full-load variant): on a conversation with no prior persisted
+        // timestamp, `applyMessagesSnapshot` falls back to full `loadMessages`.
+        // If that full load is delayed while `turn_ended` + follow-stream merge
+        // applies the completed reply, the stale full load returning later must
+        // NOT overwrite and erase the completed reply.
+        let staleLoadEntered = expectation(description: "delayed full load entered")
+        let releaseStaleLoad = DispatchSemaphore(value: 0)
+        defer { releaseStaleLoad.signal() }
+        let fullLoadCount = AtomicCounter()
+        let followStream = HangingStream()
+        defer { followStream.finish() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_empty_stale/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_empty_stale/messages"):
+                let call = fullLoadCount.increment()
+                if call == 1 {
+                    // Initial selectConversation load: empty conversation (no persisted timestamp yet).
+                    return .json(
+                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if call == 2 {
+                    // Initial follow-connect catch-up: still empty.
+                    return .json(
+                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if call == 3 {
+                    // Delayed resync snapshot (falls back to full loadMessages because no
+                    // persisted timestamp exists yet): hold open until after turn_ended merges.
+                    staleLoadEntered.fulfill()
+                    _ = releaseStaleLoad.wait(timeout: .now() + 5)
+                    return .json(
+                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[{"turn_id":"turn-empty","status":"running","pending_steers":[]}]}"#
+                    )
+                }
+                // Follow-stream `turn_ended` merge loads the completed reply.
+                return .json(
+                    """
+                    {
+                      "conversation_id": "web_conv_empty_stale",
+                      "messages": [
+                        {"internal_id": 10, "role": "user", "content": "Hello", "timestamp": "2026-06-08T12:00:00Z", "turn_id": "turn-empty"},
+                        {"internal_id": 11, "role": "assistant", "content": "Completed reply", "timestamp": "2026-06-08T12:00:05Z", "turn_id": "turn-empty"}
+                      ],
+                      "count": 2,
+                      "total_messages": 2,
+                      "has_more_before": false,
+                      "has_more_after": false,
+                      "active_turns": []
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_empty_stale", role: .pushed)
+        await model.selectConversation("web_conv_empty_stale")
+        try await waitUntil { fullLoadCount.value >= 2 }
+        XCTAssertTrue(model.messages.isEmpty)
+
+        let delayedSnapshot = Task {
+            await model.applyMessagesSnapshot(conversationID: "web_conv_empty_stale")
+        }
+        await fulfillment(of: [staleLoadEntered], timeout: 5)
+
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-empty",
+            seq: 5,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "completed"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_empty_stale",
+            generation: model.syncCoordinator.followGeneration
+        )
+        XCTAssertEqual(model.messages.map(\.text), ["Hello", "Completed reply"])
+
+        releaseStaleLoad.signal()
+        await delayedSnapshot.value
+
+        XCTAssertEqual(
+            model.messages.map(\.text),
+            ["Hello", "Completed reply"],
+            "Delayed full loadMessages must not erase a newer completed reply already applied."
+        )
+        XCTAssertFalse(model.messages.contains { $0.id.hasPrefix("local_follow_") })
+    }
+
+    func testExplicitTierSelectionBeforeInitialMessagesLoadIsNotOverwrittenByHistoryAdoption() async throws {
+        // P2 #5 (profiles-first variant): when profiles arrive before initial
+        // loadMessages finishes, an explicit user tier selection made during
+        // that window must NOT be overwritten when loadMessages calls
+        // adoptConversationModelTier().
+        let messagesEntered = expectation(description: "initial messages load entered")
+        let messagesHeld = AtomicFlag(false)
+        let messagesStream = HangingStream()
+        defer { messagesStream.finish() }
+        let messagesJSON = """
+        {
+          "conversation_id": "web_conv_tier_early",
+          "messages": [
+            {"internal_id": 1, "role": "user", "content": "Hi", "timestamp": "2026-06-08T12:00:00Z", "processing_profile_id": "default_assistant"},
+            {"internal_id": 2, "role": "assistant", "content": "Hello", "timestamp": "2026-06-08T12:00:05Z", "processing_profile_id": "default_assistant", "reasoning_info": {"model_tier": "deep", "model_tier_source": "user"}}
+          ],
+          "count": 2,
+          "total_messages": 2,
+          "has_more_before": false,
+          "has_more_after": false
+        }
+        """
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(
+                    """
+                    {
+                      "profiles": [
+                        {
+                          "id": "default_assistant",
+                          "description": "Default",
+                          "available_tools": [],
+                          "enabled_mcp_servers": [],
+                          "delegation_only": false,
+                          "default_model_tier": "standard",
+                          "model_tiers": [
+                            {"id": "standard", "label": "Standard", "description": ""},
+                            {"id": "deep", "label": "Deep", "description": ""}
+                          ]
+                        }
+                      ],
+                      "default_profile_id": "default_assistant"
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_early/messages"):
+                if Self.queryItems(from: request)["after"] == nil && !messagesHeld.value {
+                    messagesHeld.value = true
+                    messagesEntered.fulfill()
+                    return ChatMockResponse(
+                        statusCode: 200,
+                        data: Data(),
+                        headers: ["Content-Type": "application/json"],
+                        hangingStream: messagesStream
+                    )
+                }
+                return .json(messagesJSON)
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_early/stream"),
+                 ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_tier_early", role: .standalone)
+        let bootTask = Task { await model.bootstrap() }
+        await fulfillment(of: [messagesEntered], timeout: 5)
+        try await waitUntil { !model.profiles.isEmpty }
+
+        // User explicitly selects default tier (`nil`) before initial messages load finishes.
+        model.selectModelTier(nil)
+        XCTAssertNil(model.modelTierChoice)
+
+        messagesStream.finish(appending: messagesJSON)
+        await bootTask.value
+
+        XCTAssertNil(
+            model.modelTierChoice,
+            "Initial history adoptConversationModelTier() must not overwrite an explicit user tier selection."
+        )
+    }
+
     private func privateStringArray(_ name: String, in model: ChatViewModel) -> [String] {
         for child in Mirror(reflecting: model).children where child.label == name {
             guard let value = child.value as? [String] else {

@@ -539,9 +539,12 @@ struct HomeRootView: View {
         case let .sendInHome(prompt):
             // Consume the route only once the prompt is actually submitted, so a
             // prompt queued while Home is loading or busy is preserved if a
-            // shared conversation replaces Home before submission.
+            // shared conversation replaces Home before submission. Capture only
+            // the closure and route so the stored handler never retains `self`
+            // (and thus `viewModel`).
+            let consumeRoute = onConsumeOneShotRoute
             await viewModel.sendPromptInPlace(prompt) {
-                onConsumeOneShotRoute(route)
+                consumeRoute(route)
             }
         case .composeInHome:
             viewModel.requestComposerFocus()

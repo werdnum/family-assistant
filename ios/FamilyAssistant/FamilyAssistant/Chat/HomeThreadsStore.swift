@@ -492,7 +492,9 @@ final class HomeThreadsStore {
             let recentIDs = Set(recent.map(\.conversationID))
             let untouched = conversations.filter { !recentIDs.contains($0.conversationID) }
             conversations = (recent + untouched).sorted { $0.lastTimestamp > $1.lastTimestamp }
-            conversationsRefreshFailed = false
+            // Do not clear `conversationsRefreshFailed` here: only a successful
+            // authoritative full `refreshConversations()` proves older rows and
+            // deletions are in sync.
         } catch {
             guard !Self.isCancellation(error),
                   baselineFullGeneration == fullConversationsRefreshGeneration,

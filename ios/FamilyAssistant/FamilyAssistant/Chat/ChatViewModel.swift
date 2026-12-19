@@ -233,6 +233,11 @@ final class ChatViewModel {
     /// Monotonic counter bumped on full message replacements and conversation
     /// switches so an in-flight older-page fetch cannot insert into a replaced transcript.
     @ObservationIgnored private var messageLoadEpoch = 0
+    /// Monotonic fetch sequence and last applied sequence for the current
+    /// conversation, preventing an older delayed full `loadMessages` response
+    /// from erasing a newer reply already applied by `turn_ended` + merge/load.
+    @ObservationIgnored private var historyFetchSeq = 0
+    @ObservationIgnored private var lastAppliedHistoryFetchSeq = 0
     /// Whether `bootstrap` has finished once: the conversation is loaded and
     /// its profile adopted. An input to `isReadyForRoutedPrompt`.
     @ObservationIgnored private(set) var hasBootstrapped = false {
@@ -1325,6 +1330,7 @@ final class ChatViewModel {
         persistedBackendMessages.removeAll()
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
+        lastAppliedHistoryFetchSeq = historyFetchSeq
         if isSwitchingConversation {
             persistedBackendMessages.removeAll()
             swapDraft(leaving: conversationID, entering: id)
@@ -1445,7 +1451,7 @@ final class ChatViewModel {
     private func adoptConversationModelTier() {
         // A tier chosen in Home held for its own turn only (see
         // `modelTierForSend`), so reopening Home starts on the default.
-        guard role != .home else {
+        guard role != .home, !hasExplicitModelTierSelection else {
             return
         }
         let latest = messages.last {
@@ -1496,6 +1502,7 @@ final class ChatViewModel {
         persistedBackendMessages.removeAll()
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
+        lastAppliedHistoryFetchSeq = historyFetchSeq
         if !preservingDraft {
             swapDraft(leaving: conversationID, entering: nil)
         }
@@ -1761,6 +1768,8 @@ final class ChatViewModel {
             }
         }
         let snapshotStartEpoch = turnLifecycleEpoch
+        historyFetchSeq += 1
+        let fetchSeq = historyFetchSeq
         do {
             let response = try await apiClient.getMessages(
                 conversationID: id,
@@ -1772,6 +1781,13 @@ final class ChatViewModel {
             guard self.conversationID == id else {
                 return
             }
+            // A newer history load or delta merge already applied for this
+            // conversation while this full load was in flight; applying this
+            // older snapshot would erase the newer reply.
+            guard fetchSeq > lastAppliedHistoryFetchSeq else {
+                return
+            }
+            lastAppliedHistoryFetchSeq = fetchSeq
             if role != .standalone {
                 conversationKind = response.conversationKind
                 threadSummary = response.thread
@@ -2253,6 +2269,8 @@ final class ChatViewModel {
             return
         }
         let snapshotStartEpoch = turnLifecycleEpoch
+        historyFetchSeq += 1
+        let fetchSeq = historyFetchSeq
         do {
             let (delta, activeTurns) = try await fetchMessages(conversationID: id, after: after)
             // A conversation switch during the await would otherwise merge this
@@ -2325,6 +2343,7 @@ final class ChatViewModel {
             let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
             await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
             persistedMessagesConversationID = id
+            lastAppliedHistoryFetchSeq = max(lastAppliedHistoryFetchSeq, fetchSeq)
             errorMessage = nil
             recordAdvisorySuccess(operation: .messagesMerge)
         } catch {

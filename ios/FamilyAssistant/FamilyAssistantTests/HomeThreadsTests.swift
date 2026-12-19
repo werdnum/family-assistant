@@ -3467,6 +3467,87 @@ final class HomeThreadsTests: XCTestCase {
         )
     }
 
+    func testQueuedRoutedPromptCallbackDoesNotRetainReplacedHomeModel() async throws {
+        let base = URL(string: "https://assistant.example.test")!
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: URL(string: "https://assistant.example.test/chat?q=Buy%20milk")!, relativeTo: base))
+        let routed = router.chatSelection
+        let consumeRoute: (ChatRoute) -> Void = { router.consumeOneShotChatRoute($0) }
+
+        var oldHome: ChatViewModel? = ChatViewModel(
+            authManager: makeAuthManager(),
+            conversationID: "home_replaced",
+            role: .home,
+            pathMonitor: StubPathMonitor(isSatisfied: true)
+        )
+        weak let weakOldHome = oldHome
+
+        // Queue while Home has not bootstrapped yet (mirrors HomeViews' explicit
+        // `let consumeRoute = onConsumeOneShotRoute` capture).
+        await oldHome?.sendPromptInPlace("Buy milk") {
+            consumeRoute(routed)
+        }
+        XCTAssertEqual(oldHome?.heldRoutedPrompts, ["Buy milk"])
+        XCTAssertEqual(router.chatSelection.initialPrompt, "Buy milk")
+
+        // Replacing Home (e.g. SharedConversationView unmounting HomeRootView)
+        // must release the old model cleanly with no retain cycle, leaving the
+        // unconsumed route intact for the replacement Home view.
+        oldHome = nil
+        XCTAssertNil(weakOldHome, "Queued routed prompt handler must not retain the old Home model.")
+        XCTAssertEqual(router.chatSelection.initialPrompt, "Buy milk")
+    }
+
+    func testRecentRefreshSuccessDoesNotClearFailedFullRefreshState() async {
+        let shouldFailFull = LockedFlag()
+        shouldFailFull.set()
+        let fullDone = LockedFlag()
+        let page2Failed = LockedFlag()
+
+        ChatMockBackendURLProtocol.respond { request in
+            guard request.url?.path == "/api/v1/chat/conversations" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            let items = Dictionary(
+                uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                    .compactMap { item in item.value.map { (item.name, $0) } }
+            )
+            let offset = items["offset"] ?? "0"
+            if offset == "100" {
+                if shouldFailFull.isSet {
+                    page2Failed.set()
+                    return .json(#"{"detail":"boom"}"#, statusCode: 500)
+                }
+                fullDone.set()
+                return .json(#"{"conversations":[{"conversation_id":"ord_100","last_message":"Older","last_timestamp":"2026-06-08T10:00:00Z","message_count":1}],"count":101}"#)
+            }
+            let rows = (0 ..< 100).map { i in
+                let id = String(format: "ord_%03d", i)
+                return #"{"conversation_id":"\#(id)","last_message":"Msg \#(i)","last_timestamp":"2026-06-08T12:00:00Z","message_count":1}"#
+            }.joined(separator: ",")
+            return .json(#"{"conversations":[\#(rows)],"count":101}"#)
+        }
+
+        let store = makeStore()
+        await store.refreshConversations()
+        XCTAssertTrue(page2Failed.isSet)
+        XCTAssertTrue(store.conversationsRefreshFailed)
+
+        // A succeeding recent refresh must NOT clear the failed full-refresh flag.
+        await store.refreshRecentConversations()
+        XCTAssertTrue(
+            store.conversationsRefreshFailed,
+            "Recent-page refresh success must not hide an incomplete/failed full refresh."
+        )
+
+        // Once a full refresh succeeds, the failure flag clears.
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"conversations":[{"conversation_id":"ord_000","last_message":"Fresh","last_timestamp":"2026-06-08T12:00:00Z","message_count":1}],"count":1}"#)
+        }
+        await store.refreshConversations()
+        XCTAssertFalse(store.conversationsRefreshFailed)
+    }
+
     private static let profilesWithTiersJSON = """
     {
       "profiles": [
