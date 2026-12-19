@@ -59,6 +59,7 @@ class CodeReviewToolbox(llm.Toolbox):
     """Tools for enhanced code review - read files and search patterns."""
 
     def __init__(self, repo_root: Path, max_file_size: int = 100_000) -> None:
+        super().__init__()
         self.repo_root = repo_root.resolve()
         self.max_file_size = max_file_size
         self.review_submitted = False
@@ -757,12 +758,11 @@ def review_changes(
         Tuple of (exit_code, review_data)
     """
 
-    # Default to the current Gemini Pro via the native Google API. llm-gemini only accepts
-    # models from its hardcoded list, so we pin to the latest known one and bump on model
-    # releases — same cadence as everywhere else in the repo (see commits "Update default
-    # model from gemini-2.5-pro to gemini-3-pro-preview").
+    # Default to the strongest Gemini model supported by the installed llm-gemini
+    # plugin. llm-gemini only accepts models from its hardcoded list, so we pin
+    # to the latest known one and bump on model releases.
     if model_name is None:
-        model_name = "gemini-3.1-pro-preview"
+        model_name = "gemini-4-carbon"
 
     # Get repo root
     try:

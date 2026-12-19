@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.assistant import Assistant
 from family_assistant.config_loader import load_config
+from family_assistant.config_models import ModelTierConfig, RetryModelConfig
 from family_assistant.llm.content_parts import ContentPartDict
 from family_assistant.llm.model_selection import ModelSelectionRequest
 from family_assistant.llm.providers.google_genai_client import (
@@ -114,6 +115,21 @@ async def coder_fixture(
         config_file_path="nonexistent-so-only-defaults.yaml", load_dotenv_file=False
     )
     config.service_profiles = [p for p in config.service_profiles if p.id == "coder"]
+    # Keep the retired gemini_4_argon preset available in this test config so
+    # the recorded `[argon]` VCR cassette continues to replay without a live key.
+    config.model_tiers["gemini_4_argon"] = ModelTierConfig(
+        label="Gemini 4 Argon",
+        chain=[RetryModelConfig(provider="google", model="gemini-4-argon")],
+    )
+    coder_profile = config.service_profiles[0]
+    coder_profile.allowed_model_tiers = [
+        *(coder_profile.allowed_model_tiers or []),
+        "gemini_4_argon",
+    ]
+    coder_profile.delegation_model_tiers = [
+        *(coder_profile.delegation_model_tiers or []),
+        "gemini_4_argon",
+    ]
     config.default_service_profile_id = "coder"
     config.telegram_enabled = False
     config.mcp_config.mcpServers = {}
