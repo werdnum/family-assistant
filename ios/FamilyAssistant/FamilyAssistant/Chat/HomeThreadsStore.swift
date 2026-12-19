@@ -26,13 +26,34 @@ final class HomeThreadsStore {
     /// The thread sheet Home shows, when a message or the composer asked for one.
     var presentedSheet: HomeThreadSheet?
 
+    static let defaultMaxConcurrentTurnWatches = 6
+
     @ObservationIgnored private let apiClient: ChatAPIClient
     @ObservationIgnored private let errorReporter: ErrorReporter
+    @ObservationIgnored private let maxConcurrentTurnWatches: Int
+    @ObservationIgnored private var threadsRefreshGeneration = 0
+    @ObservationIgnored private nonisolated(unsafe) var inFlightThreadsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var needsTrailingThreadsRefresh = false
+    @ObservationIgnored private var conversationsRefreshGeneration = 0
+    @ObservationIgnored private var activeConversationsRefreshes = 0
 
-    init(homeConversationID: String, apiClient: ChatAPIClient, errorReporter: ErrorReporter = .shared) {
+    init(
+        homeConversationID: String,
+        apiClient: ChatAPIClient,
+        errorReporter: ErrorReporter = .shared,
+        maxConcurrentTurnWatches: Int = HomeThreadsStore.defaultMaxConcurrentTurnWatches
+    ) {
         self.homeConversationID = homeConversationID
         self.apiClient = apiClient
         self.errorReporter = errorReporter
+        self.maxConcurrentTurnWatches = max(0, maxConcurrentTurnWatches)
+    }
+
+    deinit {
+        inFlightThreadsRefreshTask?.cancel()
+        for task in turnWatches.values {
+            task.cancel()
+        }
     }
 
     var waitingCount: Int {
@@ -76,15 +97,45 @@ final class HomeThreadsStore {
     }
 
     func refreshThreads() async {
-        do {
-            threads = try await apiClient.listHomeThreads().threads
-            threadsRefreshFailed = false
-        } catch {
-            guard !Self.isCancellation(error) else {
+        if let inFlight = inFlightThreadsRefreshTask {
+            needsTrailingThreadsRefresh = true
+            await inFlight.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else {
                 return
             }
-            threadsRefreshFailed = true
-            errorReporter.report(error, component: "Chat.homeThreads")
+            await self.runThreadsRefreshLoop()
+        }
+        inFlightThreadsRefreshTask = task
+        await task.value
+    }
+
+    private func runThreadsRefreshLoop() async {
+        defer {
+            inFlightThreadsRefreshTask = nil
+            needsTrailingThreadsRefresh = false
+        }
+        while !Task.isCancelled {
+            needsTrailingThreadsRefresh = false
+            threadsRefreshGeneration += 1
+            let generation = threadsRefreshGeneration
+            do {
+                let fetched = try await apiClient.listHomeThreads().threads
+                if generation == threadsRefreshGeneration {
+                    threads = fetched
+                    threadsRefreshFailed = false
+                }
+            } catch {
+                if !Self.isCancellation(error), generation == threadsRefreshGeneration {
+                    threadsRefreshFailed = true
+                    errorReporter.report(error, component: "Chat.homeThreads")
+                }
+            }
+            if !needsTrailingThreadsRefresh {
+                break
+            }
         }
     }
 
@@ -201,7 +252,8 @@ final class HomeThreadsStore {
     }
 
     /// Turns started from Home in threads nobody has open, by thread.
-    @ObservationIgnored private var turnWatches: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private nonisolated(unsafe) var turnWatches: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var turnWatchIDs: [String: UUID] = [:]
 
     /// Wait, without showing it, for a turn of a thread nobody has open to
     /// end, then read the thread list again so its card shows the outcome.
@@ -210,9 +262,16 @@ final class HomeThreadsStore {
     /// otherwise. A stream that fails also ends the wait: the stored record
     /// is then the only way to learn the outcome.
     func watchTurnEnd(conversationID: String, turnID: String, firstSeq: Int) {
-        turnWatches[conversationID]?.cancel()
+        if let existing = turnWatches.removeValue(forKey: conversationID) {
+            existing.cancel()
+            turnWatchIDs[conversationID] = nil
+        }
+        guard turnWatches.count < maxConcurrentTurnWatches else {
+            return
+        }
         let apiClient = apiClient
-        turnWatches[conversationID] = Task { [weak self] in
+        let watchID = UUID()
+        let task = Task { [weak self] in
             do {
                 let events = try await apiClient.subscribeToTurn(
                     conversationID: conversationID,
@@ -236,14 +295,34 @@ final class HomeThreadsStore {
             guard !Task.isCancelled, let self else {
                 return
             }
-            self.turnWatches[conversationID] = nil
+            if self.turnWatchIDs[conversationID] == watchID {
+                self.turnWatches[conversationID] = nil
+                self.turnWatchIDs[conversationID] = nil
+            }
             await self.refreshThreads()
         }
+        turnWatches[conversationID] = task
+        turnWatchIDs[conversationID] = watchID
+    }
+
+    /// Cancel all active background turn watches (called on Home backgrounding
+    /// so SSE sockets are released while the app is suspended).
+    func cancelTurnWatches() {
+        for task in turnWatches.values {
+            task.cancel()
+        }
+        turnWatches.removeAll()
+        turnWatchIDs.removeAll()
     }
 
     /// Whether a turn of `conversationID` is being watched from Home.
     func isWatchingTurn(in conversationID: String) -> Bool {
         turnWatches[conversationID] != nil
+    }
+
+    /// Number of active turn watches currently open.
+    var activeTurnWatchCount: Int {
+        turnWatches.count
     }
 
     /// Mark-read requests out for quick answers, so one is not sent twice.
@@ -303,7 +382,15 @@ final class HomeThreadsStore {
         return homeModel?.shownText(ofPersistedMessage: anchor)
     }
 
+    private func noteLocalThreadsMutation() {
+        threadsRefreshGeneration += 1
+        if inFlightThreadsRefreshTask != nil {
+            needsTrailingThreadsRefresh = true
+        }
+    }
+
     private func insertOrReplace(_ thread: ChatThreadSummary) {
+        noteLocalThreadsMutation()
         if let index = threads.firstIndex(where: { $0.conversationID == thread.conversationID }) {
             threads[index] = thread
         } else {
@@ -318,6 +405,7 @@ final class HomeThreadsStore {
         else {
             return
         }
+        noteLocalThreadsMutation()
         threads[index].unreadCount = unreadCount
     }
 
@@ -325,17 +413,30 @@ final class HomeThreadsStore {
         guard let index = threads.firstIndex(where: { $0.conversationID == thread.conversationID }) else {
             return
         }
+        noteLocalThreadsMutation()
         threads[index] = thread
     }
 
     func refreshConversations() async {
+        conversationsRefreshGeneration += 1
+        let generation = conversationsRefreshGeneration
+        activeConversationsRefreshes += 1
         isLoadingConversations = true
-        defer { isLoadingConversations = false }
+        defer {
+            activeConversationsRefreshes -= 1
+            if activeConversationsRefreshes == 0 {
+                isLoadingConversations = false
+            }
+        }
         do {
-            conversations = try await apiClient.listOrdinaryConversations()
+            let fetched = try await apiClient.listOrdinaryConversations()
+            guard generation == conversationsRefreshGeneration else {
+                return
+            }
+            conversations = fetched
             conversationsRefreshFailed = false
         } catch {
-            guard !Self.isCancellation(error) else {
+            guard !Self.isCancellation(error), generation == conversationsRefreshGeneration else {
                 return
             }
             conversationsRefreshFailed = true
@@ -344,16 +445,27 @@ final class HomeThreadsStore {
     }
 
     func refreshRecentConversations() async {
+        conversationsRefreshGeneration += 1
+        let generation = conversationsRefreshGeneration
+        activeConversationsRefreshes += 1
         isLoadingConversations = true
-        defer { isLoadingConversations = false }
+        defer {
+            activeConversationsRefreshes -= 1
+            if activeConversationsRefreshes == 0 {
+                isLoadingConversations = false
+            }
+        }
         do {
             let recent = try await apiClient.listRecentOrdinaryConversations()
+            guard generation == conversationsRefreshGeneration else {
+                return
+            }
             let recentIDs = Set(recent.map(\.conversationID))
             let untouched = conversations.filter { !recentIDs.contains($0.conversationID) }
             conversations = (recent + untouched).sorted { $0.lastTimestamp > $1.lastTimestamp }
             conversationsRefreshFailed = false
         } catch {
-            guard !Self.isCancellation(error) else {
+            guard !Self.isCancellation(error), generation == conversationsRefreshGeneration else {
                 return
             }
             conversationsRefreshFailed = true

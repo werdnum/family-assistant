@@ -1435,6 +1435,88 @@ final class SyncCoordinatorTests: XCTestCase {
         coordinator.apply(.reachabilityChanged(.unsatisfied))
         XCTAssertEqual(coordinator.presentation, .offline)
     }
+
+    // MARK: - Pushed role (no activity stream), single background bump, and follow pause
+
+    func testRequiresActivityStreamFalseSkipsActivityAndUsesFollowOnlyForHealth() async throws {
+        let monitor = StubPathMonitor(isSatisfied: true)
+        let coordinator = SyncCoordinator(
+            authManager: AuthManager(),
+            pathMonitor: monitor,
+            channelWarningGraceSeconds: 0.02,
+            requiresActivityStream: false
+        )
+        let delegate = RecordingSyncStreamDelegate()
+        delegate.activeConversationID = "thread-1"
+        delegate.hangFollowOpen = true
+        coordinator.delegate = delegate
+
+        coordinator.startActivityStream(reason: .initial)
+        coordinator.runResync()
+        try await waitUntil { delegate.followOpenCount == 1 }
+        XCTAssertEqual(delegate.activityOpenCount, 0, "Pushed coordinator must never open an activity stream.")
+        XCTAssertEqual(coordinator.activityHealth, .idle)
+
+        coordinator.apply(.followConnected(generation: coordinator.followGeneration))
+        XCTAssertEqual(
+            coordinator.presentation,
+            .live,
+            "Without an activity stream, followConnected alone must make presentation live."
+        )
+
+        coordinator.apply(.followDropped(generation: coordinator.followGeneration, cleanEOF: false))
+        try await waitUntil { coordinator.presentation == .degraded }
+    }
+
+    func testBackgroundEffectFollowedByCancelStreamsBumpsGenerationsOnce() async throws {
+        let (coordinator, _, _) = makeCoordinator()
+        let delegate = RecordingSyncStreamDelegate()
+        delegate.hangFollowOpen = true
+        delegate.hangActivityOpen = true
+        coordinator.delegate = delegate
+
+        coordinator.startFollowStream(conversationID: "conv-1")
+        coordinator.startActivityStream()
+        try await waitUntil { delegate.followOpenCount == 1 && delegate.activityOpenCount == 1 }
+
+        let followBefore = coordinator.followGeneration
+        let activityBefore = coordinator.activityGeneration
+
+        let effects = coordinator.apply(.backgrounded)
+        XCTAssertEqual(effects, [.suspendSend, .cancelStreams])
+        coordinator.cancelStreams(reason: .background, bumpGenerations: false)
+
+        XCTAssertEqual(
+            coordinator.followGeneration,
+            followBefore + 1,
+            "Background teardown must bump followGeneration exactly once."
+        )
+        XCTAssertEqual(
+            coordinator.activityGeneration,
+            activityBefore + 1,
+            "Background teardown must bump activityGeneration exactly once."
+        )
+    }
+
+    func testShouldRunFollowStreamFalseKeepsActivityAndSkipsFollowOnResync() async throws {
+        let (coordinator, _, _) = makeCoordinator()
+        let delegate = RecordingSyncStreamDelegate()
+        delegate.activeConversationID = "home-conv"
+        delegate.allowsFollowStream = false
+        delegate.hangActivityOpen = true
+        coordinator.delegate = delegate
+
+        coordinator.runResync()
+        try await waitUntil { delegate.activityOpenCount == 1 }
+
+        XCTAssertEqual(delegate.followOpenCount, 0, "Covered Home must skip its follow stream on resync.")
+        coordinator.apply(.activityConnected(generation: coordinator.activityGeneration))
+        XCTAssertEqual(
+            coordinator.presentation,
+            .live,
+            "Covered Home is live based on activity stream alone while follow is paused."
+        )
+    }
 }
 
 /// Minimal `SyncStreamDelegate` that records how often the coordinator's owned
@@ -1477,6 +1559,7 @@ private final class RecordingSyncStreamDelegate: SyncStreamDelegate {
     /// currentConversationID so wakeReconnectLoops can restart the loop for the
     /// active conversation.
     var activeConversationID: String?
+    var allowsFollowStream = true
 
     struct StubError: Error {}
 
@@ -1567,6 +1650,10 @@ private final class RecordingSyncStreamDelegate: SyncStreamDelegate {
 
     func currentConversationID() -> String? {
         activeConversationID
+    }
+
+    func shouldRunFollowStream() -> Bool {
+        allowsFollowStream
     }
 
     func suspendActiveSend() {

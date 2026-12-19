@@ -16,11 +16,15 @@ struct ChatRootView: View {
     let authManager: AuthManager
     let route: ChatRoute
     private let draftSource: ProvisionalDraftSource?
+    private let onConsumeOneShotRoute: (ChatRoute) -> Void
+    private let onReturnToRoot: () -> Void
 
     init(
         authManager: AuthManager,
         route: ChatRoute,
-        draftSource: ProvisionalDraftSource? = nil
+        draftSource: ProvisionalDraftSource? = nil,
+        onConsumeOneShotRoute: @escaping (ChatRoute) -> Void = { _ in },
+        onReturnToRoot: @escaping () -> Void = {}
     ) {
         let model = ChatViewModel(
             authManager: authManager,
@@ -33,6 +37,8 @@ struct ChatRootView: View {
         self.authManager = authManager
         self.route = route
         self.draftSource = draftSource
+        self.onConsumeOneShotRoute = onConsumeOneShotRoute
+        self.onReturnToRoot = onReturnToRoot
     }
 
     var body: some View {
@@ -72,12 +78,16 @@ struct ChatRootView: View {
             draftSource?.model = viewModel
             await viewModel.bootstrap(initialPrompt: route.initialPrompt)
             await importSharedAttachments(for: route)
+            onConsumeOneShotRoute(route)
             // `onChange` below does not fire for a hint already pending at mount
             // (e.g. a push delivered during auth bootstrap or before this view
             // mounted), so consume the current value once the chat UI is ready.
             consumePendingPushHint()
         }
         .onChange(of: route) { _, newRoute in
+            guard newRoute.navigationNonce != 0 || !newRoute.isEmpty else {
+                return
+            }
             Task {
                 await viewModel.applyRoute(
                     conversationID: newRoute.conversationID,
@@ -85,12 +95,16 @@ struct ChatRootView: View {
                     newConversationRequestID: newRoute.newConversationRequestID
                 )
                 await importSharedAttachments(for: newRoute)
+                onConsumeOneShotRoute(newRoute)
             }
         }
         .onChange(of: viewModel.conversationSelection) { _, selection in
             // Opening a thread reveals the detail column; tapping Back to the
             // list clears the selection and returns to the sidebar.
             preferredColumn = selection == nil ? .sidebar : .detail
+            if selection == nil {
+                onReturnToRoot()
+            }
         }
         .onChange(of: notificationManager.pendingPushHint) { _, _ in
             consumePendingPushHint()

@@ -511,7 +511,12 @@ struct ChatAPIClient {
     }
 
     func listProfiles() async throws -> ChatProfilesResponse {
-        let (data, response) = try await authorizedGETWithAuthRetry(url: apiURL("/api/v1/profiles"))
+        var components = URLComponents(url: try apiURL("/api/v1/profiles"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "include_tools", value: "false")]
+        guard let url = components?.url else {
+            throw ChatAPIError.invalidServerURL
+        }
+        let (data, response) = try await authorizedGETWithAuthRetry(url: url)
         try validate(response: response, data: data)
         return try JSONDecoder.chatDecoder.decode(ChatProfilesResponse.self, from: data)
     }

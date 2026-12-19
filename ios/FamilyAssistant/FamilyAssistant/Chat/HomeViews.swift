@@ -19,6 +19,8 @@ extension EnvironmentValues {
 struct ChatEntryView: View {
     let authManager: AuthManager
     let route: ChatRoute
+    let onConsumeOneShotRoute: (ChatRoute) -> Void
+    let onReturnToRoot: () -> Void
 
     @State private var discovery: HomeDiscovery
     @State private var hasRefreshed = false
@@ -28,9 +30,16 @@ struct ChatEntryView: View {
     /// What the conversation list held when Retry found Home.
     @State private var inheritedDraft: ChatDraft?
 
-    init(authManager: AuthManager, route: ChatRoute) {
+    init(
+        authManager: AuthManager,
+        route: ChatRoute,
+        onConsumeOneShotRoute: @escaping (ChatRoute) -> Void = { _ in },
+        onReturnToRoot: @escaping () -> Void = {}
+    ) {
         self.authManager = authManager
         self.route = route
+        self.onConsumeOneShotRoute = onConsumeOneShotRoute
+        self.onReturnToRoot = onReturnToRoot
         _discovery = State(initialValue: HomeDiscovery(
             serverURL: authManager.validatedServerURL()?.absoluteString,
             lookUp: { try await ChatAPIClient(authManager: authManager).getHome() },
@@ -53,7 +62,9 @@ struct ChatEntryView: View {
                 ChatRootView(
                     authManager: authManager,
                     route: HomeDiscovery.deliverableRoute(route, state: discovery.state),
-                    draftSource: provisionalDraft
+                    draftSource: provisionalDraft,
+                    onConsumeOneShotRoute: onConsumeOneShotRoute,
+                    onReturnToRoot: onReturnToRoot
                 )
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if discovery.state == .failed {
@@ -72,7 +83,9 @@ struct ChatEntryView: View {
                     authManager: authManager,
                     route: route,
                     homeConversationID: homeConversationID,
-                    inheritedDraft: inheritedDraft
+                    inheritedDraft: inheritedDraft,
+                    onConsumeOneShotRoute: onConsumeOneShotRoute,
+                    onReturnToRoot: onReturnToRoot
                 )
                 .id(homeConversationID)
             }
@@ -257,15 +270,21 @@ struct HomeRootView: View {
     @State private var showsSwitcher = false
     let authManager: AuthManager
     let route: ChatRoute
+    let onConsumeOneShotRoute: (ChatRoute) -> Void
+    let onReturnToRoot: () -> Void
 
     init(
         authManager: AuthManager,
         route: ChatRoute,
         homeConversationID: String,
-        inheritedDraft: ChatDraft? = nil
+        inheritedDraft: ChatDraft? = nil,
+        onConsumeOneShotRoute: @escaping (ChatRoute) -> Void = { _ in },
+        onReturnToRoot: @escaping () -> Void = {}
     ) {
         self.authManager = authManager
         self.route = route
+        self.onConsumeOneShotRoute = onConsumeOneShotRoute
+        self.onReturnToRoot = onReturnToRoot
         let model = ChatViewModel(
             authManager: authManager,
             conversationID: homeConversationID,
@@ -274,17 +293,22 @@ struct HomeRootView: View {
         if let inheritedDraft {
             model.inheritDraft(inheritedDraft)
         }
+        let initialPath: [String]
+        switch HomeRouteAction.resolve(route, homeConversationID: homeConversationID) {
+        case let .open(conversationID):
+            initialPath = [conversationID]
+        case .showHome, .composeInHome, .sendInHome:
+            initialPath = []
+        }
+        if !initialPath.isEmpty {
+            model.setCoveredByPushedConversation(true)
+        }
         _viewModel = State(initialValue: model)
         _store = State(initialValue: HomeThreadsStore(
             homeConversationID: homeConversationID,
             apiClient: ChatAPIClient(authManager: authManager)
         ))
-        switch HomeRouteAction.resolve(route, homeConversationID: homeConversationID) {
-        case let .open(conversationID):
-            _path = State(initialValue: [conversationID])
-        case .showHome, .composeInHome, .sendInHome:
-            _path = State(initialValue: [])
-        }
+        _path = State(initialValue: initialPath)
     }
 
     var body: some View {
@@ -360,6 +384,9 @@ struct HomeRootView: View {
             viewModel.onRecentListRefresh = { [weak store] in
                 await store?.refreshRecentForActivity()
             }
+            viewModel.onBackground = { [weak store] in
+                store?.cancelTurnWatches()
+            }
             viewModel.startHomeThread = { [weak store] start in
                 await store?.startThreadInHome(start) ?? false
             }
@@ -374,12 +401,22 @@ struct HomeRootView: View {
                 refreshThreads: { await store.refreshThreads() },
                 applyRoute: {
                     await applyInHome(route)
+                    onConsumeOneShotRoute(route)
                     consumePendingPushHint()
                 }
             )
         }
         .onChange(of: route) { _, newRoute in
+            guard newRoute.navigationNonce != 0 || !newRoute.isEmpty else {
+                return
+            }
             apply(newRoute)
+        }
+        .onChange(of: path.isEmpty) { _, isEmpty in
+            viewModel.setCoveredByPushedConversation(!isEmpty)
+            if isEmpty {
+                onReturnToRoot()
+            }
         }
         .onChange(of: showsSwitcher || store.presentedSheet != nil) { _, covered in
             viewModel.setCoveredBySheet(covered)
@@ -478,9 +515,13 @@ struct HomeRootView: View {
         switch HomeRouteAction.resolve(route, homeConversationID: store.homeConversationID) {
         case .showHome, .composeInHome, .sendInHome:
             path = []
-            Task { await applyInHome(route) }
+            Task {
+                await applyInHome(route)
+                onConsumeOneShotRoute(route)
+            }
         case let .open(conversationID):
             open(conversationID)
+            onConsumeOneShotRoute(route)
         }
     }
 
@@ -569,83 +610,103 @@ private struct ThreadsButton: View {
 /// A conversation pushed over Home: a thread, or an ordinary conversation from
 /// before threads. An ordinary one stays on its profile, since switching would
 /// start a new conversation outside Home and its threads.
+///
+/// The model is allocated lazily in `.task` rather than in `init`, because
+/// SwiftUI re-evaluates `HomeRootView`'s `navigationDestination` closure on
+/// every parent body pass and would otherwise construct and immediately discard
+/// throwaway `ChatViewModel` instances.
 private struct PushedConversationView: View {
-    @State private var viewModel: ChatViewModel
-    let store: HomeThreadsStore
+    let conversationID: String
     let authManager: AuthManager
-
-    init(conversationID: String, authManager: AuthManager, store: HomeThreadsStore) {
-        self.store = store
-        self.authManager = authManager
-        _viewModel = State(initialValue: ChatViewModel(
-            authManager: authManager,
-            conversationID: conversationID,
-            role: .pushed
-        ))
-    }
+    let store: HomeThreadsStore
+    @State private var viewModel: ChatViewModel?
 
     /// The store's copy first: it is the one activity refreshes and "Mark
     /// done" updates. The conversation's own description covers a thread the
     /// list has not caught up with.
     private var thread: ChatThreadSummary? {
-        store.thread(conversationID: viewModel.conversationID) ?? viewModel.threadSummary
+        store.thread(conversationID: conversationID) ?? viewModel?.threadSummary
     }
 
     var body: some View {
-        ChatThreadView(viewModel: viewModel)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                ConversationLoadRetryBanner(viewModel: viewModel)
+        Group {
+            if let viewModel {
+                ChatThreadView(viewModel: viewModel)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        ConversationLoadRetryBanner(viewModel: viewModel)
+                    }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .navigationTitle(thread?.displayTitle ?? "Chat")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+        }
+        .navigationTitle(thread?.displayTitle ?? "Chat")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let thread {
+                ToolbarItem(placement: .principal) {
+                    ThreadNavigationTitle(thread: thread)
+                }
+            }
+            if let viewModel, viewModel.syncPresentation != .live {
+                ToolbarItem(placement: .topBarLeading) {
+                    LiveUpdatesIndicator(viewModel: viewModel)
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if let viewModel, viewModel.isConfirmedOrdinaryConversation, thread == nil {
+                    ConversationShareToolbar(
+                        authManager: authManager,
+                        conversationID: viewModel.shareableConversationID
+                    )
+                }
+                // Its tiers are the profile's, which is known only once the
+                // conversation is described.
+                if let viewModel, viewModel.isConversationDescribed {
+                    IntelligencePickerView(viewModel: viewModel)
+                }
                 if let thread {
-                    ToolbarItem(placement: .principal) {
-                        ThreadNavigationTitle(thread: thread)
-                    }
-                }
-                if viewModel.syncPresentation != .live {
-                    ToolbarItem(placement: .topBarLeading) {
-                        LiveUpdatesIndicator(viewModel: viewModel)
-                    }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if viewModel.isConfirmedOrdinaryConversation, thread == nil {
-                        ConversationShareToolbar(
-                            authManager: authManager,
-                            conversationID: viewModel.shareableConversationID
-                        )
-                    }
-                    // Its tiers are the profile's, which is known only once the
-                    // conversation is described.
-                    if viewModel.isConversationDescribed {
-                        IntelligencePickerView(viewModel: viewModel)
-                    }
-                    if let thread {
-                        ThreadActionsMenu(thread: thread, store: store)
-                    }
+                    ThreadActionsMenu(thread: thread, store: store)
                 }
             }
-            .task {
-                store.pushedModel = viewModel
-                viewModel.onMarkedRead = { [weak store] conversationID, unreadCount in
-                    store?.applyUnreadCount(unreadCount, for: conversationID)
-                }
-                await viewModel.bootstrap()
+        }
+        .task(id: conversationID) {
+            guard !Task.isCancelled else {
+                return
             }
-            .onAppear { viewModel.setScreenVisible(true) }
-            .onDisappear { viewModel.setScreenVisible(false) }
-            .alert(
-                "Chat Error",
-                isPresented: Binding(
-                    get: { viewModel.errorMessage != nil },
-                    set: { if !$0 { viewModel.errorMessage = nil } }
+            let model: ChatViewModel
+            if let existing = viewModel, existing.conversationID == conversationID {
+                model = existing
+            } else {
+                model = ChatViewModel(
+                    authManager: authManager,
+                    conversationID: conversationID,
+                    role: .pushed,
+                    seededProfiles: store.homeModel?.seededProfiles
                 )
-            ) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(viewModel.errorMessage ?? "")
+                viewModel = model
             }
+            store.pushedModel = model
+            model.onMarkedRead = { [weak store] conversationID, unreadCount in
+                store?.applyUnreadCount(unreadCount, for: conversationID)
+            }
+            if !model.hasBootstrapped {
+                await model.bootstrap()
+            }
+        }
+        .onAppear { viewModel?.setScreenVisible(true) }
+        .onDisappear { viewModel?.setScreenVisible(false) }
+        .alert(
+            "Chat Error",
+            isPresented: Binding(
+                get: { viewModel?.errorMessage != nil },
+                set: { if !$0 { viewModel?.errorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel?.errorMessage ?? "")
+        }
     }
 }
 
