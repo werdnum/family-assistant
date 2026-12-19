@@ -727,24 +727,28 @@ class HistoryWindowLoader:
             "size_before": size_before,
         }
         relevant: frozenset[str] = frozenset()
+        closed_turns = [
+            (
+                entry.turn.key,
+                _opening_text(entry.turn.rows),
+                _text_of(entry.turn.rows, AssistantMessage),
+            )
+            for entry in window
+            if not entry.open
+        ]
         # A read that does not record the event needs the answers only where
         # they change the plan; in shadow mode they would only be recorded.
+        # An empty request (e.g. an attachment-only message) gives the
+        # classifier nothing to judge relevance against, so compact oldest-first.
         if (
             self._relevance is not None
-            and window
+            and closed_turns
+            and request_text.strip()
             and (record or self._relevance.active)
         ):
             outcome = await self._relevance.assess(
                 request=request_text,
-                turns=[
-                    (
-                        entry.turn.key,
-                        _opening_text(entry.turn.rows),
-                        _text_of(entry.turn.rows, AssistantMessage),
-                    )
-                    for entry in window
-                    if not entry.open
-                ],
+                turns=closed_turns,
             )
             details["relevance"] = outcome.to_json()
             if outcome.active:

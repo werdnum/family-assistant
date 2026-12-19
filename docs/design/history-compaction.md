@@ -2,8 +2,8 @@
 
 ## Status
 
-Implemented (#1353, #1355 and the Jev milestone); Jev relevance ships in shadow mode. Tool-result
-masking and the token trigger are described under
+Implemented (#1353, #1355 and the Jev milestone); decision-model relevance ships in active mode.
+Tool-result masking and the token trigger are described under
 [Masking before compacting](#masking-before-compacting). Follows
 [append-only-prompt.md](append-only-prompt.md), which makes every request the previous request plus
 appended messages and leaves "the history window drops messages from the front" to this document.
@@ -117,10 +117,9 @@ grew the context and compacted again.
   naming the lookup that returns it, and everything the user and assistant wrote stays whole,
   tool-call arguments included; and compacted. An event moves turns down the ladder only as far as
   the target needs: older turns are masked first, then the newest turns trimmed, then older turns
-  compacted or dropped, and only then are the newest turns masked and compacted. This is
-  observation masking: it keeps reasoning and actions and clears observations, and was found to
-  match or beat LLM summarisation at about half the cost (JetBrains Research, *The Complexity
-  Trap*, 2025).
+  compacted or dropped, and only then are the newest turns masked and compacted. This is observation
+  masking: it keeps reasoning and actions and clears observations, and was found to match or beat
+  LLM summarisation at about half the cost (JetBrains Research, *The Complexity Trap*, 2025).
 - **Masked results keep what must not be lost.** A state-changing call keeps the start of its
   outcome, so a later turn does not repeat the action, and a result that activated on-demand tools
   stays whole, so the activation keeps its instructions. Taint is untouched. Anthropic thinking in a

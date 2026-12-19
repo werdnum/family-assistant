@@ -189,3 +189,18 @@ async def test_decision_models_close_closes_shared_client_once() -> None:
 
     assert shared.close_count == 1
     assert other.close_count == 1
+
+
+def test_shipped_decision_filter_modes_and_thresholds() -> None:
+    dm = DecisionModelConfig()
+    assert dm.history_relevance.mode == "active"
+    assert dm.history_relevance.threshold == 0.5
+    assert dm.history_relevance.timeout_seconds == 1.0
+    assert dm.document_search.mode == "active"
+    assert dm.document_search.threshold == 0.5
+    assert dm.document_search.timeout_seconds == 2.5
+    assert dm.calendar_search.mode == "active"
+    assert dm.continue_selection.mode == "active"
+    assert dm.camera_frames.mode == "active"
+    assert dm.calendar_duplicates.mode == "shadow"
+    assert dm.calendar_duplicates.threshold == 0.6
