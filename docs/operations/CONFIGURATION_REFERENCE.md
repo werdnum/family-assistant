@@ -1516,6 +1516,7 @@ decision_model:
   calendar_search: { mode: "active", threshold: 0.5, timeout_seconds: 1.0 }
   document_search: { mode: "active", threshold: 0.5, timeout_seconds: 2.5 }
   continue_selection: { mode: "active", threshold: 0.5, timeout_seconds: 2.0 }
+  attachment_selection: { mode: "active", threshold: 0.5, timeout_seconds: 2.0 }
   camera_frames:
     mode: "active"
     threshold: 0.5
@@ -1573,6 +1574,14 @@ decision_model:
   being continued, and in `active` (shipped) mode only those at or above `threshold` start ticked;
   the user can change the ticks before starting. `shadow` logs the answers and ticks every turn;
   `off` never asks. A timeout or error ticks every turn.
+- **Attachment selection (`attachment_selection`).** When a turn queues more than
+  `attachment_selection_threshold` attachments for the response, the decision model is asked of each
+  candidate (by description, MIME type, and filename when present) whether it should be included in
+  the reply to the user's request. `active` (shipped) keeps those at or above `threshold`, most
+  probable first and capped at `max_response_attachments`; `shadow` logs what it would have kept and
+  applies the deterministic ID-sorted cap; `off` never asks. Without a configured decision model, or
+  on a timeout or error, the deterministic ID-sorted cap (`max_response_attachments`) applies
+  without running an extra chat model turn.
 - **Camera frames (`camera_frames`).** `scan_camera_frames` and `find_camera_change` ask the
   configured decision model, one image per request, whether each sampled frame satisfies the
   search's condition (using TypeSafe's `TypeSafe-Danger-Zone-Images` header for `typesafe`, or

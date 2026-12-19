@@ -201,6 +201,9 @@ def test_shipped_decision_filter_modes_and_thresholds() -> None:
     assert dm.document_search.timeout_seconds == 2.5
     assert dm.calendar_search.mode == "active"
     assert dm.continue_selection.mode == "active"
+    assert dm.attachment_selection.mode == "active"
+    assert dm.attachment_selection.threshold == 0.5
+    assert dm.attachment_selection.timeout_seconds == 2.0
     assert dm.camera_frames.mode == "active"
     assert dm.calendar_duplicates.mode == "shadow"
     assert dm.calendar_duplicates.threshold == 0.6

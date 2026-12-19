@@ -39,7 +39,6 @@ from family_assistant.tools.infrastructure import (
 from family_assistant.tools.threads import THREAD_TOOL_NAMES, thread_tool_refusal
 from family_assistant.tools.types import ToolCallBatch, ToolCallReviewTurnState
 
-from .attachments import AttachmentSelectionError
 from .message_time import with_sent_at
 from .protocol import TaintedSinkRefusedError
 from .quiet_turn import (
@@ -246,7 +245,6 @@ class LLMStreamingLoop:
         messages: Sequence[LLMMessage],
         db_context: Database,
         user_id: str | None,
-        llm_client: LLMInterface,
     ) -> tuple[StreamEventMetadata, list[str]]:
         """Final event metadata, with any attachments queued so far.
 
@@ -271,24 +269,13 @@ class LLMStreamingLoop:
                         break
 
             if original_query:
-                try:
-                    pending_attachment_ids = (
-                        await self.attachment_processor.select_for_response(
-                            pending_attachment_ids=pending_attachment_ids,
-                            original_query=original_query,
-                            acting_user_id=user_id,
-                            llm_client=llm_client,
-                        )
+                pending_attachment_ids = (
+                    await self.attachment_processor.select_for_response(
+                        pending_attachment_ids=pending_attachment_ids,
+                        original_query=original_query,
+                        acting_user_id=user_id,
                     )
-                except AttachmentSelectionError as exc:
-                    logger.warning(
-                        "Attachment selection failed; applying deterministic "
-                        "ID-sorted cap to auto-queued attachments. error=%s",
-                        exc,
-                    )
-                    pending_attachment_ids = sorted(pending_attachment_ids)[
-                        : self.app_config.max_response_attachments
-                    ]
+                )
                 logger.info(
                     "Final queued attachments count for response: %d",
                     len(pending_attachment_ids),
@@ -709,7 +696,6 @@ class LLMStreamingLoop:
                 messages=messages,
                 db_context=db_context,
                 user_id=user_id,
-                llm_client=llm_client,
             )
             return done_metadata
 

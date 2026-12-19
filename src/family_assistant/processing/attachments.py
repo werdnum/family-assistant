@@ -1,5 +1,4 @@
 import base64
-import json
 import logging
 import re
 import uuid
@@ -12,6 +11,11 @@ from pydantic import TypeAdapter
 
 from family_assistant.config_models import AppConfig, AttachmentConfig
 from family_assistant.llm import LLMInterface
+from family_assistant.llm.candidate_filter import (
+    CandidateQuestion,
+    DecisionCandidateFilter,
+)
+from family_assistant.llm.decision_factory import DecisionModels
 from family_assistant.llm.messages import (
     ContentPart,
     ContentPartDict,
@@ -20,22 +24,39 @@ from family_assistant.llm.messages import (
     MessageAttachmentMetadata,
     UserMessage,
 )
+from family_assistant.llm.model_routing import bounded_text
 from family_assistant.security.taint import (
     TurnTaintState,
     artifact_taint_sources,
 )
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage.database import Database
-from family_assistant.tools.types import ToolAttachment, ToolDefinition
+from family_assistant.tools.types import ToolAttachment
 from family_assistant.utils.clock import Clock
 
 from .utils import get_file_extension_from_mime_type
 
 logger = logging.getLogger(__name__)
 
+_ATTACHMENT_QUERY_CHARS = 2_000
+_ATTACHMENT_DESCRIPTION_CHARS = 800
+_ATTACHMENT_FILENAME_CHARS = 200
 
-class AttachmentSelectionError(RuntimeError):
-    """Raised when attachment selection cannot be completed correctly."""
+_ATTACHMENT_QUESTION = CandidateQuestion(
+    instructions=(
+        "Should the tool-produced attachment `{candidate}` be included in the "
+        "reply to the user's request `query`?"
+    ),
+    true_criteria=(
+        "The attachment directly answers the user's request, shows a key "
+        "finding or highlight they asked for, or is a distinct representative "
+        "example among similar items."
+    ),
+    false_criteria=(
+        "The attachment is unrelated to the user's request, redundant with "
+        "better candidates, or only intermediate working data."
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +80,7 @@ class AttachmentProcessor:
         attachment_registry: AttachmentRegistry | None,
         app_config: AppConfig,
         clock: Clock,
+        decision_models: DecisionModels | None = None,
     ) -> None:
         """
         Initialize the AttachmentProcessor.
@@ -67,10 +89,12 @@ class AttachmentProcessor:
             attachment_registry: Registry for managing attachments (can be None if disabled).
             app_config: Application configuration.
             clock: Clock instance for time operations.
+            decision_models: Per-task decision model clients (optional).
         """
         self.attachment_registry = attachment_registry
         self.app_config = app_config
         self.clock = clock
+        self.decision_models: DecisionModels = decision_models or DecisionModels({})
 
     async def process_content_parts(
         self,
@@ -425,20 +449,20 @@ class AttachmentProcessor:
         original_query: str,
         *,
         acting_user_id: str | None,
-        llm_client: LLMInterface,
     ) -> list[str]:
         """
         Select the most relevant attachments to include in the response.
 
-        Uses LLM to intelligently select which attachments are most relevant
-        to the user's original query, respecting the max_response_attachments limit.
+        Uses the configured ``attachment_selection`` decision model to score
+        each candidate attachment against the user's original query, respecting
+        ``max_response_attachments``. Falls back to a deterministic ID-sorted
+        cap when no decision model is configured, the surface is ``off`` or
+        ``shadow``, or the decision model times out or fails.
 
         Args:
             pending_attachment_ids: List of available attachment IDs to choose from
             original_query: The original user query to evaluate relevance
             acting_user_id: Acting user; owned rows are surfaced only for a match.
-            llm_client: The client serving this run, so the selection is made by
-                the same model as the turn it belongs to.
 
         Returns:
             List of selected attachment IDs (up to max_response_attachments)
@@ -446,119 +470,59 @@ class AttachmentProcessor:
         if not pending_attachment_ids or not self.attachment_registry:
             return pending_attachment_ids
 
-        attachment_descriptions: list[str] = []
-        for att_id in pending_attachment_ids:
+        unique_ids = list(dict.fromkeys(pending_attachment_ids))
+        fallback_ids = sorted(unique_ids)[: self.app_config.max_response_attachments]
+
+        filter_config = self.app_config.decision_model.attachment_selection
+        decision_client = self.decision_models.for_task("attachment_selection")
+        if decision_client is None or filter_config.mode == "off":
+            return fallback_ids
+
+        candidates: dict[str, dict[str, object]] = {}
+        for att_id in unique_ids:
             metadata = await self.attachment_registry.get_attachment_with_context(
                 att_id, acting_user_id=acting_user_id
             )
             if metadata:
-                attachment_descriptions.append(
-                    f"- {att_id}: {metadata.description or 'Attachment'} ({metadata.mime_type})"
-                )
+                candidate: dict[str, object] = {
+                    "description": bounded_text(
+                        metadata.description or "Attachment",
+                        _ATTACHMENT_DESCRIPTION_CHARS,
+                    ),
+                    "mime_type": metadata.mime_type,
+                }
+                filename = metadata.metadata.get("original_filename")
+                if isinstance(filename, str) and filename:
+                    candidate["filename"] = bounded_text(
+                        filename, _ATTACHMENT_FILENAME_CHARS
+                    )
+                candidates[att_id] = candidate
             else:
-                attachment_descriptions.append(f"- {att_id}: (metadata unavailable)")
-
-        selection_prompt = f"""You have {len(pending_attachment_ids)} attachments from tool results that could be sent to the user.
-The user's original query was: "{original_query}"
-
-Select up to {self.app_config.max_response_attachments} attachments that best answer the user's question.
-Prioritize:
-- Images that directly answer the query
-- Representative samples if many are similar
-- Key findings or highlights
-
-Available attachments:
-{chr(10).join(attachment_descriptions)}
-
-Call attach_to_response with your selected attachment IDs."""
-
-        selection_tools: list[ToolDefinition] = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "attach_to_response",
-                    "description": "Select the most relevant attachments to include in the response to the user",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "attachment_ids": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "List of attachment IDs to include",
-                            }
-                        },
-                        "required": ["attachment_ids"],
-                    },
-                },
-            }
-        ]
-
-        selection_messages: list[LLMMessage] = [
-            UserMessage(content=selection_prompt),
-        ]
+                candidates[att_id] = {"description": "(metadata unavailable)"}
 
         logger.debug(
-            f"Selecting attachments from {len(pending_attachment_ids)} candidates using LLM"
+            "Selecting attachments from %d candidates using decision model",
+            len(unique_ids),
         )
+        decision_filter = DecisionCandidateFilter(
+            decision_client,
+            surface="attachment_selection",
+            config=filter_config,
+        )
+        outcome = await decision_filter.assess(
+            query={"query": bounded_text(original_query, _ATTACHMENT_QUERY_CHARS)},
+            candidates=candidates,
+            question=_ATTACHMENT_QUESTION,
+            baseline=fallback_ids,
+        )
+        if not outcome.applies:
+            return fallback_ids
 
-        try:
-            response = await llm_client.generate_response(
-                messages=selection_messages,
-                tools=selection_tools,
-                tool_choice="required",
-            )
-        except Exception as exc:
-            raise AttachmentSelectionError(
-                "Failed to run LLM-based attachment selection"
-            ) from exc
-
-        if not response.tool_calls:
-            raise AttachmentSelectionError(
-                "Attachment selection response did not contain any tool calls"
-            )
-
-        tool_call = response.tool_calls[0]
-        if tool_call.function.name != "attach_to_response":
-            raise AttachmentSelectionError(
-                f"Attachment selection returned unexpected tool '{tool_call.function.name}'"
-            )
-
-        arguments = tool_call.function.arguments
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError as exc:
-                raise AttachmentSelectionError(
-                    "Attachment selection returned invalid JSON arguments"
-                ) from exc
-
-        if not isinstance(arguments, dict):
-            raise AttachmentSelectionError(
-                f"Attachment selection arguments must be an object, got {type(arguments).__name__}"
-            )
-
-        selected_ids_raw = arguments.get("attachment_ids")
-        if not isinstance(selected_ids_raw, list):
-            raise AttachmentSelectionError(
-                "Attachment selection arguments must include attachment_ids as an array"
-            )
-
-        selected_ids = [str(id_) for id_ in selected_ids_raw]
-        pending_id_set = set(pending_attachment_ids)
-        unknown_ids = [
-            att_id for att_id in selected_ids if att_id not in pending_id_set
-        ]
-        if unknown_ids:
-            raise AttachmentSelectionError(
-                "Attachment selection returned unknown attachment IDs: "
-                + ", ".join(unknown_ids)
-            )
-
-        selected_ids = selected_ids[: self.app_config.max_response_attachments]
+        selected_ids = outcome.kept()[: self.app_config.max_response_attachments]
         logger.info(
-            "LLM selected %d attachments from %d candidates",
+            "Decision model selected %d attachments from %d candidates",
             len(selected_ids),
-            len(pending_attachment_ids),
+            len(unique_ids),
         )
         return selected_ids
 
