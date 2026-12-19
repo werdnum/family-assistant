@@ -3,12 +3,9 @@
 Defines the protocol for video generation backends and concrete
 implementations:
 
-- :class:`VeoVideoBackend` — Google's Veo models via the long-running
-  ``generateVideos`` operation API (text/image-to-video, interpolation,
-  reference images).
-- :class:`GeminiOmniVideoBackend` — Gemini Omni Flash via the newer
-  Interactions API (``client.interactions.create``), which returns the
-  generated video as a ``VideoContent`` block.
+- :class:`GeminiOmniVideoBackend` — Gemini Omni Flash via the Interactions
+  API (``client.interactions.create``), which returns the generated video
+  as a ``VideoContent`` block.
 - :class:`MockVideoBackend` — deterministic backend for tests/development.
 
 The tool layer fetches attachment bytes and hands the backend a
@@ -40,10 +37,7 @@ from family_assistant.llm.providers.google_genai_client import GoogleGenAIClient
 from family_assistant.observability.metrics import instrumented_llm_request
 
 if TYPE_CHECKING:
-    import types
-
     from google import genai
-    from google.genai import types as genai_types
     from google.genai._gaos.types.interactions.interaction import Interaction
     from google.genai.client import AsyncClient
 
@@ -100,9 +94,9 @@ class VideoReferenceImage:
 class VideoGenerationRequest:
     """Backend-agnostic description of a video to generate.
 
-    Each backend honors the subset of fields its API supports. Veo uses every
-    field; Gemini Omni Flash uses ``prompt``, ``reference_images`` and
-    ``first_frame`` (as image inputs), ``aspect_ratio`` and ``duration_seconds``.
+    Gemini Omni Flash uses ``prompt``, ``first_frame``, ``last_frame``
+    (first/last frame interpolation, durations up to 10s), ``reference_images``,
+    ``aspect_ratio``, and ``duration_seconds``.
     """
 
     prompt: str
@@ -139,15 +133,6 @@ class VideoGenerationBackend(Protocol):
         ...
 
 
-def _lazy_import_genai_types() -> types.ModuleType:
-    """Lazy-import google.genai.types to avoid xdist worker crashes from concurrent native init."""
-    from google.genai import (  # noqa: PLC0415 - intentional lazy import
-        types,
-    )
-
-    return types
-
-
 def _create_genai_client(api_key: str) -> genai.Client:
     """Create a genai Client with lazy import to avoid xdist worker crashes."""
     return new_genai_client(api_key=api_key)
@@ -177,141 +162,6 @@ class MockVideoBackend:
             mime_type="video/mp4",
             model=self.model,
         )
-
-
-class VeoVideoBackend:
-    """Google Veo backend using the long-running ``generateVideos`` API."""
-
-    DEFAULT_MODEL = "veo-3.1-generate-preview"
-    # Reference-image and interpolation modes require a fixed 8s duration.
-    _FIXED_DURATION_MODES_SECONDS = 8
-    _POLL_INTERVAL_SECONDS = 10
-    _TIMEOUT_SECONDS = 600
-
-    def __init__(self, api_key: str, model: str | None = None) -> None:
-        """Initialize the Veo backend with API key and optional model override."""
-        self.api_key = api_key
-        self.model = model or self.DEFAULT_MODEL
-        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
-
-    def _to_genai_image(self, reference: VideoReferenceImage) -> genai_types.Image:
-        types = _lazy_import_genai_types()
-        return types.Image(image_bytes=reference.content, mime_type=reference.mime_type)
-
-    def _force_fixed_duration(
-        self, config_params: dict[str, object], mode: str
-    ) -> None:
-        """Pin duration to 8s; reference-image and interpolation modes require it."""
-        if config_params.get("duration_seconds") != self._FIXED_DURATION_MODES_SECONDS:
-            self.logger.info("Forcing duration to 8s for %s mode", mode)
-            config_params["duration_seconds"] = self._FIXED_DURATION_MODES_SECONDS
-
-    async def generate_video(
-        self, request: VideoGenerationRequest
-    ) -> VideoGenerationResult:
-        """Generate a video with Veo, counting the generation as one request.
-
-        The whole generate-and-poll sequence is one billable unit, so it is
-        counted as one call rather than one per poll. Veo bills per second of
-        video and reports no token usage, so the call counter is the meter --
-        the same treatment the per-image models get.
-        """
-        return await instrumented_llm_request(
-            provider="google",
-            model=self.model,
-            operation="video",
-            request=lambda: self._generate_video(request),
-        )
-
-    async def _generate_video(
-        self, request: VideoGenerationRequest
-    ) -> VideoGenerationResult:
-        """Generate a video with Veo, polling the long-running operation."""
-        types = _lazy_import_genai_types()
-
-        async with _create_genai_client(self.api_key).aio as client:
-            config_params: dict[str, object] = {}
-            if request.negative_prompt:
-                config_params["negative_prompt"] = request.negative_prompt
-            if request.aspect_ratio:
-                config_params["aspect_ratio"] = request.aspect_ratio
-            if request.duration_seconds is not None:
-                config_params["duration_seconds"] = request.duration_seconds
-
-            if request.reference_images:
-                config_params["reference_images"] = [
-                    types.VideoGenerationReferenceImage(
-                        image=self._to_genai_image(reference)
-                    )
-                    for reference in request.reference_images[:3]
-                ]
-                self._force_fixed_duration(config_params, "reference images")
-
-            if request.last_frame is not None:
-                config_params["last_frame"] = self._to_genai_image(request.last_frame)
-                self._force_fixed_duration(config_params, "interpolation")
-
-            config = types.GenerateVideosConfig(**config_params)
-
-            first_frame_obj = (
-                self._to_genai_image(request.first_frame)
-                if request.first_frame is not None
-                else None
-            )
-            source = types.GenerateVideosSource(
-                prompt=request.prompt, image=first_frame_obj
-            )
-
-            self.logger.info(
-                "Starting Veo video generation with model %s and prompt: %s...",
-                self.model,
-                request.prompt[:50],
-            )
-            operation = await client.models.generate_videos(
-                model=self.model, source=source, config=config
-            )
-            self.logger.info("Video generation operation started: %s", operation.name)
-
-            start_time = time.time()
-            while not operation.done:
-                if time.time() - start_time > self._TIMEOUT_SECONDS:
-                    raise VideoGenerationError(
-                        f"Video generation timed out after {self._TIMEOUT_SECONDS} seconds."
-                    )
-                self.logger.debug("Waiting for video generation to complete...")
-                await asyncio.sleep(self._POLL_INTERVAL_SECONDS)
-                operation = await client.operations.get(operation)
-
-            if operation.error:
-                op_error = operation.error
-                if isinstance(op_error, dict):
-                    error_msg = op_error.get("message", "Unknown error")
-                    error_code = op_error.get("code")
-                else:
-                    error_msg = getattr(op_error, "message", "Unknown error")
-                    error_code = getattr(op_error, "code", None)
-                raise VideoGenerationError(
-                    f"Veo video generation failed: {error_msg} (code: {error_code})"
-                )
-
-            response = getattr(operation, "response", None)
-            if not response or not response.generated_videos:
-                raise VideoGenerationError("No video generated in Veo response.")
-
-            video_asset = response.generated_videos[0]
-            if not video_asset.video:
-                raise VideoGenerationError(
-                    "Generated video asset is missing its video file reference."
-                )
-
-            self.logger.info("Downloading Veo video content...")
-            # cast to Any because Pyright doesn't recognize Video as a download input yet.
-            video_bytes = await client.files.download(
-                file=cast("Any", video_asset.video)
-            )
-            return VideoGenerationResult(
-                content=video_bytes, mime_type="video/mp4", model=self.model
-            )
 
 
 class OmniVideoRunFailedError(VideoGenerationError):
@@ -353,12 +203,12 @@ class GeminiOmniVideoBackend:
     """Gemini Omni Flash backend using the Interactions API.
 
     Omni Flash is a multimodal model whose video output is delivered as a
-    ``VideoContent`` block (inline base64 ``data`` or a ``uri``). It does not
-    use Veo's long-running ``generateVideos`` operation, so this backend builds
-    Interactions ``input`` content blocks and reads the resulting outputs.
+    ``VideoContent`` block (inline base64 ``data`` or a ``uri``). This backend
+    builds Interactions ``input`` content blocks and reads the resulting outputs.
     """
 
-    DEFAULT_MODEL = "gemini-omni-1.1-flash"
+    DEFAULT_MODEL = "gemini-omni-1.2-flash"
+    _MAX_INTERPOLATION_DURATION_SECONDS = 10
     _POLL_INTERVAL_SECONDS = 5
     _TIMEOUT_SECONDS = 600
 
@@ -379,10 +229,13 @@ class GeminiOmniVideoBackend:
     def _build_input(
         self, request: VideoGenerationRequest
     ) -> str | list[_ContentBlock]:
-        # first_frame anchors image-to-video; reference images guide style/content.
+        # first_frame (and optional last_frame for interpolation) anchor the video;
+        # reference images guide style/content.
         images: list[VideoReferenceImage] = []
         if request.first_frame is not None:
             images.append(request.first_frame)
+        if request.last_frame is not None:
+            images.append(request.last_frame)
         images.extend(request.reference_images)
 
         if not images:
@@ -397,10 +250,10 @@ class GeminiOmniVideoBackend:
     ) -> VideoGenerationResult:
         """Generate a video with Omni Flash, counting it as one request.
 
-        Unlike Veo, Omni Flash runs through the Interactions API and reports
-        token usage on the interaction, so the tokens are recorded alongside
-        the call. The inner method returns that usage beside its result
-        because the result type carries no room for it.
+        Omni Flash runs through the Interactions API and reports token usage on
+        the interaction, so the tokens are recorded alongside the call. The inner
+        method returns that usage beside its result because the result type
+        carries no room for it.
 
         Options this backend cannot honour are rejected before the metrics
         lifecycle opens: such a request never reaches Google, so counting it
@@ -420,18 +273,26 @@ class GeminiOmniVideoBackend:
         )
         return result
 
-    @staticmethod
-    def _reject_unsupported(request: VideoGenerationRequest) -> None:
+    @classmethod
+    def _reject_unsupported(cls, request: VideoGenerationRequest) -> None:
         """Raise if the request uses options Omni Flash cannot honour."""
-        unsupported_features: list[str] = []
-        if request.last_frame is not None:
-            unsupported_features.append("last_frame")
         if request.negative_prompt is not None:
-            unsupported_features.append("negative_prompt")
-        if unsupported_features:
             raise VideoGenerationError(
-                "Gemini Omni Flash does not support "
-                f"{', '.join(unsupported_features)}; use a Veo model instead."
+                "Gemini Omni Flash does not support negative_prompt; "
+                "describe what to avoid in the prompt instead."
+            )
+        if request.last_frame is not None and request.first_frame is None:
+            raise VideoGenerationError(
+                "last_frame requires first_frame for first/last frame interpolation."
+            )
+        if (
+            request.last_frame is not None
+            and request.duration_seconds is not None
+            and request.duration_seconds > cls._MAX_INTERPOLATION_DURATION_SECONDS
+        ):
+            raise VideoGenerationError(
+                "First and last frame interpolation supports durations up to "
+                f"{cls._MAX_INTERPOLATION_DURATION_SECONDS} seconds."
             )
 
     async def _generate_video(

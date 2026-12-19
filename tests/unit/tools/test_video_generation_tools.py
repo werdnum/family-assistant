@@ -142,7 +142,6 @@ async def test_generate_video_builds_reference_and_frame_images() -> None:
         images=[ref],
         first_frame_image=first,
         last_frame_image=last,
-        negative_prompt="no rain",
     )
 
     request = backend.request
@@ -151,7 +150,6 @@ async def test_generate_video_builds_reference_and_frame_images() -> None:
     assert request.first_frame is not None and request.first_frame.content == b"first"
     assert request.last_frame is not None and request.last_frame.content == b"last"
     assert request.first_frame.mime_type == "image/jpeg"
-    assert request.negative_prompt == "no rain"
 
 
 @pytest.mark.asyncio

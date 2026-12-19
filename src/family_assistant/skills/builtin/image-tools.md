@@ -45,11 +45,11 @@ Victorian room, photorealistic, 4k".
 - Describe the motion: what moves and how ("pan", "zoom", "rotate", "track"). Static prompts give
   static videos.
 - Name the visual style ("cinematic", "grainy 8mm film", "crisp 4k").
-- With `first_frame_image` or reference `images`, keep the prompt consistent with what they show.
-- The default model (Gemini Omni Flash) makes fast, low-cost short clips. `negative_prompt` or
-  `last_frame_image` switch to Veo automatically; pass a `veo-*` model id (for example
-  `model="veo-3.1-generate-preview"`) for higher-quality cinematic clips. Veo clips default to 8
-  seconds.
+- With `first_frame_image`, `last_frame_image`, or reference `images`, keep the prompt consistent
+  with what they show.
+- Uses Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`), supporting text-to-video, image-to-video,
+  first/last frame interpolation (durations up to 10 seconds), and reference images. Describe
+  anything to avoid directly in the prompt.
 - Generation can take a few minutes; say so when you start one.
 
 ## After Generating
