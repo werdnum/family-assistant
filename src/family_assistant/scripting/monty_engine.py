@@ -44,8 +44,8 @@ from .config import ScriptConfig
 from .errors import ScriptExecutionError, ScriptSyntaxError, ScriptTimeoutError
 
 if TYPE_CHECKING:
+    from family_assistant.llm.decisions import DecisionModelClient
     from family_assistant.llm.one_shot import LLMParameters
-    from family_assistant.llm.typesafe import JevClient
     from family_assistant.tools.infrastructure import ToolsProvider
     from family_assistant.tools.types import ToolDefinition, ToolExecutionContext
 
@@ -1003,20 +1003,24 @@ class MontyEngine:
                 llm_parameters=llm_parameters(),
             )
 
-        def jev_client() -> "JevClient | None":
+        def decision_client() -> "DecisionModelClient | None":
             service = (
                 execution_context.processing_service
                 if execution_context is not None
                 else None
             )
-            return service.jev_client if service is not None else None
+            return (
+                service.decision_models.for_task("scripting")
+                if service is not None
+                else None
+            )
 
         async def classify(
             state: str | dict[str, object],
             question: str,
             options: list[str] | dict[str, str | None],
         ) -> dict[str, object]:
-            return await classify_async(jev_client(), state, question, options)
+            return await classify_async(decision_client(), state, question, options)
 
         async def classify_yes_no(
             state: str | dict[str, object],
@@ -1025,7 +1029,7 @@ class MontyEngine:
             no: str | None = None,
         ) -> float:
             return await classify_yes_no_async(
-                jev_client(), state, question, yes=yes, no=no
+                decision_client(), state, question, yes=yes, no=no
             )
 
         impls["llm"] = llm

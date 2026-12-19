@@ -1,10 +1,10 @@
-"""Classifier API for the scripting engine, backed by TypeSafe's Jev.
+"""Classifier API for the scripting engine, backed by the configured decision model.
 
 ``classify()`` picks among options with a probability for each, and
 ``classify_yes_no()`` returns the probability that a statement holds. Both
 are fast, deterministic and cheap next to ``llm()``, and their answers can
-only be the options the script offered. They need the deployment's TypeSafe
-integration (``TYPESAFE_API_KEY``); without it they raise.
+only be the options the script offered. They need a configured decision model
+(``decision_model`` or ``TYPESAFE_API_KEY``); without one they raise.
 """
 
 from __future__ import annotations
@@ -12,22 +12,22 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from family_assistant.llm.typesafe import ChoiceQuestion, NoulQuestion
+from family_assistant.llm.decisions import ChoiceQuestion, NoulQuestion
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from family_assistant.llm.typesafe import JevClient
+    from family_assistant.llm.decisions import DecisionModelClient
 
 __all__ = ["ClassifierUnavailableError", "classify_async", "classify_yes_no_async"]
 
 
 class ClassifierUnavailableError(RuntimeError):
-    """The deployment has no TypeSafe integration configured."""
+    """The deployment has no decision model configured for scripting."""
 
     def __init__(self) -> None:
         super().__init__(
-            "classify() needs the TypeSafe integration, which this deployment "
+            "classify() needs a configured decision model, which this deployment "
             "has not configured; use llm_json() instead."
         )
 
@@ -39,7 +39,7 @@ def _state(state: str | Mapping[str, object]) -> str | dict[str, object]:
 
 
 async def classify_async(
-    client: JevClient | None,
+    client: DecisionModelClient | None,
     state: str | Mapping[str, object],
     question: str,
     options: Sequence[str] | Mapping[str, str | None],
@@ -70,7 +70,7 @@ async def classify_async(
 
 
 async def classify_yes_no_async(
-    client: JevClient | None,
+    client: DecisionModelClient | None,
     state: str | Mapping[str, object],
     question: str,
     yes: str | None = None,

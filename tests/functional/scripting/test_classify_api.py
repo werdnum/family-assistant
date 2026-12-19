@@ -7,14 +7,19 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from family_assistant.llm.typesafe import ChoiceQuestion, JevAnswers, NoulQuestion
+from family_assistant.llm.decision_factory import DecisionModels
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionAnswers,
+    NoulQuestion,
+)
 from family_assistant.scripting.errors import ScriptExecutionError
 from family_assistant.scripting.monty_engine import MontyEngine
 from family_assistant.scripting.validator import ScriptValidator
 from family_assistant.storage.database import Database
 from family_assistant.tools.types import ToolExecutionContext
 from tests.functional.history_window_helpers import Recorder, make_service
-from tests.mocks.fake_jev import FakeJevClient
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -23,10 +28,12 @@ if TYPE_CHECKING:
 
 
 def _context(
-    db_engine: AsyncEngine, mock_clock: MockClock, client: FakeJevClient | None
+    db_engine: AsyncEngine,
+    mock_clock: MockClock,
+    client: FakeDecisionModelClient | None,
 ) -> ToolExecutionContext:
     service = make_service(mock_clock, Recorder(), budget_chars=1_000)
-    service.jev_client = client
+    service.decision_models = DecisionModels.single(client)
     return ToolExecutionContext(
         interface_type="test",
         conversation_id="classify-conversation",
@@ -47,8 +54,8 @@ def _context(
 async def test_classify_returns_the_likeliest_label_and_every_probability(
     db_engine: AsyncEngine, mock_clock: MockClock
 ) -> None:
-    client = FakeJevClient(
-        JevAnswers(
+    client = FakeDecisionModelClient(
+        DecisionAnswers(
             "jev-test",
             {},
             {"answer": {"bills": 0.8, "school": 0.15, "other": 0.05}},
@@ -86,8 +93,8 @@ classify(
 async def test_classify_takes_a_plain_list_of_labels(
     db_engine: AsyncEngine, mock_clock: MockClock
 ) -> None:
-    client = FakeJevClient(
-        JevAnswers("jev-test", {}, {"answer": {"yes": 0.3, "no": 0.7}}, 10)
+    client = FakeDecisionModelClient(
+        DecisionAnswers("jev-test", {}, {"answer": {"yes": 0.3, "no": 0.7}}, 10)
     )
     engine = MontyEngine(default_timezone=ZoneInfo("UTC"))
 
@@ -103,7 +110,9 @@ async def test_classify_takes_a_plain_list_of_labels(
 async def test_classify_yes_no_returns_the_probability_of_yes(
     db_engine: AsyncEngine, mock_clock: MockClock
 ) -> None:
-    client = FakeJevClient(JevAnswers("jev-test", {"answer": 0.92}, {}, 10))
+    client = FakeDecisionModelClient(
+        DecisionAnswers("jev-test", {"answer": 0.92}, {}, 10)
+    )
     engine = MontyEngine(default_timezone=ZoneInfo("UTC"))
 
     result = await engine.evaluate_async(
@@ -118,12 +127,12 @@ async def test_classify_yes_no_returns_the_probability_of_yes(
     assert question.true_criteria == "Something should be done soon"
 
 
-async def test_classify_without_typesafe_says_so(
+async def test_classify_without_decision_model_says_so(
     db_engine: AsyncEngine, mock_clock: MockClock
 ) -> None:
     engine = MontyEngine(default_timezone=ZoneInfo("UTC"))
 
-    with pytest.raises(ScriptExecutionError, match="TypeSafe"):
+    with pytest.raises(ScriptExecutionError, match="decision model"):
         await engine.evaluate_async(
             'classify("text", "Which?", ["a", "b"])',
             execution_context=_context(db_engine, mock_clock, None),
@@ -133,7 +142,7 @@ async def test_classify_without_typesafe_says_so(
 async def test_classify_needs_two_options(
     db_engine: AsyncEngine, mock_clock: MockClock
 ) -> None:
-    client = FakeJevClient(JevAnswers("jev-test", {}, {}, 0))
+    client = FakeDecisionModelClient(DecisionAnswers("jev-test", {}, {}, 0))
     engine = MontyEngine(default_timezone=ZoneInfo("UTC"))
 
     with pytest.raises(ScriptExecutionError, match="at least two options"):

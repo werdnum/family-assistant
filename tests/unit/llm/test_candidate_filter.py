@@ -4,10 +4,17 @@ from collections.abc import Mapping
 
 import pytest
 
-from family_assistant.config_models import JevFilterConfig
-from family_assistant.llm.candidate_filter import CandidateQuestion, JevCandidateFilter
-from family_assistant.llm.typesafe import ChoiceQuestion, JevAnswers, NoulQuestion
-from tests.mocks.fake_jev import FakeJevClient
+from family_assistant.config_models import DecisionFilterConfig
+from family_assistant.llm.candidate_filter import (
+    CandidateQuestion,
+    DecisionCandidateFilter,
+)
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionAnswers,
+    NoulQuestion,
+)
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 
 QUESTION = CandidateQuestion(
     instructions="Does `{candidate}` match `search`?",
@@ -18,13 +25,13 @@ QUESTION = CandidateQuestion(
 
 def _scores_by_summary(
     scores: Mapping[str, float],
-) -> FakeJevClient:
+) -> FakeDecisionModelClient:
     """A client answering each candidate with the score its summary is given."""
 
     def respond(
         state: str | Mapping[str, object],
         questions: Mapping[str, NoulQuestion | ChoiceQuestion],
-    ) -> JevAnswers:
+    ) -> DecisionAnswers:
         assert isinstance(state, Mapping)
         candidates = state["candidates"]
         assert isinstance(candidates, Mapping)
@@ -33,16 +40,18 @@ def _scores_by_summary(
             candidate = candidates[label]
             assert isinstance(candidate, Mapping)
             nouls[label] = scores[str(candidate["summary"])]
-        return JevAnswers("jev-test", nouls, {}, 10)
+        return DecisionAnswers("jev-test", nouls, {}, 10)
 
-    return FakeJevClient(respond=respond)
+    return FakeDecisionModelClient(respond=respond)
 
 
-def _filter(client: FakeJevClient, **config: object) -> JevCandidateFilter:
-    return JevCandidateFilter(
+def _filter(
+    client: FakeDecisionModelClient, **config: object
+) -> DecisionCandidateFilter:
+    return DecisionCandidateFilter(
         client,
         surface="calendar_search",
-        config=JevFilterConfig.model_validate({"mode": "active", **config}),
+        config=DecisionFilterConfig.model_validate({"mode": "active", **config}),
     )
 
 
@@ -89,10 +98,10 @@ async def test_large_candidate_sets_go_in_concurrent_batches() -> None:
 @pytest.mark.asyncio
 async def test_shadow_mode_records_but_does_not_apply() -> None:
     client = _scores_by_summary({"Dentist": 0.9})
-    jev_filter = JevCandidateFilter(
-        client, surface="calendar_search", config=JevFilterConfig(mode="shadow")
+    decision_filter = DecisionCandidateFilter(
+        client, surface="calendar_search", config=DecisionFilterConfig(mode="shadow")
     )
-    outcome = await jev_filter.assess(
+    outcome = await decision_filter.assess(
         query={"search": "teeth"},
         candidates={"a": {"summary": "Dentist"}},
         question=QUESTION,
@@ -106,7 +115,7 @@ async def test_shadow_mode_records_but_does_not_apply() -> None:
 
 @pytest.mark.asyncio
 async def test_failure_falls_back_to_the_surface() -> None:
-    outcome = await _filter(FakeJevClient(fail=True)).assess(
+    outcome = await _filter(FakeDecisionModelClient(fail=True)).assess(
         query={"search": "teeth"},
         candidates={"a": {"summary": "Dentist"}},
         question=QUESTION,
@@ -119,7 +128,9 @@ async def test_failure_falls_back_to_the_surface() -> None:
 
 @pytest.mark.asyncio
 async def test_timeout_falls_back_to_the_surface() -> None:
-    outcome = await _filter(FakeJevClient(stall=True), timeout_seconds=0.01).assess(
+    outcome = await _filter(
+        FakeDecisionModelClient(stall=True), timeout_seconds=0.01
+    ).assess(
         query={"search": "teeth"},
         candidates={"a": {"summary": "Dentist"}},
         question=QUESTION,

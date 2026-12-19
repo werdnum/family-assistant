@@ -4010,11 +4010,11 @@ def test_routing_left_off_needs_no_classifier() -> None:
     assert config.model_routing.classifier.model is None
 
 
-def test_typesafe_api_key_env_maps_to_nested_secret(
+def test_typesafe_api_key_env_maps_to_top_level_secret(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(yaml.dump({"typesafe": {"api_key": "yaml-key"}}))
+    config_file.write_text(yaml.dump({"typesafe_api_key": "yaml-key"}))
     prompts_file = tmp_path / "prompts.yaml"
     prompts_file.write_text(yaml.dump({"system_prompt": "test"}))
     monkeypatch.setenv("TYPESAFE_API_KEY", "env-typesafe-key")
@@ -4025,14 +4025,30 @@ def test_typesafe_api_key_env_maps_to_nested_secret(
         load_dotenv_file=False,
     )
 
-    assert config.typesafe.api_key is not None
-    assert config.typesafe.api_key.get_secret_value() == "env-typesafe-key"
+    assert config.typesafe_api_key is not None
+    assert config.typesafe_api_key.get_secret_value() == "env-typesafe-key"
 
 
-def test_typesafe_can_be_the_auto_classifier_on_its_own() -> None:
+def test_typesafe_key_can_be_the_auto_classifier_on_its_own() -> None:
     config = AppConfig.model_validate({
-        "typesafe": {"api_key": "test-key"},
+        "typesafe_api_key": "test-key",
         "model_routing": {"mode": "active"},
     })
 
-    assert config.typesafe.enabled
+    target = config.resolve_decision_target("model_routing")
+    assert target is not None
+    assert target.provider == "typesafe"
+    assert target.model == "jev-1.13.0"
+
+
+def test_google_decision_model_can_be_the_auto_classifier_on_its_own() -> None:
+    config = AppConfig.model_validate({
+        "gemini_api_key": "gemini-key",
+        "decision_model": {"provider": "google"},
+        "model_routing": {"mode": "active"},
+    })
+
+    target = config.resolve_decision_target("model_routing")
+    assert target is not None
+    assert target.provider == "google"
+    assert target.model == "gemini-decision-2"

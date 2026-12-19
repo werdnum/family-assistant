@@ -26,11 +26,12 @@ from family_assistant.config_loader import expand_env_vars_in_dict
 from family_assistant.config_models import (
     ApnsConfig,
     AppConfig,
+    CameraFrameJudgeConfig,
     ChatGPTPlanConfig,
+    DecisionModelConfig,
     LinkIntegrationConfig,
     MCPConfig,
     MCPServerConfig,
-    TypeSafeConfig,
     mcp_servers_for_runtime,
 )
 from family_assistant.plugins.ai_workers.config import (
@@ -419,12 +420,24 @@ def test_env_placeholders_expand_inside_secret_fields() -> None:
         del os.environ["FA_TEST_MCP_TOKEN"]
 
 
-def test_typesafe_key_is_masked_in_config_dump() -> None:
+def test_decision_model_keys_are_masked_in_config_dump() -> None:
     config = AppConfig(
-        typesafe=TypeSafeConfig(api_key=SecretStr("typesafe-sentinel-secret"))
+        typesafe_api_key=SecretStr("typesafe-sentinel-secret"),
+        decision_model=DecisionModelConfig(
+            provider="google",
+            api_key=SecretStr("decision-default-secret"),
+            camera_frames=CameraFrameJudgeConfig(
+                api_key=SecretStr("camera-task-secret")
+            ),
+        ),
     )
 
     dumped = config.model_dump(mode="json")
+    serialized = json.dumps(dumped)
 
-    assert "typesafe-sentinel-secret" not in json.dumps(dumped)
-    assert dumped["typesafe"]["api_key"] == "**********"
+    assert "typesafe-sentinel-secret" not in serialized
+    assert "decision-default-secret" not in serialized
+    assert "camera-task-secret" not in serialized
+    assert dumped["typesafe_api_key"] == "**********"
+    assert dumped["decision_model"]["api_key"] == "**********"
+    assert dumped["decision_model"]["camera_frames"]["api_key"] == "**********"

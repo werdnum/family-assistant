@@ -232,8 +232,65 @@ class ModelTierConfig(BaseModel):
         return self
 
 
-class JevFilterConfig(BaseModel):
-    """Jev as a relevance filter over one search surface's candidates.
+DecisionProvider = Literal["typesafe", "google"]
+
+DecisionTask = Literal[
+    "model_routing",
+    "history_relevance",
+    "calendar_duplicates",
+    "calendar_search",
+    "document_search",
+    "continue_selection",
+    "camera_frames",
+    "scripting",
+]
+
+ALL_DECISION_TASKS: tuple[DecisionTask, ...] = (
+    "model_routing",
+    "history_relevance",
+    "calendar_duplicates",
+    "calendar_search",
+    "document_search",
+    "continue_selection",
+    "camera_frames",
+    "scripting",
+)
+
+DEFAULT_DECISION_MODELS: dict[DecisionProvider, str] = {
+    "typesafe": "jev-1.13.0",
+    "google": "gemini-decision-2",
+}
+
+
+class DecisionModelTargetConfig(BaseModel):
+    """Provider/model endpoint fields shared by the default and per-task overrides."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: DecisionProvider | None = None
+    """``typesafe`` (TypeSafe Jev) or ``google`` (Gemini Decisions API)."""
+    model: str | None = None
+    """Model id for ``provider``. Defaults to ``jev-1.13.0`` for ``typesafe``
+    and ``gemini-decision-2`` for ``google``."""
+    api_key: SecretStr | None = None
+    """Optional API key override; defaults to ``TYPESAFE_API_KEY`` or
+    ``GEMINI_API_KEY`` matching ``provider``."""
+    base_url: str | None = None
+    """Optional custom API base URL."""
+
+
+class DecisionTaskConfig(DecisionModelTargetConfig):
+    """Per-task decision model settings for tasks without a shadow/active mode here."""
+
+    enabled: bool = True
+    """Set false to keep this task off the decision model even when a default
+    decision model is configured."""
+    timeout_seconds: float | None = Field(default=None, gt=0)
+    """Per-task request timeout; inherits ``decision_model.timeout_seconds`` when unset."""
+
+
+class DecisionFilterConfig(DecisionModelTargetConfig):
+    """A decision model as a relevance filter over one surface's candidates.
 
     Each candidate gets its own yes/no question; those answering yes with
     probability at or above ``threshold`` survive, highest first. ``shadow``
@@ -242,22 +299,18 @@ class JevFilterConfig(BaseModel):
     timeout or failure always falls back to the surface's own scoring.
     """
 
-    model_config = ConfigDict(extra="forbid")
-
     mode: Literal["off", "shadow", "active"] = "shadow"
     threshold: float = Field(default=0.5, ge=0, le=1)
     timeout_seconds: float = Field(default=1.0, gt=0)
 
 
-class CameraFrameJudgeConfig(BaseModel):
-    """Jev as the judge of whether each camera frame satisfies a search condition.
+class CameraFrameJudgeConfig(DecisionModelTargetConfig):
+    """A decision model judging whether each camera frame satisfies a condition.
 
-    ``active`` sends frames to Jev as images under TypeSafe's experimental
-    image input; ``off`` keeps frames off TypeSafe, and the camera search tools
-    ask the turn's model instead. See docs/design/camera-analyst-jev.md.
+    ``active`` sends frames to the configured decision model; ``off`` keeps
+    frames off the decision model and asks the turn's chat model instead. See
+    docs/design/camera-analyst-jev.md.
     """
-
-    model_config = ConfigDict(extra="forbid")
 
     mode: Literal["off", "active"] = "active"
     threshold: float = Field(default=0.5, ge=0, le=1)
@@ -266,71 +319,92 @@ class CameraFrameJudgeConfig(BaseModel):
     """Per frame. A frame not judged by then is reported as unanalysed."""
 
 
-class TypeSafeConfig(BaseModel):
-    """TypeSafe's Jev classifier, an operator-configured external processor.
+class ResolvedDecisionTarget(BaseModel):
+    """Concrete provider, model, key and endpoint resolved for one decision task."""
 
-    Enabled by setting ``api_key`` (``TYPESAFE_API_KEY``). Jev then ranks which
-    turns a new message continues at each history compaction event, classifies
-    the Auto tier in place of the ``model_routing`` classifier, and filters
-    calendar search, duplicate-check and document search candidates, picks the
-    Home turns "Continue in a thread" suggests bringing along, and judges
-    camera frames for the camera search tools. A deployment without it compacts
-    oldest-first, keeps its configured Auto classifier, filters calendar events
-    by title similarity alone, returns document search's top results by rank
-    and judges camera frames with the turn's model. All of these send household
-    text to TypeSafe, and camera search sends camera frames. See docs/design/history-compaction.md and
-    docs/design/jev-search-filtering.md.
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider: DecisionProvider
+    model: str
+    api_key: SecretStr
+    base_url: str | None = None
+
+
+class DecisionModelConfig(DecisionModelTargetConfig):
+    """Operator-configured decision model(s) (TypeSafe Jev or Gemini Decisions).
+
+    A single default ``provider`` / ``model`` serves every task unless a task
+    section overrides ``provider`` or ``model`` (for example using Gemini
+    Decisions for ``camera_frames`` while keeping TypeSafe Jev for routing).
+
+    Setting ``TYPESAFE_API_KEY`` with ``provider`` unset defaults to
+    ``provider: "typesafe"`` so deployments with a TypeSafe key continue
+    working without extra YAML. ``GEMINI_API_KEY`` does not auto-enable a
+    decision model: opt in explicitly with ``provider: "google"`` (globally or
+    per task), which then reuses ``GEMINI_API_KEY`` unless ``api_key`` overrides
+    it.
     """
 
-    model_config = ConfigDict(extra="forbid")
-
-    api_key: SecretStr | None = None
-    model: str = "jev-1.13.0"
-    """Pinned rather than ``jev-latest``, which moves on each release: the
-    relevance threshold below is tuned against one model's probabilities."""
-    base_url: str = "https://api.typesafe.ai"
     timeout_seconds: float = Field(default=1.0, gt=0)
-    """A request that has not answered by here is abandoned; compaction then
-    proceeds oldest-first and routing records a timeout."""
-    relevance_mode: Literal["off", "shadow", "active"] = "shadow"
-    """``shadow`` records Jev's answers and what compaction would have kept
-    with them beside each event, while compacting oldest-first; ``active``
-    keeps the turns Jev judges relevant verbatim in preference to the rest."""
-    relevance_threshold: float = Field(default=0.5, ge=0, le=1)
-    """The probability at which a turn counts as continued by the new message."""
-    calendar_duplicates: JevFilterConfig = Field(
-        default_factory=lambda: JevFilterConfig(threshold=0.6)
+    """Default request timeout for tasks that do not set their own."""
+    model_routing: DecisionTaskConfig = Field(default_factory=DecisionTaskConfig)
+    """Auto tier classification when ``model_routing.mode`` is not ``off``."""
+    history_relevance: DecisionFilterConfig = Field(
+        default_factory=DecisionFilterConfig
+    )
+    """Which earlier turns a new message continues at each compaction event."""
+    calendar_duplicates: DecisionFilterConfig = Field(
+        default_factory=lambda: DecisionFilterConfig(threshold=0.6)
     )
     """Which events near a new one are the same occurrence. The bar sits above
     an even chance because a match blocks the write until the model retries."""
-    calendar_search: JevFilterConfig = Field(
-        default_factory=lambda: JevFilterConfig(mode="active")
+    calendar_search: DecisionFilterConfig = Field(
+        default_factory=lambda: DecisionFilterConfig(mode="active")
     )
-    """Which events in the searched range match ``search_text``. Active by
-    default because title similarity alone cannot separate a one-word query
-    from unrelated short titles ("birthday" scores about as close to "Labour
-    Day" as to "Mia's birthday party")."""
-    document_search: JevFilterConfig = Field(
-        default_factory=lambda: JevFilterConfig(timeout_seconds=2.5)
+    """Which events in the searched range match ``search_text``."""
+    document_search: DecisionFilterConfig = Field(
+        default_factory=lambda: DecisionFilterConfig(timeout_seconds=2.5)
     )
-    """Which of ``search_documents``' deeper candidate pool answer the query.
-    Thirty candidates take several requests' worth of state, hence the longer
-    timeout."""
-    continue_selection: JevFilterConfig = Field(
-        default_factory=lambda: JevFilterConfig(mode="active", timeout_seconds=2.0)
+    """Which of ``search_documents``' deeper candidate pool answer the query."""
+    continue_selection: DecisionFilterConfig = Field(
+        default_factory=lambda: DecisionFilterConfig(mode="active", timeout_seconds=2.0)
     )
-    """Which Home turns "Continue in a thread" ticks to bring along with the
-    message being continued. Active by default because the user sees the ticks
-    and confirms them; ``shadow`` only logs the answers and ticks every turn."""
+    """Which Home turns "Continue in a thread" ticks to bring along."""
     camera_frames: CameraFrameJudgeConfig = Field(
         default_factory=CameraFrameJudgeConfig
     )
-    """Which camera frames satisfy a camera search's condition. Sends the
-    frames themselves to TypeSafe."""
+    """Which camera frames satisfy a camera search's condition."""
+    scripting: DecisionTaskConfig = Field(
+        default_factory=lambda: DecisionTaskConfig(timeout_seconds=10.0)
+    )
+    """``classify()`` and ``classify_yes_no()`` in Monty scripts."""
 
-    @property
-    def enabled(self) -> bool:
-        return self.api_key is not None and bool(self.api_key.get_secret_value())
+    def task_config(
+        self, task: DecisionTask
+    ) -> DecisionTaskConfig | DecisionFilterConfig | CameraFrameJudgeConfig:
+        match task:
+            case "model_routing":
+                return self.model_routing
+            case "history_relevance":
+                return self.history_relevance
+            case "calendar_duplicates":
+                return self.calendar_duplicates
+            case "calendar_search":
+                return self.calendar_search
+            case "document_search":
+                return self.document_search
+            case "continue_selection":
+                return self.continue_selection
+            case "camera_frames":
+                return self.camera_frames
+            case "scripting":
+                return self.scripting
+
+    def task_timeout_seconds(self, task: DecisionTask) -> float:
+        task_cfg = self.task_config(task)
+        if task_cfg.timeout_seconds is not None:
+            return task_cfg.timeout_seconds
+        return self.timeout_seconds
 
 
 class ModelRoutingConfig(BaseModel):
@@ -2449,6 +2523,7 @@ class AppConfig(BaseSettings):
     openrouter_api_key: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
+    typesafe_api_key: SecretStr | None = None
 
     # User access control
     users: list[UserIdentityConfig] = Field(default_factory=list)
@@ -2575,7 +2650,7 @@ class AppConfig(BaseSettings):
     # The Auto classifier that picks a tier per request for profiles whose
     # `processing_config.model_selection` is `auto`.
     model_routing: ModelRoutingConfig = Field(default_factory=ModelRoutingConfig)
-    typesafe: TypeSafeConfig = Field(default_factory=TypeSafeConfig)
+    decision_model: DecisionModelConfig = Field(default_factory=DecisionModelConfig)
 
     # Live model experiments; see docs/design/live-model-experiments.md.
     experiments: list[ExperimentConfig] = Field(default_factory=list)
@@ -2603,6 +2678,54 @@ class AppConfig(BaseSettings):
             raise ValueError(msg)
         return self
 
+    def resolve_decision_target(
+        self, task: DecisionTask
+    ) -> ResolvedDecisionTarget | None:
+        """Concrete decision model endpoint for *task*, or ``None`` if off/unconfigured."""
+        dm = self.decision_model
+        task_cfg = dm.task_config(task)
+        if isinstance(task_cfg, DecisionTaskConfig) and not task_cfg.enabled:
+            return None
+        if (
+            isinstance(task_cfg, (DecisionFilterConfig, CameraFrameJudgeConfig))
+            and task_cfg.mode == "off"
+        ):
+            return None
+
+        has_typesafe_key = self.typesafe_api_key is not None and bool(
+            self.typesafe_api_key.get_secret_value()
+        )
+        default_provider: DecisionProvider | None = dm.provider or (
+            "typesafe" if has_typesafe_key else None
+        )
+        provider: DecisionProvider | None = task_cfg.provider or default_provider
+        if provider is None:
+            return None
+
+        inherits_default = provider == default_provider
+        model = (
+            task_cfg.model
+            or (dm.model if inherits_default else None)
+            or DEFAULT_DECISION_MODELS[provider]
+        )
+        api_key = (
+            task_cfg.api_key
+            or (dm.api_key if inherits_default else None)
+            or (
+                self.typesafe_api_key if provider == "typesafe" else self.gemini_api_key
+            )
+        )
+        if api_key is None or not api_key.get_secret_value():
+            return None
+
+        base_url = task_cfg.base_url or (dm.base_url if inherits_default else None)
+        return ResolvedDecisionTarget(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+        )
+
     @model_validator(mode="after")
     def validate_model_routing_names_a_classifier(self) -> AppConfig:
         """A classifier that is switched on has to say what runs it.
@@ -2614,7 +2737,7 @@ class AppConfig(BaseSettings):
         if (
             self.model_routing.mode != "off"
             and not self.model_routing.classifier.model
-            and not self.typesafe.enabled
+            and self.resolve_decision_target("model_routing") is None
         ):
             msg = (
                 f"model_routing.mode is '{self.model_routing.mode}' but "

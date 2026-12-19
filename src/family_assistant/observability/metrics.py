@@ -354,23 +354,24 @@ MODEL_ROUTING_LATENCY = Histogram(
 )
 
 
-JEV_FILTER_DECISIONS = Counter(
-    "family_assistant_jev_filter_decisions",
+DECISION_FILTER_DECISIONS = Counter(
+    "family_assistant_decision_filter_decisions",
     (
-        "Jev relevance-filter runs over a search surface's candidates, by "
-        "outcome and by how the set Jev keeps compares with the surface's own "
-        "scoring (`same`, `narrowed`, `widened`, `different`; `none` when Jev "
-        "gave no answer). In shadow mode that comparison is the evaluation "
-        "signal: a surface that is mostly `same` gains little from going active."
+        "Decision-model relevance-filter runs over a search surface's "
+        "candidates, by outcome and by how the set it keeps compares with "
+        "the surface's own scoring (`same`, `narrowed`, `widened`, "
+        "`different`; `none` when no answer was returned). In shadow mode "
+        "that comparison is the evaluation signal: a surface that is mostly "
+        "`same` gains little from going active."
     ),
     ("surface", "mode", "outcome", "change"),
 )
 
-JEV_FILTER_LATENCY = Histogram(
-    "family_assistant_jev_filter_latency_seconds",
+DECISION_FILTER_LATENCY = Histogram(
+    "family_assistant_decision_filter_latency_seconds",
     (
-        "Wall-clock for one Jev filter run, timeouts included: latency added "
-        "to the tool call that asked."
+        "Wall-clock for one decision-model filter run, timeouts included: "
+        "latency added to the tool call that asked."
     ),
     ("surface", "outcome"),
     buckets=_ROUTING_LATENCY_BUCKETS,
@@ -743,7 +744,7 @@ def record_model_routing(
         logger.debug("Failed to record model routing metrics", exc_info=True)
 
 
-def record_jev_filter(
+def record_decision_filter(
     *,
     surface: str,
     mode: str,
@@ -751,12 +752,12 @@ def record_jev_filter(
     change: str,
     latency_seconds: float,
 ) -> None:
-    """Count one Jev filter run. Never raises."""
+    """Count one decision-model filter run. Never raises."""
     try:
-        JEV_FILTER_DECISIONS.labels(surface, mode, outcome, change).inc()
-        JEV_FILTER_LATENCY.labels(surface, outcome).observe(latency_seconds)
+        DECISION_FILTER_DECISIONS.labels(surface, mode, outcome, change).inc()
+        DECISION_FILTER_LATENCY.labels(surface, outcome).observe(latency_seconds)
     except Exception:
-        logger.debug("Failed to record Jev filter metrics", exc_info=True)
+        logger.debug("Failed to record decision filter metrics", exc_info=True)
 
 
 def record_tool_call(

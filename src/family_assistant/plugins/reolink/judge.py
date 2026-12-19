@@ -2,9 +2,10 @@
 
 The camera search tools ask one question of many frames, so the per-frame work
 is a judgement -- the probability that a frame shows what the condition
-describes -- not a description. Jev answers that directly when the deployment
-has TypeSafe configured; otherwise the turn's model answers it with structured
-output, mapped onto the same probability. See docs/design/camera-analyst-jev.md.
+describes -- not a description. A decision model answers that directly when
+configured for camera frames; otherwise the turn's model answers it with
+structured output, mapped onto the same probability. See
+docs/design/camera-analyst-jev.md.
 """
 
 from __future__ import annotations
@@ -18,18 +19,22 @@ from typing import TYPE_CHECKING, Protocol
 from pydantic import BaseModel, Field
 
 from family_assistant.llm.base import LLMProviderError
+from family_assistant.llm.decisions import (
+    DecisionImage,
+    DecisionModelError,
+    NoulQuestion,
+)
 from family_assistant.llm.messages import (
     ImageUrlContentPart,
     SystemMessage,
     TextContentPart,
     UserMessage,
 )
-from family_assistant.llm.typesafe import JevImage, NoulQuestion, TypeSafeError
 
 if TYPE_CHECKING:
     from family_assistant.config_models import CameraFrameJudgeConfig
     from family_assistant.llm import LLMInterface
-    from family_assistant.llm.typesafe import JevClient
+    from family_assistant.llm.decisions import DecisionModelClient
 
 logger = logging.getLogger(__name__)
 
@@ -54,16 +59,16 @@ class FrameJudge(Protocol):
         ...
 
 
-class JevFrameJudge:
-    """Asks Jev one yes/no question per frame, with the frame as an image asset."""
+class DecisionFrameJudge:
+    """Asks a decision model one yes/no question per frame, with the frame as an image."""
 
-    def __init__(self, client: JevClient, *, timeout_seconds: float) -> None:
+    def __init__(self, client: DecisionModelClient, *, timeout_seconds: float) -> None:
         self._client = client
         self._timeout_seconds = timeout_seconds
 
     @property
     def name(self) -> str:
-        return f"typesafe:{self._client.model}"
+        return f"{self._client.provider}:{self._client.model}"
 
     async def judge(self, jpeg_bytes: bytes, condition: str) -> float:
         reference = str(uuid.uuid4())
@@ -75,13 +80,13 @@ class JevFrameJudge:
                 answers = await self._client.ask(
                     {"frame": reference},
                     {"condition": question},
-                    images={reference: JevImage(jpeg_bytes, "jpeg")},
+                    images={reference: DecisionImage(jpeg_bytes, "jpeg")},
                 )
-        except TypeSafeError as error:
+        except DecisionModelError as error:
             raise FrameJudgeError(str(error)) from error
         except TimeoutError as error:
             raise FrameJudgeError(
-                f"Jev did not answer within {self._timeout_seconds}s"
+                f"Decision model did not answer within {self._timeout_seconds}s"
             ) from error
         return answers.nouls["condition"]
 
@@ -139,10 +144,10 @@ class LlmFrameJudge:
         return 1.0 - response.confidence
 
 
-def jev_frame_judge(
-    client: JevClient | None, config: CameraFrameJudgeConfig
-) -> JevFrameJudge | None:
-    """Jev as the frame judge, unless the deployment has no Jev or turned it off here."""
+def decision_frame_judge(
+    client: DecisionModelClient | None, config: CameraFrameJudgeConfig
+) -> DecisionFrameJudge | None:
+    """A decision model as the frame judge, unless none is configured or it is off."""
     if client is None or config.mode == "off":
         return None
-    return JevFrameJudge(client, timeout_seconds=config.timeout_seconds)
+    return DecisionFrameJudge(client, timeout_seconds=config.timeout_seconds)

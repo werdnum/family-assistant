@@ -320,18 +320,18 @@ nothing can tell the two apart. Treat a tool error rate as counting executions t
 not tasks that went wrong. Turn `outcome` is `success`, `error`, or `cancelled` — a browser that
 navigated away mid-turn is not a failure.
 
-### Jev filtering
+### Decision-model filtering
 
-| Metric                                        | Type      | Labels                                 |
-| --------------------------------------------- | --------- | -------------------------------------- |
-| `family_assistant_jev_filter_decisions_total` | Counter   | `surface`, `mode`, `outcome`, `change` |
-| `family_assistant_jev_filter_latency_seconds` | Histogram | `surface`, `outcome`                   |
+| Metric                                             | Type      | Labels                                 |
+| -------------------------------------------------- | --------- | -------------------------------------- |
+| `family_assistant_decision_filter_decisions_total` | Counter   | `surface`, `mode`, `outcome`, `change` |
+| `family_assistant_decision_filter_latency_seconds` | Histogram | `surface`, `outcome`                   |
 
-One run of [Jev as a search filter](CONFIGURATION_REFERENCE.md#typesafe-jev). `outcome` is
-`decided`, `timeout` or `error`. `change` compares the set Jev keeps with what the surface's own
-scoring keeps: `same`, `narrowed`, `widened`, `different`, or `none` without an answer. In shadow
-mode it is the evaluation signal; each run also logs one `Jev <surface> filter` line with the
-probabilities and both sets.
+One run of a [decision model as a search filter](CONFIGURATION_REFERENCE.md#decision-models).
+`outcome` is `decided`, `timeout` or `error`. `change` compares the set the decision model keeps
+with what the surface's own scoring keeps: `same`, `narrowed`, `widened`, `different`, or `none`
+without an answer. In shadow mode it is the evaluation signal; each run also logs one
+`Decision <surface> filter` line with the probabilities and both sets.
 
 ### Task queue
 

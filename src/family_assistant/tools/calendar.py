@@ -72,7 +72,7 @@ from family_assistant.tools.calendar_provenance import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from family_assistant.llm.candidate_filter import JevCandidateFilter
+    from family_assistant.llm.candidate_filter import DecisionCandidateFilter
     from family_assistant.similarity import SimilarityStrategy
     from family_assistant.tools.types import (
         CalendarConfig,
@@ -93,7 +93,7 @@ class CalendarSearchResult(TypedDict):
     calendar_url: str | None
     similarity: NotRequired[float | None]
     relevance: NotRequired[float]
-    """Jev's probability that the event matches, where Jev chose the results."""
+    """Decision model's probability that the event matches, where it chose the results."""
     source_id: NotRequired[str | None]
     source_name: NotRequired[str | None]
     source_kind: NotRequired[Literal["caldav", "ical", "google"] | None]
@@ -679,10 +679,10 @@ async def check_for_duplicate_events(
             for event in scored
             if (event.get("similarity") or 0.0) >= similarity_threshold
         ]
-        jev_filter = candidate_filter_for(exec_context, "calendar_duplicates")
-        if jev_filter is not None:
-            similar_events = await _filter_with_jev(
-                jev_filter,
+        decision_filter = candidate_filter_for(exec_context, "calendar_duplicates")
+        if decision_filter is not None:
+            similar_events = await _filter_with_decision_model(
+                decision_filter,
                 query={
                     "new_event": {
                         "summary": summary,
@@ -691,7 +691,7 @@ async def check_for_duplicate_events(
                         "all_day": all_day,
                     }
                 },
-                candidates=scored[:_JEV_DUPLICATE_CANDIDATES],
+                candidates=scored[:_DECISION_DUPLICATE_CANDIDATES],
                 describe=lambda event: _duplicate_candidate(
                     event, None if all_day else isoparse(start_time), local_tz
                 ),
@@ -1566,7 +1566,7 @@ async def _filter_events_by_similarity(
     scored = await _score_by_similarity(similarity_strategy, search_text, events)
     # Title similarity scores a one-word query about as close to any short
     # title as to one containing it, so literal matches go first; that also
-    # keeps them among the candidates Jev sees.
+    # keeps them among the candidates the decision model sees.
     needle = search_text.lower()
     scored.sort(key=lambda event: needle not in event["summary"].lower())
     matching = [
@@ -1574,20 +1574,20 @@ async def _filter_events_by_similarity(
         for event in scored
         if (event.get("similarity") or 0.0) >= similarity_threshold
     ]
-    jev_filter = candidate_filter_for(exec_context, "calendar_search")
-    if jev_filter is None:
+    decision_filter = candidate_filter_for(exec_context, "calendar_search")
+    if decision_filter is None:
         return matching, similarity_threshold
-    filtered = await _filter_with_jev(
-        jev_filter,
+    filtered = await _filter_with_decision_model(
+        decision_filter,
         query={"search": search_text},
-        candidates=scored[:_JEV_SEARCH_CANDIDATES],
+        candidates=scored[:_DECISION_SEARCH_CANDIDATES],
         describe=_search_candidate,
         question=_SEARCH_QUESTION,
         baseline=matching,
     )
     if filtered is matching:
         return matching, similarity_threshold
-    return filtered, jev_filter.threshold
+    return filtered, decision_filter.threshold
 
 
 async def _score_by_similarity(
@@ -1606,11 +1606,11 @@ async def _score_by_similarity(
     return scored
 
 
-# Candidates sent to Jev are the closest by title similarity, so a broad range
-# costs a bounded number of requests; one batch for a duplicate check (whose
-# time window rarely holds more than a handful), a few for a search.
-_JEV_DUPLICATE_CANDIDATES = 30
-_JEV_SEARCH_CANDIDATES = 90
+# Candidates sent to the decision model are the closest by title similarity, so
+# a broad range costs a bounded number of requests; one batch for a duplicate
+# check (whose time window rarely holds more than a handful), a few for a search.
+_DECISION_DUPLICATE_CANDIDATES = 30
+_DECISION_SEARCH_CANDIDATES = 90
 
 _DUPLICATE_QUESTION = CandidateQuestion(
     instructions=(
@@ -1643,8 +1643,8 @@ _SEARCH_QUESTION = CandidateQuestion(
 )
 
 
-async def _filter_with_jev(
-    jev_filter: JevCandidateFilter,
+async def _filter_with_decision_model(
+    decision_filter: DecisionCandidateFilter,
     *,
     query: dict[str, object],
     candidates: list[CalendarSearchResult],
@@ -1652,7 +1652,7 @@ async def _filter_with_jev(
     question: CandidateQuestion,
     baseline: list[CalendarSearchResult],
 ) -> list[CalendarSearchResult]:
-    """Jev's matches among *candidates*, or *baseline* itself when it does not apply.
+    """Decision-model matches among *candidates*, or *baseline* when it does not apply.
 
     Keys are positions rather than UIDs, because instances of a recurring
     event share one.
@@ -1661,7 +1661,7 @@ async def _filter_with_jev(
         return baseline
     by_key = {str(index): event for index, event in enumerate(candidates)}
     baseline_ids = {id(event) for event in baseline}
-    outcome = await jev_filter.assess(
+    outcome = await decision_filter.assess(
         query=query,
         candidates={key: describe(event) for key, event in by_key.items()},
         question=question,

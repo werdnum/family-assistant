@@ -12,7 +12,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from family_assistant.plugins.reolink.instance import ReolinkInstance
-from family_assistant.plugins.reolink.judge import LlmFrameJudge, jev_frame_judge
+from family_assistant.plugins.reolink.judge import (
+    LlmFrameJudge,
+    decision_frame_judge,
+)
 from family_assistant.plugins.reolink.search import (
     find_changes,
     judge_frames,
@@ -659,13 +662,15 @@ class _Judging:
 
 
 def _frame_judging(exec_context: ToolExecutionContext) -> _Judging | None:
-    """Jev when the deployment has it for camera frames, else the turn's model."""
+    """The configured decision model for camera frames, else the turn's model."""
     service = exec_context.processing_service
     if service is not None:
-        camera_frames = service.app_config.typesafe.camera_frames
-        jev = jev_frame_judge(service.jev_client, camera_frames)
-        if jev is not None:
-            return _Judging(jev, camera_frames.threshold)
+        camera_frames = service.app_config.decision_model.camera_frames
+        judge = decision_frame_judge(
+            service.decision_models.for_task("camera_frames"), camera_frames
+        )
+        if judge is not None:
+            return _Judging(judge, camera_frames.threshold)
     if exec_context.llm_client is not None:
         return _Judging(
             LlmFrameJudge(exec_context.llm_client, name="turn model"),
