@@ -852,6 +852,10 @@ class ThreadSummaryResponse(BaseModel):
             "for a turn that failed"
         ),
     )
+    latest_visible_message_id: int | None = Field(
+        default=None,
+        description="Internal ID of the thread's latest visible message, if any",
+    )
     one_shot: bool = Field(
         default=False,
         description=(
@@ -873,10 +877,27 @@ class ThreadSummaryResponse(BaseModel):
     updated_at: datetime
 
 
+_THREAD_PREVIEW_MAX_CHARS = 500
+
+
+def _truncate_thread_preview(preview: str | None, *, one_shot: bool) -> str | None:
+    if preview is None or one_shot or len(preview) <= _THREAD_PREVIEW_MAX_CHARS:
+        return preview
+    return f"{preview[: _THREAD_PREVIEW_MAX_CHARS - 1]}…"
+
+
 def thread_summary_response(
-    summary: ThreadSummary, home_conversation_id: str
+    summary: ThreadSummary,
+    home_conversation_id: str,
+    *,
+    truncate_preview: bool = False,
 ) -> ThreadSummaryResponse:
     """The API shape of a thread summary."""
+    preview = (
+        _truncate_thread_preview(summary.preview, one_shot=summary.one_shot)
+        if truncate_preview
+        else summary.preview
+    )
     return ThreadSummaryResponse(
         conversation_id=summary.conversation_id,
         home_conversation_id=home_conversation_id,
@@ -892,8 +913,9 @@ def thread_summary_response(
         source_tool_call_id=summary.source_tool_call_id,
         anchor_message_id=summary.anchor_message_id,
         seed_request=summary.seed_request,
-        preview=summary.preview,
+        preview=preview,
         preview_role=summary.preview_role,
+        latest_visible_message_id=summary.latest_visible_message_id,
         one_shot=summary.one_shot,
         question=summary.question,
         created_at=summary.created_at,
@@ -4118,18 +4140,21 @@ async def get_conversation_messages(
         "AttachmentRegistry", Depends(get_attachment_registry)
     ],
     before_id: int | None = None,
+    after_id: int | None = None,
     before: str | None = None,  # ISO timestamp string
     after: str | None = None,  # ISO timestamp string
     limit: int = 50,
     include_conversation_profile: bool = False,
 ) -> ConversationMessagesResponse:
     """
-    Get messages for a specific conversation with timestamp-based pagination.
+    Get messages for a specific conversation with cursor/timestamp-based pagination.
 
     Args:
         conversation_id: The conversation identifier
         before_id: Get messages older than this message id, the cursor a
             client paging back through history it holds should use
+        after_id: Get messages written after this message id (takes precedence
+            over ``after`` when both are supplied)
         before: Get messages before this timestamp (ISO format)
         after: Get messages after this timestamp (ISO format)
         limit: Maximum number of messages to return (default: 50, use 0 for all)
@@ -4148,6 +4173,16 @@ async def get_conversation_messages(
     user_id = await _ensure_user_owns_conversation(
         request, current_user, conversation_id, allow_new=True
     )
+    if after_id is not None and (before_id is not None or before is not None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="after_id cannot be combined with before_id or before",
+        )
+    if after_id is not None and limit == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="after_id cannot be combined with limit=0",
+        )
     # Parse timestamp parameters
     before_dt = None
     after_dt = None
@@ -4201,6 +4236,7 @@ async def get_conversation_messages(
             limit=actual_limit,
             include_subconversations=False,
             before_id=before_id,
+            after_id=after_id,
         )
 
     # Persisted attachment metadata is incomplete by design (see the helper), so
@@ -5324,12 +5360,15 @@ async def get_available_profiles(
     default_processing_service: Annotated[
         ProcessingService, Depends(get_processing_service)
     ],
+    include_tools: bool = True,
 ) -> ProfilesResponse:
     """
     Get a list of available service profiles for the chat interface.
 
     Returns information about each profile including ID, description,
-    LLM model, and available tools/capabilities.
+    LLM model, and available tools/capabilities. Pass ``include_tools=false``
+    to omit ``available_tools`` and ``enabled_mcp_servers`` while keeping
+    ``has_browser_view`` accurate.
     """
     # Get processing services registry from app state
     processing_services_registry: dict[str, DelegatableService] = (
@@ -5365,7 +5404,9 @@ async def get_available_profiles(
         available_tools: list[str] = []
         enabled_mcp_servers: list[str] = []
 
-        # Get all available tools for this profile (local + MCP)
+        # Get all available tools for this profile (local + MCP). Always
+        # consulted even when include_tools=False so has_browser_view stays
+        # accurate for MCP browser_* tools.
         try:
             # This correctly returns only tools allowed by the profile policy.
             defs = await service.tools_provider.get_tool_definitions()
@@ -5380,30 +5421,38 @@ async def get_available_profiles(
                 f"Error fetching tool definitions for profile {profile_id}"
             )
 
-        # Derive enabled MCP servers from the profile's visible tool descriptors.
-        descriptor_provider = service.tools_provider
-        mcp_servers_derived = False
-        if isinstance(descriptor_provider, ToolDescriptorProvider):
-            try:
-                descriptors = await descriptor_provider.get_tool_descriptors()
-                enabled_mcp_servers = sorted({
-                    descriptor.mcp_server_id
-                    for descriptor in descriptors
-                    if descriptor.origin == "mcp"
-                    and descriptor.mcp_server_id is not None
-                })
-                mcp_servers_derived = True
-            except Exception:
-                logger.exception(
-                    "Error fetching tool descriptors for profile %s", profile_id
-                )
+        has_browser_view = any(
+            tool_name.startswith("browser_") or tool_name in COMPUTER_USE_FUNCTION_NAMES
+            for tool_name in available_tools
+        )
 
-        if not mcp_servers_derived:
-            mcp_provider = find_provider_by_type(
-                service.tools_provider, MCPToolsProvider
-            )
-            if mcp_provider:
-                enabled_mcp_servers = list(mcp_provider.server_configs.keys())
+        if include_tools:
+            # Derive enabled MCP servers from the profile's visible tool descriptors.
+            descriptor_provider = service.tools_provider
+            mcp_servers_derived = False
+            if isinstance(descriptor_provider, ToolDescriptorProvider):
+                try:
+                    descriptors = await descriptor_provider.get_tool_descriptors()
+                    enabled_mcp_servers = sorted({
+                        descriptor.mcp_server_id
+                        for descriptor in descriptors
+                        if descriptor.origin == "mcp"
+                        and descriptor.mcp_server_id is not None
+                    })
+                    mcp_servers_derived = True
+                except Exception:
+                    logger.exception(
+                        "Error fetching tool descriptors for profile %s", profile_id
+                    )
+
+            if not mcp_servers_derived:
+                mcp_provider = find_provider_by_type(
+                    service.tools_provider, MCPToolsProvider
+                )
+                if mcp_provider:
+                    enabled_mcp_servers = list(mcp_provider.server_configs.keys())
+        else:
+            available_tools = []
 
         # Get description from service config or generate a fallback
         description = service_config.description
@@ -5436,11 +5485,7 @@ async def get_available_profiles(
                     or profile_id == default_processing_service.service_config.id
                 ),
                 receives_household_context=service_config.receives_household_context,
-                has_browser_view=any(
-                    tool_name.startswith("browser_")
-                    or tool_name in COMPUTER_USE_FUNCTION_NAMES
-                    for tool_name in available_tools
-                ),
+                has_browser_view=has_browser_view,
                 llm_model=getattr(service_config, "llm_model", None),
                 available_tools=sorted(available_tools),
                 enabled_mcp_servers=sorted(enabled_mcp_servers),

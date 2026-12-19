@@ -3,12 +3,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from family_assistant.storage.types import MessageHistoryRow
+from family_assistant.threads.listing import ThreadSummary
 from family_assistant.web.conversation_stream_hub import TurnRecord
 from family_assistant.web.routers.chat_api import (
     ChatTurnConflictDetail,
     _running_turn_conflict,  # noqa: PLC2701
     _serialize_active_turn,  # noqa: PLC2701
     serialize_conversation_messages,
+    thread_summary_response,
 )
 from family_assistant.web.user_names import user_display_name
 from family_assistant.web.web_mid_turn_controller import WebMidTurnController
@@ -212,3 +214,87 @@ def test_running_turn_conflict_exposes_steerable_flag() -> None:
     assert non_steerable_detail.active_turn_id == "t-nonstream"
     assert non_steerable_detail.active_turn_first_seq == 5
     assert non_steerable_detail.steerable is False
+
+
+def _thread_summary(
+    *,
+    preview: str | None,
+    seed_request: str | None = None,
+    one_shot: bool = False,
+    latest_visible_message_id: int | None = 42,
+) -> ThreadSummary:
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    return ThreadSummary(
+        conversation_id="web_conv_thread",
+        title="Thread",
+        summary=None,
+        profile_id="default_assistant",
+        state="waiting",
+        closed_by=None,
+        closed_at=None,
+        echo_message_id=None,
+        unread_count=1,
+        source_tool_call_id=None,
+        anchor_message_id=None,
+        seed_request=seed_request,
+        preview=preview,
+        preview_role="assistant" if preview is not None else None,
+        latest_visible_message_id=latest_visible_message_id,
+        one_shot=one_shot,
+        question="What?" if one_shot else None,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def test_thread_summary_response_truncates_non_one_shot_preview_only() -> None:
+    long_preview = "a" * 800
+    long_seed = "s" * 800
+    exact_preview = "b" * 500
+    long_summary = _thread_summary(
+        preview=long_preview,
+        seed_request=long_seed,
+        one_shot=False,
+        latest_visible_message_id=77,
+    )
+
+    untruncated = thread_summary_response(long_summary, "web_conv_home")
+    truncated = thread_summary_response(
+        long_summary,
+        "web_conv_home",
+        truncate_preview=True,
+    )
+    at_limit = thread_summary_response(
+        _thread_summary(preview=exact_preview, one_shot=False),
+        "web_conv_home",
+        truncate_preview=True,
+    )
+
+    assert untruncated.preview == long_preview
+    assert untruncated.latest_visible_message_id == 77
+    assert truncated.preview is not None
+    assert len(truncated.preview) == 500
+    assert truncated.preview == ("a" * 499) + "…"
+    assert truncated.seed_request == long_seed
+    assert truncated.latest_visible_message_id == 77
+    assert at_limit.preview == exact_preview
+
+
+def test_thread_summary_response_preserves_full_one_shot_preview() -> None:
+    long_preview = "x" * 1200
+    long_seed = "y" * 700
+
+    response = thread_summary_response(
+        _thread_summary(
+            preview=long_preview,
+            seed_request=long_seed,
+            one_shot=True,
+            latest_visible_message_id=108,
+        ),
+        "web_conv_home",
+        truncate_preview=True,
+    )
+
+    assert response.preview == long_preview
+    assert response.seed_request == long_seed
+    assert response.latest_visible_message_id == 108
