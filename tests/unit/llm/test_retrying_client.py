@@ -473,3 +473,15 @@ async def test_generate_json_retries_primary_before_fallback() -> None:
     assert result == {"answer": "fallback"}
     assert primary.calls["generate_json"] == 2
     assert fallback.calls["generate_json"] == 1
+
+
+@pytest.mark.no_db
+def test_retrying_client_omits_default_fallback_model() -> None:
+    """When no fallback model is supplied, fallback_model remains None."""
+    client = RetryingLLMClient(
+        primary_client=ScriptedLLMClient(),
+        primary_model="test-model",
+    )
+
+    assert client.fallback_client is None
+    assert client.fallback_model is None
