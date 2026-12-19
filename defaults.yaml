@@ -447,6 +447,42 @@ model_routing:
   # what the turn costs.
   history_messages: 6
 
+# Calibrated decision models (TypeSafe Jev or Gemini Decisions API).
+# Provider stays unset here so TYPESAFE_API_KEY continues selecting TypeSafe
+# Jev automatically and Gemini Decisions requires explicit opt-in
+# (`provider: "google"`). Any task section below can override `provider`,
+# `model`, `api_key`, `base_url`, or `timeout_seconds` independently.
+#
+# All bounded retrieval, filtering, and compaction tasks ship active; each
+# fails open to its deterministic fallback on timeout or error. `model_routing`
+# above stays in `shadow` because flipping Auto routing active changes live
+# tier spend and interacts with running model experiments.
+decision_model:
+  history_relevance:
+    mode: "active"
+    threshold: 0.5
+    timeout_seconds: 1.0
+  calendar_duplicates:
+    mode: "active"
+    threshold: 0.6
+    timeout_seconds: 1.0
+  calendar_search:
+    mode: "active"
+    threshold: 0.5
+    timeout_seconds: 1.0
+  document_search:
+    mode: "active"
+    threshold: 0.5
+    timeout_seconds: 2.5
+  continue_selection:
+    mode: "active"
+    threshold: 0.5
+    timeout_seconds: 2.0
+  camera_frames:
+    mode: "active"
+    threshold: 0.5
+    timeout_seconds: 10.0
+
 # One-line summaries shown in place of the last-message preview in the web and
 # iOS conversation lists. A background sweep summarizes each conversation once
 # it has been quiet for `idle_seconds`, and again after it moves on; until then

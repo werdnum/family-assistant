@@ -1511,10 +1511,10 @@ decision_model:
   model: "gemini-decision-2"    # Optional; defaults to "jev-1.13.0" (typesafe) or "gemini-decision-2" (google)
   timeout_seconds: 1.0
   model_routing: { enabled: true }
-  history_relevance: { mode: "shadow", threshold: 0.5, timeout_seconds: 1.0 }
-  calendar_duplicates: { mode: "shadow", threshold: 0.6, timeout_seconds: 1.0 }
+  history_relevance: { mode: "active", threshold: 0.5, timeout_seconds: 1.0 }
+  calendar_duplicates: { mode: "active", threshold: 0.6, timeout_seconds: 1.0 }
   calendar_search: { mode: "active", threshold: 0.5, timeout_seconds: 1.0 }
-  document_search: { mode: "shadow", threshold: 0.5, timeout_seconds: 2.5 }
+  document_search: { mode: "active", threshold: 0.5, timeout_seconds: 2.5 }
   continue_selection: { mode: "active", threshold: 0.5, timeout_seconds: 2.0 }
   camera_frames:
     mode: "active"
@@ -1543,29 +1543,28 @@ decision_model:
   `model_routing` in whichever `mode` that is set to.
 - **History relevance (`history_relevance`).** At each
   [compaction event](#conversation-history-window) the decision model is asked, for every turn in
-  the window, whether the new message continues it. In `active` mode the turns it answers yes for
-  (probability at or above `threshold`) stay verbatim in preference to the rest; the budget is still
-  enforced in code. In `shadow` mode (shipped) the window compacts oldest-first and the answers,
-  with what the window would have kept, are recorded in the event's `details` in
+  the window, whether the new message continues it. In `active` mode (shipped) the turns it answers
+  yes for (probability at or above `threshold`) stay verbatim in preference to the rest; the budget
+  is still enforced in code. In `shadow` mode the window compacts oldest-first and the answers, with
+  what the window would have kept, are recorded in the event's `details` in
   `history_compaction_events` for evaluation. `off` never asks.
 - **Calendar filtering (`calendar_duplicates`, `calendar_search`).** Puts the decision model in
   front of the title-similarity filter used by the duplicate check on new events and by
   `search_calendar_events` with `search_text`. The closest events by title similarity (up to 30 for
   a duplicate check, 90 for a search) each get one yes/no question — "the same occurrence as the new
   event?" or "what the search is looking for?" — and those at or above `threshold` are kept, most
-  probable first. `active` (shipped for `calendar_search`) uses that set and shows the decision
-  model's probability as the result's `match` score; `shadow` (shipped for `calendar_duplicates`)
-  keeps the similarity filter and logs what the filter would have kept (one
-  `Decision <surface> filter` line per call, plus `family_assistant_decision_filter_decisions`);
-  `off` never asks. A timeout or error falls back to the similarity filter. The duplicate threshold
-  sits above an even chance because a match blocks the write until the model retries with
-  `bypass_duplicate_check`.
+  probable first. `active` (shipped for both surfaces) uses that set and shows the decision model's
+  probability as the result's `match` score; `shadow` keeps the similarity filter and logs what the
+  filter would have kept (one `Decision <surface> filter` line per call, plus
+  `family_assistant_decision_filter_decisions`); `off` never asks. A timeout or error falls back to
+  the similarity filter. The duplicate threshold sits above an even chance because a match blocks
+  the write until the model retries with `bypass_duplicate_check`.
 - **Document search (`document_search`).** With `document_search` not `off`, `search_documents`
   retrieves 30 candidates by hybrid rank instead of `limit`, and asks of each whether it helps
-  answer the query (title, source and a 1,500-character excerpt). `active` shows those at or above
-  `threshold`, most probable first and at most `limit`, and tells the model how many were left out
-  as not relevant or beyond the limit. `shadow` (shipped) shows the top `limit` by rank and logs
-  what the filter would have shown.
+  answer the query (title, source and a 1,500-character excerpt). `active` (shipped) shows those at
+  or above `threshold`, most probable first and at most `limit`, and tells the model how many were
+  left out as not relevant or beyond the limit. `shadow` shows the top `limit` by rank and logs what
+  the filter would have shown.
 - **Continue in a thread (`continue_selection`).** When the user continues a Home message in a
   thread with the conversation along, the dialog previews the message's exchange and up to four Home
   turns before it. The decision model is asked of each earlier turn whether it goes with the message

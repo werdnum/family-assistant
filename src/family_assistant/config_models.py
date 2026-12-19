@@ -350,11 +350,11 @@ class DecisionModelConfig(DecisionModelTargetConfig):
     model_routing: DecisionTaskConfig = Field(default_factory=DecisionTaskConfig)
     """Auto tier classification when ``model_routing.mode`` is not ``off``."""
     history_relevance: DecisionFilterConfig = Field(
-        default_factory=DecisionFilterConfig
+        default_factory=lambda: DecisionFilterConfig(mode="active")
     )
     """Which earlier turns a new message continues at each compaction event."""
     calendar_duplicates: DecisionFilterConfig = Field(
-        default_factory=lambda: DecisionFilterConfig(threshold=0.6)
+        default_factory=lambda: DecisionFilterConfig(mode="active", threshold=0.6)
     )
     """Which events near a new one are the same occurrence. The bar sits above
     an even chance because a match blocks the write until the model retries."""
@@ -363,7 +363,7 @@ class DecisionModelConfig(DecisionModelTargetConfig):
     )
     """Which events in the searched range match ``search_text``."""
     document_search: DecisionFilterConfig = Field(
-        default_factory=lambda: DecisionFilterConfig(timeout_seconds=2.5)
+        default_factory=lambda: DecisionFilterConfig(mode="active", timeout_seconds=2.5)
     )
     """Which of ``search_documents``' deeper candidate pool answer the query."""
     continue_selection: DecisionFilterConfig = Field(

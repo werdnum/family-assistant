@@ -189,3 +189,18 @@ async def test_decision_models_close_closes_shared_client_once() -> None:
 
     assert shared.close_count == 1
     assert other.close_count == 1
+
+
+def test_shipped_decision_surfaces_are_active_without_forcing_provider(
+    shipped_config: AppConfig,
+) -> None:
+    dm = shipped_config.decision_model
+    assert dm.provider is None
+    assert dm.history_relevance.mode == "active"
+    assert dm.calendar_duplicates.mode == "active"
+    assert dm.calendar_search.mode == "active"
+    assert dm.document_search.mode == "active"
+    assert dm.continue_selection.mode == "active"
+    assert dm.camera_frames.mode == "active"
+    # Auto model routing changes live tier spend and stays in shadow.
+    assert shipped_config.model_routing.mode == "shadow"
