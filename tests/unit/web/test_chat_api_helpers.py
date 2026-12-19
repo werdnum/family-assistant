@@ -3,8 +3,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from family_assistant.storage.types import MessageHistoryRow
-from family_assistant.web.routers.chat_api import serialize_conversation_messages
+from family_assistant.web.conversation_stream_hub import TurnRecord
+from family_assistant.web.routers.chat_api import (
+    ChatTurnConflictDetail,
+    _running_turn_conflict,  # noqa: PLC2701
+    _serialize_active_turn,  # noqa: PLC2701
+    serialize_conversation_messages,
+)
 from family_assistant.web.user_names import user_display_name
+from family_assistant.web.web_mid_turn_controller import WebMidTurnController
 
 
 def test_prefers_configured_user_label() -> None:
@@ -137,3 +144,71 @@ def test_serialized_message_timestamp_carries_utc_offset() -> None:
 
     assert message.timestamp == naive.replace(tzinfo=UTC)
     assert message.model_dump(mode="json")["timestamp"].endswith("Z")
+
+
+def test_serialize_active_turn_sets_steerable_from_status_and_controller() -> None:
+    started_at = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+    steerable_turn = TurnRecord(
+        turn_id="t-stream",
+        user_id="alice",
+        started_at=started_at,
+        first_seq=0,
+        status="running",
+        mid_turn_controller=WebMidTurnController(),
+    )
+    non_steerable_turn = TurnRecord(
+        turn_id="t-nonstream",
+        user_id="alice",
+        started_at=started_at,
+        first_seq=1,
+        status="running",
+        mid_turn_controller=None,
+    )
+    finished_turn = TurnRecord(
+        turn_id="t-done",
+        user_id="alice",
+        started_at=started_at,
+        first_seq=2,
+        status="complete",
+        mid_turn_controller=WebMidTurnController(),
+    )
+
+    assert _serialize_active_turn(steerable_turn).steerable is True
+    assert _serialize_active_turn(non_steerable_turn).steerable is False
+    assert _serialize_active_turn(finished_turn).steerable is False
+
+
+def test_running_turn_conflict_exposes_steerable_flag() -> None:
+    started_at = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+    steerable_turn = TurnRecord(
+        turn_id="t-stream",
+        user_id="alice",
+        started_at=started_at,
+        first_seq=3,
+        status="running",
+        mid_turn_controller=WebMidTurnController(),
+    )
+    non_steerable_turn = TurnRecord(
+        turn_id="t-nonstream",
+        user_id="alice",
+        started_at=started_at,
+        first_seq=5,
+        status="running",
+        mid_turn_controller=None,
+    )
+
+    steerable_exc = _running_turn_conflict("conv-1", "t-rival", steerable_turn)
+    assert steerable_exc.status_code == 409
+    steerable_detail = ChatTurnConflictDetail.model_validate(steerable_exc.detail)
+    assert steerable_detail.active_turn_id == "t-stream"
+    assert steerable_detail.active_turn_first_seq == 3
+    assert steerable_detail.steerable is True
+
+    non_steerable_exc = _running_turn_conflict("conv-1", "t-rival", non_steerable_turn)
+    assert non_steerable_exc.status_code == 409
+    non_steerable_detail = ChatTurnConflictDetail.model_validate(
+        non_steerable_exc.detail
+    )
+    assert non_steerable_detail.active_turn_id == "t-nonstream"
+    assert non_steerable_detail.active_turn_first_seq == 5
+    assert non_steerable_detail.steerable is False

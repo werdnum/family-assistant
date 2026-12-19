@@ -1119,10 +1119,25 @@ class ActiveTurnInfo(BaseModel):
         ...,
         description="Turn status: 'running', 'complete', 'failed', or 'cancelled'",
     )
+    steerable: bool = Field(
+        default=True,
+        description=(
+            "Whether mid-turn steering messages can currently be injected into this turn"
+        ),
+    )
     pending_steers: list[PendingSteerInfo] = Field(
         default_factory=list,
         description="Steering messages queued on this turn and not yet drained into the model loop",
     )
+
+
+class ChatTurnConflictDetail(BaseModel):
+    """Structured detail returned on 409 when a conversation already has a running turn."""
+
+    message: str
+    active_turn_id: str
+    active_turn_first_seq: int
+    steerable: bool = True
 
 
 class SubconversationActiveTurnInfo(ActiveTurnInfo):
@@ -1346,19 +1361,25 @@ def _running_turn_conflict(
         conversation_id,
         running_turn.turn_id,
     )
+    steerable = _turn_is_steerable(running_turn)
+    detail = ChatTurnConflictDetail(
+        message=(
+            "This conversation already has a running turn. Steer that "
+            "turn instead of starting a new one."
+            if steerable
+            else "This conversation already has a running turn that cannot be "
+            "steered. Wait for it to finish."
+        ),
+        active_turn_id=running_turn.turn_id,
+        # Where that turn's events start in the hub buffer, so a client
+        # that lost its stream resubscribes to the running turn alone
+        # rather than replaying the whole conversation from seq 0.
+        active_turn_first_seq=running_turn.first_seq,
+        steerable=steerable,
+    )
     return HTTPException(
         status_code=status.HTTP_409_CONFLICT,
-        detail={
-            "message": (
-                "This conversation already has a running turn. Steer that "
-                "turn instead of starting a new one."
-            ),
-            "active_turn_id": running_turn.turn_id,
-            # Where that turn's events start in the hub buffer, so a client
-            # that lost its stream resubscribes to the running turn alone
-            # rather than replaying the whole conversation from seq 0.
-            "active_turn_first_seq": running_turn.first_seq,
-        },
+        detail=detail.model_dump(mode="json"),
     )
 
 
@@ -1612,6 +1633,13 @@ def _notify_heartbeat_observer(request: Request) -> None:
         observer()
 
 
+def _turn_is_steerable(turn: TurnRecord) -> bool:
+    """Whether a turn can currently accept mid-turn steering messages."""
+    return turn.status == "running" and isinstance(
+        turn.mid_turn_controller, WebMidTurnController
+    )
+
+
 def pending_steers_for_turn(turn: TurnRecord) -> list[PendingSteerInfo]:
     """Snapshot undrained steering messages queued on a running turn."""
     controller = turn.mid_turn_controller
@@ -1632,6 +1660,7 @@ def _serialize_active_turn(turn: TurnRecord) -> ActiveTurnInfo:
         started_at=turn.started_at,
         latest_seq=turn.latest_seq,
         status=turn.status,
+        steerable=_turn_is_steerable(turn),
         pending_steers=pending_steers_for_turn(turn),
     )
 
@@ -1645,6 +1674,7 @@ def _serialize_subconversation_active_turn(
         first_seq=turn.first_seq,
         latest_seq=turn.latest_seq,
         status=turn.status,
+        steerable=_turn_is_steerable(turn),
         pending_steers=pending_steers_for_turn(turn),
     )
 
@@ -2191,7 +2221,11 @@ async def start_chat_turn(
     )
 
     async def persist_user_message() -> tuple[
-        "TaintMetadata", "TaintMetadata", "TaintMetadata", TurnLease | None
+        "TaintMetadata",
+        "TaintMetadata",
+        "TaintMetadata",
+        TurnLease | None,
+        list[UserQuestionRow],
     ]:
         user_msg_db = Database(request.app.state.database_engine)
         # Read the pre-turn history and context taint BEFORE the prompt is
@@ -2209,9 +2243,11 @@ async def start_chat_turn(
             request_text=payload.prompt,
         )
 
-        # The prompt and the lease commit together: a turn whose prompt is
-        # durable can always be resumed if this process goes away mid-turn.
+        # The prompt, pending question superseding, and lease commit together:
+        # a failure rolls all three back cleanly, and a committed prompt can
+        # always be resumed if this process goes away mid-turn.
         lease: TurnLease | None = None
+        superseded: list[UserQuestionRow] = []
         async with user_msg_db.transaction() as txn:
             # A message sent into a thread before its first turn has started
             # becomes that turn, so the queued run must not run as well. This
@@ -2236,6 +2272,16 @@ async def start_chat_turn(
                 attachments=trigger_attachments,
                 processing_profile_id=selected_processing_service.service_config.id,
             )
+            # A direct user message supersedes any pending AskUserQuestion
+            # prompts in this conversation so stale cards never linger and the
+            # reviewer still sees what the user replied directly.
+            superseded = await txn.user_questions.supersede_pending_for_conversation(
+                conversation_id=conversation_id,
+                answered_by_user_id=user_id,
+                answer_text=payload.prompt,
+                answered_via_interface="chat",
+                answer_turn_id=payload.turn_id,
+            )
             if lease_registry is not None:
                 lease = await lease_registry.arm(
                     txn.tasks,
@@ -2258,6 +2304,7 @@ async def start_chat_turn(
             initial_taint.context,
             initial_taint.live,
             lease,
+            superseded,
         )
 
     try:
@@ -2266,51 +2313,28 @@ async def start_chat_turn(
             initial_context_taint_metadata,
             initial_live_taint_metadata,
             turn_lease,
+            superseded_questions,
         ) = await persist_user_message()
-    except Exception:
-        # The turn is registered in the hub but no producer task exists yet (and
-        # thus no done-callback safety net), so without ending it here the
-        # TurnRecord would wedge at 'running'. End it, then propagate.
-        await hub.end_turn(
-            conversation_id,
-            turn_id=payload.turn_id,
-            status="failed",
-            error="An internal error occurred.",
-        )
+    except BaseException:
+        # The turn is registered in the hub but nothing was committed and no
+        # producer task exists yet (so no done-callback safety net). End the
+        # turn to wake any subscriber / concurrent same-id POST that saw
+        # turn_started, then discard the record so a retry with the same
+        # turn_id can re-drive persistence and execution instead of replaying
+        # a synthetic failed turn.
+        try:
+            await hub.end_turn(
+                conversation_id,
+                turn_id=payload.turn_id,
+                status="failed",
+                error="An internal error occurred.",
+            )
+        finally:
+            await hub.discard_turn(conversation_id, payload.turn_id)
         raise
 
     log_turn_event(
         "user_message_saved", conversation_id=conversation_id, turn_id=payload.turn_id
-    )
-
-    # A direct user message supersedes any pending AskUserQuestion prompts in
-    # this conversation so stale cards never linger and the reviewer still sees
-    # what the user replied directly.
-    question_service = _get_user_question_service(request)
-    superseded = await question_service.supersede_pending_for_conversation(
-        conversation_id=conversation_id,
-        answered_by_user_id=user_id,
-        answer_text=payload.prompt,
-        answered_via_interface="chat",
-        answer_turn_id=payload.turn_id,
-    )
-    for item in superseded:
-        await hub.publish(
-            conversation_id,
-            "user_question_answered",
-            turn_id=payload.turn_id,
-            payload=serialize_user_question(item),
-        )
-
-    # Now that the user message is committed, ping the owner's activity stream so
-    # the conversation surfaces (or bumps) in their list. Done here rather than in
-    # hub.start_turn because the list endpoint only lists persisted messages — a
-    # ping before this commit would have a client refetch a list that doesn't yet
-    # include the conversation (and clobber any optimistic row).
-    await hub.publish_activity(
-        conversation_id,
-        user_id=user_id,
-        reason="turn_started",
     )
 
     # If the producer task is cancelled before its coroutine ever runs (a Stop
@@ -2331,29 +2355,81 @@ async def start_chat_turn(
             live_taint_metadata=initial_live_taint_metadata,
         )
 
-    launch_turn_producer(
-        app_state=request.app.state,
-        hub=hub,
-        processing_service=selected_processing_service,
-        web_chat_interface=web_chat_interface,
-        confirmation_service=confirmation_service,
-        confirmation_result_waiters=confirmation_result_waiters,
-        attachment_registry=attachment_registry,
-        conversation_id=conversation_id,
-        turn_id=payload.turn_id,
-        user_id=user_id,
-        user_name=user_name,
-        interface_type=interface_type,
-        trigger_content_parts=trigger_content_parts,
-        trigger_attachments=trigger_attachments,
-        initial_history_taint_metadata=initial_history_taint_metadata,
-        initial_context_taint_metadata=initial_context_taint_metadata,
-        mid_turn_controller=mid_turn_controller,
-        model_selection=resolved_model_selection,
-        on_orphan_cancel=_persist_orphan_stopped_reply,
-        lease_registry=lease_registry,
-        lease=turn_lease,
-    )
+    async def _finish_turn_launch() -> None:
+        for item in superseded_questions:
+            await hub.publish(
+                conversation_id,
+                "user_question_answered",
+                turn_id=payload.turn_id,
+                payload=serialize_user_question(item),
+            )
+
+        # Now that the user message is committed, ping the owner's activity stream so
+        # the conversation surfaces (or bumps) in their list. Done here rather than in
+        # hub.start_turn because the list endpoint only lists persisted messages — a
+        # ping before this commit would have a client refetch a list that doesn't yet
+        # include the conversation (and clobber any optimistic row).
+        await hub.publish_activity(
+            conversation_id,
+            user_id=user_id,
+            reason="turn_started",
+        )
+
+        launch_turn_producer(
+            app_state=request.app.state,
+            hub=hub,
+            processing_service=selected_processing_service,
+            web_chat_interface=web_chat_interface,
+            confirmation_service=confirmation_service,
+            confirmation_result_waiters=confirmation_result_waiters,
+            attachment_registry=attachment_registry,
+            conversation_id=conversation_id,
+            turn_id=payload.turn_id,
+            user_id=user_id,
+            user_name=user_name,
+            interface_type=interface_type,
+            trigger_content_parts=trigger_content_parts,
+            trigger_attachments=trigger_attachments,
+            initial_history_taint_metadata=initial_history_taint_metadata,
+            initial_context_taint_metadata=initial_context_taint_metadata,
+            mid_turn_controller=mid_turn_controller,
+            model_selection=resolved_model_selection,
+            on_orphan_cancel=_persist_orphan_stopped_reply,
+            lease_registry=lease_registry,
+            lease=turn_lease,
+        )
+
+    async def _cleanup_failed_post_commit_launch() -> None:
+        # The prompt is already durable in the DB, so do NOT discard_turn (a
+        # retry with the same turn_id must not re-run persistence). End the hub
+        # turn so the conversation never wedges at 'running' without a producer,
+        # and release the untracked recovery lease so the background worker does
+        # not later try to resume a failed turn.
+        try:
+            await hub.end_turn(
+                conversation_id,
+                turn_id=payload.turn_id,
+                status="failed",
+                error="An internal error occurred.",
+            )
+        except Exception:
+            logger.exception(
+                "Failed to end turn %s after post-commit launch failure in conv=%s",
+                payload.turn_id,
+                conversation_id,
+            )
+        finally:
+            if lease_registry is not None and turn_lease is not None:
+                await lease_registry.release_untracked(
+                    Database(request.app.state.database_engine),
+                    turn_lease,
+                )
+
+    try:
+        await _finish_turn_launch()
+    except BaseException:
+        await _cleanup_failed_post_commit_launch()
+        raise
 
     return ChatTurnResponse(
         turn_id=payload.turn_id,
@@ -2933,10 +3009,17 @@ async def api_chat_steer_turn(
             queued_after_seq=turn.accepted_steer_inputs[payload.input_id],
         )
     controller = turn.mid_turn_controller
-    if turn.status != "running" or not isinstance(controller, WebMidTurnController):
+    if turn.status != "running":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Turn is not running; start a new turn instead.",
+            headers={"X-Steer-Error-Code": "turn_not_running"},
+        )
+    if not isinstance(controller, WebMidTurnController):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Turn is running but cannot be steered; wait for it to finish.",
+            headers={"X-Steer-Error-Code": "turn_not_steerable"},
         )
 
     # Read the stream head BEFORE queueing, so the floor is conservative: the
