@@ -2059,6 +2059,25 @@ async def start_chat_turn(
             or existing_user_row.get("user_id") != user_id
         ):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        # Re-check the hub before declaring the turn finished/interrupted from
+        # DB state alone: a racing first POST can register in the hub and commit
+        # its user row while this retry awaited the DB query above, in which
+        # case the turn is live in the hub rather than interrupted.
+        live_existing = hub.get_turn(conversation_id, payload.turn_id)
+        if live_existing is not None:
+            if live_existing.user_id != user_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+            log_turn_event(
+                "retry_matched",
+                conversation_id=conversation_id,
+                turn_id=payload.turn_id,
+                source="hub",
+            )
+            return ChatTurnResponse(
+                turn_id=live_existing.turn_id,
+                conversation_id=conversation_id,
+                first_seq=live_existing.first_seq,
+            )
         log_turn_event(
             "retry_matched",
             conversation_id=conversation_id,

@@ -32,6 +32,10 @@ from family_assistant.services.turn_resumption import (
 )
 from family_assistant.storage import init_db
 from family_assistant.storage.database import Database, DatabaseTransaction
+from family_assistant.storage.repositories.message_history import (
+    MessageHistoryRepository,
+)
+from family_assistant.storage.types import MessageHistoryRow
 from family_assistant.web.routers import chat_api
 from family_assistant.web.routers.threads_api import (
     _at_rest,  # noqa: PLC2701
@@ -844,8 +848,102 @@ async def test_identical_concurrent_posts_do_not_return_misleading_409(
         release_req2.set()
         req2_resp = await asyncio.wait_for(req2_task, timeout=5.0)
         assert req2_resp.status_code == 200, req2_resp.text
-        assert req2_resp.json()["turn_id"] == turn_id
-        assert req2_resp.json()["first_seq"] == req1_resp.json()["first_seq"]
+        assert req2_resp.json() == req1_resp.json()
+        assert req2_resp.json()["already_complete"] is False
+        assert req2_resp.json()["incomplete"] is False
+    finally:
+        release_req2.set()
+        llm_release.set()
+
+    db = Database(db_engine)
+    await _wait_for_turn_complete_and_lease_released(
+        api_test_client, hub, db, conversation_id, turn_id
+    )
+    turn_rows = await db.message_history.get_rows_by_turn_id(turn_id)
+    user_rows = [row for row in turn_rows if row["role"] == "user"]
+    assert len(user_rows) == 1
+
+
+async def test_identical_retry_pausing_before_db_lookup_returns_live_turn_not_incomplete(
+    app_fixture: FastAPI,
+    api_test_client: AsyncClient,
+    api_mock_llm_client: RuleBasedMockLLMClient,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An identical retry that misses the initial hub lookup and pauses before
+    its durable DB lookup must NOT report the live running turn as
+    ``already_complete=True, incomplete=True`` once the original POST commits
+    its prompt and starts the producer."""
+    user_prompt = "Retry pauses before DB lookup"
+    _add_simple_llm_rule(
+        api_mock_llm_client, prompt_marker=user_prompt, reply="Live reply"
+    )
+
+    conversation_id = f"conv_liveidem_{uuid.uuid4().hex[:8]}"
+    turn_id = str(uuid.uuid4())
+    post_payload = {
+        "turn_id": turn_id,
+        "conversation_id": conversation_id,
+        "prompt": user_prompt,
+        "interface_type": "web",
+    }
+
+    registry = TurnLeaseRegistry()
+    app_fixture.state.turn_lease_registry = registry
+    hub: ConversationStreamHub = app_fixture.state.conversation_stream_hub
+
+    llm_started = asyncio.Event()
+    llm_release = asyncio.Event()
+    original_generate = api_mock_llm_client.generate_response
+
+    async def gated_generate(*args: object, **kwargs: object) -> LLMOutput:
+        llm_started.set()
+        await llm_release.wait()
+        return await original_generate(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(api_mock_llm_client, "generate_response", gated_generate)
+
+    req2_before_db = asyncio.Event()
+    release_req2 = asyncio.Event()
+    original_get_user_row = MessageHistoryRepository.get_user_row_by_turn_id
+    park_first = True
+
+    async def park_before_db_lookup(
+        self: MessageHistoryRepository, tid: str
+    ) -> MessageHistoryRow | None:
+        nonlocal park_first
+        if park_first and tid == turn_id:
+            park_first = False
+            req2_before_db.set()
+            await release_req2.wait()
+        return await original_get_user_row(self, tid)
+
+    monkeypatch.setattr(
+        MessageHistoryRepository, "get_user_row_by_turn_id", park_before_db_lookup
+    )
+
+    req2_task = asyncio.create_task(
+        api_test_client.post("/api/v1/chat/turns", json=post_payload)
+    )
+    await asyncio.wait_for(req2_before_db.wait(), timeout=5.0)
+
+    try:
+        # Original POST registers in the hub, commits the user row, and starts
+        # the producer (parked on the gated LLM call).
+        req1_resp = await api_test_client.post("/api/v1/chat/turns", json=post_payload)
+        assert req1_resp.status_code == 200, req1_resp.text
+        await asyncio.wait_for(llm_started.wait(), timeout=5.0)
+
+        # Release the retry: its DB lookup sees the committed user row with no
+        # terminal reply yet, so it must re-check the hub and return the live
+        # turn identity (already_complete=False, incomplete=False).
+        release_req2.set()
+        req2_resp = await asyncio.wait_for(req2_task, timeout=5.0)
+        assert req2_resp.status_code == 200, req2_resp.text
+        assert req2_resp.json() == req1_resp.json()
+        assert req2_resp.json()["already_complete"] is False
+        assert req2_resp.json()["incomplete"] is False
     finally:
         release_req2.set()
         llm_release.set()
