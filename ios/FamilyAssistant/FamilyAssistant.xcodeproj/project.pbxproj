@@ -173,6 +173,13 @@
 		FAB1EA2EA81F53D7DD53CD57 /* VoiceToolRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89532A21EDFEC837F0AB3A5C /* VoiceToolRunner.swift */; };
 		FBBCD33736F45CD2EB84BE38 /* VoiceAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 191DF8A54918B2F460735453 /* VoiceAudioEngine.swift */; };
 		FD6DA9F02EC2DD763450746B /* GeminiLiveClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AC88843A54F47BA1012348A /* GeminiLiveClient.swift */; };
+		WCH00002 /* WatchChatViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00001 /* WatchChatViewModel.swift */; };
+		WCH00003 /* WatchChatViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00001 /* WatchChatViewModel.swift */; };
+		WCH00005 /* WatchSpeechSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00004 /* WatchSpeechSpeaker.swift */; };
+		WCH00007 /* WatchChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00006 /* WatchChatView.swift */; };
+		WCH00009 /* WatchConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00008 /* WatchConversationsView.swift */; };
+		WCH00011 /* WatchRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00010 /* WatchRootView.swift */; };
+		WCH00013 /* WatchChatViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WCH00012 /* WatchChatViewModelTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -402,6 +409,12 @@
 		CD8CC65944118C6E3E926B2B /* WatchVoiceLaunch.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WatchVoiceLaunch.swift; sourceTree = "<group>"; };
 		D44CE4F8F09FB4DC3FBEB26F /* GeminiLiveModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GeminiLiveModels.swift; sourceTree = "<group>"; };
 		E436E5C30F0972F78B8B2990 /* GeminiLiveCodecTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GeminiLiveCodecTests.swift; sourceTree = "<group>"; };
+		WCH00001 /* WatchChatViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchChatViewModel.swift; sourceTree = "<group>"; };
+		WCH00004 /* WatchSpeechSpeaker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSpeechSpeaker.swift; sourceTree = "<group>"; };
+		WCH00006 /* WatchChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchChatView.swift; sourceTree = "<group>"; };
+		WCH00008 /* WatchConversationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConversationsView.swift; sourceTree = "<group>"; };
+		WCH00010 /* WatchRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRootView.swift; sourceTree = "<group>"; };
+		WCH00012 /* WatchChatViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchChatViewModelTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -503,6 +516,7 @@
 			children = (
 				CD8CC65944118C6E3E926B2B /* WatchVoiceLaunch.swift */,
 				AA000003 /* WatchAuthentication.swift */,
+				WCH00001 /* WatchChatViewModel.swift */,
 			);
 			name = WatchShared;
 			path = WatchShared;
@@ -785,6 +799,7 @@
 				B20022 /* SyncCoordinatorTests.swift */,
 				B20023 /* ResyncOrchestratorTests.swift */,
 				B20024 /* ChatErrorClassifierTests.swift */,
+				WCH00012 /* WatchChatViewModelTests.swift */,
 			);
 			path = FamilyAssistantTests;
 			sourceTree = "<group>";
@@ -805,6 +820,10 @@
 				0352FE40C799700EBD09C620 /* Info.plist */,
 				8FA1B325D85B6E7199DC1AFA /* WatchVoiceApp.swift */,
 				1CC90A11C08AE322E041E550 /* WatchVoiceView.swift */,
+				WCH00004 /* WatchSpeechSpeaker.swift */,
+				WCH00006 /* WatchChatView.swift */,
+				WCH00008 /* WatchConversationsView.swift */,
+				WCH00010 /* WatchRootView.swift */,
 			);
 			name = FamilyAssistantWatch;
 			path = FamilyAssistantWatch;
@@ -1101,6 +1120,7 @@
 				CE000023 /* AssistantCallHandle.swift in Sources */,
 				A10001 /* FamilyAssistantApp.swift in Sources */,
 				AA000001 /* WatchAuthentication.swift in Sources */,
+				WCH00002 /* WatchChatViewModel.swift in Sources */,
 				A10002 /* ContentView.swift in Sources */,
 				A10003 /* KeychainHelper.swift in Sources */,
 				A10004 /* AuthManager.swift in Sources */,
@@ -1218,6 +1238,7 @@
 				CP01B0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift in Sources */,
 				369AFB32F99C2B9FB565EEE3 /* ChatLayoutBudgetTests.swift in Sources */,
 				2BBE7129F35F936A06F86C4E /* WatchVoiceLaunch.swift in Sources */,
+				WCH00013 /* WatchChatViewModelTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1239,6 +1260,11 @@
 				EC7941766A2B06553B0F745C /* WatchVoiceApp.swift in Sources */,
 				AA000002 /* WatchAuthentication.swift in Sources */,
 				3F7C16D73246C8539945CC09 /* WatchVoiceView.swift in Sources */,
+				WCH00003 /* WatchChatViewModel.swift in Sources */,
+				WCH00005 /* WatchSpeechSpeaker.swift in Sources */,
+				WCH00007 /* WatchChatView.swift in Sources */,
+				WCH00009 /* WatchConversationsView.swift in Sources */,
+				WCH00011 /* WatchRootView.swift in Sources */,
 				74326E9F6665A624A2FA75E4 /* WatchVoiceLaunch.swift in Sources */,
 				70F3914DA7B408BFA3ED8A1E /* AuthManager.swift in Sources */,
 				3978075EB8BA2ED6AC63E7FC /* KeychainHelper.swift in Sources */,

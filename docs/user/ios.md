@@ -81,6 +81,17 @@ and tap **Set up with iPhone** while your paired iPhone is nearby and signed in.
 address or password to enter on the watch; if setup cannot connect, open Family Assistant on the
 iPhone first and try again.
 
+Once set up, the watch app opens to **Chat**, where you can:
+
+- Send messages via Apple Watch dictation, Scribble, or keyboard, and watch replies stream in live
+- Open **Chats** to switch between **Home**, recent threads, or earlier conversations, or start a
+  new chat
+- Approve or reject pending tool confirmations directly on your wrist
+- Tap the speaker icon on a reply (or enable **Speak replies** under **Chats**) to hear replies read
+  aloud
+- Tap the microphone button (or the **Family Assistant Voice** watch face complication) for live
+  two-way voice mode
+
 After setup, the watch works over its own Wi-Fi or cellular connection when your iPhone is away, or
 via the paired iPhone when nearby. If sign-in expires, tap **Set up with iPhone** again. Signing out
 or changing accounts on the phone clears the watch's sign-in when the devices next exchange updates;
