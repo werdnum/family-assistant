@@ -8314,6 +8314,7 @@ final class ChatViewModelTests: XCTestCase {
     }
 
     func testResyncPaintsMessagesSnapshotImmediatelyWhenSSEConnectStalls() async throws {
+        let stallNextStream = AtomicFlag(false)
         let streamDone = AtomicFlag(false)
         let streamRelease = DispatchSemaphore(value: 0)
         defer {
@@ -8332,14 +8333,23 @@ final class ChatViewModelTests: XCTestCase {
                 return .json(#"{"conversations":[],"count":0}"#)
             case ("GET", "/api/v1/chat/conversations/web_conv_fast/stream"):
                 streamOpens.increment()
-                if !streamDone.value {
-                    _ = streamRelease.wait(timeout: .now() + 2)
+                if stallNextStream.value && !streamDone.value {
+                    _ = streamRelease.wait(timeout: .now() + 5)
+                    throw URLError(.cancelled)
+                }
+                if streamDone.value {
+                    throw URLError(.cancelled)
                 }
                 return .hangingStream("", controller: HangingStream())
             case ("GET", "/api/v1/chat/conversations/web_conv_fast/messages"):
                 if Self.queryItems(from: request)["after"] == nil {
                     return .json(
                         #"{"conversation_id":"web_conv_fast","messages":[{"internal_id":1,"role":"user","content":"Initial","timestamp":"2026-06-08T12:00:00Z"}],"count":1,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if !stallNextStream.value {
+                    return .json(
+                        #"{"conversation_id":"web_conv_fast","messages":[],"count":0,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
                     )
                 }
                 snapshotServed.value = true
@@ -8353,10 +8363,12 @@ final class ChatViewModelTests: XCTestCase {
 
         let model = makeViewModel(conversationID: "web_conv_fast", role: .pushed)
         await model.selectConversation("web_conv_fast")
+        try await waitUntil { streamOpens.value == 1 }
         XCTAssertEqual(model.messages.map(\.text), ["Initial"])
 
-        // Drive foreground resync while SSE headers are completely stalled: HTTP
-        // messages snapshot must complete and paint immediately without waiting.
+        // Now stall SSE headers completely on resync: HTTP messages snapshot must
+        // complete and paint immediately without waiting for SSE headers.
+        stallNextStream.value = true
         await model.reconnectLiveUpdates(trigger: .foreground)
 
         XCTAssertTrue(snapshotServed.value)
@@ -8365,8 +8377,16 @@ final class ChatViewModelTests: XCTestCase {
             ["Initial", "Fresh on resume"],
             "HTTP snapshot must paint immediately even when SSE headers stall."
         )
-        // Only the permanent loop opens the stream (no throwaway establish stream).
+        // Only the permanent loop opens the stream (1 initial + 1 resync, no throwaway stream).
         XCTAssertLessThanOrEqual(streamOpens.value, 2)
+
+        // Tear down cleanly before defer releases the stalled stream.
+        model.setScreenVisible(false)
+        streamDone.value = true
+        for _ in 0 ..< 10 {
+            streamRelease.signal()
+        }
+        await model.syncCoordinator.awaitStreamTermination()
     }
 
     func testReachabilityRecoveryRunsFullCoalescedResync() async throws {
@@ -14661,22 +14681,36 @@ final class ChatViewModelTests: XCTestCase {
     func testInitialMountScenePhaseActiveDoesNotTriggerRedundantProfilesRequest() async throws {
         let profileRequests = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
-            if request.url?.path == "/api/v1/profiles" {
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
                 profileRequests.increment()
-                return .json(#"{"profiles":[],"default_profile_id":"default_assistant"}"#)
+                return .json(
+                    #"{"profiles":[{"id":"default_assistant","description":"Default","available_tools":[],"enabled_mcp_servers":[],"delegation_only":false}],"default_profile_id":"default_assistant"}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_mount/messages"):
+                return .json(
+                    #"{"conversation_id":"web_conv_mount","conversation_kind":"thread","latest_user_profile_id":"default_assistant","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_mount/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
             }
-            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
         }
 
         let model = makeViewModel(conversationID: "web_conv_mount", role: .pushed)
-        // Mirrors SwiftUI `.onChange(of: scenePhase, initial: true)` initial fire.
+        // Mirrors SwiftUI `.onChange(of: scenePhase, initial: true)` firing on
+        // initial mount alongside `.task { await model.bootstrap() }`.
         model.scenePhaseChanged(old: .active, new: .active)
-        try await Task.sleep(for: .milliseconds(50))
+        await model.bootstrap()
 
         XCTAssertEqual(
             profileRequests.value,
-            0,
-            "Initial mount `old == new` active scenePhase must not race a redundant /v1/profiles request before bootstrap()."
+            1,
+            "Initial mount `old == new` active scenePhase must not fire a redundant /v1/profiles request alongside bootstrap()."
         )
     }
 
@@ -14798,6 +14832,219 @@ final class ChatViewModelTests: XCTestCase {
 
         stalledSnapshot.finish()
         await stalledResync.value
+    }
+
+    func testDelayedResyncSnapshotDoesNotResurrectTurnFinishedOnFollowStream() async throws {
+        // P2 #1: Modified Option B runs restartStreams() and applyMessagesSnapshot()
+        // concurrently. A delayed /messages snapshot that saw `turn-race` as running
+        // returning AFTER the follow stream delivered `turn_ended` + completed reply
+        // must NOT resurrect the loading bubble or strand held routed prompts.
+        let staleSnapshotEntered = expectation(description: "delayed snapshot entered")
+        let releaseStaleSnapshot = DispatchSemaphore(value: 0)
+        defer { releaseStaleSnapshot.signal() }
+        let followTurnEnded = AtomicFlag(false)
+        let deltaFetchCount = AtomicCounter()
+        let followStream = HangingStream()
+        defer { followStream.finish() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_stale_turn/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_stale_turn/messages"):
+                if Self.queryItems(from: request)["after"] == nil {
+                    return .json(
+                        #"{"conversation_id":"web_conv_stale_turn","messages":[{"internal_id":1,"role":"user","content":"Question","timestamp":"2026-06-08T12:00:00Z"}],"count":1,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                let n = deltaFetchCount.increment()
+                if n == 1 {
+                    // Initial follow-connect catch-up after selectConversation.
+                    return .json(
+                        #"{"conversation_id":"web_conv_stale_turn","messages":[],"count":0,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if !followTurnEnded.value {
+                    // This is the delayed snapshot started BEFORE `turn_ended`: hold it
+                    // open and return a stale `active_turns: [running]` payload.
+                    staleSnapshotEntered.fulfill()
+                    _ = releaseStaleSnapshot.wait(timeout: .now() + 5)
+                    return .json(
+                        """
+                        {
+                          "conversation_id": "web_conv_stale_turn",
+                          "messages": [],
+                          "count": 0,
+                          "total_messages": 1,
+                          "has_more_before": false,
+                          "has_more_after": false,
+                          "active_turns": [
+                            {"turn_id": "turn-race", "status": "running", "pending_steers": []}
+                          ]
+                        }
+                        """
+                    )
+                }
+                // Follow-stream `turn_ended` merge returns the persisted completed reply.
+                return .json(
+                    """
+                    {
+                      "conversation_id": "web_conv_stale_turn",
+                      "messages": [
+                        {"internal_id": 2, "role": "assistant", "content": "Finished answer", "timestamp": "2026-06-08T12:01:00Z", "turn_id": "turn-race"}
+                      ],
+                      "count": 1,
+                      "total_messages": 2,
+                      "has_more_before": false,
+                      "has_more_after": false,
+                      "active_turns": []
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_stale_turn", role: .pushed)
+        await model.selectConversation("web_conv_stale_turn")
+        try await waitUntil { deltaFetchCount.value >= 1 }
+
+        // Start a delayed messages snapshot before `turn_ended` arrives.
+        let delayedSnapshotTask = Task {
+            await model.applyMessagesSnapshot(conversationID: "web_conv_stale_turn")
+        }
+        await fulfillment(of: [staleSnapshotEntered], timeout: 5)
+
+        // While the snapshot is in flight, the follow stream delivers `turn_ended`
+        // and merges the completed reply.
+        followTurnEnded.value = true
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-race",
+            seq: 10,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "completed"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_stale_turn",
+            generation: model.syncCoordinator.followGeneration
+        )
+        XCTAssertEqual(model.messages.map(\.text), ["Question", "Finished answer"])
+
+        // Now release the delayed snapshot that still claims `turn-race` is running.
+        releaseStaleSnapshot.signal()
+        await delayedSnapshotTask.value
+
+        XCTAssertEqual(
+            model.messages.map(\.text),
+            ["Question", "Finished answer"],
+            "Stale snapshot must not resurrect a loading bubble for a finished turn."
+        )
+        XCTAssertFalse(
+            model.messages.contains { $0.id.hasPrefix("local_follow_") },
+            "No resurrected local_follow bubble may exist after stale snapshot."
+        )
+        XCTAssertFalse(model.isBrowserActivityRunning, "knownRunningTurnIDs must not resurrect the finished turn.")
+    }
+
+    func testLateBootstrapConversationListCompletionDoesNotOverwriteExplicitDefaultTierSelection() async throws {
+        // P2 #5: In standalone chat, profiles + messages can finish while the
+        // conversation list is still loading. History restores `deep`, then the
+        // user explicitly selects default (`nil`). When the conversation list
+        // finishes, bootstrap must NOT overwrite the user's explicit default choice.
+        let listEntered = expectation(description: "conversation list fetch entered")
+        let listFetchCount = AtomicCounter()
+        let releaseList = DispatchSemaphore(value: 0)
+        defer { releaseList.signal() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(
+                    """
+                    {
+                      "profiles": [
+                        {
+                          "id": "default_assistant",
+                          "description": "Default",
+                          "available_tools": [],
+                          "enabled_mcp_servers": [],
+                          "delegation_only": false,
+                          "default_model_tier": "standard",
+                          "model_tiers": [
+                            {"id": "standard", "label": "Standard", "description": ""},
+                            {"id": "deep", "label": "Deep", "description": ""}
+                          ]
+                        }
+                      ],
+                      "default_profile_id": "default_assistant"
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                if listFetchCount.increment() == 1 {
+                    listEntered.fulfill()
+                    _ = releaseList.wait(timeout: .now() + 5)
+                }
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_race/messages"):
+                return .json(
+                    """
+                    {
+                      "conversation_id": "web_conv_tier_race",
+                      "messages": [
+                        {"internal_id": 1, "role": "user", "content": "Hi", "timestamp": "2026-06-08T12:00:00Z", "processing_profile_id": "default_assistant"},
+                        {"internal_id": 2, "role": "assistant", "content": "Hello", "timestamp": "2026-06-08T12:00:05Z", "processing_profile_id": "default_assistant", "reasoning_info": {"model_tier": "deep", "model_tier_source": "user"}}
+                      ],
+                      "count": 2,
+                      "total_messages": 2,
+                      "has_more_before": false,
+                      "has_more_after": false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_race/stream"),
+                 ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_tier_race", role: .standalone)
+        let bootTask = Task { await model.bootstrap() }
+        await fulfillment(of: [listEntered], timeout: 5)
+
+        // Profiles + messages finish while conversation list is still held open:
+        // history restores `deep`.
+        try await waitUntil { model.modelTierChoice == "deep" }
+
+        // User explicitly switches back to default (`nil`) before list finishes.
+        model.selectModelTier(nil)
+        XCTAssertNil(model.modelTierChoice)
+
+        // Now release conversation list so bootstrap finishes.
+        releaseList.signal()
+        await bootTask.value
+
+        XCTAssertNil(
+            model.modelTierChoice,
+            "Late bootstrap completion must not overwrite an explicit user default-tier selection."
+        )
     }
 
     private func privateStringArray(_ name: String, in model: ChatViewModel) -> [String] {

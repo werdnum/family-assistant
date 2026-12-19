@@ -34,7 +34,10 @@ final class HomeThreadsStore {
     @ObservationIgnored private var threadsRefreshGeneration = 0
     @ObservationIgnored private nonisolated(unsafe) var inFlightThreadsRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var needsTrailingThreadsRefresh = false
-    @ObservationIgnored private var conversationsRefreshGeneration = 0
+    @ObservationIgnored private var fullConversationsRefreshGeneration = 0
+    @ObservationIgnored private var recentConversationsRefreshGeneration = 0
+    @ObservationIgnored private var activeFullConversationsRefreshes = 0
+    @ObservationIgnored private var fullConversationsWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var activeConversationsRefreshes = 0
 
     init(
@@ -255,6 +258,14 @@ final class HomeThreadsStore {
     @ObservationIgnored private nonisolated(unsafe) var turnWatches: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var turnWatchIDs: [String: UUID] = [:]
 
+    /// Whether Home is currently foregrounded and permitted to open new
+    /// background turn watches. When `homeModel` is attached, a thread-start or
+    /// reply POST that completes after background teardown must not reopen an
+    /// active SSE stream while suspended.
+    private var canOpenTurnWatches: Bool {
+        homeModel.map { $0.syncCoordinator.lifecycle == .foreground } ?? true
+    }
+
     /// Wait, without showing it, for a turn of a thread nobody has open to
     /// end, then read the thread list again so its card shows the outcome.
     /// The turn is acknowledged only if Home is in front of the user, so the
@@ -266,7 +277,7 @@ final class HomeThreadsStore {
             existing.cancel()
             turnWatchIDs[conversationID] = nil
         }
-        guard turnWatches.count < maxConcurrentTurnWatches else {
+        guard canOpenTurnWatches, turnWatches.count < maxConcurrentTurnWatches else {
             return
         }
         let apiClient = apiClient
@@ -418,11 +429,16 @@ final class HomeThreadsStore {
     }
 
     func refreshConversations() async {
-        conversationsRefreshGeneration += 1
-        let generation = conversationsRefreshGeneration
+        fullConversationsRefreshGeneration += 1
+        let generation = fullConversationsRefreshGeneration
+        activeFullConversationsRefreshes += 1
         activeConversationsRefreshes += 1
         isLoadingConversations = true
         defer {
+            activeFullConversationsRefreshes -= 1
+            if activeFullConversationsRefreshes == 0 {
+                resumeFullConversationsWaiters()
+            }
             activeConversationsRefreshes -= 1
             if activeConversationsRefreshes == 0 {
                 isLoadingConversations = false
@@ -430,13 +446,13 @@ final class HomeThreadsStore {
         }
         do {
             let fetched = try await apiClient.listOrdinaryConversations()
-            guard generation == conversationsRefreshGeneration else {
+            guard generation == fullConversationsRefreshGeneration else {
                 return
             }
             conversations = fetched
             conversationsRefreshFailed = false
         } catch {
-            guard !Self.isCancellation(error), generation == conversationsRefreshGeneration else {
+            guard !Self.isCancellation(error), generation == fullConversationsRefreshGeneration else {
                 return
             }
             conversationsRefreshFailed = true
@@ -445,8 +461,19 @@ final class HomeThreadsStore {
     }
 
     func refreshRecentConversations() async {
-        conversationsRefreshGeneration += 1
-        let generation = conversationsRefreshGeneration
+        // An incremental recent-page refresh must never invalidate or discard an
+        // authoritative in-flight full refresh (which paginates >100 rows and
+        // reconciles deletions). Wait for any active full refresh to land first,
+        // then merge the newest page on top of it.
+        if activeFullConversationsRefreshes > 0 {
+            await waitForActiveFullConversationsRefreshes()
+            guard !Task.isCancelled else {
+                return
+            }
+        }
+        let baselineFullGeneration = fullConversationsRefreshGeneration
+        recentConversationsRefreshGeneration += 1
+        let recentGeneration = recentConversationsRefreshGeneration
         activeConversationsRefreshes += 1
         isLoadingConversations = true
         defer {
@@ -457,7 +484,9 @@ final class HomeThreadsStore {
         }
         do {
             let recent = try await apiClient.listRecentOrdinaryConversations()
-            guard generation == conversationsRefreshGeneration else {
+            guard baselineFullGeneration == fullConversationsRefreshGeneration,
+                  recentGeneration == recentConversationsRefreshGeneration
+            else {
                 return
             }
             let recentIDs = Set(recent.map(\.conversationID))
@@ -465,11 +494,45 @@ final class HomeThreadsStore {
             conversations = (recent + untouched).sorted { $0.lastTimestamp > $1.lastTimestamp }
             conversationsRefreshFailed = false
         } catch {
-            guard !Self.isCancellation(error), generation == conversationsRefreshGeneration else {
+            guard !Self.isCancellation(error),
+                  baselineFullGeneration == fullConversationsRefreshGeneration,
+                  recentGeneration == recentConversationsRefreshGeneration
+            else {
                 return
             }
             conversationsRefreshFailed = true
             errorReporter.report(error, component: "Chat.recentOrdinaryConversations")
+        }
+    }
+
+    private func waitForActiveFullConversationsRefreshes() async {
+        while activeFullConversationsRefreshes > 0, !Task.isCancelled {
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if activeFullConversationsRefreshes == 0 || Task.isCancelled {
+                        continuation.resume()
+                        return
+                    }
+                    fullConversationsWaiters[waiterID] = continuation
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.resumeFullConversationsWaiter(id: waiterID)
+                }
+            }
+        }
+    }
+
+    private func resumeFullConversationsWaiter(id: UUID) {
+        fullConversationsWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func resumeFullConversationsWaiters() {
+        let waiters = Array(fullConversationsWaiters.values)
+        fullConversationsWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
         }
     }
 

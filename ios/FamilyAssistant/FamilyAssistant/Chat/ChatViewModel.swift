@@ -173,6 +173,10 @@ final class ChatViewModel {
     /// whatever the server last recorded, which a failed send could leave
     /// different from what the control shows.
     @ObservationIgnored private var namesModelTier = false
+    /// Whether the user explicitly picked a tier (including the default `nil`)
+    /// in the current conversation/profile scope, so deferred bootstrap profile
+    /// arrival never overwrites an explicit user choice back to a historical tier.
+    @ObservationIgnored private var hasExplicitModelTierSelection = false
     var conversationID: String? {
         didSet {
             clearModelTierChoiceIfScopeChanged(oldValue != conversationID)
@@ -238,6 +242,10 @@ final class ChatViewModel {
     /// are held until it is ready to take them. Observed so the composer can say
     /// one is waiting rather than holding it silently.
     private(set) var heldRoutedPrompts: [String] = []
+    /// Completion callbacks fired once a held routed prompt is actually submitted,
+    /// so callers (e.g. `HomeRootView`) consume the one-shot route only after
+    /// submission rather than discarding a queued prompt prematurely.
+    @ObservationIgnored private var routedPromptSubmitHandlers: [String: [@MainActor () -> Void]] = [:]
     /// Turns the server or the follow stream says are running here, whoever
     /// started them. An input to `isReadyForRoutedPrompt`: a turn running on
     /// another device holds a routed prompt as much as one of our own does.
@@ -529,6 +537,10 @@ final class ChatViewModel {
     // conversation.
     @ObservationIgnored private var endedTurnIDs: Set<String> = []
     @ObservationIgnored private var endedTurnStatusByTurnID: [String: String] = [:]
+    /// Monotonic epoch bumped whenever a turn ends so a delayed HTTP snapshot
+    /// started before `turn_ended` cannot resurrect the finished turn.
+    @ObservationIgnored private var turnLifecycleEpoch = 0
+    @ObservationIgnored private var turnEndedEpochByTurnID: [String: Int] = [:]
 
     private enum Keys {
         static let lastConversationID = "lastConversationId"
@@ -882,17 +894,23 @@ final class ChatViewModel {
             await selectConversation(initialConversationID, shouldLoadMessages: true)
         }
         await profilesLoad
-        _ = await conversationsLoad
         guard !Task.isCancelled, isScreenVisible else {
             return
         }
+        // Run deferred profile/tier adoption immediately once profiles land,
+        // without waiting on a slow conversation list, and never overwrite an
+        // explicit user tier selection (including picking the default `nil`).
         if needsProfileLoad, let initialConversationID, conversationID == initialConversationID {
             if role == .home {
                 adoptConversationProfile()
             }
-            if modelTierChoice == nil {
+            if !hasExplicitModelTierSelection, modelTierChoice == nil {
                 adoptConversationModelTier()
             }
+        }
+        _ = await conversationsLoad
+        guard !Task.isCancelled, isScreenVisible else {
+            return
         }
         shouldPollPendingConfirmations = true
         startPendingConfirmationsPollingIfEligible()
@@ -924,13 +942,20 @@ final class ChatViewModel {
     /// request routed into Home is. A prompt already sent this way is not sent
     /// again when the same route is applied twice.
     ///
-    /// The prompt is held until `isReadyForRoutedPrompt`, and is marked sent
-    /// only once it has actually gone out.
-    func sendPromptInPlace(_ prompt: String) async {
-        guard shouldProcessInitialPrompt(prompt), !heldRoutedPrompts.contains(prompt) else {
+    /// The prompt is held until `isReadyForRoutedPrompt`, and `onSubmitted` is
+    /// invoked only once it has actually been submitted (or immediately when the
+    /// prompt was already processed earlier).
+    func sendPromptInPlace(_ prompt: String, onSubmitted: (@MainActor () -> Void)? = nil) async {
+        guard shouldProcessInitialPrompt(prompt) else {
+            onSubmitted?()
             return
         }
-        heldRoutedPrompts.append(prompt)
+        if let onSubmitted {
+            routedPromptSubmitHandlers[prompt, default: []].append(onSubmitted)
+        }
+        if !heldRoutedPrompts.contains(prompt) {
+            heldRoutedPrompts.append(prompt)
+        }
         await drainRoutedPrompts()
     }
 
@@ -984,6 +1009,10 @@ final class ChatViewModel {
         while isReadyForRoutedPrompt, let prompt = heldRoutedPrompts.first {
             guard shouldProcessInitialPrompt(prompt) else {
                 heldRoutedPrompts.removeFirst()
+                let handlers = routedPromptSubmitHandlers.removeValue(forKey: prompt) ?? []
+                for handler in handlers {
+                    handler()
+                }
                 continue
             }
             // Sent on its own: whatever the user has in the composer stays there.
@@ -995,6 +1024,10 @@ final class ChatViewModel {
             }
             heldRoutedPrompts.removeAll { $0 == prompt }
             lastProcessedInitialPrompt = prompt
+            let handlers = routedPromptSubmitHandlers.removeValue(forKey: prompt) ?? []
+            for handler in handlers {
+                handler()
+            }
         }
     }
 
@@ -1284,6 +1317,7 @@ final class ChatViewModel {
         liveFollowBubbleByTurnID.removeAll()
         endedTurnIDs.removeAll()
         endedTurnStatusByTurnID.removeAll()
+        turnEndedEpochByTurnID.removeAll()
         resetTurnControlState()
         displayedMessageNewerOffset = 0
         hasMoreEarlierMessagesOnServer = false
@@ -1454,6 +1488,7 @@ final class ChatViewModel {
         liveFollowBubbleByTurnID.removeAll()
         endedTurnIDs.removeAll()
         endedTurnStatusByTurnID.removeAll()
+        turnEndedEpochByTurnID.removeAll()
         resetTurnControlState()
         displayedMessageNewerOffset = 0
         hasMoreEarlierMessagesOnServer = false
@@ -1645,6 +1680,7 @@ final class ChatViewModel {
     /// produce one, but a profile whose tiers narrowed under a held selection
     /// must not keep sending it.
     func selectModelTier(_ tierID: String?) {
+        hasExplicitModelTierSelection = true
         guard let tierID,
               tierID != defaultModelTierID,
               selectableModelTiers.contains(where: { $0.id == tierID })
@@ -1662,6 +1698,7 @@ final class ChatViewModel {
         }
         modelTierChoice = nil
         namesModelTier = false
+        hasExplicitModelTierSelection = false
     }
 
     /// The tier this send names.
@@ -1723,6 +1760,7 @@ final class ChatViewModel {
                 isLoadingMessages = false
             }
         }
+        let snapshotStartEpoch = turnLifecycleEpoch
         do {
             let response = try await apiClient.getMessages(
                 conversationID: id,
@@ -1742,19 +1780,23 @@ final class ChatViewModel {
                 hasConversationMetadata = true
                 conversationMetadataLoadFailed = false
             }
+            let effectiveActiveTurns = filterNonStaleActiveTurns(
+                response.activeTurns,
+                snapshotStartEpoch: snapshotStartEpoch
+            )
             hasMoreEarlierMessagesOnServer = response.hasMoreBefore
             persistedBackendMessages = response.messages
             oldestLoadedPersistedMessageID = persistedBackendMessages.compactMap { Int($0.internalID) }.first
             let rendered = Self.renderMessages(
                 from: persistedBackendMessages,
-                runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
+                runningTurnIDs: Self.runningTurnIDs(in: effectiveActiveTurns)
             )
             let combined = withLiveFollowBubbles(rendered)
             reconcileUserQuestions(from: combined, authoritative: rendered, replace: true)
             replaceMessagesPreservingPagedBackWindow(combined)
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
             browserLiveView.apply(frame: response.browserView)
-            await attachDiscoveredActiveTurns(response.activeTurns)
+            await attachDiscoveredActiveTurns(effectiveActiveTurns)
             errorMessage = nil
             // A prior failed load of THIS thread may have left a stale inline banner
             // (e.g. an access-changed 403 or a load error). The thread just reloaded
@@ -1811,6 +1853,21 @@ final class ChatViewModel {
     /// A SUSPENDED session (its transport torn down for a background but its
     /// `ActiveTurnSession` preserved) is reconciled here against the authoritative
     /// snapshot before the foreign-turn loop: see `reconcileSuspendedSession`.
+    /// Filter out turns reported as running by a snapshot that started before
+    /// this client observed `turn_ended` for them, so a delayed HTTP snapshot
+    /// racing the follow stream can never resurrect a finished turn.
+    private func filterNonStaleActiveTurns(
+        _ activeTurns: [ChatActiveTurnInfo],
+        snapshotStartEpoch: Int
+    ) -> [ChatActiveTurnInfo] {
+        activeTurns.filter { turn in
+            guard let endedEpoch = turnEndedEpochByTurnID[turn.turnID] else {
+                return true
+            }
+            return endedEpoch <= snapshotStartEpoch
+        }
+    }
+
     private func attachDiscoveredActiveTurns(_ activeTurns: [ChatActiveTurnInfo]) async {
         knownRunningTurnIDs = Self.runningTurnIDs(in: activeTurns)
         serverRunningTurnIDs = knownRunningTurnIDs
@@ -2195,6 +2252,7 @@ final class ChatViewModel {
             await loadMessages(conversationID: id, userInitiated: userInitiated)
             return
         }
+        let snapshotStartEpoch = turnLifecycleEpoch
         do {
             let (delta, activeTurns) = try await fetchMessages(conversationID: id, after: after)
             // A conversation switch during the await would otherwise merge this
@@ -2202,12 +2260,16 @@ final class ChatViewModel {
             guard conversationID == id else {
                 return
             }
+            let effectiveActiveTurns = filterNonStaleActiveTurns(
+                activeTurns,
+                snapshotStartEpoch: snapshotStartEpoch
+            )
             // Surface running turns the server reports on the incremental path too:
             // reconnect / 410 catch-up flow through here (not `loadMessages`), so a
             // turn discovered during the PRIMARY reconnect path must render a
             // progressive placeholder before any token arrives. Same narrow guards
             // as the full-load path (selected, not locally owned, not ended).
-            await attachDiscoveredActiveTurns(activeTurns)
+            await attachDiscoveredActiveTurns(effectiveActiveTurns)
             // `attachDiscoveredActiveTurns` can itself await (a suspended turn's
             // queued Stop/steer flush issues HTTP), so re-check the selection before
             // applying this thread's delta: a switch during that await would
@@ -2232,7 +2294,7 @@ final class ChatViewModel {
             guard !isSendActivelyStreaming else {
                 return
             }
-            let runningIDs = Self.runningTurnIDs(in: activeTurns)
+            let runningIDs = Self.runningTurnIDs(in: effectiveActiveTurns)
             let movedTurnIDs = Set(delta.filter { $0.movedToThread != nil }.compactMap(\.turnID))
             if !movedTurnIDs.isEmpty {
                 persistedBackendMessages.removeAll { row in
@@ -4414,6 +4476,8 @@ final class ChatViewModel {
 
     private func markTurnEnded(_ turnID: String, status: String?) {
         endedTurnIDs.insert(turnID)
+        turnLifecycleEpoch += 1
+        turnEndedEpochByTurnID[turnID] = turnLifecycleEpoch
         if let status {
             endedTurnStatusByTurnID[turnID] = status
         }

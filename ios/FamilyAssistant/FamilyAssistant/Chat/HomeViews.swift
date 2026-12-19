@@ -401,7 +401,6 @@ struct HomeRootView: View {
                 refreshThreads: { await store.refreshThreads() },
                 applyRoute: {
                     await applyInHome(route)
-                    onConsumeOneShotRoute(route)
                     consumePendingPushHint()
                 }
             )
@@ -517,7 +516,6 @@ struct HomeRootView: View {
             path = []
             Task {
                 await applyInHome(route)
-                onConsumeOneShotRoute(route)
             }
         case let .open(conversationID):
             open(conversationID)
@@ -539,11 +537,17 @@ struct HomeRootView: View {
         }
         switch HomeRouteAction.resolve(route, homeConversationID: store.homeConversationID) {
         case let .sendInHome(prompt):
-            await viewModel.sendPromptInPlace(prompt)
+            // Consume the route only once the prompt is actually submitted, so a
+            // prompt queued while Home is loading or busy is preserved if a
+            // shared conversation replaces Home before submission.
+            await viewModel.sendPromptInPlace(prompt) {
+                onConsumeOneShotRoute(route)
+            }
         case .composeInHome:
             viewModel.requestComposerFocus()
+            onConsumeOneShotRoute(route)
         case .showHome, .open:
-            break
+            onConsumeOneShotRoute(route)
         }
     }
 

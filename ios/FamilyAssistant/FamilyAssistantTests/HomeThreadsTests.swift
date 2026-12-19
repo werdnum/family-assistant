@@ -3099,7 +3099,9 @@ final class HomeThreadsTests: XCTestCase {
                 _ = releaseProfiles.wait(timeout: .now() + 5)
                 return .json(Self.profilesWithTiersJSON)
             case ("GET", "/api/v1/chat/conversations/thread_cold/messages"):
-                messagesCompleted.fulfill()
+                if request.url?.query?.contains("after=") != true {
+                    messagesCompleted.fulfill()
+                }
                 return .json(
                     """
                     {
@@ -3261,6 +3263,208 @@ final class HomeThreadsTests: XCTestCase {
         try await waitUntil {
             homeFollowOpens.values.count == 1 && home.isPollingPendingConfirmationsForTesting
         }
+    }
+
+    func testHomeThreadsStoreIncrementalRecentRefreshDoesNotDiscardFullRefresh() async throws {
+        let page2Entered = expectation(description: "full refresh page 2 entered")
+        let releasePage2 = DispatchSemaphore(value: 0)
+        defer { releasePage2.signal() }
+        let fullPage2Done = LockedFlag()
+
+        let makeRowJSON: @Sendable (Int, String) -> String = { index, message in
+            let id = String(format: "ord_%03d", index)
+            let minute = index % 60
+            let hour = 10 + (index / 60)
+            let ts = String(format: "2026-06-08T%02d:%02d:00Z", hour, minute)
+            return #"{"conversation_id":"\#(id)","last_message":"\#(message)","last_timestamp":"\#(ts)","message_count":1}"#
+        }
+        let page1Rows = (0 ..< 100).map { makeRowJSON($0, "Initial \($0)") }.joined(separator: ",")
+        let page2Rows = (100 ..< 120).map { makeRowJSON($0, "Older \($0)") }.joined(separator: ",")
+
+        ChatMockBackendURLProtocol.respond { request in
+            guard request.url?.path == "/api/v1/chat/conversations" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            let items = Dictionary(
+                uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                    .compactMap { item in item.value.map { (item.name, $0) } }
+            )
+            let offset = items["offset"] ?? "0"
+            if offset == "100" {
+                page2Entered.fulfill()
+                _ = releasePage2.wait(timeout: .now() + 5)
+                fullPage2Done.set()
+                return .json(#"{"conversations":[\#(page2Rows)],"count":120}"#)
+            }
+            if fullPage2Done.isSet {
+                // Recent refresh after full refresh returns an updated newest row.
+                let updated = #"{"conversation_id":"ord_000","last_message":"Updated newest","last_timestamp":"2026-06-08T23:59:00Z","message_count":2}"#
+                return .json(#"{"conversations":[\#(updated)],"count":120}"#)
+            }
+            return .json(#"{"conversations":[\#(page1Rows)],"count":120}"#)
+        }
+
+        let store = makeStore()
+        let fullTask = Task { await store.refreshConversations() }
+        await fulfillment(of: [page2Entered], timeout: 5)
+
+        // Activity ping triggers incremental refresh while full pagination is mid-flight.
+        let recentTask = Task { await store.refreshRecentConversations() }
+        await Task.yield()
+
+        releasePage2.signal()
+        await fullTask.value
+        await recentTask.value
+
+        XCTAssertEqual(
+            store.conversations.count,
+            120,
+            "Incremental recent refresh must not invalidate an in-flight full >100-row refresh."
+        )
+        XCTAssertEqual(
+            store.conversations.first?.conversationID,
+            "ord_000"
+        )
+        XCTAssertEqual(
+            store.conversations.first?.lastMessage,
+            "Updated newest",
+            "Trailing incremental update must still apply on top of the full refresh."
+        )
+        XCTAssertTrue(store.conversations.contains { $0.conversationID == "ord_119" })
+    }
+
+    func testRoutedPromptRouteIsConsumedOnlyOnceSubmittedNotWhileQueued() async throws {
+        let historyEntered = expectation(description: "Home history load entered")
+        let historyHeld = LockedFlag()
+        let releaseHistory = DispatchSemaphore(value: 0)
+        defer { releaseHistory.signal() }
+        let postedPrompts = LockedStrings()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(Self.oneProfileJSON)
+            case ("GET", "/api/v1/chat/activity/stream"),
+                 ("GET", "/api/v1/chat/conversations/home_queued/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/home_queued/messages"):
+                if request.url?.query?.contains("after=") != true
+                    && request.url?.query?.contains("limit=1") != true
+                    && !historyHeld.isSet
+                {
+                    historyHeld.set()
+                    historyEntered.fulfill()
+                    _ = releaseHistory.wait(timeout: .now() + 5)
+                }
+                return .json(
+                    #"{"conversation_id":"home_queued","conversation_kind":"home","latest_user_profile_id":"default_assistant","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/home_queued/pending-delegations"):
+                return .json(#"{"conversation_id":"home_queued","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            case ("POST", "/api/v1/chat/turns"):
+                if let body = try? JSONSerialization.jsonObject(with: request.bodyData) as? [String: Any],
+                   let prompt = body["prompt"] as? String
+                {
+                    postedPrompts.append(prompt)
+                }
+                return .json(#"{"turn_id":"t-queued","conversation_id":"home_queued","first_seq":0,"already_complete":true}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let base = URL(string: "https://assistant.example.test")!
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: URL(string: "https://assistant.example.test/chat?q=Buy%20milk")!, relativeTo: base))
+        let routed = router.chatSelection
+
+        let home = makeViewModel(conversationID: "home_queued", role: .home)
+        let bootTask = Task { await home.bootstrap() }
+        await fulfillment(of: [historyEntered], timeout: 5)
+
+        // Route arrives while Home is still loading: prompt is queued, NOT yet submitted.
+        await home.sendPromptInPlace("Buy milk") {
+            router.consumeOneShotChatRoute(routed)
+        }
+        XCTAssertEqual(home.heldRoutedPrompts, ["Buy milk"])
+        XCTAssertEqual(
+            router.chatSelection.initialPrompt,
+            "Buy milk",
+            "One-shot prompt must NOT be consumed while still queued unsent."
+        )
+
+        // Finish bootstrap so Home drains and submits the queued prompt.
+        releaseHistory.signal()
+        await bootTask.value
+        try await waitUntil { postedPrompts.values == ["Buy milk"] && router.chatSelection == ChatRoute() }
+
+        XCTAssertTrue(home.heldRoutedPrompts.isEmpty)
+        XCTAssertNil(router.chatSelection.initialPrompt, "Route must be consumed once submitted.")
+    }
+
+    func testPendingHomeSendCompletingAfterBackgroundDoesNotOpenTurnWatch() async throws {
+        let postEntered = expectation(description: "start thread POST entered")
+        let releasePost = DispatchSemaphore(value: 0)
+        defer { releasePost.signal() }
+        let watchStreamOpens = LockedStrings()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/home/threads"):
+                postEntered.fulfill()
+                _ = releasePost.wait(timeout: .now() + 5)
+                return .json("""
+                {
+                  "thread": \(self.threadJSON(id: "t_bg", state: "working")),
+                  "turn": {"turn_id": "turn-bg", "conversation_id": "t_bg", "first_seq": 0, "already_complete": false}
+                }
+                """)
+            case ("GET", "/api/v1/chat/home/threads"):
+                return .json("""
+                {"home_conversation_id":"web_conv_home","threads":[\(self.threadJSON(id: "t_bg", state: "working"))]}
+                """)
+            default:
+                if path.hasSuffix("/stream") {
+                    watchStreamOpens.append(path)
+                    return .hangingStream("", controller: HangingStream())
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let home = makeViewModel(conversationID: "web_conv_home", role: .home)
+        let store = makeStore()
+        store.homeModel = home
+        home.onBackground = { [weak store] in store?.cancelTurnWatches() }
+
+        let sendTask = Task {
+            await store.startThreadInHome(HomeThreadStart(
+                turnID: "turn-bg",
+                profileID: "default_assistant",
+                prompt: "Background send"
+            ))
+        }
+        await fulfillment(of: [postEntered], timeout: 5)
+
+        // App backgrounds while the start-thread POST is still in flight.
+        home.scenePhaseChanged(old: .active, new: .background)
+        releasePost.signal()
+        let started = await sendTask.value
+
+        XCTAssertTrue(started)
+        XCTAssertEqual(
+            store.activeTurnWatchCount,
+            0,
+            "A POST completing while Home is backgrounded must not open a turn watch."
+        )
+        XCTAssertTrue(
+            watchStreamOpens.values.isEmpty,
+            "No turn-watch SSE stream may be opened while Home is backgrounded."
+        )
     }
 
     private static let profilesWithTiersJSON = """

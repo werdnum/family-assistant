@@ -510,6 +510,40 @@ final class ResyncOrchestratorTests: XCTestCase {
         )
     }
 
+    func testOverallDeadlineAfterHandoffRestartsStreamsWhenGenerationsBumpedMidSnapshot() async throws {
+        // P2 #2: streams were restarted at Step 3 for generation 1, then reachability
+        // recovery bumped generations to 2 and requested a superseding resync while
+        // the list snapshot hung. When the deadline fires, recovery MUST restart
+        // streams for generation 2 rather than leaving the old loops fenced out.
+        let host = FakeResyncHost(generation: 1, selectedConversationID: "conv-1")
+        let snapshotEntered = AsyncGate()
+        let neverFinishList = AsyncGate()
+        host.onListSnapshotAsync = { _ in
+            snapshotEntered.open()
+            await neverFinishList.wait()
+        }
+        let orchestrator = ResyncOrchestrator(host: host, overallDeadlineSeconds: 0.08)
+
+        let firstTask = orchestrator.request(trigger: .foreground)
+        await snapshotEntered.wait()
+        XCTAssertEqual(host.restartStreamsCount, 1)
+
+        // Reachability recovery bumps channel generations and queues a supersede.
+        host.generation = 2
+        let supersedingTask = orchestrator.request(trigger: .reachabilityRecovery)
+
+        await firstTask.value
+        await supersedingTask.value
+        neverFinishList.open()
+
+        XCTAssertEqual(
+            host.restartStreamsCount,
+            2,
+            "Deadline recovery must restart streams when generations changed after Step 3 handoff."
+        )
+        XCTAssertFalse(host.isResyncPhaseActive)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

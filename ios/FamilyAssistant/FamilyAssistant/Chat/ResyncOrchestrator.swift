@@ -111,7 +111,7 @@ final class ResyncOrchestrator {
     private var runningTarget: ResyncTarget?
     private var pendingSupersede = false
     private var currentAttempt = 0
-    private var restartedStreamsInCurrentRun = false
+    private var restartedTargetInCurrentRun: ResyncTarget?
     private var lastEnteredResyncStep: String?
     private var activeResyncSteps: [String] = []
     private var activeRunID: UUID?
@@ -184,7 +184,7 @@ final class ResyncOrchestrator {
         let runID = UUID()
         activeRunID = runID
         currentAttempt = 0
-        restartedStreamsInCurrentRun = false
+        restartedTargetInCurrentRun = nil
         lastEnteredResyncStep = nil
         activeResyncSteps.removeAll()
         breadcrumb?("Chat.resync", ["phase": "start", "trigger": trigger.rawValue])
@@ -241,8 +241,10 @@ final class ResyncOrchestrator {
             let stuckStep = activeResyncSteps.isEmpty
                 ? (lastEnteredResyncStep ?? "unknown")
                 : activeResyncSteps.joined(separator: ",")
-            if !restartedStreamsInCurrentRun {
+            let currentTarget = ResyncTarget(host: host)
+            if restartedTargetInCurrentRun != currentTarget {
                 restartStreams(host: host, attempt: max(currentAttempt, 1), runID: runID)
+                restartedTargetInCurrentRun = currentTarget
             }
             breadcrumb?(
                 "Chat.resyncStuck",
@@ -339,7 +341,7 @@ final class ResyncOrchestrator {
 
     private func attemptResync(host: ResyncHost, attempt: Int, runID: UUID) async -> ResyncOutcome {
         activeResyncSteps.removeAll()
-        restartedStreamsInCurrentRun = false
+        restartedTargetInCurrentRun = nil
         let generations = ResyncGenerations(
             follow: host.resyncFollowGeneration,
             activity: host.resyncActivityGeneration
@@ -371,13 +373,13 @@ final class ResyncOrchestrator {
                 host.presentResyncAuthWall(error)
                 if generationsStillCurrent(generations, host: host) {
                     restartStreams(host: host, attempt: attempt, runID: runID)
-                    restartedStreamsInCurrentRun = true
+                    restartedTargetInCurrentRun = ResyncTarget(host: host)
                 }
                 return .aborted
             case .transient:
                 if generationsStillCurrent(generations, host: host) {
                     restartStreams(host: host, attempt: attempt, runID: runID)
-                    restartedStreamsInCurrentRun = true
+                    restartedTargetInCurrentRun = ResyncTarget(host: host)
                 }
                 return .aborted
             case .authRejected, .noCredentials, .invalidServerURL, .exchangeFailed:
@@ -390,7 +392,7 @@ final class ResyncOrchestrator {
             reportStep("gateAuth", edge: "exit", attempt: attempt, runID: runID)
             if generationsStillCurrent(generations, host: host) {
                 restartStreams(host: host, attempt: attempt, runID: runID)
-                restartedStreamsInCurrentRun = true
+                restartedTargetInCurrentRun = ResyncTarget(host: host)
             }
             return .aborted
         }
@@ -405,8 +407,9 @@ final class ResyncOrchestrator {
         // snapshots concurrently so the UI paints immediately without waiting on
         // SSE headers. On-connect catch-up in SyncCoordinator closes any gap
         // between snapshot start and stream connect.
+        let handoffTarget = ResyncTarget(host: host)
         restartStreams(host: host, attempt: attempt, runID: runID)
-        restartedStreamsInCurrentRun = true
+        restartedTargetInCurrentRun = handoffTarget
 
         async let listSnapshotTask: Void = runListSnapshotStep(
             host: host,
