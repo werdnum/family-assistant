@@ -28,6 +28,10 @@ This file provides guidance for working with GitHub Actions workflows.
 - **`dependabot-automerge.yml`**: scheduled, review-gated merging of routine Dependabot PRs, driven
   by `scripts/dependabot_automerge.py` and `.github/dependabot-automerge-policy.json`. See
   [docs/design/dependabot-automerge.md](../../docs/design/dependabot-automerge.md).
+- **`refresh-provider-model-skills.yml`**: scheduled weekly (and `workflow_dispatch`) refresh of
+  `.agents/skills/*/references/current-models.md` via `scripts/refresh-provider-model-skills.py`.
+  Mints an App token (`AUTOMERGE_REVIEW_APP_ID`) to push `automation/provider-model-skills` and open
+  a PR so CI triggers and GitHub Actions' PR-creation restriction is respected.
 
 ## When Working on CI Workflows
 
