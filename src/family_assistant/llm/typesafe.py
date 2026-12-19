@@ -1,4 +1,4 @@
-"""A client for TypeSafe's Jev classifier.
+"""A client for TypeSafe's Jev decision model.
 
 Jev answers typed questions about one ``state`` in a single request: a ``noul``
 question returns the probability of yes, a ``choice`` question a probability per
@@ -16,22 +16,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import math
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import httpx
 
-from family_assistant.observability.metrics import (
-    current_call_attribution,
-    record_llm_call,
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionAnswers,
+    DecisionImage,
+    DecisionModelError,
+    NoulQuestion,
+    record_decision_call,
+    validate_probability,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from family_assistant.llm.messages import MessageReasoningInfo
 
 logger = logging.getLogger(__name__)
 
@@ -39,79 +40,39 @@ TYPESAFE_BASE_URL = "https://api.typesafe.ai"
 IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
 
 
-class TypeSafeError(Exception):
+class TypeSafeError(DecisionModelError):
     """Jev did not return a usable answer: an HTTP error, a timeout or a bad body."""
 
 
-@dataclass(frozen=True, slots=True)
-class NoulQuestion:
-    """A yes/no question; the answer is the probability of yes."""
-
-    instructions: str
-    true_criteria: str | None = None
-    false_criteria: str | None = None
-
-    def to_json(self) -> dict[str, object]:
-        question: dict[str, object] = {
+def _question_to_json(question: NoulQuestion | ChoiceQuestion) -> dict[str, object]:
+    if isinstance(question, NoulQuestion):
+        payload: dict[str, object] = {
             "type": "noul",
-            "instructions": self.instructions,
+            "instructions": question.instructions,
         }
-        if self.true_criteria is not None or self.false_criteria is not None:
-            question["criteria"] = {
-                "true": self.true_criteria,
-                "false": self.false_criteria,
+        if question.true_criteria is not None or question.false_criteria is not None:
+            payload["criteria"] = {
+                "true": question.true_criteria,
+                "false": question.false_criteria,
             }
-        return question
+        return payload
+    return {
+        "type": "choice",
+        "instructions": question.instructions,
+        "criteria": dict(question.options),
+    }
 
 
-@dataclass(frozen=True, slots=True)
-class ChoiceQuestion:
-    """A choice among options, each with an optional rubric."""
-
-    instructions: str | Mapping[str, object]
-    options: Mapping[str, str | None]
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "type": "choice",
-            "instructions": self.instructions,
-            "criteria": dict(self.options),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class JevImage:
-    """An image the request's text refers to by its key in ``images``.
-
-    Jev substitutes the image wherever the key appears as text in ``state``,
-    instructions or criteria, and rejects a request whose image is never
-    referenced or falls outside 280-1568 pixels on either side.
-    """
-
-    data: bytes
-    format: Literal["jpeg", "png"]
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "type": "image",
-            "format": self.format,
-            "data_base64": base64.b64encode(self.data).decode("ascii"),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class JevAnswers:
-    """Answers by question key: a probability for a noul, a distribution for a choice."""
-
-    model: str
-    nouls: dict[str, float]
-    choices: dict[str, dict[str, float]]
-    input_tokens: int | None
-    output_tokens: int | None = None
+def _image_to_json(image: DecisionImage) -> dict[str, object]:
+    return {
+        "type": "image",
+        "format": image.format,
+        "data_base64": base64.b64encode(image.data).decode("ascii"),
+    }
 
 
 class JevClient:
-    """Calls ``POST /v1/systemone``."""
+    """Calls ``POST /v1/systemone`` and implements :class:`DecisionModelClient`."""
 
     def __init__(
         self,
@@ -122,13 +83,21 @@ class JevClient:
         base_url: str = TYPESAFE_BASE_URL,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.model = model
+        self._model = model
         self._client = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=timeout_seconds,
             transport=transport,
         )
+
+    @property
+    def provider(self) -> str:
+        return "typesafe"
+
+    @property
+    def model(self) -> str:
+        return self._model
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -138,8 +107,8 @@ class JevClient:
         state: str | Mapping[str, object],
         questions: Mapping[str, NoulQuestion | ChoiceQuestion],
         *,
-        images: Mapping[str, JevImage] | None = None,
-    ) -> JevAnswers:
+        images: Mapping[str, DecisionImage] | None = None,
+    ) -> DecisionAnswers:
         """Evaluate *questions* against *state*. Raises :class:`TypeSafeError`.
 
         *images* are sent as assets under TypeSafe's experimental image
@@ -153,72 +122,68 @@ class JevClient:
         try:
             answers = await self._ask(state, questions, images or {})
         except TypeSafeError as error:
-            self._record(started, "error", type(error).__name__, None)
+            record_decision_call(
+                provider=self.provider,
+                model=self._model,
+                started=started,
+                outcome="error",
+                error_type=type(error).__name__,
+                answers=None,
+            )
             raise
         except asyncio.CancelledError:
-            self._record(started, "cancelled", None, None)
+            record_decision_call(
+                provider=self.provider,
+                model=self._model,
+                started=started,
+                outcome="cancelled",
+                error_type=None,
+                answers=None,
+            )
             raise
-        self._record(started, "success", None, answers)
-        return answers
-
-    def _record(
-        self,
-        started: float,
-        outcome: str,
-        error_type: str | None,
-        answers: JevAnswers | None,
-    ) -> None:
-        usage: MessageReasoningInfo | None = None
-        if answers is not None:
-            usage = {}
-            if answers.input_tokens is not None:
-                usage["prompt_tokens"] = answers.input_tokens
-            if answers.output_tokens is not None:
-                usage["completion_tokens"] = answers.output_tokens
-        record_llm_call(
-            attribution=current_call_attribution(),
-            provider="typesafe",
-            model=self.model,
-            resolved_model=answers.model if answers is not None else None,
-            operation="classify",
-            outcome=outcome,
-            error_type=error_type,
-            duration_seconds=time.monotonic() - started,
-            time_to_first_output_seconds=None,
-            reasoning_info=usage,
+        record_decision_call(
+            provider=self.provider,
+            model=self._model,
+            started=started,
+            outcome="success",
+            error_type=None,
+            answers=answers,
         )
+        return answers
 
     async def _ask(
         self,
         state: str | Mapping[str, object],
         questions: Mapping[str, NoulQuestion | ChoiceQuestion],
-        images: Mapping[str, JevImage],
-    ) -> JevAnswers:
+        images: Mapping[str, DecisionImage],
+    ) -> DecisionAnswers:
         body: dict[str, object] = {
-            "model": self.model,
+            "model": self._model,
             "state": state,
             "questions": {
-                key: question.to_json() for key, question in questions.items()
+                key: _question_to_json(question) for key, question in questions.items()
             },
         }
         headers: dict[str, str] = {}
         if images:
-            body["assets"] = {key: image.to_json() for key, image in images.items()}
+            body["assets"] = {
+                key: _image_to_json(image) for key, image in images.items()
+            }
             headers[IMAGES_HEADER] = "true"
         try:
             response = await self._client.post(
                 "/v1/systemone", json=body, headers=headers
             )
             response.raise_for_status()
-            body = response.json()
+            parsed = response.json()
         except (httpx.HTTPError, ValueError) as error:
             raise TypeSafeError(f"Jev request failed: {error}") from error
-        return _parse_answers(body, questions)
+        return _parse_answers(parsed, questions)
 
 
 def _parse_answers(
     body: object, questions: Mapping[str, NoulQuestion | ChoiceQuestion]
-) -> JevAnswers:
+) -> DecisionAnswers:
     if not isinstance(body, dict) or not isinstance(body.get("answers"), dict):
         raise TypeSafeError(f"Jev returned no answers: {body!r}")
     answers: dict[str, object] = body["answers"]
@@ -232,14 +197,18 @@ def _parse_answers(
             "noul" if isinstance(question, NoulQuestion) else "choice"
         )
         if kind == "noul":
-            nouls[key] = _probability(answer.get("noul"), key)
+            nouls[key] = validate_probability(
+                answer.get("noul"), key, error_cls=TypeSafeError, label="Jev"
+            )
         else:
             assert isinstance(question, ChoiceQuestion)
             probabilities = answer.get("probabilities")
             if not isinstance(probabilities, dict):
                 raise TypeSafeError(f"Jev answer for {key!r} has no distribution")
             distribution = {
-                str(option): _probability(value, key)
+                str(option): validate_probability(
+                    value, key, error_cls=TypeSafeError, label="Jev"
+                )
                 for option, value in probabilities.items()
             }
             # The API answers with every offered option and nothing else; any
@@ -254,27 +223,10 @@ def _parse_answers(
     usage = body.get("usage")
     input_tokens = usage.get("input_tokens") if isinstance(usage, dict) else None
     output_tokens = usage.get("output_tokens") if isinstance(usage, dict) else None
-    return JevAnswers(
+    return DecisionAnswers(
         model=str(body.get("model", "")),
         nouls=nouls,
         choices=choices,
         input_tokens=input_tokens if isinstance(input_tokens, int) else None,
         output_tokens=output_tokens if isinstance(output_tokens, int) else None,
     )
-
-
-def _probability(value: object, key: str) -> float:
-    """*value* as a probability, or :class:`TypeSafeError` if it is not one.
-
-    A value outside the 0-1 scale is a broken answer, not an emphatic one, and
-    must take the caller's fallback rather than clear any threshold. ``bool``
-    is excluded explicitly because it is an ``int`` to Python.
-    """
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or not 0.0 <= value <= 1.0
-    ):
-        raise TypeSafeError(f"Jev answer for {key!r} is not a probability: {value!r}")
-    return float(value)

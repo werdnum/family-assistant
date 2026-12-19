@@ -16,8 +16,13 @@ from caldav.calendarobjectresource import Event
 from caldav.davclient import DAVClient
 
 from family_assistant.caldav_sync import sync_result
-from family_assistant.config_models import JevFilterConfig, TypeSafeConfig
-from family_assistant.llm.typesafe import ChoiceQuestion, JevAnswers, NoulQuestion
+from family_assistant.config_models import DecisionFilterConfig, DecisionModelConfig
+from family_assistant.llm.decision_factory import DecisionModels
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionAnswers,
+    NoulQuestion,
+)
 from family_assistant.security.taint import (
     InMemoryTurnTaintTracker,
     SourceTrustTier,
@@ -52,7 +57,7 @@ from family_assistant.tools.types import (
     ToolExecutionContext,
 )
 from family_assistant.utils.clock import MockClock
-from tests.mocks.fake_jev import FakeJevClient
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -1116,19 +1121,19 @@ async def test_search_calendar_events_chronological_sorting(
     assert pos_earlier < pos_later < pos_caldav
 
 
-def _jev_context(
+def _decision_context(
     db_engine: AsyncEngine,
     respond: dict[str, float],
     *,
-    calendar_duplicates: JevFilterConfig | None = None,
-    calendar_search: JevFilterConfig | None = None,
+    calendar_duplicates: DecisionFilterConfig | None = None,
+    calendar_search: DecisionFilterConfig | None = None,
 ) -> ToolExecutionContext:
-    """A context whose deployment runs Jev, answering by candidate summary."""
+    """A context whose deployment runs a decision model, answering by candidate summary."""
 
     def answer(
         state: str | Mapping[str, object],
         questions: Mapping[str, NoulQuestion | ChoiceQuestion],
-    ) -> JevAnswers:
+    ) -> DecisionAnswers:
         assert isinstance(state, Mapping)
         candidates = state["candidates"]
         assert isinstance(candidates, Mapping)
@@ -1137,18 +1142,20 @@ def _jev_context(
             candidate = candidates[label]
             assert isinstance(candidate, Mapping)
             nouls[label] = respond.get(str(candidate["summary"]), 0.0)
-        return JevAnswers("jev-test", nouls, {}, 10)
+        return DecisionAnswers("jev-test", nouls, {}, 10)
 
     ctx = _create_context(db_engine)
     ctx.taint_tracker = InMemoryTurnTaintTracker()
     ctx.processing_service = cast(
         "ProcessingService",
         SimpleNamespace(
-            jev_client=FakeJevClient(respond=answer),
+            decision_models=DecisionModels.single(
+                FakeDecisionModelClient(respond=answer)
+            ),
             app_config=SimpleNamespace(
-                typesafe=TypeSafeConfig(
-                    calendar_duplicates=calendar_duplicates or JevFilterConfig(),
-                    calendar_search=calendar_search or JevFilterConfig(),
+                decision_model=DecisionModelConfig(
+                    calendar_duplicates=calendar_duplicates or DecisionFilterConfig(),
+                    calendar_search=calendar_search or DecisionFilterConfig(),
                 )
             ),
         ),
@@ -1196,10 +1203,10 @@ async def test_active_jev_duplicate_check_catches_differently_worded_event(
     db_engine: AsyncEngine,
 ) -> None:
     _serve_ics(monkeypatch, ("dentist-1", "20260410T143000Z", "Dr Lee checkup"))
-    ctx = _jev_context(
+    ctx = _decision_context(
         db_engine,
         {"Dr Lee checkup": 0.9},
-        calendar_duplicates=JevFilterConfig(mode="active", threshold=0.6),
+        calendar_duplicates=DecisionFilterConfig(mode="active", threshold=0.6),
     )
 
     warning = await check_for_duplicate_events(
@@ -1222,10 +1229,10 @@ async def test_active_jev_duplicate_check_clears_similar_but_different_event(
     db_engine: AsyncEngine,
 ) -> None:
     _serve_ics(monkeypatch, ("swim-1", "20260410T140000Z", "Swimming - Mia"))
-    ctx = _jev_context(
+    ctx = _decision_context(
         db_engine,
         {"Swimming - Mia": 0.1},
-        calendar_duplicates=JevFilterConfig(mode="active", threshold=0.6),
+        calendar_duplicates=DecisionFilterConfig(mode="active", threshold=0.6),
     )
 
     warning = await check_for_duplicate_events(
@@ -1246,10 +1253,10 @@ async def test_shadow_jev_duplicate_check_keeps_title_similarity(
     db_engine: AsyncEngine,
 ) -> None:
     _serve_ics(monkeypatch, ("swim-1", "20260410T140000Z", "Swimming - Mia"))
-    ctx = _jev_context(
+    ctx = _decision_context(
         db_engine,
         {"Swimming - Mia": 0.1},
-        calendar_duplicates=JevFilterConfig(mode="shadow"),
+        calendar_duplicates=DecisionFilterConfig(mode="shadow"),
     )
 
     warning = await check_for_duplicate_events(
@@ -1275,10 +1282,10 @@ async def test_active_jev_calendar_search_returns_jev_matches(
         ("gp-1", "20260410T090000Z", "Dr Smith checkup"),
         ("swim-1", "20260411T090000Z", "Swimming"),
     )
-    ctx = _jev_context(
+    ctx = _decision_context(
         db_engine,
         {"Dr Smith checkup": 0.85, "Swimming": 0.05},
-        calendar_search=JevFilterConfig(mode="active"),
+        calendar_search=DecisionFilterConfig(mode="active"),
     )
 
     result = await search_calendar_events_tool(

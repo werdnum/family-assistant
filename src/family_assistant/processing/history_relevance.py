@@ -22,8 +22,12 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from family_assistant.llm.decisions import (
+    DecisionModelClient,
+    DecisionModelError,
+    NoulQuestion,
+)
 from family_assistant.llm.model_routing import bounded_text
-from family_assistant.llm.typesafe import JevClient, NoulQuestion, TypeSafeError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -78,12 +82,12 @@ class TurnRelevance(Protocol):
         ...
 
 
-class JevTurnRelevance:
-    """Asks Jev, one yes/no question per candidate turn. Never raises."""
+class DecisionTurnRelevance:
+    """Asks a decision model one yes/no question per candidate turn. Never raises."""
 
     def __init__(
         self,
-        client: JevClient,
+        client: DecisionModelClient,
         *,
         mode: RelevanceMode,
         threshold: float,
@@ -131,7 +135,7 @@ class JevTurnRelevance:
         except TimeoutError:
             logger.warning("Turn relevance timed out; compacting oldest-first.")
             return self._failed("timeout", started)
-        except TypeSafeError:
+        except DecisionModelError:
             logger.warning(
                 "Turn relevance failed; compacting oldest-first.", exc_info=True
             )

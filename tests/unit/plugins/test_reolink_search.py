@@ -5,11 +5,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from family_assistant.llm.typesafe import JevAnswers
+from family_assistant.llm.decisions import DecisionAnswers
 from family_assistant.plugins.reolink.backend import as_wall_clock, wall_clock_days
 from family_assistant.plugins.reolink.judge import (
+    DecisionFrameJudge,
     FrameJudgeError,
-    JevFrameJudge,
     LlmFrameJudge,
 )
 from family_assistant.plugins.reolink.protocol import Recording
@@ -17,7 +17,7 @@ from family_assistant.plugins.reolink.search import (
     plan_sample_times,
     recorded_times_between,
 )
-from tests.mocks.fake_jev import FakeJevClient
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
 
 SYDNEY = ZoneInfo("Australia/Sydney")
@@ -143,20 +143,24 @@ def test_a_camera_time_keeps_its_wall_clock_in_the_household_zone() -> None:
 
 
 @pytest.mark.asyncio
-async def test_jev_judges_a_frame_by_its_image() -> None:
-    jev = FakeJevClient(answers=JevAnswers("jev-test", {"condition": 0.8}, {}, 10))
-
-    probability = await JevFrameJudge(jev, timeout_seconds=1).judge(
-        b"jpeg", "A person is visible."
+async def test_decision_model_judges_a_frame_by_its_image() -> None:
+    client = FakeDecisionModelClient(
+        answers=DecisionAnswers("gemini-decision-2", {"condition": 0.8}, {}, 10),
+        provider="google",
+        model="gemini-decision-2",
     )
 
-    ((image,),) = (list(images.values()) for images in jev.image_calls)
+    judge = DecisionFrameJudge(client, timeout_seconds=1)
+    probability = await judge.judge(b"jpeg", "A person is visible.")
+
+    ((image,),) = (list(images.values()) for images in client.image_calls)
+    assert judge.name == "google:gemini-decision-2"
     assert (probability, image.data, image.format) == (0.8, b"jpeg", "jpeg")
 
 
 @pytest.mark.asyncio
-async def test_jev_failure_is_a_frame_judge_error() -> None:
-    judge = JevFrameJudge(FakeJevClient(fail=True), timeout_seconds=1)
+async def test_decision_model_failure_is_a_frame_judge_error() -> None:
+    judge = DecisionFrameJudge(FakeDecisionModelClient(fail=True), timeout_seconds=1)
 
     with pytest.raises(FrameJudgeError):
         await judge.judge(b"jpeg", "A person is visible.")

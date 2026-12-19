@@ -16,17 +16,18 @@ import os
 
 import pytest
 
-from family_assistant.config_models import TypeSafeConfig
+from family_assistant.config_models import DEFAULT_DECISION_MODELS
+from family_assistant.llm.decisions import ChoiceQuestion, NoulQuestion
 from family_assistant.llm.messages import AssistantMessage, UserMessage
-from family_assistant.llm.model_routing import JevModelRouter
+from family_assistant.llm.model_routing import DecisionModelRouter
 from family_assistant.llm.model_selection import ModelTierEligibility, ModelTierOption
-from family_assistant.llm.typesafe import ChoiceQuestion, JevClient, NoulQuestion
-from family_assistant.processing.history_relevance import JevTurnRelevance
+from family_assistant.llm.typesafe import JevClient
+from family_assistant.processing.history_relevance import DecisionTurnRelevance
 
 from .vcr_helpers import sanitize_response
 
 # The shipped pin: the relevance threshold is tuned against this model.
-JEV_MODEL = TypeSafeConfig().model
+JEV_MODEL = DEFAULT_DECISION_MODELS["typesafe"]
 # Generous, because a replayed request returns at once and a recorded one must
 # not be abandoned on a slow network and recorded as a timeout instead.
 TIMEOUT_SECONDS = 30.0
@@ -101,7 +102,7 @@ async def test_jev_answers_typed_questions() -> None:
 @pytest.mark.vcr(before_record_response=sanitize_response)
 async def test_jev_ranks_the_turn_a_follow_up_continues() -> None:
     client = _client()
-    relevance = JevTurnRelevance(
+    relevance = DecisionTurnRelevance(
         client, mode="active", threshold=0.5, timeout_seconds=TIMEOUT_SECONDS
     )
     try:
@@ -137,7 +138,9 @@ async def test_jev_ranks_the_turn_a_follow_up_continues() -> None:
 @pytest.mark.vcr(before_record_response=sanitize_response)
 async def test_jev_chooses_an_auto_tier_with_a_probability_for_each() -> None:
     client = _client()
-    router = JevModelRouter(client, timeout_seconds=TIMEOUT_SECONDS, history_messages=6)
+    router = DecisionModelRouter(
+        client, timeout_seconds=TIMEOUT_SECONDS, history_messages=6
+    )
     try:
         decision = await router.route(
             eligibility=ELIGIBILITY,

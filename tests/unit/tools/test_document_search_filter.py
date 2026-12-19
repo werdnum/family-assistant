@@ -5,22 +5,28 @@ from typing import Any
 
 import pytest
 
-from family_assistant.config_models import JevFilterConfig
-from family_assistant.llm.candidate_filter import JevCandidateFilter
-from family_assistant.llm.typesafe import ChoiceQuestion, JevAnswers, NoulQuestion
-from family_assistant.tools.documents import (
-    filter_documents_with_jev,
+from family_assistant.config_models import DecisionFilterConfig
+from family_assistant.llm.candidate_filter import DecisionCandidateFilter
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionAnswers,
+    NoulQuestion,
 )
-from tests.mocks.fake_jev import FakeJevClient
+from family_assistant.tools.documents import (
+    filter_documents_with_decision_model,
+)
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 
 
-def _filter(scores: Mapping[str, float], mode: str = "active") -> JevCandidateFilter:
+def _filter(
+    scores: Mapping[str, float], mode: str = "active"
+) -> DecisionCandidateFilter:
     """A filter whose answers are keyed by each candidate's title."""
 
     def respond(
         state: str | Mapping[str, object],
         questions: Mapping[str, NoulQuestion | ChoiceQuestion],
-    ) -> JevAnswers:
+    ) -> DecisionAnswers:
         assert isinstance(state, Mapping)
         candidates = state["candidates"]
         assert isinstance(candidates, Mapping)
@@ -29,12 +35,12 @@ def _filter(scores: Mapping[str, float], mode: str = "active") -> JevCandidateFi
             candidate = candidates[label]
             assert isinstance(candidate, Mapping)
             nouls[label] = scores[str(candidate["title"])]
-        return JevAnswers("jev-test", nouls, {}, 10)
+        return DecisionAnswers("jev-test", nouls, {}, 10)
 
-    return JevCandidateFilter(
-        FakeJevClient(respond=respond),
+    return DecisionCandidateFilter(
+        FakeDecisionModelClient(respond=respond),
         surface="document_search",
-        config=JevFilterConfig.model_validate({"mode": mode}),
+        config=DecisionFilterConfig.model_validate({"mode": mode}),
     )
 
 
@@ -50,7 +56,7 @@ def _results(*titles: str) -> list[dict[str, Any]]:
 async def test_active_filter_shows_relevant_results_most_probable_first() -> None:
     jev_filter = _filter({"Rates": 0.2, "Insurance": 0.7, "Policy": 0.95})
 
-    shown, note = await filter_documents_with_jev(
+    shown, note = await filter_documents_with_decision_model(
         jev_filter, "home insurance", _results("Rates", "Insurance", "Policy"), 5
     )
 
@@ -62,7 +68,7 @@ async def test_active_filter_shows_relevant_results_most_probable_first() -> Non
 async def test_active_filter_says_when_relevant_results_exceed_the_limit() -> None:
     jev_filter = _filter({"A": 0.9, "B": 0.8, "C": 0.7})
 
-    shown, note = await filter_documents_with_jev(
+    shown, note = await filter_documents_with_decision_model(
         jev_filter, "q", _results("A", "B", "C"), 2
     )
 
@@ -74,7 +80,7 @@ async def test_active_filter_says_when_relevant_results_exceed_the_limit() -> No
 async def test_shadow_filter_shows_the_top_results_by_rank() -> None:
     jev_filter = _filter({"A": 0.1, "B": 0.9, "C": 0.9}, mode="shadow")
 
-    shown, note = await filter_documents_with_jev(
+    shown, note = await filter_documents_with_decision_model(
         jev_filter, "q", _results("A", "B", "C"), 2
     )
 
@@ -87,6 +93,8 @@ async def test_active_filter_asks_about_one_batch_whatever_the_limit() -> None:
     titles = [f"doc {index}" for index in range(45)]
     jev_filter = _filter(dict.fromkeys(titles, 0.9))
 
-    shown, _ = await filter_documents_with_jev(jev_filter, "q", _results(*titles), 45)
+    shown, _ = await filter_documents_with_decision_model(
+        jev_filter, "q", _results(*titles), 45
+    )
 
     assert len(shown) == 30

@@ -1,0 +1,67 @@
+interactions:
+- request:
+    body: '{"input":"{\"recent_conversation\": \"user: We''re thinking about refinancing.\\nassistant:
+      Happy to help think it through.\", \"attachments\": [], \"request\": \"Compare
+      keeping our 6.1% fixed loan against refinancing to a 5.4% variable with a $3,000
+      break fee, given we might sell in three years, and recommend one.\"}","model":"gemini-decision-2","questions":{"tier":{"criteria":{"standard":"Standard
+      -- Everyday requests: lookups, reminders, short answers.","deep":"Deep -- Multi-step
+      reasoning, planning, careful judgement calls."},"instructions":"{\"routing_guidance\":
+      \"Use deep for anything that needs a plan weighed across several constraints;
+      standard for everything else.\", \"question\": \"Which model tier should handle
+      `request`, read in the context of `recent_conversation` and `attachments`, following
+      `routing_guidance`?\"}","type":"choice"}}}'
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - '860'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/decisions
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/22OXQ6CMBCE77LPjYHS8ncVY0ihqzZqS2CJEtK7SxEVE582O5P5ZiZQtr9j10M5
+        ARnswm2cPRqNtkEoo12RFHkss1yKTEqepgyaszPBA43YAoO2c7WqzdXMgAXUk7JadTrEozSKc8Fj
+        IbkQWSJSwV65P2jPgMY2kNcKPytDr064zHOkrhW5C9q5hfOErZKx7UC/xlaq6rG6Oa3mfSOU+wm+
+        DxA+CALnk/WHN9YNtOVG3j8BWRdgDy4BAAA=
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 06:11:37 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=198
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1

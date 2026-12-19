@@ -1,0 +1,71 @@
+interactions:
+- request:
+    body: '{"input":"{\"new_message\": \"And what did the second plumber quote for
+      the hot water system?\", \"earlier_turns\": {\"turn_0\": {\"user\": \"Can you
+      find me two plumber quotes for replacing the hot water system?\", \"assistant\":
+      \"Bayside Plumbing quoted $2,400 and Rapid Pipes quoted $2,150, both including
+      installation.\"}, \"turn_1\": {\"user\": \"What''s the weather this weekend?\",
+      \"assistant\": \"Saturday is sunny and 24 degrees; Sunday has showers.\"}}}","model":"gemini-decision-2","questions":{"turn_0":{"instructions":"Does
+      `new_message` continue, follow up on, or need the detail of the earlier conversation
+      turn `earlier_turns.turn_0`?","criteria":{"false_description":"The new message
+      is about something else.","true_description":"The new message refers back to
+      that turn, asks about the same subject, or cannot be answered well without it."},"type":"noul"},"turn_1":{"instructions":"Does
+      `new_message` continue, follow up on, or need the detail of the earlier conversation
+      turn `earlier_turns.turn_1`?","criteria":{"false_description":"The new message
+      is about something else.","true_description":"The new message refers back to
+      that turn, asks about the same subject, or cannot be answered well without it."},"type":"noul"}}}'
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - '1244'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/decisions
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/22O3Q6CMAyF36XXxHRs/IxXMWaZMA0RNwJdlBDe3QFRIXrRpD2n/XpG0LZ/mK6H
+        YgTynVVs7kpnL3VlbGmgwIOUMY8TlgiUUjAuI7DON7ODmKWZyEUiEZM8RZZFQEMbrtaVKVqh+Aea
+        Z4ynDIVIQ22YP8YOGIi+11ez5HWkG0XuZmzIz/n8fJFq23raG1tJnQd1d5VuahqgOI7wHYDMk2Dm
+        fG6n0xvrPG25OE0vnCdkTj8BAAA=
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 06:11:37 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=209
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1

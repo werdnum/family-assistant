@@ -15,6 +15,7 @@ from opentelemetry.trace import StatusCode
 from family_assistant.llm import LLMInterface, LLMStreamEvent
 from family_assistant.llm.base import LLMProviderError
 from family_assistant.llm.call_context import CallAttribution, attributed_call
+from family_assistant.llm.decision_factory import DecisionModels
 from family_assistant.llm.experiments import assign_arm
 from family_assistant.llm.messages import (
     AssistantMessage,
@@ -109,7 +110,6 @@ if TYPE_CHECKING:
     from family_assistant.interfaces import ChatInterface
     from family_assistant.llm.model_routing import RoutingDecision, TierRouter
     from family_assistant.llm.model_selection import RoutingOutcome
-    from family_assistant.llm.typesafe import JevClient
     from family_assistant.memory.review_context import MemoryReviewContext
     from family_assistant.plugins.runtime import ProfilePlugins
     from family_assistant.processing.claude_agent_loop import ClaudeAgentLoop
@@ -333,7 +333,7 @@ class ProcessingService:
         tier_llm_clients: Mapping[str, LLMInterface] | None = None,
         model_router: TierRouter | None = None,
         turn_relevance: TurnRelevance | None = None,
-        jev_client: JevClient | None = None,
+        decision_models: DecisionModels | None = None,
         home_activity_publisher: HomeActivityPublisher | None = None,
         browser_live_view_publisher: BrowserLiveViewPublisher | None = None,
         delegation_turns: RunningDelegationTurns | None = None,
@@ -353,9 +353,10 @@ class ProcessingService:
         builds directly -- means no turn here is ever routed.
 
         ``turn_relevance`` ranks the window's turns at a compaction event; with
-        none, compaction proceeds oldest-first. ``jev_client`` is the
-        deployment's TypeSafe client, which scripts' ``classify()`` calls; with
-        none, those calls raise.
+        none, compaction proceeds oldest-first. ``decision_models`` holds the
+        per-task decision model clients (used by search filters, camera frame
+        judging, and scripts' ``classify()``); when omitted, no decision model
+        is configured for those tasks.
 
         ``home_activity_publisher`` is the live stream open clients follow,
         told when a turn here echoes a finished thread into its Home.
@@ -365,7 +366,7 @@ class ProcessingService:
         can be stopped from another; with none, a running turn cannot be
         stopped mid-turn.
         """
-        self.jev_client = jev_client
+        self.decision_models: DecisionModels = decision_models or DecisionModels({})
         self.home_activity_publisher = home_activity_publisher
         self.browser_live_view_publisher = browser_live_view_publisher
         self.delegation_turns = delegation_turns

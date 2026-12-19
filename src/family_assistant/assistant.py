@@ -81,10 +81,14 @@ from family_assistant.llm.antigravity_egress import (
 )
 from family_assistant.llm.call_context import Workload
 from family_assistant.llm.connections import ProviderConnections
+from family_assistant.llm.decision_factory import (
+    DecisionModels,
+    create_decision_models,
+)
 from family_assistant.llm.factory import LLMClientFactory
 from family_assistant.llm.model_routing import (
     MODEL_ROUTING_PROMPT_KEY,
-    JevModelRouter,
+    DecisionModelRouter,
     ModelRouter,
     TierRouter,
     validate_routing_prompt_renders,
@@ -104,7 +108,6 @@ from family_assistant.llm.providers.google_genai_client import (
     is_antigravity_model,
     is_interactions_agent_model,
 )
-from family_assistant.llm.typesafe import JevClient
 from family_assistant.memory.review import make_memory_review_handler
 from family_assistant.memory.sweep import (
     MEMORY_REVIEW_SWEEP_TASK_ID,
@@ -134,7 +137,7 @@ from family_assistant.processing.claude_agent_loop import (
 )
 from family_assistant.processing.delegation_turns import RunningDelegationTurns
 from family_assistant.processing.history_relevance import (
-    JevTurnRelevance,
+    DecisionTurnRelevance,
     TurnRelevance,
 )
 from family_assistant.processing.interactions_agent_service import (
@@ -706,7 +709,7 @@ class Assistant:
         self.event_processor_task: asyncio.Task | None = None  # Track event processor
         self.plugin_startup_task: asyncio.Task | None = None
         self._tool_call_reviewer: ToolCallReviewer | None = None
-        self._jev_client: JevClient | None = None
+        self._decision_models: DecisionModels = DecisionModels({})
         self._conversation_summarizer: ConversationSummarizer | None = None
         self._is_shutdown_complete = False
 
@@ -1399,7 +1402,7 @@ class Assistant:
         }
         tool_call_reviewer = self._create_tool_call_reviewer()
         self._tool_call_reviewer = tool_call_reviewer
-        self._jev_client = self._create_jev_client()
+        self._decision_models = create_decision_models(self.config)
         model_router = self._create_model_router()
         self._conversation_summarizer = self._create_conversation_summarizer()
         turn_relevance = self._create_turn_relevance()
@@ -1522,47 +1525,27 @@ class Assistant:
                 tool_call_reviewer = ToolCallReviewer(review_llm_client, review_config)
         return tool_call_reviewer
 
-    def _create_jev_client(self) -> JevClient | None:
-        """The deployment's TypeSafe Jev client, if the operator configured one."""
-        typesafe = self.config.typesafe
-        if not typesafe.enabled or typesafe.api_key is None:
-            return None
-        logger.info("TypeSafe Jev enabled with model %s.", typesafe.model)
-        return JevClient(
-            api_key=typesafe.api_key.get_secret_value(),
-            model=typesafe.model,
-            # Callers enforce their own budgets; the transport must not cut
-            # the longest of them short.
-            timeout_seconds=max(
-                typesafe.timeout_seconds,
-                typesafe.calendar_duplicates.timeout_seconds,
-                typesafe.calendar_search.timeout_seconds,
-                typesafe.document_search.timeout_seconds,
-                typesafe.continue_selection.timeout_seconds,
-                typesafe.camera_frames.timeout_seconds,
-            ),
-            base_url=typesafe.base_url,
-        )
-
     def _create_turn_relevance(self) -> TurnRelevance | None:
-        """Jev's turn relevance for compaction events, unless it is off."""
-        typesafe = self.config.typesafe
-        if self._jev_client is None or typesafe.relevance_mode == "off":
+        """Decision model turn relevance for compaction events, unless off."""
+        cfg = self.config.decision_model.history_relevance
+        client = self._decision_models.for_task("history_relevance")
+        if client is None or cfg.mode == "off":
             return None
-        return JevTurnRelevance(
-            self._jev_client,
-            mode=typesafe.relevance_mode,
-            threshold=typesafe.relevance_threshold,
-            timeout_seconds=typesafe.timeout_seconds,
+        return DecisionTurnRelevance(
+            client,
+            mode=cfg.mode,
+            threshold=cfg.threshold,
+            timeout_seconds=cfg.timeout_seconds,
         )
 
     def _create_continue_relevance(self) -> TurnRelevance | None:
-        """Jev's turn relevance for what "Continue in a thread" ticks, unless it is off."""
-        selection = self.config.typesafe.continue_selection
-        if self._jev_client is None or selection.mode == "off":
+        """Decision model turn relevance for what "Continue in a thread" ticks, unless off."""
+        selection = self.config.decision_model.continue_selection
+        client = self._decision_models.for_task("continue_selection")
+        if client is None or selection.mode == "off":
             return None
-        return JevTurnRelevance(
-            self._jev_client,
+        return DecisionTurnRelevance(
+            client,
             mode=selection.mode,
             threshold=selection.threshold,
             timeout_seconds=selection.timeout_seconds,
@@ -1580,18 +1563,22 @@ class Assistant:
         routing = self.config.model_routing
         if routing.mode == "off":
             return None
-        if self._jev_client is not None:
-            # Jev answers a choice question with a probability per tier, in a
-            # fraction of the LLM classifier's time; where the operator has
-            # configured it, it is the classifier.
+        decision_client = self._decision_models.for_task("model_routing")
+        if decision_client is not None:
+            # A decision model answers a choice question with a probability per
+            # tier in a fraction of the LLM classifier's time; where configured
+            # for model_routing, it is the classifier.
             logger.info(
-                "Model routing enabled in '%s' mode, classifier Jev (%s).",
+                "Model routing enabled in '%s' mode, classifier %s:%s.",
                 routing.mode,
-                self._jev_client.model,
+                decision_client.provider,
+                decision_client.model,
             )
-            return JevModelRouter(
-                self._jev_client,
-                timeout_seconds=self.config.typesafe.timeout_seconds,
+            return DecisionModelRouter(
+                decision_client,
+                timeout_seconds=self.config.decision_model.task_timeout_seconds(
+                    "model_routing"
+                ),
                 history_messages=routing.history_messages,
             )
 
@@ -1856,7 +1843,7 @@ class Assistant:
             tier_llm_clients=tier_llm_clients,
             model_router=model_router,
             turn_relevance=turn_relevance,
-            jev_client=self._jev_client,
+            decision_models=self._decision_models,
             home_activity_publisher=(
                 getattr(self.fastapi_app.state, "conversation_stream_hub", None)
                 if self.fastapi_app is not None
@@ -3513,8 +3500,7 @@ class Assistant:
 
         if self.plugin_runtime is not None:
             await self.plugin_runtime.close()
-        if self._jev_client is not None:
-            await self._jev_client.close()
+        await self._decision_models.close()
         try:
             await self.llm_connections.aclose()
         except Exception:

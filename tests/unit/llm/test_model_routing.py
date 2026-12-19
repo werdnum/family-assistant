@@ -17,10 +17,11 @@ from typing import TYPE_CHECKING, get_args
 import pytest
 from pydantic import BaseModel
 
+from family_assistant.llm.decisions import DecisionAnswers
 from family_assistant.llm.messages import AssistantMessage, UserMessage
 from family_assistant.llm.model_routing import (
     _REQUEST_CHARS,  # noqa: PLC2701 - asserting a bound means naming the bound the module applies
-    JevModelRouter,
+    DecisionModelRouter,
     ModelRouter,
     validate_routing_prompt_renders,
 )
@@ -31,8 +32,7 @@ from family_assistant.llm.model_selection import (
     ResolvedModelSelection,
     RoutingOutcome,
 )
-from family_assistant.llm.typesafe import JevAnswers
-from tests.mocks.fake_jev import FakeJevClient
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 from tests.mocks.mock_llm import (  # pylint: disable=no-name-in-module
     RuleBasedMockLLMClient,
 )
@@ -398,13 +398,13 @@ def test_a_failed_routing_outcome_survives_persistence(
     assert ResolvedModelSelection.from_json(selection.to_json()) == selection.freeze()
 
 
-async def _jev_route(
-    client: FakeJevClient,
+async def _decision_route(
+    client: FakeDecisionModelClient,
     *,
     eligibility: ModelTierEligibility = ELIGIBILITY,
     timeout_seconds: float = 1,
 ) -> RoutingDecision:
-    return await JevModelRouter(
+    return await DecisionModelRouter(
         client, timeout_seconds=timeout_seconds, history_messages=6
     ).route(
         eligibility=eligibility,
@@ -415,12 +415,14 @@ async def _jev_route(
     )
 
 
-async def test_jev_chooses_highest_probability_and_records_classifier() -> None:
-    client = FakeJevClient(
-        JevAnswers("jev-served", {}, {"tier": {"standard": 0.2, "deep": 0.8}}, 10)
+async def test_decision_router_chooses_highest_probability_and_records_classifier() -> (
+    None
+):
+    client = FakeDecisionModelClient(
+        DecisionAnswers("jev-served", {}, {"tier": {"standard": 0.2, "deep": 0.8}}, 10)
     )
     try:
-        decision = await _jev_route(client)
+        decision = await _decision_route(client)
     finally:
         await client.close()
 
@@ -430,12 +432,12 @@ async def test_jev_chooses_highest_probability_and_records_classifier() -> None:
     assert decision.classifier_model == "jev-served"
 
 
-async def test_jev_answer_naming_an_unoffered_tier_is_invalid() -> None:
-    client = FakeJevClient(
-        JevAnswers("jev", {}, {"tier": {"standard": 0.1, "frontier": 0.9}}, 10)
+async def test_decision_router_answer_naming_an_unoffered_tier_is_invalid() -> None:
+    client = FakeDecisionModelClient(
+        DecisionAnswers("jev", {}, {"tier": {"standard": 0.1, "frontier": 0.9}}, 10)
     )
     try:
-        decision = await _jev_route(client)
+        decision = await _decision_route(client)
     finally:
         await client.close()
 
@@ -444,10 +446,12 @@ async def test_jev_answer_naming_an_unoffered_tier_is_invalid() -> None:
     assert not decision.probabilities
 
 
-async def test_jev_answer_missing_an_offered_tier_is_invalid() -> None:
-    client = FakeJevClient(JevAnswers("jev", {}, {"tier": {"standard": 1.0}}, 10))
+async def test_decision_router_answer_missing_an_offered_tier_is_invalid() -> None:
+    client = FakeDecisionModelClient(
+        DecisionAnswers("jev", {}, {"tier": {"standard": 1.0}}, 10)
+    )
     try:
-        decision = await _jev_route(client)
+        decision = await _decision_route(client)
     finally:
         await client.close()
 
@@ -455,10 +459,10 @@ async def test_jev_answer_missing_an_offered_tier_is_invalid() -> None:
     assert decision.tier is None
 
 
-async def test_jev_provider_failure_is_an_error() -> None:
-    client = FakeJevClient(fail=True)
+async def test_decision_router_provider_failure_is_an_error() -> None:
+    client = FakeDecisionModelClient(fail=True)
     try:
-        decision = await _jev_route(client)
+        decision = await _decision_route(client)
     finally:
         await client.close()
 
@@ -467,10 +471,10 @@ async def test_jev_provider_failure_is_an_error() -> None:
     assert not decision.probabilities
 
 
-async def test_jev_stalled_client_is_a_timeout() -> None:
-    client = FakeJevClient(stall=True)
+async def test_decision_router_stalled_client_is_a_timeout() -> None:
+    client = FakeDecisionModelClient(stall=True)
     try:
-        decision = await _jev_route(client, timeout_seconds=0.01)
+        decision = await _decision_route(client, timeout_seconds=0.01)
     finally:
         await client.close()
 
@@ -479,10 +483,10 @@ async def test_jev_stalled_client_is_a_timeout() -> None:
     assert not decision.probabilities
 
 
-async def test_jev_no_eligible_tiers_skips_the_client() -> None:
-    client = FakeJevClient()
+async def test_decision_router_no_eligible_tiers_skips_the_client() -> None:
+    client = FakeDecisionModelClient()
     try:
-        decision = await _jev_route(
+        decision = await _decision_route(
             client, eligibility=ModelTierEligibility(default_tier="standard")
         )
     finally:

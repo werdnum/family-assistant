@@ -52,7 +52,7 @@ from family_assistant.tools.types import (
 if TYPE_CHECKING:
     from family_assistant.config_models import AppConfig
     from family_assistant.embeddings import EmbeddingGenerator
-    from family_assistant.llm.candidate_filter import JevCandidateFilter
+    from family_assistant.llm.candidate_filter import DecisionCandidateFilter
     from family_assistant.storage.database import Database
     from family_assistant.tools.types import ToolExecutionContext
 
@@ -373,7 +373,10 @@ async def search_documents_tool(
         return "Error: Failed to generate embedding for the query."
     query_embedding = embedding_result.embeddings[0]
 
-    jev_filter = candidate_filter_for(exec_context, "document_search")
+    decision_filter = candidate_filter_for(exec_context, "document_search")
+    effective_limit = (
+        max(limit, _DECISION_DOCUMENT_CANDIDATES) if decision_filter else limit
+    )
 
     # 2. Construct the search query object
     search_query = VectorSearchQuery(
@@ -384,7 +387,7 @@ async def search_documents_tool(
         source_types=source_types or [],  # Use empty list if None
         excluded_source_types=_SEARCH_DOCUMENTS_EXCLUDED_SOURCE_TYPES,
         embedding_types=embedding_types or [],  # Use empty list if None
-        limit=max(limit, _JEV_DOCUMENT_CANDIDATES) if jev_filter else limit,
+        limit=effective_limit,
         read_policy=exec_context.note_read_policy(),
     )
 
@@ -400,9 +403,9 @@ async def search_documents_tool(
         return f"Error: Failed to execute document search. {e}"
 
     filter_note = ""
-    if jev_filter is not None and results:
-        results, filter_note = await filter_documents_with_jev(
-            jev_filter, query, results, limit
+    if decision_filter is not None and results:
+        results, filter_note = await filter_documents_with_decision_model(
+            decision_filter, query, results, limit
         )
 
     # 4. Format results for LLM
@@ -489,10 +492,10 @@ async def search_documents_tool(
     return "\n".join(formatted_results) + filter_note
 
 
-# The deeper pool Jev chooses from: hybrid ranking puts relevant results below
-# the top few often enough to be worth one batch of candidates.
-_JEV_DOCUMENT_CANDIDATES = 30
-_JEV_SNIPPET_CHARS = 1_500
+# The deeper pool the decision model chooses from: hybrid ranking puts relevant
+# results below the top few often enough to be worth one batch of candidates.
+_DECISION_DOCUMENT_CANDIDATES = 30
+_DECISION_SNIPPET_CHARS = 1_500
 
 _DOCUMENT_QUESTION = CandidateQuestion(
     instructions=(
@@ -507,8 +510,8 @@ _DOCUMENT_QUESTION = CandidateQuestion(
 )
 
 
-async def filter_documents_with_jev(
-    jev_filter: JevCandidateFilter,
+async def filter_documents_with_decision_model(
+    decision_filter: DecisionCandidateFilter,
     query: str,
     # ast-grep-ignore: no-dict-any - search results contain dynamic fields from joined tables
     results: list[dict[str, Any]],
@@ -518,16 +521,17 @@ async def filter_documents_with_jev(
     """The results to show, and a note on what the filter left out.
 
     Without an applicable answer (shadow mode, a timeout, an error) these are
-    the top *limit* by hybrid rank, exactly as without Jev. With one, at most
-    ``_JEV_DOCUMENT_CANDIDATES`` results, so a limit above that is capped.
+    the top *limit* by hybrid rank, exactly as without a decision model. With
+    one, at most ``_DECISION_DOCUMENT_CANDIDATES`` results, so a limit above
+    that is capped.
     """
-    # Jev sees one batch however large the caller's limit, so a big limit
-    # cannot fan out into many requests.
+    # The decision model sees one batch however large the caller's limit, so a
+    # big limit cannot fan out into many requests.
     by_key = {
         str(index): result
-        for index, result in enumerate(results[:_JEV_DOCUMENT_CANDIDATES])
+        for index, result in enumerate(results[:_DECISION_DOCUMENT_CANDIDATES])
     }
-    outcome = await jev_filter.assess(
+    outcome = await decision_filter.assess(
         query={"query": query},
         candidates={
             key: {
@@ -535,7 +539,7 @@ async def filter_documents_with_jev(
                 "source": result.get("source_type"),
                 "excerpt": bounded_text(
                     str(result.get("embedding_source_content") or ""),
-                    _JEV_SNIPPET_CHARS,
+                    _DECISION_SNIPPET_CHARS,
                 ),
             }
             for key, result in by_key.items()

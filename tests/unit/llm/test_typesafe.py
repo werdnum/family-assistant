@@ -11,11 +11,13 @@ from family_assistant.llm.call_context import (
     reset_processing_profile,
     set_processing_profile,
 )
-from family_assistant.llm.typesafe import (
+from family_assistant.llm.decisions import (
     ChoiceQuestion,
-    JevClient,
-    JevImage,
+    DecisionImage,
     NoulQuestion,
+)
+from family_assistant.llm.typesafe import (
+    JevClient,
     TypeSafeError,
 )
 
@@ -99,7 +101,9 @@ async def test_request_authenticates_with_bearer_key() -> None:
     assert captured[0].headers["Authorization"] == "Bearer test-key"
 
 
-async def _captured_request(images: dict[str, JevImage] | None = None) -> httpx.Request:
+async def _captured_request(
+    images: dict[str, DecisionImage] | None = None,
+) -> httpx.Request:
     captured: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -124,7 +128,7 @@ async def _captured_request(images: dict[str, JevImage] | None = None) -> httpx.
 
 
 async def test_images_are_sent_as_base64_assets_under_the_images_header() -> None:
-    request = await _captured_request(images={"ref-1": JevImage(b"jpeg", "jpeg")})
+    request = await _captured_request(images={"ref-1": DecisionImage(b"jpeg", "jpeg")})
 
     assert request.headers["TypeSafe-Danger-Zone-Images"] == "true"
     assert json.loads(request.content)["assets"] == {

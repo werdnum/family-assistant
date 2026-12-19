@@ -34,6 +34,11 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from pydantic import BaseModel, ValidationError, create_model
 
 from family_assistant.llm.base import StructuredOutputError
+from family_assistant.llm.decisions import (
+    ChoiceQuestion,
+    DecisionModelClient,
+    DecisionModelError,
+)
 from family_assistant.llm.messages import (
     AssistantMessage,
     SystemMessage,
@@ -45,7 +50,6 @@ from family_assistant.llm.model_selection import (
     ResolvedModelSelection,
     RoutingOutcome,
 )
-from family_assistant.llm.typesafe import ChoiceQuestion, JevClient, TypeSafeError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -60,7 +64,7 @@ __all__ = [
     "MODEL_ROUTING_PROMPT_KEY",
     "ROUTER_CALL_SELECTION",
     "ROUTER_CALL_TIER",
-    "JevModelRouter",
+    "DecisionModelRouter",
     "ModelRouter",
     "ModelRoutingChoice",
     "RoutingDecision",
@@ -175,8 +179,9 @@ class RoutingDecision:
     classifier_model: str
     latency_ms: int
     probabilities: dict[str, float] | None = None
-    """The classifier's probability for each tier, where it gives one (Jev
-    does; a structured-output LLM does not). What a threshold is tuned on."""
+    """The classifier's probability for each tier, where it gives one (a
+    decision model does; a structured-output LLM does not). What a threshold is
+    tuned on."""
 
 
 def validate_routing_prompt_renders(prompt_template: str) -> None:
@@ -413,7 +418,7 @@ class ModelRouter:
 
 
 class TierRouter(Protocol):
-    """Whatever classifies a request's tier: the LLM classifier or Jev."""
+    """Whatever classifies a request's tier: the LLM classifier or a decision model."""
 
     history_messages: int
     """How many recent messages a caller should read for :meth:`route`."""
@@ -431,8 +436,8 @@ class TierRouter(Protocol):
         ...
 
 
-class JevModelRouter:
-    """Auto as a single Jev choice question over the profile's automatic tiers.
+class DecisionModelRouter:
+    """Auto as a single choice question over the profile's automatic tiers.
 
     The inputs are the LLM classifier's -- bounded recent history, the
     request, attachment metadata -- as the state, and the profile's routing
@@ -444,7 +449,7 @@ class JevModelRouter:
 
     def __init__(
         self,
-        client: JevClient,
+        client: DecisionModelClient,
         *,
         timeout_seconds: float,
         history_messages: int,
@@ -498,25 +503,35 @@ class JevModelRouter:
             )
         except TimeoutError:
             logger.warning(
-                "Jev model routing timed out after %.1fs; the run continues on "
-                "the profile's configured tier.",
+                "Decision model routing (%s:%s) timed out after %.1fs; the run "
+                "continues on the profile's configured tier.",
+                self._client.provider,
+                self._client.model,
                 self._timeout_seconds,
             )
             return self._failed("timeout", started)
-        except TypeSafeError:
+        except DecisionModelError:
             logger.warning(
-                "Jev model routing failed; the run continues on the profile's "
-                "configured tier.",
+                "Decision model routing (%s:%s) failed; the run continues on "
+                "the profile's configured tier.",
+                self._client.provider,
+                self._client.model,
                 exc_info=True,
             )
             return self._failed("error", started)
         probabilities = answers.choices.get("tier", {})
         if set(probabilities) != set(options):
-            logger.warning("Jev model routing returned no usable choice.")
+            logger.warning("Decision model routing returned no usable choice.")
             return self._failed("invalid", started)
         tier = max(probabilities, key=lambda option: probabilities[option])
         latency_ms = round((time.monotonic() - started) * 1000)
-        logger.info("Jev model routing chose tier '%s' in %dms.", tier, latency_ms)
+        logger.info(
+            "Decision model routing (%s:%s) chose tier '%s' in %dms.",
+            self._client.provider,
+            self._client.model,
+            tier,
+            latency_ms,
+        )
         return RoutingDecision(
             tier=tier,
             outcome="decided",

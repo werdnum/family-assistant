@@ -1,0 +1,65 @@
+interactions:
+- request:
+    body: '{"input":"{\"message\": \"The washing machine is leaking all over the laundry
+      floor.\"}","model":"gemini-decision-2","questions":{"urgent":{"instructions":"The
+      message describes something needing prompt action","criteria":{"false_description":"Nothing
+      needs doing soon.","true_description":"Damage is happening or imminent."},"type":"noul"},"category":{"criteria":{"home_maintenance":"Repairs,
+      appliances, the house itself","finance":"Money, bills, budgets","health":"Illness,
+      appointments, medication"},"instructions":"Which part of household life is this
+      about?","type":"choice"}}}'
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - '583'
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+      user-agent:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+      x-goog-api-client:
+      - google-genai-sdk/3.11.1 gl-python/3.14.5
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/decisions
+  response:
+    body:
+      string: !!binary |
+        H4sIAAAAAAAC/22QXW6DMBCE77LPqLLj4J9cpaqQIRuwCjaCRS1CvnvtpKWpypu9M/N51htYP3/g
+        NMNlg2Vq0VM+NcHf3BV9g3BhL0YrLU15UrJUrNSmAB+W/lihdUyZhyEW0FjCNkzrEVQKZYTQZy6k
+        FsnaBZcl6MKA1WCdJ/Q2uwsYp1Db2vWOHN6r/vMcETu0PXVZYkwqbqTmJ3YuheFSF3BzezLJhjGj
+        mdBcKWW4iPsm37VimiyzbTG/ToFsX1F4R5/a3GmPkfPjQn+F51FVr9UQrjbtkX7kdYPfCxB+EmTO
+        no1vP9iw0DOXxfgFv/W9GbgBAAA=
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-encoding:
+      - gzip
+      content-type:
+      - application/json
+      date:
+      - Sat, 19 Dec 2026 06:11:37 GMT
+      server:
+      - scaffolding on HTTPServer2
+      server-timing:
+      - gfet4t7; dur=239
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+      x-content-type-options:
+      - nosniff
+      x-frame-options:
+      - SAMEORIGIN
+      x-xss-protection:
+      - '0'
+    status:
+      code: 200
+      message: OK
+version: 1

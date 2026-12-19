@@ -9,12 +9,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from family_assistant.config_models import CameraFrameJudgeConfig, TypeSafeConfig
+from family_assistant.config_models import (
+    CameraFrameJudgeConfig,
+    DecisionModelConfig,
+)
 from family_assistant.llm.base import RateLimitError
-from family_assistant.llm.typesafe import (
+from family_assistant.llm.decision_factory import DecisionModels
+from family_assistant.llm.decisions import (
     ChoiceQuestion,
-    JevAnswers,
-    JevImage,
+    DecisionAnswers,
+    DecisionImage,
     NoulQuestion,
 )
 from family_assistant.plugins.reolink.instance import ReolinkInstance
@@ -34,7 +38,7 @@ from family_assistant.plugins.reolink.tools import (
 from family_assistant.plugins.runtime import ProfilePlugins
 from family_assistant.tools.types import ToolExecutionContext, ToolResult
 from tests.mocks.fake_camera import FakeCameraBackend
-from tests.mocks.fake_jev import FakeJevClient
+from tests.mocks.fake_decision_model import FakeDecisionModelClient
 from tests.mocks.mock_llm import RuleBasedMockLLMClient
 from tests.mocks.unconnected_database import unconnected_database
 
@@ -532,19 +536,19 @@ async def test_get_camera_recordings_no_backend() -> None:
 _SCAN_BASE = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
 
 
-def _jev_by_bytes(scores: Mapping[bytes, float]) -> FakeJevClient:
-    """A Jev that answers each frame by its bytes, so a test controls every judgement."""
+def _jev_by_bytes(scores: Mapping[bytes, float]) -> FakeDecisionModelClient:
+    """A decision model that answers each frame by its bytes, so a test controls every judgement."""
 
     def answer(
-        images: Mapping[str, JevImage],
+        images: Mapping[str, DecisionImage],
         questions: Mapping[str, NoulQuestion | ChoiceQuestion],
-    ) -> JevAnswers:
+    ) -> DecisionAnswers:
         (image,) = images.values()
-        return JevAnswers(
+        return DecisionAnswers(
             "jev-test", dict.fromkeys(questions, scores[image.data]), {}, 10
         )
 
-    return FakeJevClient(respond_to_images=answer)
+    return FakeDecisionModelClient(respond_to_images=answer)
 
 
 class _RateLimitedLLMClient(RuleBasedMockLLMClient):
@@ -562,16 +566,16 @@ class _RateLimitedLLMClient(RuleBasedMockLLMClient):
 def _judging_context(
     backend: FakeCameraBackend,
     *,
-    jev: FakeJevClient | None = None,
+    jev: FakeDecisionModelClient | None = None,
     camera_frames: CameraFrameJudgeConfig | None = None,
     llm_client: object = None,
 ) -> ToolExecutionContext:
     service = cast(
         "ProcessingService",
         SimpleNamespace(
-            jev_client=jev,
+            decision_models=DecisionModels.single(jev),
             app_config=SimpleNamespace(
-                typesafe=TypeSafeConfig(
+                decision_model=DecisionModelConfig(
                     camera_frames=camera_frames or CameraFrameJudgeConfig()
                 )
             ),
@@ -707,7 +711,7 @@ async def test_scan_counts_frames_the_judge_could_not_answer() -> None:
     backend = _continuous_camera({0: b"frame"})
 
     result = await scan_camera_frames_tool(
-        _judging_context(backend, jev=FakeJevClient(fail=True)),
+        _judging_context(backend, jev=FakeDecisionModelClient(fail=True)),
         camera_id="cam",
         start_time=_SCAN_BASE.isoformat(),
         end_time=(_SCAN_BASE + timedelta(minutes=15)).isoformat(),

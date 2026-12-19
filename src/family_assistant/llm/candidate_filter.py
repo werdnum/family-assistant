@@ -1,10 +1,11 @@
-"""Jev as a relevance filter over a search surface's candidates.
+"""A decision model as a relevance filter over a search surface's candidates.
 
 Each candidate gets its own yes/no question against a shared state, so the
 answers are calibrated probabilities rather than a relative order: a threshold
 on them is both the filter and the cut point, and sorting by them is the
 rerank. Candidates go in batches of ``_BATCH_SIZE`` per request, concurrently,
-to stay well inside Jev's state budget. See docs/design/jev-search-filtering.md.
+to stay well inside the decision model's state budget. See
+docs/design/jev-search-filtering.md.
 
 Everything in a batch reads the same state, so text injected into one candidate
 can move every answer in that batch. What the answers control bounds that: at
@@ -22,14 +23,18 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from family_assistant.llm.typesafe import JevAnswers, NoulQuestion, TypeSafeError
-from family_assistant.observability.metrics import record_jev_filter
+from family_assistant.llm.decisions import (
+    DecisionAnswers,
+    DecisionModelError,
+    NoulQuestion,
+)
+from family_assistant.observability.metrics import record_decision_filter
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
-    from family_assistant.config_models import JevFilterConfig
-    from family_assistant.llm.typesafe import JevClient
+    from family_assistant.config_models import DecisionFilterConfig
+    from family_assistant.llm.decisions import DecisionModelClient
     from family_assistant.tools.types import ToolExecutionContext
 
 logger = logging.getLogger(__name__)
@@ -62,7 +67,7 @@ class CandidateQuestion:
 
 @dataclass(frozen=True, slots=True)
 class FilterOutcome:
-    """Jev's answers by candidate key, and whether the caller may act on them."""
+    """Decision-model answers by candidate key, and whether the caller may act on them."""
 
     outcome: FilterOutcomeKind
     active: bool
@@ -88,15 +93,15 @@ class FilterOutcome:
         )
 
 
-class JevCandidateFilter:
-    """Asks Jev about every candidate of one surface. Never raises."""
+class DecisionCandidateFilter:
+    """Asks a decision model about every candidate of one surface. Never raises."""
 
     def __init__(
         self,
-        client: JevClient,
+        client: DecisionModelClient,
         *,
         surface: FilterSurface,
-        config: JevFilterConfig,
+        config: DecisionFilterConfig,
     ) -> None:
         self._client = client
         self._surface: FilterSurface = surface
@@ -119,8 +124,8 @@ class JevCandidateFilter:
         """Ask *question* about each of *candidates*, keyed by caller key.
 
         *query* is the state every question shares. *baseline* is what the
-        surface's own scoring keeps; it is only recorded, as what Jev's answer
-        is measured against.
+        surface's own scoring keeps; it is only recorded, as what the decision
+        model's answer is measured against.
         """
         started = time.monotonic()
         keys = list(candidates)
@@ -149,14 +154,18 @@ class JevCandidateFilter:
             )
         except TimeoutError:
             logger.warning(
-                "Jev %s filter timed out; using the surface's own scoring.",
+                "Decision %s filter (%s:%s) timed out; using the surface's own scoring.",
                 self._surface,
+                self._client.provider,
+                self._client.model,
             )
             return self._finish("timeout", started, {}, baseline)
-        except TypeSafeError:
+        except DecisionModelError:
             logger.warning(
-                "Jev %s filter failed; using the surface's own scoring.",
+                "Decision %s filter (%s:%s) failed; using the surface's own scoring.",
                 self._surface,
+                self._client.provider,
+                self._client.model,
                 exc_info=True,
             )
             return self._finish("error", started, {}, baseline)
@@ -178,7 +187,7 @@ class JevCandidateFilter:
         )
         kept = set(result.kept())
         change = _change(set(baseline), kept) if outcome == "decided" else "none"
-        record_jev_filter(
+        record_decision_filter(
             surface=self._surface,
             mode=self._mode,
             outcome=outcome,
@@ -186,11 +195,13 @@ class JevCandidateFilter:
             latency_seconds=result.latency_ms / 1000,
         )
         # One line per run carries everything shadow evaluation needs, in the
-        # plain-text log format: what each side kept and Jev's probabilities.
+        # plain-text log format: what each side kept and the model's probabilities.
         logger.info(
-            "Jev %s filter (%s): %s in %dms, change=%s %s",
+            "Decision %s filter (%s, %s:%s): %s in %dms, change=%s %s",
             self._surface,
             self._mode,
+            self._client.provider,
+            self._client.model,
             outcome,
             result.latency_ms,
             change,
@@ -209,7 +220,7 @@ class JevCandidateFilter:
         return result
 
 
-def _by_key(answers: list[JevAnswers], labels: dict[str, str]) -> dict[str, float]:
+def _by_key(answers: list[DecisionAnswers], labels: dict[str, str]) -> dict[str, float]:
     return {
         labels[label]: probability
         for answer in answers
@@ -230,19 +241,22 @@ def _change(baseline: set[str], kept: set[str]) -> str:
 
 def candidate_filter_for(
     exec_context: ToolExecutionContext, surface: FilterSurface
-) -> JevCandidateFilter | None:
-    """The deployment's Jev filter for *surface*, unless Jev is absent or off."""
+) -> DecisionCandidateFilter | None:
+    """The deployment's decision filter for *surface*, unless absent or off."""
     service = exec_context.processing_service
-    if service is None or service.jev_client is None:
+    if service is None:
         return None
-    typesafe = service.app_config.typesafe
+    client = service.decision_models.for_task(surface)
+    if client is None:
+        return None
+    dm = service.app_config.decision_model
     match surface:
         case "calendar_duplicates":
-            config = typesafe.calendar_duplicates
+            config = dm.calendar_duplicates
         case "calendar_search":
-            config = typesafe.calendar_search
+            config = dm.calendar_search
         case "document_search":
-            config = typesafe.document_search
+            config = dm.document_search
     if config.mode == "off":
         return None
-    return JevCandidateFilter(service.jev_client, surface=surface, config=config)
+    return DecisionCandidateFilter(client, surface=surface, config=config)

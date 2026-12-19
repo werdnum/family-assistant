@@ -1364,11 +1364,11 @@ traces are not. Routing is also on the trace span as `llm.model_tier.routing_out
 metrics. The classifier's own token spend is attributed to the profile it routed for, under the tier
 label `router` rather than under the tier the turn then ran at.
 
-Where [TypeSafe Jev](#typesafe-jev) is configured it is the classifier instead: one choice question
-over the profile's `auto_model_tiers`, with the same inputs and the profile's
-`auto_routing_guidance` as its rubric. `classifier` and `model_routing_prompt` are then unused, and
-each routed row also records `model_tier_probabilities` — a probability per tier, to tune a
-threshold against.
+Where a [decision model](#decision-models) (TypeSafe Jev or Gemini Decisions) is configured for
+`model_routing`, it is the classifier instead: one choice question over the profile's
+`auto_model_tiers`, with the same inputs and the profile's `auto_routing_guidance` as its rubric.
+`classifier` and `model_routing_prompt` are then unused, and each routed row also records
+`model_tier_probabilities` — a probability per tier, to tune a threshold against.
 
 Shipped: `default_assistant` is `auto` over `standard` and `deep`, with `mode: shadow`, so nothing
 routes yet. `frontier` stays outside the automatic range — a classifier false positive there has
@@ -1491,86 +1491,103 @@ must be exactly one Google model with no `llm_parameters`; see
 
 ______________________________________________________________________
 
-### TypeSafe Jev
+### Decision Models
 
-An optional external classifier ([TypeSafe](https://docs.typesafe.ai)'s Jev: typed, calibrated
-answers in a few hundred milliseconds, priced per input token). Configuring it sends conversation
-text to TypeSafe, and, unless `camera_frames` is `off`, camera frames.
+Optional external calibrated decision models — either [TypeSafe](https://docs.typesafe.ai)'s Jev
+(`provider: "typesafe"`, default model `jev-1.13.0`) or Google's
+[Gemini Decisions API](https://aistudio.google.com/docs/decisions-api) (`provider: "google"`,
+default model `gemini-decision-2`) — answer typed yes/no and multiple-choice questions with
+calibrated probabilities and zero output tokens. Configuring a decision model sends conversation
+text to the selected provider, and, unless `camera_frames` is `off`, camera frames.
+
+A single default `provider` / `model` serves every task, and any task section can override
+`provider`, `model`, `api_key`, `base_url`, or `timeout_seconds` independently (for example, using
+Gemini Decisions for `camera_frames` while keeping TypeSafe Jev for routing). Tasks resolving to the
+same `(provider, model, base_url, api_key)` share one HTTP client.
 
 ```yaml
-typesafe:
-  model: "jev-1.13.0"
+decision_model:
+  provider: "google"            # "typesafe" | "google" (omitting defaults to "typesafe" when TYPESAFE_API_KEY is set)
+  model: "gemini-decision-2"    # Optional; defaults to "jev-1.13.0" (typesafe) or "gemini-decision-2" (google)
   timeout_seconds: 1.0
-  relevance_mode: "shadow" # off | shadow | active
-  relevance_threshold: 0.5
+  model_routing: { enabled: true }
+  history_relevance: { mode: "shadow", threshold: 0.5, timeout_seconds: 1.0 }
   calendar_duplicates: { mode: "shadow", threshold: 0.6, timeout_seconds: 1.0 }
   calendar_search: { mode: "active", threshold: 0.5, timeout_seconds: 1.0 }
   document_search: { mode: "shadow", threshold: 0.5, timeout_seconds: 2.5 }
   continue_selection: { mode: "active", threshold: 0.5, timeout_seconds: 2.0 }
-  camera_frames: { mode: "active", threshold: 0.5, timeout_seconds: 10.0 }
+  camera_frames:
+    mode: "active"
+    threshold: 0.5
+    timeout_seconds: 10.0
+    # Optional per-task override:
+    # provider: "google"
+    # model: "gemini-decision-2"
+  scripting: { enabled: true, timeout_seconds: 10.0 }
 ```
 
-| Property  | Value                                               |
-| --------- | --------------------------------------------------- |
-| Required  | No                                                  |
-| Enabled   | When `TYPESAFE_API_KEY` (`typesafe.api_key`) is set |
-| Sensitive | Yes (the key)                                       |
+| Property  | Value                                                                                                                        |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Required  | No                                                                                                                           |
+| Enabled   | Automatically (`typesafe`) when `TYPESAFE_API_KEY` is set; explicitly (`google`) via `provider: "google"` + `GEMINI_API_KEY` |
+| Sensitive | Yes (`TYPESAFE_API_KEY` / `GEMINI_API_KEY` / `api_key` overrides)                                                            |
 
-- **Auto routing.** With a key set, Jev is the
+- **Provider opt-in and credentials.** Setting `TYPESAFE_API_KEY` (`typesafe_api_key`) with
+  `decision_model.provider` unset enables `typesafe` (`jev-1.13.0`) by default so deployments with a
+  TypeSafe key work without extra YAML. Setting `GEMINI_API_KEY` (`gemini_api_key`) does *not*
+  auto-enable Gemini Decisions: opt in explicitly with `provider: "google"` (globally or on specific
+  tasks), which then reuses `GEMINI_API_KEY` unless `api_key` overrides it.
+- **Auto routing (`model_routing`).** When a decision model resolves for `model_routing` (and
+  `model_routing.enabled` is `true`), it acts as the
   [Auto classifier](#auto-routing-model_routing-and-processing_configmodel_selection) for
   `model_routing` in whichever `mode` that is set to.
-- **History relevance.** At each [compaction event](#conversation-history-window) Jev is asked, for
-  every turn in the window, whether the new message continues it. In `active` mode the turns it
-  answers yes for (probability at or above `relevance_threshold`) stay verbatim in preference to the
-  rest; the budget is still enforced in code. In `shadow` mode (shipped) the window compacts
-  oldest-first and the answers, with what the window would have kept, are recorded in the event's
-  `details` in `history_compaction_events` for evaluation. `off` never asks.
-- **Calendar filtering.** `calendar_duplicates` and `calendar_search` put Jev in front of the
-  title-similarity filter used by the duplicate check on new events and by `search_calendar_events`
-  with `search_text`. The closest events by title similarity (up to 30 for a duplicate check, 90 for
-  a search) each get one yes/no question — "the same occurrence as the new event?" or "what the
-  search is looking for?" — and those at or above `threshold` are kept, most probable first.
-  `active` (shipped for `calendar_search`) uses that set and shows Jev's probability as the result's
-  `match` score; `shadow` (shipped for `calendar_duplicates`) keeps the similarity filter and logs
-  what Jev would have kept (one `Jev <surface> filter` line per call, plus
-  `family_assistant_jev_filter_decisions`); `off` never asks. A timeout or error falls back to the
-  similarity filter. The duplicate threshold sits above an even chance because a match blocks the
-  write until the model retries with `bypass_duplicate_check`. Sends event titles and calendar names
-  to TypeSafe.
-- **Document search.** With `document_search` not `off`, `search_documents` retrieves 30 candidates
-  by hybrid rank instead of `limit`, and Jev is asked of each whether it helps answer the query
-  (title, source and a 1,500-character excerpt). `active` shows those at or above `threshold`, most
-  probable first and at most `limit`, and tells the model how many were left out as not relevant or
-  beyond the limit, so a search with nothing relevant returns nothing rather than the five nearest.
-  `shadow` (shipped) shows the top `limit` by rank and logs what Jev would have shown. The longer
-  timeout covers 30 excerpts' worth of state. Sends excerpts of indexed documents, notes and emails
-  to TypeSafe.
-- **Continue in a thread.** When the user continues a Home message in a thread with the conversation
-  along, the dialog previews the message's exchange and up to four Home turns before it. Jev is
-  asked of each earlier turn whether it goes with the message being continued, and in `active`
-  (shipped) mode only those at or above `threshold` start ticked; the user can change the ticks
-  before starting. `shadow` logs the answers and ticks every turn; `off` never asks. A timeout or
-  error ticks every turn. Sends the previewed turns' text (each user message and final reply,
-  shortened) to TypeSafe. Active by default because a wrong answer is visible and costs the user one
-  tick.
-- **Camera frames.** `scan_camera_frames` and `find_camera_change` ask Jev, one image per request,
-  whether each sampled frame satisfies the search's condition, using TypeSafe's experimental image
-  input (`TypeSafe-Danger-Zone-Images`). `active` (shipped) uses Jev; `off` keeps frames off
-  TypeSafe and the turn's model judges each frame instead, at several seconds and an output-token
-  bill per frame. A frame Jev fails on or does not answer within `timeout_seconds` is reported as
-  unjudged. Measured on a backyard camera, Jev answered in about 0.26s per frame against 4.5s for
-  `gemini-3.8-flash`, matched it on people and day/night, and missed more small, distant animals (16
-  of 18 chickens against 18); the agent looks at the attached frames before reporting, which catches
-  false matches but not misses. Sends camera frames to TypeSafe.
-- **Scripts.** `classify()` and `classify_yes_no()` in scripts call Jev (see
-  [scripting.md](../user/scripting.md)); without a key they raise, pointing the script at
-  `llm_json()`.
-- **`model`** is pinned rather than `jev-latest`, because the threshold is tuned against one model's
-  probabilities.
+- **History relevance (`history_relevance`).** At each
+  [compaction event](#conversation-history-window) the decision model is asked, for every turn in
+  the window, whether the new message continues it. In `active` mode the turns it answers yes for
+  (probability at or above `threshold`) stay verbatim in preference to the rest; the budget is still
+  enforced in code. In `shadow` mode (shipped) the window compacts oldest-first and the answers,
+  with what the window would have kept, are recorded in the event's `details` in
+  `history_compaction_events` for evaluation. `off` never asks.
+- **Calendar filtering (`calendar_duplicates`, `calendar_search`).** Puts the decision model in
+  front of the title-similarity filter used by the duplicate check on new events and by
+  `search_calendar_events` with `search_text`. The closest events by title similarity (up to 30 for
+  a duplicate check, 90 for a search) each get one yes/no question — "the same occurrence as the new
+  event?" or "what the search is looking for?" — and those at or above `threshold` are kept, most
+  probable first. `active` (shipped for `calendar_search`) uses that set and shows the decision
+  model's probability as the result's `match` score; `shadow` (shipped for `calendar_duplicates`)
+  keeps the similarity filter and logs what the filter would have kept (one
+  `Decision <surface> filter` line per call, plus `family_assistant_decision_filter_decisions`);
+  `off` never asks. A timeout or error falls back to the similarity filter. The duplicate threshold
+  sits above an even chance because a match blocks the write until the model retries with
+  `bypass_duplicate_check`.
+- **Document search (`document_search`).** With `document_search` not `off`, `search_documents`
+  retrieves 30 candidates by hybrid rank instead of `limit`, and asks of each whether it helps
+  answer the query (title, source and a 1,500-character excerpt). `active` shows those at or above
+  `threshold`, most probable first and at most `limit`, and tells the model how many were left out
+  as not relevant or beyond the limit. `shadow` (shipped) shows the top `limit` by rank and logs
+  what the filter would have shown.
+- **Continue in a thread (`continue_selection`).** When the user continues a Home message in a
+  thread with the conversation along, the dialog previews the message's exchange and up to four Home
+  turns before it. The decision model is asked of each earlier turn whether it goes with the message
+  being continued, and in `active` (shipped) mode only those at or above `threshold` start ticked;
+  the user can change the ticks before starting. `shadow` logs the answers and ticks every turn;
+  `off` never asks. A timeout or error ticks every turn.
+- **Camera frames (`camera_frames`).** `scan_camera_frames` and `find_camera_change` ask the
+  configured decision model, one image per request, whether each sampled frame satisfies the
+  search's condition (using TypeSafe's `TypeSafe-Danger-Zone-Images` header for `typesafe`, or
+  native multimodal `ImageContent` blocks for `google`). `active` (shipped) uses the decision model;
+  `off` keeps frames off it and the turn's model judges each frame instead. A frame the decision
+  model fails on or does not answer within `timeout_seconds` is reported as unjudged.
+- **Scripts (`scripting`).** `classify()` and `classify_yes_no()` in scripts call the decision model
+  configured for `scripting` (see [scripting.md](../user/scripting.md)); without one they raise,
+  pointing the script at `llm_json()`.
+- **`model`** defaults to a pinned version (`jev-1.13.0` for `typesafe`, `gemini-decision-2` for
+  `google`) because probability thresholds are tuned against one model's calibration.
 - **`timeout_seconds`** — an answer that has not arrived by here is abandoned: compaction proceeds
-  oldest-first and routing records a `timeout`, so a TypeSafe outage only costs the preference.
+  oldest-first and routing records a `timeout`, so a provider outage only costs the preference.
 
-Without a key, compaction is oldest-first and Auto uses its configured LLM classifier.
+Without a configured decision model, compaction is oldest-first and Auto uses its configured LLM
+classifier.
 
 ______________________________________________________________________
 
@@ -3471,12 +3488,12 @@ ______________________________________________________________________
 Reolink cameras are a plugin (see [Plugins](#plugins)) that backs the camera investigation tools
 (`list_cameras`, `search_camera_events`, `get_camera_frame`, `get_camera_frames_batch`,
 `get_camera_recordings`, `get_live_camera_snapshot`, `scan_camera_frames`, `find_camera_change`).
-The two search tools judge each frame with [TypeSafe Jev](#typesafe-jev) where it is configured, and
-with the turn's model otherwise. Each configured instance under `plugins.reolink` is one set of
-cameras, keyed by camera id; the instance named `default` serves every profile that doesn't choose
-another. Which profiles may call the tools is up to `tools_policy` — shipped `defaults.yaml` grants
-them in `default_profile_settings` as on-demand tools, revealed when the assistant loads the
-built-in Camera Integration skill.
+The two search tools judge each frame with the configured [decision model](#decision-models) for
+`camera_frames` where one is configured, and with the turn's model otherwise. Each configured
+instance under `plugins.reolink` is one set of cameras, keyed by camera id; the instance named
+`default` serves every profile that doesn't choose another. Which profiles may call the tools is up
+to `tools_policy` — shipped `defaults.yaml` grants them in `default_profile_settings` as on-demand
+tools, revealed when the assistant loads the built-in Camera Integration skill.
 
 ```yaml
 plugins:

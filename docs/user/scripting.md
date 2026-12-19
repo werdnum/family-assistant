@@ -150,10 +150,11 @@ Attachments are represented as metadata dicts with keys `id`, `filename`, `mime_
 - **`classify_yes_no(state, question, yes=None, no=None)`** -> `float` probability (`0.0` to `1.0`)
   that the answer is yes.
 
-`classify` and `classify_yes_no` use the deterministic TypeSafe classifier (if unconfigured, they
-raise an error and `llm_json()` can be used instead). `state` is a text `str` or a `dict` of named
-text fields (`{"subject": ..., "body": ...}`) referenced in `question` (no images). `options` is a
-list of at least two labels, or a `dict` mapping each label to a description or `None`:
+`classify` and `classify_yes_no` use the configured decision model (TypeSafe Jev or Gemini
+Decisions; if unconfigured, they raise an error and `llm_json()` can be used instead). `state` is a
+text `str` or a `dict` of named text fields (`{"subject": ..., "body": ...}`) referenced in
+`question` (no images). `options` is a list of at least two labels, or a `dict` mapping each label
+to a description or `None`:
 
 ```python
 res = classify(email_body, "What is this email about?", {"bills": "Invoices", "other": None})

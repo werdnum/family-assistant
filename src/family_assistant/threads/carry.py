@@ -2,11 +2,11 @@
 
 The candidates are the anchor's turn and the Home turns just before it, as many
 as ``CONTINUE_CONTEXT_TURNS`` allows. Home is a feed of unrelated messages, so
-the turns before the anchor are often about something else; Jev's turn
-relevance, the classifier compaction uses to keep the turns a new message
-continues, suggests which of them belong with the anchor. The user sees the
-suggestion as ticks in the dialog and has the last word, so a wrong answer costs
-an untick, and a timeout or failure falls back to offering every candidate
+the turns before the anchor are often about something else; the decision
+model's turn relevance, the classifier compaction uses to keep the turns a new
+message continues, suggests which of them belong with the anchor. The user sees
+the suggestion as ticks in the dialog and has the last word, so a wrong answer
+costs an untick, and a timeout or failure falls back to offering every candidate
 ticked. See docs/design/continue-carry-preview.md.
 """
 
@@ -125,10 +125,10 @@ def _shortened(text: str | None) -> str | None:
 async def suggest_carried_turns(
     candidates: list[CarryCandidate], relevance: TurnRelevance | None
 ) -> CarrySuggestion:
-    """Which candidates to tick: the anchor, and the turns Jev says go with it.
+    """Which candidates to tick: the anchor, and the turns the decision model says go with it.
 
-    Without Jev, in shadow mode, or when it fails, every candidate is ticked,
-    which is what a continuation carried before there was a choice.
+    Without a decision model, in shadow mode, or when it fails, every candidate
+    is ticked, which is what a continuation carried before there was a choice.
     """
     everything = CarrySuggestion(
         candidates=candidates,
