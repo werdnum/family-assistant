@@ -13,7 +13,10 @@ This file provides guidance for working with GitHub Actions workflows.
   to GHCR or export registry caches; live Gemini tests are skipped because fork tokens cannot access
   the API secret. Keep this on `pull_request`, without granting fork code a privileged token. The
   `all-tests` check includes setup and image builds so failed prerequisites cannot hide behind
-  skipped test jobs.
+  skipped test jobs. On stacked pull requests (`base_ref != 'main'`), `detect-changes` pins
+  `origin/main`'s SHA and `.github/actions/merge-main-for-stacked-pr` merges it into each build/test
+  checkout (including `ios-tests.yml`) so CI tests the combined tree that will land on `main`
+  instead of only the PR's merge with its stack parent.
 - **`alembic-heads.yml`**: reports the required `alembic-heads` commit status, which says whether
   each open PR merged with `main` leaves exactly one alembic head
   (`scripts/check_alembic_heads.py`). Fresh same-repo and Dependabot PRs are reported immediately by

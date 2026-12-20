@@ -12,13 +12,6 @@ final class HomeThreadsUITests: XCTestCase {
     override func setUp() {
         super.setUp()
         continueAfterFailure = false
-        app = XCUIApplication()
-        app.launchArguments = ["--ui-testing"]
-        app.launchEnvironment = [
-            "FAMILY_ASSISTANT_UITEST_INITIAL_PATH": "/chat",
-            "FAMILY_ASSISTANT_UITEST_THREADS": "1",
-        ]
-        app.launch()
     }
 
     override func tearDown() {
@@ -26,7 +19,22 @@ final class HomeThreadsUITests: XCTestCase {
         super.tearDown()
     }
 
+    private func launch(extraEnvironment: [String: String] = [:]) {
+        app = XCUIApplication()
+        app.launchArguments = ["--ui-testing"]
+        var environment = [
+            "FAMILY_ASSISTANT_UITEST_INITIAL_PATH": "/chat",
+            "FAMILY_ASSISTANT_UITEST_THREADS": "1",
+        ]
+        for (key, value) in extraEnvironment {
+            environment[key] = value
+        }
+        app.launchEnvironment = environment
+        app.launch()
+    }
+
     func testLandsOnHomeWithTheThreadCard() {
+        launch()
         XCTAssertTrue(element("home-title").waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(app.staticTexts["On it. I've started a thread for the quotes."].waitForExistence(timeout: 20))
 
@@ -48,6 +56,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testCardOpensTheThreadAndBackReturnsHome() {
+        launch()
         let card = quotesCard
         XCTAssertTrue(card.waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(waitForEnabled(card))
@@ -71,13 +80,16 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testSwitcherGroupsThreadsAndOpensOne() {
+        launch()
         let threadsButton = app.buttons["threads-button"]
         XCTAssertTrue(threadsButton.waitForExistence(timeout: Self.readyTimeout))
         threadsButton.tap()
 
         XCTAssertTrue(element("thread-switcher-home").waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["WAITING ON YOU"].waitForExistence(timeout: 10)
-            || app.staticTexts["Waiting on you"].exists)
+        let waitingHeader = app.staticTexts
+            .matching(NSPredicate(format: "label ==[c] %@", "Waiting on you"))
+            .firstMatch
+        XCTAssertTrue(waitingHeader.waitForExistence(timeout: 10))
         XCTAssertTrue(element("thread-row-web_conv_thread_quotes").exists)
         XCTAssertTrue(element("thread-row-web_conv_thread_flights").exists)
         XCTAssertTrue(
@@ -99,6 +111,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testSwitcherOpensAnEarlierConversation() {
+        launch()
         let threadsButton = app.buttons["threads-button"]
         XCTAssertTrue(threadsButton.waitForExistence(timeout: Self.readyTimeout))
         threadsButton.tap()
@@ -112,6 +125,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testEchoedOutcomeOpensItsThread() {
+        launch()
         // Found by label, like the card: the bubble's identifier is applied
         // over its contents. The title appears once the thread list loads.
         let header = app.buttons["From thread: Gutter cleaning"]
@@ -126,6 +140,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testMarkDoneInAThreadUpdatesItsCard() {
+        launch()
         let card = quotesCard
         XCTAssertTrue(card.waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(waitForEnabled(card))
@@ -150,6 +165,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testCopyThreadIDCopiesConversationIDToPasteboard() {
+        launch()
         let card = quotesCard
         XCTAssertTrue(card.waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(waitForEnabled(card))
@@ -193,6 +209,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testOpeningAThreadClearsItsUnreadBadge() {
+        launch()
         let card = quotesCard
         XCTAssertTrue(card.waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(waitForLabel(of: card, containing: "1 unread"))
@@ -212,6 +229,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testChatsSwitcherListsDoneThreads() {
+        launch()
         let threadsButton = app.buttons["threads-button"]
         XCTAssertTrue(threadsButton.waitForExistence(timeout: Self.readyTimeout))
         threadsButton.tap()
@@ -224,6 +242,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testNewThreadFromTheSwitcherOpensTheThreadWithItsReply() {
+        launch()
         let threadsButton = app.buttons["threads-button"]
         XCTAssertTrue(threadsButton.waitForExistence(timeout: Self.readyTimeout))
         threadsButton.tap()
@@ -259,6 +278,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testHomeShowsTheWorkingThreadAndOpensIt() {
+        launch()
         let bar = element("home-working-threads")
         XCTAssertTrue(bar.waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(bar.label.contains("Melbourne flights"), bar.label)
@@ -269,6 +289,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testHomeStartsThreadsAndNeverAConversationBesideThem() {
+        launch()
         let newThread = element("home-new-thread")
         XCTAssertTrue(newThread.waitForExistence(timeout: Self.readyTimeout))
         XCTAssertFalse(app.buttons["New Chat"].exists)
@@ -284,9 +305,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testSendAsThreadWorksAfterTheProfileListFailedAtLaunch() {
-        app.terminate()
-        app.launchEnvironment["FAMILY_ASSISTANT_UITEST_PROFILE_FAILURES"] = "1"
-        app.launch()
+        launch(extraEnvironment: ["FAMILY_ASSISTANT_UITEST_PROFILE_FAILURES": "1"])
 
         let composer = element("chat-composer")
         XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
@@ -319,6 +338,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testContinueInAThreadShowsWhereItStartedFrom() {
+        launch()
         let answer = app.staticTexts["Yes, bins go out Tuesday night."]
         XCTAssertTrue(answer.waitForExistence(timeout: Self.readyTimeout))
         answer.press(forDuration: 1.2)
@@ -344,6 +364,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testMoveLeavesAMarkerInHomeThatOpensTheThread() {
+        launch()
         let question = app.staticTexts["Is bin night Tuesday this week?"]
         XCTAssertTrue(question.waitForExistence(timeout: Self.readyTimeout))
         // The cards' titles come from the thread list, which the destinations need too.
@@ -371,12 +392,14 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testKeyboardLeftOpenInAThreadDoesNotCoverHomeAfterBack() throws {
+        launch()
         try openQuotesThreadWithKeyboardUp()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         assertHomeComposerIsReachable()
     }
 
     func testKeyboardLeftOpenInAThreadDoesNotCoverHomeAfterSwipeBack() throws {
+        launch()
         try openQuotesThreadWithKeyboardUp()
         let window = app.windows.firstMatch
         let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.4))
@@ -385,6 +408,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testLeavingTheAppPutsTheHomeKeyboardAwayAndKeepsTheDraft() throws {
+        launch()
         XCTAssertTrue(element("home-title").waitForExistence(timeout: Self.readyTimeout))
         let composer = element("chat-composer")
         XCTAssertTrue(composer.waitForExistence(timeout: 20))
@@ -404,6 +428,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testLeavingTheAppPutsAThreadsKeyboardAway() throws {
+        launch()
         try openQuotesThreadWithKeyboardUp()
         leaveAndReturn()
 
@@ -419,6 +444,7 @@ final class HomeThreadsUITests: XCTestCase {
     }
 
     func testScrollingHomeDismissesTheKeyboard() throws {
+        launch()
         XCTAssertTrue(element("home-title").waitForExistence(timeout: Self.readyTimeout))
         let composer = element("chat-composer")
         XCTAssertTrue(composer.waitForExistence(timeout: 20))
