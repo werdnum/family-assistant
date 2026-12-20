@@ -34,8 +34,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/SourcePackages
           key: ios-spm-${{ hashFiles('ios/FamilyAssistant/FamilyAssistant.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-      - name: Install watchOS platform
-        run: xcodebuild -downloadPlatform watchOS
+      - name: Ensure watchOS platform is installed
+        # Listing runtimes also wakes CoreSimulatorService on a cold runner;
+        # calling `-downloadPlatform` before it is up fails with exit code 70.
+        run: |
+          if xcrun simctl list runtimes | grep -q 'watchOS'; then
+            echo "watchOS runtime already installed"
+          else
+            xcodebuild -downloadPlatform watchOS
+          fi
       - name: Build watch app and complications
         run: |
           set -o pipefail
@@ -94,8 +101,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/SourcePackages
           key: ios-spm-${{ hashFiles('ios/FamilyAssistant/FamilyAssistant.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-      - name: Install watchOS platform
-        run: xcodebuild -downloadPlatform watchOS
+      - name: Ensure watchOS platform is installed
+        # Listing runtimes also wakes CoreSimulatorService on a cold runner;
+        # calling `-downloadPlatform` before it is up fails with exit code 70.
+        run: |
+          if xcrun simctl list runtimes | grep -q 'watchOS'; then
+            echo "watchOS runtime already installed"
+          else
+            xcodebuild -downloadPlatform watchOS
+          fi
       - name: Select iOS simulator
         id: sim
         run: |
