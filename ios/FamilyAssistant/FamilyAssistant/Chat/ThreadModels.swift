@@ -115,6 +115,9 @@ struct ChatThreadSummary: Equatable, Identifiable {
     var question: String? = nil
     /// Who wrote `preview`.
     var previewRole: ChatThreadPreviewRole? = nil
+    /// Internal ID of the thread's latest visible message, when reported by the
+    /// server; used to scope Quick-Answer mark-read requests.
+    var latestVisibleMessageID: Int? = nil
     /// Generated one-line summary; absent until the server has summarized the
     /// thread.
     var summary: String? = nil
@@ -221,6 +224,7 @@ extension ChatThreadSummary: Decodable {
         case isOneShot = "one_shot"
         case question
         case previewRole = "preview_role"
+        case latestVisibleMessageID = "latest_visible_message_id"
     }
 
     // In an extension so the memberwise initializer stays available.
@@ -246,6 +250,7 @@ extension ChatThreadSummary: Decodable {
         isOneShot = try container.decodeIfPresent(Bool.self, forKey: .isOneShot) ?? false
         question = try container.decodeIfPresent(String.self, forKey: .question)
         previewRole = try container.decodeIfPresent(String.self, forKey: .previewRole).map { ChatThreadPreviewRole(rawValue: $0) }
+        latestVisibleMessageID = try container.decodeIfPresent(Int.self, forKey: .latestVisibleMessageID)
     }
 }
 

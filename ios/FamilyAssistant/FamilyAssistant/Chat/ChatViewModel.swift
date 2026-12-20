@@ -96,10 +96,10 @@ final class ChatViewModel {
     /// Called when this model tears down streams for app backgrounding so Home
     /// can cancel background turn watches.
     @ObservationIgnored var onBackground: (@MainActor () -> Void)?
-    /// How long the check before a send may take. It only guards against a rival
-    /// turn, which the turn-start endpoint refuses anyway, so it must never hold a
-    /// send for long.
-    static let sendPreflightTimeoutSeconds: TimeInterval = 5
+    /// User-facing non-fatal feedback when a running turn cannot accept mid-turn
+    /// steering messages.
+    static let nonSteerableTurnMessage =
+        "The running reply can’t be steered. Wait for it to finish or stop it first."
     /// How many more times a turn start is tried when its response is lost.
     private let lostStartRetries: Int
     // Fixed upper bound on how many grouped bubbles are realized into the chat
@@ -243,10 +243,14 @@ final class ChatViewModel {
     @ObservationIgnored private(set) var hasBootstrapped = false {
         didSet { routedPromptReadinessMayHaveChanged() }
     }
-    /// Prompts routed into this conversation (a `?q=` link, an App Intent) that
-    /// are held until it is ready to take them. Observed so the composer can say
-    /// one is waiting rather than holding it silently.
+    /// Prompts routed into this conversation (a `?q=` link, an App Intent, or a
+    /// suggested response) that are held until it is ready to take them. Observed
+    /// so the composer can say one is waiting rather than holding it silently.
     private(set) var heldRoutedPrompts: [String] = []
+    /// Conversation-scoped backing queue for `heldRoutedPrompts` so a prompt
+    /// held for one conversation can never drain into a different conversation
+    /// after switching.
+    @ObservationIgnored private var heldRoutedPromptEntries: [HeldRoutedPrompt] = []
     /// Completion callbacks fired once a held routed prompt is actually submitted,
     /// so callers (e.g. `HomeRootView`) consume the one-shot route only after
     /// submission rather than discarding a queued prompt prematurely.
@@ -476,6 +480,14 @@ final class ChatViewModel {
     /// The lightweight turn identity for the active local session or a running
     /// turn recovered from the server. The steer/stop control dictionaries key
     /// on this identity.
+    /// Whether the active running turn (if any) can accept mid-turn steering.
+    var isActiveTurnSteerable: Bool {
+        guard let turnID = activeTurnIdentity?.turnID else {
+            return true
+        }
+        return !nonSteerableTurnIDs.contains(turnID)
+    }
+
     private var activeTurnIdentity: ActiveChatTurn? {
         if let activeTurnSession {
             return ActiveChatTurn(
@@ -502,6 +514,8 @@ final class ChatViewModel {
     @ObservationIgnored private var stopAfterRegistrationByTurnID: [String: String] = [:]
     @ObservationIgnored private var stopRequestedTurnIDs: Set<String> = []
     @ObservationIgnored private var pendingSteersByTurnID: [String: [String]] = [:]
+    @ObservationIgnored private var nonSteerableTurnIDs: Set<String> = []
+    @ObservationIgnored private var followUpConflictHopsByPrompt: [String: Int] = [:]
     @ObservationIgnored private var inFlightSteers: [String] = [] {
         didSet { syncPendingSteers() }
     }
@@ -550,6 +564,11 @@ final class ChatViewModel {
     private enum Keys {
         static let lastConversationID = "lastConversationId"
         static let lastConversationActiveAt = "lastConversationActiveAt"
+    }
+
+    private struct HeldRoutedPrompt: Equatable {
+        let prompt: String
+        let conversationID: String?
     }
 
     private struct ActiveChatTurn: Equatable {
@@ -958,10 +977,47 @@ final class ChatViewModel {
         if let onSubmitted {
             routedPromptSubmitHandlers[prompt, default: []].append(onSubmitted)
         }
-        if !heldRoutedPrompts.contains(prompt) {
-            heldRoutedPrompts.append(prompt)
-        }
+        enqueueHeldRoutedPrompt(prompt, conversationID: conversationID, atFront: false)
         await drainRoutedPrompts()
+    }
+
+    private func enqueueHeldRoutedPrompt(_ prompt: String, conversationID: String?, atFront: Bool) {
+        let entry = HeldRoutedPrompt(prompt: prompt, conversationID: conversationID)
+        if !heldRoutedPromptEntries.contains(entry) {
+            if atFront {
+                heldRoutedPromptEntries.insert(entry, at: 0)
+            } else {
+                heldRoutedPromptEntries.append(entry)
+            }
+        }
+        syncHeldRoutedPrompts()
+    }
+
+    private func clearHeldRoutedPrompts(notMatching targetConversationID: String?) {
+        let dropped = heldRoutedPromptEntries.filter { entry in
+            entry.conversationID != nil && entry.conversationID != targetConversationID
+        }
+        guard !dropped.isEmpty else {
+            syncHeldRoutedPrompts()
+            return
+        }
+        heldRoutedPromptEntries.removeAll { entry in
+            entry.conversationID != nil && entry.conversationID != targetConversationID
+        }
+        let retainedPrompts = Set(heldRoutedPromptEntries.map(\.prompt))
+        for entry in dropped where !retainedPrompts.contains(entry.prompt) {
+            routedPromptSubmitHandlers.removeValue(forKey: entry.prompt)
+        }
+        syncHeldRoutedPrompts()
+    }
+
+    private func syncHeldRoutedPrompts() {
+        let next = heldRoutedPromptEntries
+            .filter { $0.conversationID == nil || $0.conversationID == conversationID }
+            .map(\.prompt)
+        if heldRoutedPrompts != next {
+            heldRoutedPrompts = next
+        }
     }
 
     /// Bring the keyboard up in the composer.
@@ -1011,9 +1067,16 @@ final class ChatViewModel {
         }
         isDrainingRoutedPrompts = true
         defer { isDrainingRoutedPrompts = false }
-        while isReadyForRoutedPrompt, let prompt = heldRoutedPrompts.first {
+        while isReadyForRoutedPrompt,
+              let index = heldRoutedPromptEntries.firstIndex(where: {
+                  $0.conversationID == nil || $0.conversationID == conversationID
+              })
+        {
+            let entry = heldRoutedPromptEntries[index]
+            let prompt = entry.prompt
             guard shouldProcessInitialPrompt(prompt) else {
-                heldRoutedPrompts.removeFirst()
+                heldRoutedPromptEntries.remove(at: index)
+                syncHeldRoutedPrompts()
                 let handlers = routedPromptSubmitHandlers.removeValue(forKey: prompt) ?? []
                 for handler in handlers {
                     handler()
@@ -1022,12 +1085,10 @@ final class ChatViewModel {
             }
             // Sent on its own: whatever the user has in the composer stays there.
             guard await sendDraft(fallbackFromSteer: false, routedPrompt: prompt) else {
-                // Refused at the last moment (the preflight found a turn running
-                // on the server, now recorded in `knownRunningTurnIDs`): it stays held
-                // and goes when readiness next changes.
                 return
             }
-            heldRoutedPrompts.removeAll { $0 == prompt }
+            heldRoutedPromptEntries.removeAll { $0 == entry }
+            syncHeldRoutedPrompts()
             lastProcessedInitialPrompt = prompt
             let handlers = routedPromptSubmitHandlers.removeValue(forKey: prompt) ?? []
             for handler in handlers {
@@ -1328,17 +1389,18 @@ final class ChatViewModel {
         hasMoreEarlierMessagesOnServer = false
         oldestLoadedPersistedMessageID = nil
         persistedBackendMessages.removeAll()
+        persistedMessagesConversationID = nil
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
         lastAppliedHistoryFetchSeq = historyFetchSeq
         if isSwitchingConversation {
-            persistedBackendMessages.removeAll()
+            clearHeldRoutedPrompts(notMatching: id)
             swapDraft(leaving: conversationID, entering: id)
-            persistedMessagesConversationID = nil
             setPendingDelegations([])
             clearConversationIdentity()
         }
         conversationID = id
+        syncHeldRoutedPrompts()
         conversationSelection = id
         // Clear the launch-draft sentinel when opening a saved conversation so
         // currentConversationID() returns the real id and the follow stream is managed.
@@ -1506,7 +1568,10 @@ final class ChatViewModel {
         if !preservingDraft {
             swapDraft(leaving: conversationID, entering: nil)
         }
-        conversationID = Self.generateConversationID()
+        let nextConversationID = Self.generateConversationID()
+        clearHeldRoutedPrompts(notMatching: nextConversationID)
+        conversationID = nextConversationID
+        syncHeldRoutedPrompts()
         conversationSelection = conversationID
         setPendingDelegations([])
         clearConversationIdentity()
@@ -1581,9 +1646,12 @@ final class ChatViewModel {
         pendingStopTurnIDs.removeAll()
         stopRequestedTurnIDs.removeAll()
         pendingSteersByTurnID.removeAll()
+        nonSteerableTurnIDs.removeAll()
+        followUpConflictHopsByPrompt.removeAll()
         inFlightSteers.removeAll()
         awaitingEchoSteers.removeAll()
         queuedFollowUpSteers.removeAll()
+        followUpConflictHopsByPrompt.removeAll()
         remotePendingSteers.removeAll()
         localUserInputConversationIDByMessageID.removeAll()
         representedPersistedUserInputEchoCounts.removeAll()
@@ -1746,9 +1814,10 @@ final class ChatViewModel {
         opensGeneratedLaunchDraft && messages.isEmpty && !isLoadingMessages && !isStreaming
     }
 
-    func loadMessages(conversationID: String? = nil, userInitiated: Bool = true) async {
+    @discardableResult
+    func loadMessages(conversationID: String? = nil, userInitiated: Bool = true) async -> Bool {
         guard let id = conversationID ?? self.conversationID else {
-            return
+            return false
         }
         messageLoadEpoch += 1
         activeMessageLoads += 1
@@ -1779,13 +1848,13 @@ final class ChatViewModel {
             // applying this thread's rows now would clobber the one they moved to.
             // (`self.` is required: the `conversationID` parameter shadows it.)
             guard self.conversationID == id else {
-                return
+                return false
             }
             // A newer history load or delta merge already applied for this
             // conversation while this full load was in flight; applying this
             // older snapshot would erase the newer reply.
             guard fetchSeq > lastAppliedHistoryFetchSeq else {
-                return
+                return false
             }
             lastAppliedHistoryFetchSeq = fetchSeq
             if role != .standalone {
@@ -1803,16 +1872,34 @@ final class ChatViewModel {
             hasMoreEarlierMessagesOnServer = response.hasMoreBefore
             persistedBackendMessages = response.messages
             oldestLoadedPersistedMessageID = persistedBackendMessages.compactMap { Int($0.internalID) }.first
+            let runningTurnIDs = Self.runningTurnIDs(in: effectiveActiveTurns)
             let rendered = Self.renderMessages(
                 from: persistedBackendMessages,
-                runningTurnIDs: Self.runningTurnIDs(in: effectiveActiveTurns)
+                runningTurnIDs: runningTurnIDs
             )
-            let combined = withLiveFollowBubbles(rendered)
+            let combined = withLiveFollowBubbles(
+                rendered,
+                conversationID: id,
+                runningTurnIDs: runningTurnIDs
+            )
             reconcileUserQuestions(from: combined, authoritative: rendered, replace: true)
             replaceMessagesPreservingPagedBackWindow(combined)
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
+            if role != .standalone {
+                adoptConversationProfile()
+                adoptConversationModelTier()
+            } else {
+                if messages.contains(where: { $0.role == .user && $0.processingProfileID != nil }) {
+                    adoptConversationProfile()
+                }
+                adoptConversationModelTier()
+            }
             browserLiveView.apply(frame: response.browserView)
-            await attachDiscoveredActiveTurns(effectiveActiveTurns)
+            await attachDiscoveredActiveTurns(
+                effectiveActiveTurns,
+                snapshotStartEpoch: snapshotStartEpoch,
+                conversationID: id
+            )
             errorMessage = nil
             // A prior failed load of THIS thread may have left a stale inline banner
             // (e.g. an access-changed 403 or a load error). The thread just reloaded
@@ -1820,12 +1907,13 @@ final class ChatViewModel {
             // thread reloads" contract; otherwise it lingers over fresh content.
             threadInlineMessage = nil
             recordAdvisorySuccess(operation: .messagesLoad)
+            return true
         } catch {
             guard !Self.isCancellation(error) else {
-                return
+                return false
             }
             guard self.conversationID == id else {
-                return
+                return false
             }
             if role != .standalone, !hasConversationMetadata {
                 conversationMetadataLoadFailed = true
@@ -1842,10 +1930,11 @@ final class ChatViewModel {
                     operation: .messagesLoad,
                     conversationID: id,
                     error: error,
-                    retry: { [weak self] in await self?.loadMessages(conversationID: id, userInitiated: false) }
+                    retry: { [weak self] in _ = await self?.loadMessages(conversationID: id, userInitiated: false) }
                 )
             }
             errorReporter.report(error, component: "Chat.messages")
+            return false
         }
     }
 
@@ -1884,17 +1973,40 @@ final class ChatViewModel {
         }
     }
 
-    private func attachDiscoveredActiveTurns(_ activeTurns: [ChatActiveTurnInfo]) async {
-        knownRunningTurnIDs = Self.runningTurnIDs(in: activeTurns)
+    private func attachDiscoveredActiveTurns(
+        _ activeTurns: [ChatActiveTurnInfo],
+        snapshotStartEpoch: Int,
+        conversationID: String
+    ) async {
+        let initialActiveTurns = filterNonStaleActiveTurns(
+            activeTurns,
+            snapshotStartEpoch: snapshotStartEpoch
+        )
+        knownRunningTurnIDs = Self.runningTurnIDs(in: initialActiveTurns)
         serverRunningTurnIDs = knownRunningTurnIDs
-        await reconcileSuspendedSession(against: activeTurns)
+        syncNonSteerableTurnIDs(from: initialActiveTurns)
+        await reconcileSuspendedSession(against: initialActiveTurns)
+        // `reconcileSuspendedSession` may suspend while flushing queued
+        // stop/steer HTTP requests. Re-check the conversation selection and
+        // re-fence against `turnLifecycleEpoch` so a turn that ended during
+        // that suspension is never resurrected from the pre-await snapshot.
+        guard self.conversationID == conversationID else {
+            return
+        }
+        let effectiveActiveTurns = filterNonStaleActiveTurns(
+            initialActiveTurns,
+            snapshotStartEpoch: snapshotStartEpoch
+        )
+        knownRunningTurnIDs = Self.runningTurnIDs(in: effectiveActiveTurns)
+        serverRunningTurnIDs = knownRunningTurnIDs
+        syncNonSteerableTurnIDs(from: effectiveActiveTurns)
         if activeTurnSession == nil, let reattachedRunningTurnID,
-           !activeTurns.contains(where: {
+           !effectiveActiveTurns.contains(where: {
                $0.turnID == reattachedRunningTurnID && $0.status == "running"
            }) {
             clearReattachedSession()
         }
-        for turn in activeTurns {
+        for turn in effectiveActiveTurns {
             guard turn.status == "running",
                   turn.turnID != activeTurnSession?.turnID,
                   liveFollowBubbleByTurnID[turn.turnID] == nil
@@ -1904,11 +2016,17 @@ final class ChatViewModel {
             if endedTurnIDs.contains(turn.turnID) {
                 endedTurnIDs.remove(turn.turnID)
             }
+            // If this turn previously failed locally before the server reported
+            // it running (e.g. POST timed out after server acceptance), retire
+            // its failed placeholder/retry state before attaching live-follow so
+            // the turn never renders duplicate assistant bubbles.
+            failedSends.removeValue(forKey: turn.turnID)
+            messages.removeAll { $0.id.hasPrefix("local_assistant_") && $0.turnID == turn.turnID }
             _ = makeLiveFollowBubble(for: turn.turnID)
         }
         // Hydrate any steering messages queued server-side on running turns so
         // foreground resync or opening a conversation mid-turn shows them.
-        remotePendingSteers = activeTurns
+        remotePendingSteers = effectiveActiveTurns
             .filter { $0.status == "running" }
             .flatMap { turn in
                 turn.pendingSteers.map { steer in
@@ -1920,6 +2038,18 @@ final class ChatViewModel {
                     )
                 }
             }
+    }
+
+    private func syncNonSteerableTurnIDs(from activeTurns: [ChatActiveTurnInfo]) {
+        for turn in activeTurns {
+            if turn.status == "running" {
+                if !turn.steerable {
+                    nonSteerableTurnIDs.insert(turn.turnID)
+                }
+            } else {
+                nonSteerableTurnIDs.remove(turn.turnID)
+            }
+        }
     }
 
     /// Reconcile a SUSPENDED send session (transport gone, `isStreaming` false, but
@@ -2055,6 +2185,7 @@ final class ChatViewModel {
             stopAfterRegistrationByTurnID.removeValue(forKey: turnID)
             stopRequestedTurnIDs.remove(turnID)
             pendingSteersByTurnID[turnID] = nil
+            nonSteerableTurnIDs.remove(turnID)
         }
         activeTurnSession = nil
         remotePendingSteers.removeAll()
@@ -2174,9 +2305,19 @@ final class ChatViewModel {
     /// the same turn is kept before its assistant bubble even when its timestamp
     /// is newer because it arrived after the first token. The index tiebreaker
     /// keeps a stable order for equal timestamps (preserving backend order).
-    private func withLiveFollowBubbles(_ base: [ChatMessage]) -> [ChatMessage] {
+    private func withLiveFollowBubbles(
+        _ base: [ChatMessage],
+        conversationID id: String,
+        runningTurnIDs: Set<String> = []
+    ) -> [ChatMessage] {
         reconcileLiveFollowBubbles(against: base)
-        let heldMessages = heldLocalUserInputEchoes(against: base) + heldLiveFollowBubbles()
+        let heldMessages = heldLocalUserInputEchoes(against: base)
+            + heldLiveFollowBubbles()
+            + reconcileAndHoldFailedSendBubbles(
+                against: base,
+                conversationID: id,
+                runningTurnIDs: runningTurnIDs
+            )
         guard !heldMessages.isEmpty else {
             return base
         }
@@ -2187,20 +2328,90 @@ final class ChatViewModel {
                 let left = lhs.element
                 let right = rhs.element
                 if left.turnID == right.turnID, left.turnID != nil {
-                    let leftIsUserEcho = isLocalUserInputEcho(left)
-                    let rightIsUserEcho = isLocalUserInputEcho(right)
-                    let leftIsFollowBubble = isLiveFollowBubble(left)
-                    let rightIsFollowBubble = isLiveFollowBubble(right)
-                    if leftIsUserEcho, rightIsFollowBubble {
+                    let leftIsUser = left.role == .user
+                    let rightIsUser = right.role == .user
+                    let leftIsLocalAssistant = isLiveFollowBubble(left)
+                        || (left.id.hasPrefix("local_assistant_") && left.role == .assistant)
+                    let rightIsLocalAssistant = isLiveFollowBubble(right)
+                        || (right.id.hasPrefix("local_assistant_") && right.role == .assistant)
+                    if leftIsUser, rightIsLocalAssistant {
                         return true
                     }
-                    if leftIsFollowBubble, rightIsUserEcho {
+                    if leftIsLocalAssistant, rightIsUser {
                         return false
                     }
                 }
                 return (left.createdAt, lhs.offset) < (right.createdAt, rhs.offset)
             }
             .map(\.element)
+    }
+
+    /// Preserve local optimistic bubbles (`local_user_` / `local_assistant_`) for
+    /// failed sends whose canonical persisted rows have not yet appeared in
+    /// backend history. User and assistant placeholders are reconciled
+    /// independently by role so a persisted user row without a persisted
+    /// assistant row drops `local_user_` while preserving `local_assistant_` and
+    /// its Retry affordance (`failedSends[turnID]`).
+    private func reconcileAndHoldFailedSendBubbles(
+        against persisted: [ChatMessage],
+        conversationID id: String,
+        runningTurnIDs: Set<String>
+    ) -> [ChatMessage] {
+        guard !failedSends.isEmpty else {
+            return []
+        }
+        let persistedUserTurnIDs = Set(
+            persisted
+                .filter { $0.id.hasPrefix("msg_") && $0.role == .user }
+                .compactMap(\.turnID)
+        )
+        let persistedAssistantTurnIDs = Set(
+            persisted
+                .filter { $0.id.hasPrefix("msg_") && $0.role == .assistant }
+                .compactMap(\.turnID)
+        )
+        let persistedFailedAssistantTurnIDs = Set(
+            persisted
+                .filter { $0.id.hasPrefix("msg_") && $0.role == .assistant && $0.status == .failed }
+                .compactMap(\.turnID)
+        )
+        let activeRunningTurnIDs = runningTurnIDs
+            .union(liveFollowBubbleByTurnID.keys)
+        for (turnID, failed) in failedSends where failed.conversationID == id {
+            let isActivelyRunning = activeRunningTurnIDs.contains(turnID)
+            let hasAuthoritativeAssistant = !failed.postAccepted
+                && persistedAssistantTurnIDs.contains(turnID)
+                && !persistedFailedAssistantTurnIDs.contains(turnID)
+            if isActivelyRunning || hasAuthoritativeAssistant {
+                failedSends.removeValue(forKey: turnID)
+            }
+        }
+        let activeFailedTurnIDs = Set(
+            failedSends.values
+                .filter { $0.conversationID == id }
+                .map(\.turnID)
+        )
+        guard !activeFailedTurnIDs.isEmpty else {
+            return []
+        }
+        return messages.filter { message in
+            guard message.id.hasPrefix("local_"),
+                  !isLiveFollowBubble(message),
+                  !isLocalUserInputEcho(message),
+                  let turnID = message.turnID,
+                  activeFailedTurnIDs.contains(turnID)
+            else {
+                return false
+            }
+            if message.role == .user {
+                return !persistedUserTurnIDs.contains(turnID)
+            }
+            if message.role == .assistant {
+                return !persistedAssistantTurnIDs.contains(turnID)
+                    && !activeRunningTurnIDs.contains(turnID)
+            }
+            return false
+        }
     }
 
     private func heldLocalUserInputEchoes(against persisted: [ChatMessage]) -> [ChatMessage] {
@@ -2256,27 +2467,38 @@ final class ChatViewModel {
     }
 
     /// Reconcile the held thread with newly persisted messages without refetching
-    /// the entire history. Fetches only messages newer than the latest persisted
-    /// one held, drops any local optimistic placeholders, then appends the delta
-    /// de-duped by id. Falls back to a full load when nothing persisted is held
-    /// yet (e.g. the very first turn in a conversation).
+    /// the entire history. Fetches only messages newer than the newest persisted
+    /// one held for `id` (sending both `after_id` and legacy `after`), drops any
+    /// local optimistic placeholders (while preserving live-follow and failed
+    /// pre-acceptance bubbles), then appends the delta de-duped by id. Falls back
+    /// to a full load when `persistedMessagesConversationID != id` or nothing
+    /// persisted is held yet (e.g. the very first turn in a conversation).
+    @discardableResult
     private func mergeNewMessages(
         conversationID id: String,
-        userInitiated: Bool = true
-    ) async {
-        guard let after = latestPersistedTimestamp() else {
-            await loadMessages(conversationID: id, userInitiated: userInitiated)
-            return
+        userInitiated: Bool = true,
+        allowingStreamToken: UUID? = nil
+    ) async -> Bool {
+        let afterID = newestLoadedPersistedMessageID(for: id)
+        let after = latestPersistedTimestamp(for: id)
+        guard persistedMessagesConversationID == id, afterID != nil || after != nil else {
+            return await loadMessages(conversationID: id, userInitiated: userInitiated)
         }
         let snapshotStartEpoch = turnLifecycleEpoch
         historyFetchSeq += 1
         let fetchSeq = historyFetchSeq
         do {
-            let (delta, activeTurns) = try await fetchMessages(conversationID: id, after: after)
+            let deltaPage = try await fetchMessages(
+                conversationID: id,
+                afterID: afterID,
+                after: after
+            )
+            let delta = deltaPage.messages
+            let activeTurns = deltaPage.activeTurns
             // A conversation switch during the await would otherwise merge this
             // thread's delta into the one the user moved to.
             guard conversationID == id else {
-                return
+                return false
             }
             let effectiveActiveTurns = filterNonStaleActiveTurns(
                 activeTurns,
@@ -2287,30 +2509,40 @@ final class ChatViewModel {
             // turn discovered during the PRIMARY reconnect path must render a
             // progressive placeholder before any token arrives. Same narrow guards
             // as the full-load path (selected, not locally owned, not ended).
-            await attachDiscoveredActiveTurns(effectiveActiveTurns)
+            await attachDiscoveredActiveTurns(
+                effectiveActiveTurns,
+                snapshotStartEpoch: snapshotStartEpoch,
+                conversationID: id
+            )
             // `attachDiscoveredActiveTurns` can itself await (a suspended turn's
-            // queued Stop/steer flush issues HTTP), so re-check the selection before
-            // applying this thread's delta: a switch during that await would
-            // otherwise merge the old thread's messages into the newly selected one.
-            guard conversationID == id else {
-                return
+            // queued Stop/steer flush issues HTTP), so re-check the selection and
+            // persisted-transcript ownership before applying this thread's delta:
+            // a switch or invalidation during that await must never merge a delta
+            // into another conversation's `persistedBackendMessages`.
+            guard conversationID == id, persistedMessagesConversationID == id else {
+                return false
             }
             guard !delta.isEmpty else {
                 retireBubblesWithSavedReplies()
                 await reconcilePendingUserQuestions(conversationID: id, skipping: [])
+                guard deltaPage.reachedEnd else {
+                    return false
+                }
                 errorMessage = nil
                 recordAdvisorySuccess(operation: .messagesMerge)
-                return
+                return true
             }
             // A send may have STARTED during the fetch await above: the entry guards
             // (applyMessagesSnapshot / targetedRefresh / catchUpPersistedHistory) all
             // check `isSendActivelyStreaming` before this async fetch, so a send that
             // begins mid-fetch would have its fresh `local_` placeholders dropped
             // below, out from under the still-rendering send task. Re-check here (the
-            // TOCTOU companion to those entry guards) and bail — the send owns its
-            // rendering and reconciles its own history on completion.
-            guard !isSendActivelyStreaming else {
-                return
+            // TOCTOU companion to those entry guards) and bail — EXCEPT when this
+            // merge belongs to the completing send itself (`allowingStreamToken`
+            // matches `currentStreamToken`).
+            let canApplyDuringActiveSend = allowingStreamToken != nil && currentStreamToken == allowingStreamToken
+            guard !isSendActivelyStreaming || canApplyDuringActiveSend else {
+                return false
             }
             let runningIDs = Self.runningTurnIDs(in: effectiveActiveTurns)
             let movedTurnIDs = Set(delta.filter { $0.movedToThread != nil }.compactMap(\.turnID))
@@ -2329,26 +2561,33 @@ final class ChatViewModel {
             // update tool calls on held persisted rows (e.g. pairing newly arrived
             // tool results while preserving client-mutated state like feedback),
             // and append any new persisted rows. Still-running live-follow bubbles
-            // are preserved and ordered by creation time (see withLiveFollowBubbles):
-            // dropping them would strand a running turn and dangle its mapping. A
-            // retired follow bubble is already unmapped (see
-            // finalizeLiveFollowBubble), so it is dropped here.
+            // and failed pre-acceptance bubbles are preserved and ordered by
+            // creation time (see withLiveFollowBubbles).
             var merged = Self.removingMovedTurns(
                 messages.filter { !$0.id.hasPrefix("local_") },
                 markedIn: rendered
             ).map { Self.reconcilingToolCalls(in: $0, with: renderedByID[$0.id]) }
             let existingIDs = Set(merged.map(\.id))
             merged.append(contentsOf: renderedAll.filter { !existingIDs.contains($0.id) })
-            replaceMessagesPreservingPagedBackWindow(withLiveFollowBubbles(merged))
+            replaceMessagesPreservingPagedBackWindow(
+                withLiveFollowBubbles(merged, conversationID: id, runningTurnIDs: runningIDs)
+            )
             let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
             await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
             persistedMessagesConversationID = id
             lastAppliedHistoryFetchSeq = max(lastAppliedHistoryFetchSeq, fetchSeq)
+            guard deltaPage.reachedEnd else {
+                // Pagination broke out early while `has_more_after` remained true
+                // (stalled/repeated anchor). Return `false` so callers do not
+                // advance `highestAppliedSeq` or acknowledge an incomplete merge.
+                return false
+            }
             errorMessage = nil
             recordAdvisorySuccess(operation: .messagesMerge)
+            return true
         } catch {
             guard !Self.isCancellation(error) else {
-                return
+                return false
             }
             if userInitiated {
                 handleUserReadFailure(
@@ -2362,41 +2601,49 @@ final class ChatViewModel {
                     operation: .messagesMerge,
                     conversationID: id,
                     error: error,
-                    retry: { [weak self] in await self?.mergeNewMessages(conversationID: id, userInitiated: false) }
+                    retry: { [weak self] in _ = await self?.mergeNewMessages(conversationID: id, userInitiated: false) }
                 )
             }
             errorReporter.report(error, component: "Chat.mergeMessages")
+            return false
         }
     }
 
-    /// Page through all persisted messages newer than `after`. Also surfaces the
-    /// server's `active_turns` from the last page so the incremental path can
-    /// reattach to a turn discovered mid-reconnect. `active_turns` reflects current
-    /// server state, so the final page's list is the authoritative snapshot.
+    /// Page through all persisted messages newer than `afterID` / `after`. Also
+    /// surfaces the server's `active_turns` from the last page so the incremental
+    /// path can reattach to a turn discovered mid-reconnect.
     private func fetchMessages(
         conversationID id: String,
-        after: Date
-    ) async throws -> (messages: [ChatBackendMessage], activeTurns: [ChatActiveTurnInfo]) {
-        var collected: [ChatBackendMessage] = []
-        var cursor = after
-        while true {
-            let page = try await apiClient.getMessagesPage(
-                conversationID: id,
-                after: cursor,
-                limit: Self.messageDeltaPageSize
-            )
-            collected.append(contentsOf: page.messages)
-            guard page.hasMoreAfter, let last = page.messages.last else {
-                return (collected, page.activeTurns)
-            }
-            cursor = last.timestamp
-        }
+        afterID: Int?,
+        after: Date?
+    ) async throws -> ChatAPIClient.MessagesDeltaPage {
+        try await apiClient.fetchMessages(
+            conversationID: id,
+            afterID: afterID,
+            after: after,
+            pageSize: Self.messageDeltaPageSize
+        )
     }
 
-    /// Timestamp of the newest persisted (server-backed) message currently held,
-    /// or nil if only local placeholders are present.
-    private func latestPersistedTimestamp() -> Date? {
-        messages.filter { $0.id.hasPrefix("msg_") }.map(\.createdAt).max()
+    /// Highest persisted backend message `internal_id` currently held for
+    /// `conversationID`, or nil if `persistedBackendMessages` belongs to another
+    /// conversation or has no integer IDs yet.
+    private func newestLoadedPersistedMessageID(for conversationID: String) -> Int? {
+        guard persistedMessagesConversationID == conversationID else {
+            return nil
+        }
+        return persistedBackendMessages.compactMap { Int($0.internalID) }.max()
+    }
+
+    /// Timestamp of the newest persisted (server-backed) message currently held
+    /// for `conversationID`, or nil if `persistedMessagesConversationID` does not
+    /// match or only local placeholders are present.
+    private func latestPersistedTimestamp(for conversationID: String) -> Date? {
+        guard persistedMessagesConversationID == conversationID else {
+            return nil
+        }
+        return persistedBackendMessages.map(\.timestamp).max()
+            ?? messages.filter { $0.id.hasPrefix("msg_") }.map(\.createdAt).max()
     }
 
     private func recordAppliedSeq(_ seq: Int) {
@@ -2933,7 +3180,8 @@ final class ChatViewModel {
     private func sendDraft(
         fallbackFromSteer: Bool,
         routedPrompt: String? = nil,
-        anchorMessageID: Int? = nil
+        anchorMessageID: Int? = nil,
+        conflictSteerHopsUsed: Int = 0
     ) async -> Bool {
         let isRouted = routedPrompt != nil
         let submittedDraftText = routedPrompt ?? draftText
@@ -2991,92 +3239,14 @@ final class ChatViewModel {
             // startNewConversation clears the composer; restore the captured
             // prompt so the recursive send still has it.
             draftText = prompt
-            return await sendDraft(fallbackFromSteer: fallbackFromSteer)
+            return await sendDraft(
+                fallbackFromSteer: fallbackFromSteer,
+                conflictSteerHopsUsed: conflictSteerHopsUsed
+            )
         }
 
-        // The preflight below is a network round trip made before the message
-        // appears, so the composer needs a state for it. A nested call (the
-        // steer fallback) runs under the outer call's submission.
-        let ownsSubmission = !isRouted && !isSubmittingDraft
-        if ownsSubmission {
-            submittingDraftConversationID = id
-        }
-        defer {
-            // A send started since in another conversation owns the state now.
-            if ownsSubmission, submittingDraftConversationID == id {
-                submittingDraftConversationID = nil
-            }
-        }
-
-        // A missing local session is not proof that the conversation is idle: a
-        // background/foreground handover or a stream teardown can lose the local
-        // handle while the durable turn keeps running. Ask the authoritative
-        // messages endpoint before starting a rival turn. A failed lookup is not
-        // fatal — the turn-start endpoint's 409 response is the race-safe backstop.
-        if !hadActiveTurnAtSubmission, !opensGeneratedLaunchDraft {
-            syncBreadcrumb("Chat.sendStep", ["step": "preflight_started", "conversation_id": id])
-            do {
-                let response = try await apiClient.getMessagesPage(
-                    conversationID: id,
-                    after: nil,
-                    limit: 1,
-                    timeout: Self.sendPreflightTimeoutSeconds,
-                    timedOperation: "send_preflight"
-                )
-                syncBreadcrumb("Chat.sendStep", ["step": "preflight_finished", "conversation_id": id])
-                guard conversationID == id else {
-                    return false
-                }
-                // The preflight introduced an await into submission. Never send
-                // the captured text if the user edited the composer meanwhile;
-                // leave the newer draft untouched for their next tap.
-                guard isRouted || (draftText == submittedDraftText
-                    && draftAttachments == submittedDraftAttachments)
-                else {
-                    return false
-                }
-                if let runningTurn = response.activeTurns
-                    .filter({ $0.status == "running" })
-                    .max(by: { $0.startedAt < $1.startedAt }) {
-                    if isRouted {
-                        knownRunningTurnIDs.insert(runningTurn.turnID)
-                        return false
-                    }
-                    reportTurnHandleRecovery(
-                        source: "active_turns_preflight",
-                        turnID: runningTurn.turnID
-                    )
-                    return await adoptRunningTurnAndSteer(
-                        turnID: runningTurn.turnID,
-                        conversationID: id
-                    )
-                }
-                if fallbackFromSteer {
-                    reportSteerDegradedToSend(reason: "no_running_server_turn")
-                }
-            } catch {
-                syncBreadcrumb("Chat.sendStep", ["step": "preflight_failed", "conversation_id": id])
-                errorReporter.report(error, component: "Chat.activeTurnLookup")
-                guard conversationID == id,
-                      isRouted || (draftText == submittedDraftText
-                          && draftAttachments == submittedDraftAttachments)
-                else {
-                    return false
-                }
-                if fallbackFromSteer {
-                    reportSteerDegradedToSend(reason: "active_turn_lookup_failed")
-                }
-            }
-        }
-
-        // A concurrent reconciliation may have restored the turn handle while
-        // the preflight was suspended. Prefer that identity over cancelling it
-        // and starting a new turn from a stale idle snapshot.
-        if !hadActiveTurnAtSubmission, activeTurnIdentity != nil {
-            if isRouted {
-                return false
-            }
-            return await sendSteerDraftWithResult()
+        if fallbackFromSteer {
+            reportSteerDegradedToSend(reason: "no_local_running_turn")
         }
 
         cancelStream()
@@ -3153,7 +3323,9 @@ final class ChatViewModel {
             profileID: selectedProfileID,
             modelTier: modelTier,
             previousSummary: previousSummary,
-            streamToken: streamToken
+            streamToken: streamToken,
+            isRouted: isRouted,
+            conflictSteerHopsUsed: conflictSteerHopsUsed
         )
         activeTurnSession = session
         steerErrorMessage = nil
@@ -3454,7 +3626,8 @@ final class ChatViewModel {
                     optimisticPendingByTurnID.removeValue(forKey: turnID)
                     await recoverByReloadingHistory(
                         conversationID: id,
-                        assistantMessageID: assistantMessageID
+                        assistantMessageID: assistantMessageID,
+                        streamToken: streamToken
                     )
                 }
                 finishStreaming(streamToken)
@@ -3640,7 +3813,11 @@ final class ChatViewModel {
                 // (with the reply preview) replaces the held row.
                 optimisticPendingByTurnID.removeValue(forKey: turnID)
                 await refreshRecentConversations()
-                await mergeNewMessages(conversationID: id, userInitiated: false)
+                await mergeNewMessages(
+                    conversationID: id,
+                    userInitiated: false,
+                    allowingStreamToken: streamToken
+                )
                 if status == "cancelled" || status == "failed" || stopRequestedTurnIDs.contains(turnID) {
                     clearRecoverableSteers()
                 } else {
@@ -3670,7 +3847,8 @@ final class ChatViewModel {
                 // is the appropriate non-modal signal.
                 await recoverByReloadingHistory(
                     conversationID: id,
-                    assistantMessageID: assistantMessageID
+                    assistantMessageID: assistantMessageID,
+                    streamToken: streamToken
                 )
             case let .failed(message, error):
                 // A fatal subscribe failure ends this send. Clear any steer the
@@ -3699,11 +3877,12 @@ final class ChatViewModel {
                     )
                 }
             }
-        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID) {
-            // The preflight and POST are necessarily racy: another client can
-            // start a turn between them. Remove the rejected optimistic send,
-            // adopt the server's turn, and steer the captured prompt without
-            // replacing newer input the user typed while the POST was in flight.
+        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID, let steerable) {
+            // Another client already has a running turn in this conversation.
+            // Remove the rejected optimistic send, adopt the server's turn, and
+            // steer when steerable (bounded to 1 conflict→steer→409→resend hop
+            // for legacy servers that omit `steerable`), or preserve the draft
+            // with non-fatal feedback when the running turn cannot be steered.
             guard !isSuspendCancelled(streamToken),
                   !Task.isCancelled,
                   currentStreamToken == streamToken,
@@ -3724,6 +3903,21 @@ final class ChatViewModel {
             activeTurnSession = nil
             currentStreamToken = nil
             streamTask = nil
+            if !steerable {
+                nonSteerableTurnIDs.insert(activeTurnID)
+            }
+            if session.isRouted {
+                rollbackOptimisticSummaryIfUnowned(
+                    conversationID: id, turnID: turnID, to: previousSummary
+                )
+                knownRunningTurnIDs.insert(activeTurnID)
+                _ = adoptRunningTurn(turnID: activeTurnID, conversationID: id)
+                if lastProcessedInitialPrompt == prompt {
+                    lastProcessedInitialPrompt = nil
+                }
+                enqueueHeldRoutedPrompt(prompt, conversationID: id, atFront: true)
+                return
+            }
             prependMissingDraftAttachments(attachments)
             reportTurnHandleRecovery(source: "start_turn_conflict", turnID: activeTurnID)
             guard let activeTurn = adoptRunningTurn(turnID: activeTurnID, conversationID: id) else {
@@ -3741,11 +3935,38 @@ final class ChatViewModel {
                 removeInFlightSteer(pendingSteer)
                 removeAwaitingEchoSteer(pendingSteer)
             }
-            if !(await submitSteerPrompt(prompt, activeTurn: activeTurn)) {
+            if !steerable || session.conflictSteerHopsUsed >= 1 {
+                nonSteerableTurnIDs.insert(activeTurnID)
                 rollbackOptimisticSummaryIfUnowned(
                     conversationID: id, turnID: turnID, to: previousSummary
                 )
                 recoverSteerAsDraft(prompt)
+                for pendingSteer in pendingSteers {
+                    recoverSteerAsDraft(pendingSteer)
+                }
+                steerErrorMessage = Self.nonSteerableTurnMessage
+                return
+            }
+            if prompt.isEmpty {
+                rollbackOptimisticSummaryIfUnowned(
+                    conversationID: id, turnID: turnID, to: previousSummary
+                )
+                steerErrorMessage = "Wait for the running reply to finish before sending attachments."
+                for pendingSteer in pendingSteers {
+                    recoverSteerAsDraft(pendingSteer)
+                }
+                return
+            }
+            let nextConflictHops = session.conflictSteerHopsUsed + 1
+            if !(await submitSteerPrompt(prompt, activeTurn: activeTurn, conflictSteerHopsUsed: nextConflictHops)) {
+                rollbackOptimisticSummaryIfUnowned(
+                    conversationID: id, turnID: turnID, to: previousSummary
+                )
+                // `.notSteerable` already restored the prompt in `handleSteerSubmissionResult`;
+                // only restore here for non-steerable-independent steer failures (e.g. 400/500).
+                if !nonSteerableTurnIDs.contains(activeTurnID) {
+                    recoverSteerAsDraft(prompt)
+                }
             }
             for pendingSteer in pendingSteers {
                 // Each submission yields: history reconciliation or a turn-ended
@@ -3758,7 +3979,15 @@ final class ChatViewModel {
                     }
                     continue
                 }
-                _ = await submitSteerPrompt(pendingSteer, activeTurn: activeTurn)
+                if nonSteerableTurnIDs.contains(activeTurnID) {
+                    recoverSteerAsDraft(pendingSteer)
+                    continue
+                }
+                _ = await submitSteerPrompt(
+                    pendingSteer,
+                    activeTurn: activeTurn,
+                    conflictSteerHopsUsed: nextConflictHops
+                )
             }
             return
         } catch is CancellationError {
@@ -4059,21 +4288,26 @@ final class ChatViewModel {
     /// spurious modal alert for a reply that actually succeeded.
     private func recoverByReloadingHistory(
         conversationID id: String,
-        assistantMessageID: String
+        assistantMessageID: String,
+        streamToken: UUID
     ) async {
         // A retried bubble can be a persisted `msg_` row (a failed send already merged
         // into history), not just a `local_` placeholder. The incremental merge below
-        // keys off `latestPersistedTimestamp()`, so once newer messages exist it would
-        // never refetch this older row we just removed — the bubble would vanish.
-        // Reload the full window in that case so the persisted turn is restored
-        // authoritatively with its final content.
+        // keys off the newest loaded persisted message, so once newer messages exist
+        // it would never refetch this older row we just removed — the bubble would
+        // vanish. Reload the full window in that case so the persisted turn is
+        // restored authoritatively with its final content.
         let wasPersistedBubble = assistantMessageID.hasPrefix("msg_")
         removeLocalAssistantPlaceholder(assistantMessageID)
         await refreshRecentConversations()
         if wasPersistedBubble {
             await loadMessages(conversationID: id, userInitiated: false)
         } else {
-            await mergeNewMessages(conversationID: id, userInitiated: false)
+            await mergeNewMessages(
+                conversationID: id,
+                userInitiated: false,
+                allowingStreamToken: streamToken
+            )
         }
     }
 
@@ -4098,6 +4332,7 @@ final class ChatViewModel {
                 stopAfterRegistrationByTurnID.removeValue(forKey: turnID)
                 stopRequestedTurnIDs.remove(turnID)
                 pendingSteersByTurnID[turnID] = nil
+                nonSteerableTurnIDs.remove(turnID)
             }
             activeTurnSession = nil
             remotePendingSteers.removeAll()
@@ -4163,7 +4398,16 @@ final class ChatViewModel {
     }
 
     @discardableResult
-    private func submitSteerPrompt(_ prompt: String, activeTurn: ActiveChatTurn) async -> Bool {
+    private func submitSteerPrompt(
+        _ prompt: String,
+        activeTurn: ActiveChatTurn,
+        conflictSteerHopsUsed: Int = 0
+    ) async -> Bool {
+        if nonSteerableTurnIDs.contains(activeTurn.turnID) {
+            recoverSteerAsDraft(prompt)
+            steerErrorMessage = Self.nonSteerableTurnMessage
+            return false
+        }
         guard !hasPendingSteer(prompt) else {
             return true
         }
@@ -4174,11 +4418,18 @@ final class ChatViewModel {
         }
         do {
             let result = try await requestSteerWithRetry(activeTurn, prompt: prompt)
-            await handleSteerSubmissionResult(result, prompt: prompt, activeTurn: activeTurn)
-            if case .error = result {
+            await handleSteerSubmissionResult(
+                result,
+                prompt: prompt,
+                activeTurn: activeTurn,
+                conflictSteerHopsUsed: conflictSteerHopsUsed
+            )
+            switch result {
+            case .error, .notSteerable:
                 return false
+            case .accepted, .finished:
+                return true
             }
-            return true
         } catch {
             removeInFlightSteer(prompt)
             removeAwaitingEchoSteer(prompt)
@@ -4186,35 +4437,6 @@ final class ChatViewModel {
             errorReporter.report(error, component: "Chat.steerTurn")
             return false
         }
-    }
-
-    /// Adopt a server-reported running turn when the local session handle was
-    /// lost, restore steer/stop mode, ensure its follow stream is attached, and
-    /// deliver either a recovered prompt or the current composer text as a steer.
-    /// Attachments remain in the composer because steering is text-only; they
-    /// become visible again when the recovered turn ends.
-    @discardableResult
-    private func adoptRunningTurnAndSteer(
-        turnID: String,
-        conversationID: String,
-        recoveredPrompt: String? = nil
-    ) async -> Bool {
-        guard let activeTurn = adoptRunningTurn(
-            turnID: turnID,
-            conversationID: conversationID
-        ) else {
-            return false
-        }
-        let prompt = (recoveredPrompt ?? draftText).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
-            steerErrorMessage = "Wait for the running reply to finish before sending attachments."
-            return false
-        }
-        let submitted = await submitSteerPrompt(prompt, activeTurn: activeTurn)
-        if recoveredPrompt != nil, !submitted {
-            recoverSteerAsDraft(prompt)
-        }
-        return submitted
     }
 
     private func adoptRunningTurn(
@@ -4265,7 +4487,8 @@ final class ChatViewModel {
     private func handleSteerSubmissionResult(
         _ result: SteerSubmissionResult,
         prompt: String,
-        activeTurn: ActiveChatTurn
+        activeTurn: ActiveChatTurn,
+        conflictSteerHopsUsed: Int = 0
     ) async {
         let isCurrentTurn = activeTurnIdentity == activeTurn
         let isSameConversation = conversationID == activeTurn.conversationID
@@ -4286,6 +4509,10 @@ final class ChatViewModel {
                     clearComposerIfMatching(prompt)
                 case .finished, .error:
                     recoverSteerAsDraft(prompt)
+                case .notSteerable(let detail):
+                    nonSteerableTurnIDs.insert(activeTurn.turnID)
+                    recoverSteerAsDraft(prompt)
+                    steerErrorMessage = (detail?.isEmpty == false ? detail : nil) ?? Self.nonSteerableTurnMessage
                 }
             } else {
                 clearComposerIfMatching(prompt)
@@ -4303,7 +4530,7 @@ final class ChatViewModel {
                     return
                 }
                 clearComposerIfMatching(prompt)
-                queuedFollowUpSteers.append(prompt)
+                enqueueFollowUpSteer(prompt, conflictSteerHopsUsed: conflictSteerHopsUsed)
                 await sendNextQueuedFollowUpSteerIfReady()
             } else {
                 // Clear the composer as soon as the steer is accepted (matching
@@ -4326,11 +4553,19 @@ final class ChatViewModel {
                 return
             }
             clearComposerIfMatching(prompt)
-            queuedFollowUpSteers.append(prompt)
+            enqueueFollowUpSteer(prompt, conflictSteerHopsUsed: conflictSteerHopsUsed)
             if reattachedRunningTurnID == activeTurn.turnID {
                 clearReattachedSession()
             } else {
                 await sendNextQueuedFollowUpSteerIfReady()
+            }
+        case .notSteerable(let detail):
+            removeInFlightSteer(prompt)
+            removeAwaitingEchoSteer(prompt)
+            nonSteerableTurnIDs.insert(activeTurn.turnID)
+            if isCurrentTurn || isSameConversation {
+                recoverSteerAsDraft(prompt)
+                steerErrorMessage = (detail?.isEmpty == false ? detail : nil) ?? Self.nonSteerableTurnMessage
             }
         case .error:
             removeInFlightSteer(prompt)
@@ -4345,9 +4580,20 @@ final class ChatViewModel {
         }
     }
 
+    private func enqueueFollowUpSteer(_ prompt: String, conflictSteerHopsUsed: Int) {
+        if conflictSteerHopsUsed > 0 {
+            followUpConflictHopsByPrompt[prompt] = max(
+                followUpConflictHopsByPrompt[prompt] ?? 0,
+                conflictSteerHopsUsed
+            )
+        }
+        queuedFollowUpSteers.append(prompt)
+    }
+
     private enum SteerSubmissionResult {
         case accepted
         case finished
+        case notSteerable(String?)
         case error
     }
 
@@ -4405,7 +4651,8 @@ final class ChatViewModel {
 
     private func requestSteerWithRetry(
         _ activeTurn: ActiveChatTurn,
-        prompt: String
+        prompt: String,
+        inputID: String = UUID().uuidString
     ) async throws -> SteerSubmissionResult {
         let attempts = 5
         var lastWasNotFound = false
@@ -4415,11 +4662,16 @@ final class ChatViewModel {
                 _ = try await apiClient.steerTurn(
                     turnID: activeTurn.turnID,
                     conversationID: activeTurn.conversationID,
-                    prompt: prompt
+                    prompt: prompt,
+                    inputID: inputID
                 )
                 return .accepted
             } catch let error as ChatAPIError {
                 switch error {
+                case .turnNotSteerable(let detail):
+                    return .notSteerable(detail)
+                case .turnNotRunning:
+                    return hadAmbiguousFailure ? .error : .finished
                 case .server(let statusCode, _, _) where statusCode == 409:
                     return hadAmbiguousFailure ? .error : .finished
                 case .server(let statusCode, _, _) where statusCode == 404:
@@ -4483,6 +4735,7 @@ final class ChatViewModel {
         inFlightSteers.removeAll()
         awaitingEchoSteers.removeAll()
         queuedFollowUpSteers.removeAll()
+        followUpConflictHopsByPrompt.removeAll()
         remotePendingSteers.removeAll()
     }
 
@@ -4495,6 +4748,7 @@ final class ChatViewModel {
 
     private func markTurnEnded(_ turnID: String, status: String?) {
         endedTurnIDs.insert(turnID)
+        nonSteerableTurnIDs.remove(turnID)
         turnLifecycleEpoch += 1
         turnEndedEpochByTurnID[turnID] = turnLifecycleEpoch
         if let status {
@@ -4586,13 +4840,31 @@ final class ChatViewModel {
             draftText = prompt
             return
         }
+        if existingDraft == prompt {
+            return
+        }
         let existingLines = existingDraft
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard !existingLines.contains(prompt) else {
+        let promptLines = prompt
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !Self.containsLineSubsequence(promptLines, in: existingLines) else {
             return
         }
         draftText += draftText.hasSuffix("\n") ? prompt : "\n\(prompt)"
+    }
+
+    private static func containsLineSubsequence(_ needle: [String], in haystack: [String]) -> Bool {
+        guard !needle.isEmpty, needle.count <= haystack.count else {
+            return false
+        }
+        for start in 0 ... (haystack.count - needle.count)
+            where Array(haystack[start ..< (start + needle.count)]) == needle
+        {
+            return true
+        }
+        return false
     }
 
     @discardableResult
@@ -4705,6 +4977,7 @@ final class ChatViewModel {
             return
         }
         let followUp = queuedFollowUpSteers.removeFirst()
+        let conflictHops = followUpConflictHopsByPrompt.removeValue(forKey: followUp) ?? 0
         let remainingQueuedFollowUps = queuedFollowUpSteers
         queuedFollowUpSteers = []
         clearComposerIfMatching(followUp)
@@ -4712,7 +4985,10 @@ final class ChatViewModel {
         let preservedDraftAttachments = draftAttachments
         draftText = followUp
         draftAttachments = []
-        let submitted = await sendDraft(fallbackFromSteer: false)
+        let submitted = await sendDraft(
+            fallbackFromSteer: false,
+            conflictSteerHopsUsed: conflictHops
+        )
         if submitted, draftText.isEmpty, draftAttachments.isEmpty {
             draftText = preservedDraftText
             draftAttachments = preservedDraftAttachments
@@ -4723,6 +4999,9 @@ final class ChatViewModel {
             draftAttachments = preservedDraftAttachments
         } else {
             prependMissingDraftAttachments(preservedDraftAttachments)
+        }
+        if !submitted, conflictHops > 0 {
+            followUpConflictHopsByPrompt[followUp] = conflictHops
         }
         let unsentFollowUps = submitted ? remainingQueuedFollowUps : [followUp] + remainingQueuedFollowUps
         queuedFollowUpSteers = unsentFollowUps + queuedFollowUpSteers
@@ -4800,6 +5079,8 @@ final class ChatViewModel {
         pendingStopTurnIDs.removeAll()
         stopRequestedTurnIDs.removeAll()
         pendingSteersByTurnID.removeAll()
+        nonSteerableTurnIDs.removeAll()
+        followUpConflictHopsByPrompt.removeAll()
         clearRecoverableSteers()
         flushPendingTextNow()
         if let index = messages.lastIndex(where: { $0.role == .assistant && $0.status == .running }) {
@@ -5298,9 +5579,9 @@ final class ChatViewModel {
     }
 
     /// Whether this conversation is in front of the user: on screen, not
-    /// covered by a sheet, with the app active.
+    /// covered by a sheet or a pushed conversation, with the app active.
     var isInFrontOfUser: Bool {
-        isOnScreen && !isCoveredBySheet && isSceneActive
+        isOnScreen && !isCoveredBySheet && !isCoveredByPushedConversation && isSceneActive
     }
 
     /// Whether a sheet over this conversation's view (the chat switcher)
@@ -5319,7 +5600,7 @@ final class ChatViewModel {
     private var readMarkerInputs: ReadMarkerGate.Inputs {
         ReadMarkerGate.Inputs(
             kind: conversationKind,
-            isOnScreen: isOnScreen && !isCoveredBySheet,
+            isOnScreen: isOnScreen && !isCoveredBySheet && !isCoveredByPushedConversation,
             isSceneActive: isSceneActive,
             isAtLatest: isScrolledToLatest,
             latestPersistedMessageID: nil,
@@ -5464,6 +5745,7 @@ final class ChatViewModel {
             return
         }
         isCoveredByPushedConversation = covered
+        readPositionMayHaveChanged()
         if covered {
             syncCoordinator.cancelFollowStream(reason: .coveredByPushed)
             pausePolling()
@@ -5664,16 +5946,18 @@ final class ChatViewModel {
             // would let the hub treat that turn as delivered (ended_seq <=
             // ack_seq) and suppress its disconnect push.
             if !isSendActivelyStreaming {
-                if let seq = event.seq {
+                let merged = await mergeNewMessages(conversationID: conversationID, userInitiated: false)
+                // Only advance `highestAppliedSeq` and acknowledge once the
+                // history merge actually succeeded for this conversation, so a
+                // transient fetch failure does not suppress server recovery or
+                // advance past unmerged messages.
+                if merged, self.conversationID == conversationID, let seq = event.seq {
                     recordAppliedSeq(seq)
+                    if event.type == .turnEnded {
+                        Task { try? await client.acknowledge(conversationID: conversationID, ackSeq: seq) }
+                    }
                 }
-                await mergeNewMessages(conversationID: conversationID, userInitiated: false)
                 await refreshRecentConversations()
-                // Acknowledge the turn_ended seq so the server marks the reply
-                // delivered and suppresses the disconnect push. Fire-and-forget.
-                if event.type == .turnEnded, let seq = event.seq {
-                    Task { try? await client.acknowledge(conversationID: conversationID, ackSeq: seq) }
-                }
             }
             // Outside the guard above: this device's own turn may have handed work
             // off, and a delivered result clears it.
@@ -5856,6 +6140,10 @@ final class ChatViewModel {
         let lastAppliedSeq: Int?
         /// The server said the turn failed, rather than the connection dropping.
         var reportedByServer = false
+        /// Whether this failed send originated from a routed prompt (deep link,
+        /// App Intent, or suggested response), preserved so retrying it keeps
+        /// routed conflict-holding semantics instead of steering a running turn.
+        var isRouted = false
     }
 
     /// The operation whose failure raised the shared "Chat Error" modal. Each
@@ -6623,7 +6911,8 @@ final class ChatViewModel {
             modelTier: session.modelTier,
             previousSummary: session.previousSummary,
             postAccepted: postAccepted,
-            lastAppliedSeq: lastAppliedSeq
+            lastAppliedSeq: lastAppliedSeq,
+            isRouted: session.isRouted
         )
         errorReporter.report(
             message: message,
@@ -6658,7 +6947,8 @@ final class ChatViewModel {
                 previousSummary: session.previousSummary,
                 postAccepted: true,
                 lastAppliedSeq: session.lastAppliedSeq,
-                reportedByServer: true
+                reportedByServer: true,
+                isRouted: session.isRouted
             )
         }
         errorReporter.report(
@@ -6719,7 +7009,8 @@ final class ChatViewModel {
             modelTier: failed.modelTier,
             previousSummary: failed.previousSummary,
             streamToken: streamToken,
-            lastAppliedSeq: failed.lastAppliedSeq
+            lastAppliedSeq: failed.lastAppliedSeq,
+            isRouted: failed.isRouted
         )
         activeTurnSession = session
         isStreaming = true
@@ -6856,7 +7147,11 @@ final class ChatViewModel {
         switch outcome {
         case .completed:
             completeStream(assistantMessageID: assistantMessageID)
-            await mergeNewMessages(conversationID: id, userInitiated: false)
+            await mergeNewMessages(
+                conversationID: id,
+                userInitiated: false,
+                allowingStreamToken: streamToken
+            )
         case .reloadHistory, .dropped, .interrupted:
             // The resumes are exhausted (or the hub rotated the turn out): the turn
             // has settled, so it is now safe to retire it for the follow loop and
@@ -6864,7 +7159,8 @@ final class ChatViewModel {
             markTurnEnded(turnID, status: nil)
             await recoverByReloadingHistory(
                 conversationID: id,
-                assistantMessageID: assistantMessageID
+                assistantMessageID: assistantMessageID,
+                streamToken: streamToken
             )
         case let .failed(message, error):
             if Self.authStatusForFailure(outcome) != nil && (authFailureIsTerminal || authManager.authRequired) {

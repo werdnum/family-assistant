@@ -300,14 +300,16 @@ struct HomeRootView: View {
         case .showHome, .composeInHome, .sendInHome:
             initialPath = []
         }
-        if !initialPath.isEmpty {
-            model.setCoveredByPushedConversation(true)
-        }
-        _viewModel = State(initialValue: model)
-        _store = State(initialValue: HomeThreadsStore(
+        let initialStore = HomeThreadsStore(
             homeConversationID: homeConversationID,
             apiClient: ChatAPIClient(authManager: authManager)
-        ))
+        )
+        if !initialPath.isEmpty {
+            model.setCoveredByPushedConversation(true)
+            initialStore.isHomeCoveredByPushedConversation = true
+        }
+        _viewModel = State(initialValue: model)
+        _store = State(initialValue: initialStore)
         _path = State(initialValue: initialPath)
     }
 
@@ -413,6 +415,7 @@ struct HomeRootView: View {
         }
         .onChange(of: path.isEmpty) { _, isEmpty in
             viewModel.setCoveredByPushedConversation(!isEmpty)
+            store.isHomeCoveredByPushedConversation = !isEmpty
             if isEmpty {
                 onReturnToRoot()
             }
@@ -1043,9 +1046,9 @@ struct ThreadSwitcherView: View {
                 await runSearch(for: searchQuery)
             }
             .refreshable {
-                async let threads: Void = store.refreshThreads()
+                async let threads: Bool = store.refreshThreads()
                 await store.refreshConversations()
-                await threads
+                _ = await threads
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1069,9 +1072,9 @@ struct ThreadSwitcherView: View {
         }
         .task {
             store.listsConversations = true
-            async let threads: Void = store.refreshThreads()
+            async let threads: Bool = store.refreshThreads()
             await store.refreshConversations()
-            await threads
+            _ = await threads
         }
         .onDisappear {
             store.listsConversations = false

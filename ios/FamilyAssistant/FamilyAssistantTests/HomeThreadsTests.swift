@@ -1008,14 +1008,14 @@ final class HomeThreadsTests: XCTestCase {
     // MARK: - Send feedback
 
     func testSendShowsSendingAtOnceAndTakesOneTapInHome() async throws {
-        try await assertSendShowsSendingWhileItsPreflightRuns(
+        try await assertSendStartsImmediatelyWithoutPreflight(
             role: .home,
             extraJSON: #","conversation_kind":"home""#
         )
     }
 
     func testSendShowsSendingAtOnceAndTakesOneTapInAPushedThread() async throws {
-        try await assertSendShowsSendingWhileItsPreflightRuns(
+        try await assertSendStartsImmediatelyWithoutPreflight(
             role: .pushed,
             extraJSON: """
             ,"latest_user_profile_id":"research","conversation_kind":"thread",
@@ -1025,55 +1025,54 @@ final class HomeThreadsTests: XCTestCase {
     }
 
     func testSendShowsSendingAtOnceAndTakesOneTapStandalone() async throws {
-        try await assertSendShowsSendingWhileItsPreflightRuns(role: .standalone, extraJSON: "")
+        try await assertSendStartsImmediatelyWithoutPreflight(role: .standalone, extraJSON: "")
     }
 
     func testASendStillStartingDoesNotHoldAConversationOpenedMeanwhile() async throws {
-        let preflight = HangingStream()
+        let turnPost = HangingStream()
+        let turnPosts = LockedStrings()
         let preflights = LockedStrings()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
+            if request.httpMethod == "POST", path == "/api/v1/chat/turns" {
+                turnPosts.append(path)
+                return .hangingStream(#"{"detail":"abandoned"}"#, statusCode: 500, controller: turnPost)
+            }
             guard request.httpMethod == "GET", path.hasSuffix("/messages") else {
                 return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
             }
+            if (request.url?.query ?? "").split(separator: "&").contains("limit=1") {
+                preflights.append(path)
+            }
             let id = path.split(separator: "/").dropLast().last.map(String.init) ?? ""
             let page = #"{"conversation_id":"\#(id)","messages":[],"count":0,"total_messages":0}"#
-            guard (request.url?.query ?? "").split(separator: "&").contains("limit=1") else {
-                return .json(page)
-            }
-            preflights.append(path)
-            return .hangingStream(page, controller: preflight)
+            return .json(page)
         }
         let model = makeViewModel(conversationID: "a", role: .standalone)
         await model.selectConversation("a")
         model.draftText = "Hello"
-        let send = Task { await model.sendDraft() }
-        try await waitUntil { preflights.values.count == 1 }
-        XCTAssertTrue(model.isSubmittingDraft)
+        await model.sendDraft()
+        try await waitUntil { turnPosts.values.count == 1 }
+        XCTAssertTrue(preflights.values.isEmpty, "Sends must go directly to POST /turns without a limit=1 preflight.")
+        XCTAssertTrue(model.isStreaming)
 
         await model.selectConversation("b")
         model.draftText = "Other"
 
-        XCTAssertFalse(model.isSubmittingDraft, "The send in progress belongs to the conversation left behind.")
-        // A background catch-up of the newly opened conversation may briefly
-        // hold the composer while it loads; only the other send must not.
-        try await waitUntil { model.canSendDraft }
-        XCTAssertTrue(preflights.values.count == 1 && !model.isSubmittingDraft)
-        preflight.finish()
-        await send.value
+        XCTAssertFalse(model.isStreaming, "The send in progress belongs to the conversation left behind.")
         XCTAssertFalse(model.isSubmittingDraft)
+        try await waitUntil { model.canSendDraft }
+        turnPost.finish()
         XCTAssertTrue(model.messages.isEmpty, "The abandoned send is not shown in the conversation opened since.")
     }
 
-    /// The send path asks the server whether a turn is already running before
-    /// it shows the message. Over a slow network that round trip is the gap in
-    /// which the button looked dead, so hold it open and check what the user
-    /// sees meanwhile, then let the turn fail to start and check it says so.
-    private func assertSendShowsSendingWhileItsPreflightRuns(
+    /// Sends go directly to `POST /turns` without a `/messages?limit=1`
+    /// preflight round trip: the optimistic message appears and streaming
+    /// begins immediately, and a failing start marks the assistant bubble failed.
+    private func assertSendStartsImmediatelyWithoutPreflight(
         role: ChatViewModel.Role,
         extraJSON: String
     ) async throws {
-        let preflight = HangingStream()
         let preflights = LockedStrings()
         let turnPosts = LockedStrings()
         let page = """
@@ -1089,33 +1088,23 @@ final class HomeThreadsTests: XCTestCase {
                 return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
             }
             let query = request.url?.query ?? ""
-            guard query.split(separator: "&").contains("limit=1") else {
-                return .json(page)
+            if query.split(separator: "&").contains("limit=1") {
+                preflights.append(path)
             }
-            preflights.append(path)
-            return .hangingStream(page, controller: preflight)
+            return .json(page)
         }
         let model = makeViewModel(conversationID: "conv", role: role)
         await model.selectConversation("conv")
         model.draftText = "Hello"
         XCTAssertTrue(model.canSendDraft)
 
-        let send = Task { await model.sendDraft() }
-        try await waitUntil { preflights.values.count == 1 }
-
-        XCTAssertTrue(model.isSubmittingDraft, "The composer shows the send in progress.")
-        XCTAssertFalse(model.canSendDraft, "A send in progress takes no second send.")
         await model.sendDraft()
-        XCTAssertEqual(preflights.values.count, 1, "A second tap starts no second send.")
 
-        preflight.finish()
-        await send.value
-
-        XCTAssertFalse(model.isSubmittingDraft)
+        XCTAssertTrue(preflights.values.isEmpty, "No /messages?limit=1 preflight should run before POST /turns.")
         XCTAssertEqual(model.messages.filter { $0.role == .user }.map(\.text), ["Hello"])
         XCTAssertEqual(model.draftText, "")
         try await waitUntil { !model.isStreaming }
-        XCTAssertFalse(turnPosts.values.isEmpty)
+        XCTAssertEqual(turnPosts.values.count, 1)
         let assistant = try XCTUnwrap(model.messages.last { $0.role == .assistant })
         XCTAssertEqual(assistant.status, .failed, "A turn that fails to start says so.")
         XCTAssertNotNil(model.failedSend(for: assistant))
@@ -1853,7 +1842,12 @@ final class HomeThreadsTests: XCTestCase {
             }
             return .json("""
             {"home_conversation_id":"home","threads":[
-              \(self.threadJSON(id: "t-q", state: "waiting", extra: #","one_shot":true,"unread_count":1"#))
+              \(self.threadJSON(
+                  id: "t-q",
+                  state: "waiting",
+                  preview: "Tuesday.",
+                  extra: #","one_shot":true,"unread_count":1,"preview_role":"assistant","latest_visible_message_id":42"#
+              ))
             ]}
             """)
         }
@@ -1874,19 +1868,45 @@ final class HomeThreadsTests: XCTestCase {
             state: .working,
             sourceToolCallID: nil,
             seedRequest: nil,
-            preview: nil,
+            preview: "Tuesday.",
             createdAt: thread.createdAt,
             updatedAt: thread.updatedAt,
             unreadCount: 1,
-            isOneShot: true
+            isOneShot: true,
+            previewRole: .assistant,
+            latestVisibleMessageID: 42
         )
         inFront = true
         await store.answerShown(working)
         XCTAssertTrue(reads.values.isEmpty, "Nothing is read before the answer is there.")
 
+        let noAnswer = ChatThreadSummary(
+            conversationID: thread.conversationID,
+            homeConversationID: thread.homeConversationID,
+            title: thread.title,
+            profileID: thread.profileID,
+            state: .waiting,
+            sourceToolCallID: nil,
+            seedRequest: nil,
+            preview: "User question",
+            createdAt: thread.createdAt,
+            updatedAt: thread.updatedAt,
+            unreadCount: 1,
+            isOneShot: true,
+            previewRole: .user,
+            latestVisibleMessageID: 42
+        )
+        await store.answerShown(noAnswer)
+        XCTAssertTrue(reads.values.isEmpty, "A waiting thread with no assistant quickAnswer must not be marked read.")
+
+        store.isHomeCoveredByPushedConversation = true
+        await store.answerShown(thread)
+        XCTAssertTrue(reads.values.isEmpty, "Must not mark read while Home is covered by a pushed conversation.")
+        store.isHomeCoveredByPushedConversation = false
+
         await store.answerShown(thread)
         XCTAssertEqual(reads.values.count, 1)
-        XCTAssertNil(reads.values.first?["through_message_id"], "Read through the newest message.")
+        XCTAssertEqual(reads.values.first?["through_message_id"] as? Int, 42)
         XCTAssertEqual(store.thread(conversationID: "t-q")?.unreadCount, 0)
     }
 
@@ -3578,6 +3598,282 @@ final class HomeThreadsTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "selectedProfileId")
         HomeAvailability.clear()
     }
+
+    func testThreadSummaryDecodesLatestVisibleMessageIDAndDefaultsNil() throws {
+        let json = """
+        {"home_conversation_id":"home","threads":[
+          \(threadJSON(id: "t1", state: "waiting", preview: "A.", extra: #","preview_role":"assistant","latest_visible_message_id":99"#)),
+          \(threadJSON(id: "t2", state: "waiting", preview: "B.", extra: #","preview_role":"assistant""#))
+        ]}
+        """
+        let decoded = try JSONDecoder.chatDecoder.decode(ChatHomeThreadsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.threads.count, 2)
+        XCTAssertEqual(decoded.threads[0].latestVisibleMessageID, 99)
+        XCTAssertNil(decoded.threads[1].latestVisibleMessageID)
+    }
+
+    func testAnswerShownGuardsLateResponseWhenNewerMessageArrivesInFlight() async throws {
+        let readInFlight = HangingStream()
+        let readStarted = LockedFlag()
+        let newerArrived = LockedFlag()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/conversations/t-q/read" {
+                readStarted.set()
+                return .hangingStream(#"{"conversation_id":"t-q","unread_count":0}"#, controller: readInFlight)
+            }
+            if path == "/api/v1/chat/home/threads" {
+                let latestID = newerArrived.isSet ? 11 : 10
+                let preview = newerArrived.isSet ? "Newer reply" : "Initial answer"
+                return .json("""
+                {"home_conversation_id":"home","threads":[
+                  \(self.threadJSON(
+                      id: "t-q",
+                      state: "waiting",
+                      preview: preview,
+                      extra: #","one_shot":true,"unread_count":1,"preview_role":"assistant","latest_visible_message_id":\#(latestID)"#
+                  ))
+                ]}
+                """)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+        let store = makeStore()
+        store.homeIsInFront = { true }
+        let initialRefreshed = await store.refreshThreads()
+        XCTAssertTrue(initialRefreshed)
+        let initialThread = try XCTUnwrap(store.thread(conversationID: "t-q"))
+        XCTAssertEqual(initialThread.latestVisibleMessageID, 10)
+
+        let markTask = Task { await store.answerShown(initialThread) }
+        try await waitUntil { readStarted.isSet }
+
+        newerArrived.set()
+        let newerRefreshed = await store.refreshThreads()
+        XCTAssertTrue(newerRefreshed)
+        XCTAssertEqual(store.thread(conversationID: "t-q")?.latestVisibleMessageID, 11)
+        XCTAssertEqual(store.thread(conversationID: "t-q")?.unreadCount, 1)
+
+        readInFlight.finish()
+        await markTask.value
+
+        XCTAssertEqual(
+            store.thread(conversationID: "t-q")?.unreadCount,
+            1,
+            "A late mark-read response for message 10 must not zero out unreadCount after message 11 arrived."
+        )
+    }
+
+    func testAnswerShownDrainsNewerMessageRequestedWhilePreviousMarkReadInFlight() async throws {
+        let firstReadInFlight = HangingStream()
+        defer { firstReadInFlight.finish() }
+        let firstReadStarted = LockedFlag()
+        let newerArrived = LockedFlag()
+        let markReadPayloads = LockedPayloads()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/conversations/t-drain/read" {
+                let body = Self.jsonObject(of: request)
+                markReadPayloads.append(body)
+                if markReadPayloads.values.count == 1 {
+                    firstReadStarted.set()
+                    return .hangingStream(#"{"conversation_id":"t-drain","unread_count":0}"#, controller: firstReadInFlight)
+                }
+                return .json(#"{"conversation_id":"t-drain","unread_count":0}"#)
+            }
+            if path == "/api/v1/chat/home/threads" {
+                let latestID = newerArrived.isSet ? 11 : 10
+                let preview = newerArrived.isSet ? "Updated answer" : "Initial answer"
+                return .json("""
+                {"home_conversation_id":"home","threads":[
+                  \(self.threadJSON(
+                      id: "t-drain",
+                      state: "waiting",
+                      preview: preview,
+                      extra: #","one_shot":true,"unread_count":1,"preview_role":"assistant","latest_visible_message_id":\#(latestID)"#
+                  ))
+                ]}
+                """)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+        let store = makeStore()
+        store.homeIsInFront = { true }
+        let initialRefreshed = await store.refreshThreads()
+        XCTAssertTrue(initialRefreshed)
+        let thread10 = try XCTUnwrap(store.thread(conversationID: "t-drain"))
+        XCTAssertEqual(thread10.latestVisibleMessageID, 10)
+
+        let markTask10 = Task { await store.answerShown(thread10) }
+        try await waitUntil { firstReadStarted.isSet }
+
+        newerArrived.set()
+        let newerRefreshed = await store.refreshThreads()
+        XCTAssertTrue(newerRefreshed)
+        let thread11 = try XCTUnwrap(store.thread(conversationID: "t-drain"))
+        XCTAssertEqual(thread11.latestVisibleMessageID, 11)
+        XCTAssertEqual(thread11.unreadCount, 1)
+
+        // Request mark-read for message 11 while message 10's POST is still in flight.
+        let markTask11 = Task { await store.answerShown(thread11) }
+        await Task.yield()
+        XCTAssertEqual(markReadPayloads.values.count, 1)
+
+        // Finishing message 10's POST lets serialized task 11 send mark-read for message 11.
+        firstReadInFlight.finish()
+        await markTask10.value
+        await markTask11.value
+
+        XCTAssertEqual(
+            markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
+            [10, 11],
+            "A newer visible answer requested while a prior mark-read is in flight must be sent once the prior request finishes."
+        )
+        XCTAssertEqual(store.thread(conversationID: "t-drain")?.unreadCount, 0)
+    }
+
+    func testAnswerShownCancellationOfOlderTaskStillMarksNewerVisibleAnswerReadWithoutSubstitutingUnseenSnapshot() async throws {
+        let firstReadInFlight = HangingStream()
+        defer { firstReadInFlight.finish() }
+        let firstReadStarted = LockedFlag()
+        let latestServerMessageID = LockedInt(10)
+        let markReadPayloads = LockedPayloads()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/conversations/t-cancel/read" {
+                let body = Self.jsonObject(of: request)
+                markReadPayloads.append(body)
+                if markReadPayloads.values.count == 1 {
+                    firstReadStarted.set()
+                    return .hangingStream(#"{"conversation_id":"t-cancel","unread_count":0}"#, controller: firstReadInFlight)
+                }
+                return .json(#"{"conversation_id":"t-cancel","unread_count":0}"#)
+            }
+            if path == "/api/v1/chat/home/threads" {
+                let latestID = latestServerMessageID.value
+                return .json("""
+                {"home_conversation_id":"home","threads":[
+                  \(self.threadJSON(
+                      id: "t-cancel",
+                      state: "waiting",
+                      preview: "Answer \(latestID)",
+                      extra: #","one_shot":true,"unread_count":1,"preview_role":"assistant","latest_visible_message_id":\#(latestID)"#
+                  ))
+                ]}
+                """)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let store = makeStore()
+        store.homeIsInFront = { true }
+        let refreshed10 = await store.refreshThreads()
+        XCTAssertTrue(refreshed10)
+        let thread10 = try XCTUnwrap(store.thread(conversationID: "t-cancel"))
+        XCTAssertEqual(thread10.latestVisibleMessageID, 10)
+
+        let markTask10 = Task { await store.answerShown(thread10) }
+        try await waitUntil { firstReadStarted.isSet }
+
+        latestServerMessageID.set(11)
+        let refreshed11 = await store.refreshThreads()
+        XCTAssertTrue(refreshed11)
+        let thread11 = try XCTUnwrap(store.thread(conversationID: "t-cancel"))
+        XCTAssertEqual(thread11.latestVisibleMessageID, 11)
+
+        // Simulate SwiftUI `.task(id:)` cancelling task 10 and immediately starting task 11
+        // before task 10's cancelled POST has finished unwinding.
+        markTask10.cancel()
+        let markTask11 = Task { await store.answerShown(thread11) }
+        await Task.yield()
+
+        // Also advance the store to an unseen message 12 while task 11 is queued behind task 10:
+        // task 11 must still send through_message_id=11 (what was actually visible), not 12!
+        latestServerMessageID.set(12)
+        let refreshed12 = await store.refreshThreads()
+        XCTAssertTrue(refreshed12)
+
+        firstReadInFlight.finish()
+        await markTask10.value
+        await markTask11.value
+
+        XCTAssertEqual(
+            markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
+            [10, 11],
+            "Cancelling task 10 must not drop task 11, and task 11 must send its own visible message ID (11) rather than an unseen store snapshot (12)."
+        )
+        XCTAssertEqual(
+            store.thread(conversationID: "t-cancel")?.unreadCount,
+            1,
+            "Marking message 11 read must not zero unreadCount while unseen message 12 is already in the store."
+        )
+
+        // Now message 12 itself becomes visible -> mark-read sends 12 and clears unreadCount to 0.
+        let thread12 = try XCTUnwrap(store.thread(conversationID: "t-cancel"))
+        await store.answerShown(thread12)
+        XCTAssertEqual(
+            markReadPayloads.values.compactMap { $0["through_message_id"] as? Int },
+            [10, 11, 12]
+        )
+        XCTAssertEqual(store.thread(conversationID: "t-cancel")?.unreadCount, 0)
+    }
+
+    func testWatchTurnEndDefersAckUntilRefreshThreadsSucceeds() async throws {
+        let events = LockedStrings()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            events.append("\(request.httpMethod ?? "GET") \(path)")
+            if path == "/api/v1/chat/conversations/t-watch/stream" {
+                return .text("event: turn_ended\ndata: {\"turn_id\":\"turn-w\",\"seq\":7}\n\n")
+            }
+            if path == "/api/v1/chat/home/threads" {
+                return .json(#"{"detail":"unavailable"}"#, statusCode: 503)
+            }
+            if path == "/api/v1/chat/ack" {
+                return .json("{}")
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let store = makeStore()
+        store.homeIsInFront = { true }
+
+        // First watch: refreshThreads fails -> must NOT acknowledge!
+        store.watchTurnEnd(conversationID: "t-watch", turnID: "turn-w", firstSeq: 0)
+        try await waitUntil { !store.isWatchingTurn(in: "t-watch") }
+        XCTAssertTrue(store.threadsRefreshFailed)
+        XCTAssertFalse(
+            events.values.contains("POST /api/v1/chat/ack"),
+            "Failed thread refresh must not acknowledge turn_ended."
+        )
+
+        // Second watch: refreshThreads succeeds -> acknowledge fires AFTER /home/threads!
+        events.reset()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            events.append("\(request.httpMethod ?? "GET") \(path)")
+            if path == "/api/v1/chat/conversations/t-watch/stream" {
+                return .text("event: turn_ended\ndata: {\"turn_id\":\"turn-w2\",\"seq\":8}\n\n")
+            }
+            if path == "/api/v1/chat/home/threads" {
+                return .json("""
+                {"home_conversation_id":"home","threads":[
+                  \(self.threadJSON(id: "t-watch", state: "waiting", preview: "Done", extra: #","preview_role":"assistant""#))
+                ]}
+                """)
+            }
+            if path == "/api/v1/chat/ack" {
+                return .json("{}")
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        store.watchTurnEnd(conversationID: "t-watch", turnID: "turn-w2", firstSeq: 0)
+        try await waitUntil { !store.isWatchingTurn(in: "t-watch") }
+        let threadsIndex = try XCTUnwrap(events.values.firstIndex(of: "GET /api/v1/chat/home/threads"))
+        let ackIndex = try XCTUnwrap(events.values.firstIndex(of: "POST /api/v1/chat/ack"))
+        XCTAssertLessThan(threadsIndex, ackIndex, "Ack must happen only after refreshThreads succeeds.")
+    }
 }
 
 private final class LockedPayloads: @unchecked Sendable {
@@ -3620,5 +3916,22 @@ private final class LockedStrings: @unchecked Sendable {
 
     func reset() {
         lock.withLock { stored.removeAll() }
+    }
+}
+
+private final class LockedInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Int
+
+    init(_ initial: Int) {
+        stored = initial
+    }
+
+    var value: Int {
+        lock.withLock { stored }
+    }
+
+    func set(_ newValue: Int) {
+        lock.withLock { stored = newValue }
     }
 }

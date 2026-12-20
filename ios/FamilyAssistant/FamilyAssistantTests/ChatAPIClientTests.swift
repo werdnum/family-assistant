@@ -931,8 +931,41 @@ final class ChatAPIClientTests: XCTestCase {
                 attachments: []
             )
             XCTFail("startTurn should expose the running turn from a 409 response")
-        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID) {
+        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID, let steerable) {
             XCTAssertEqual(activeTurnID, "turn-already-running")
+            XCTAssertTrue(steerable, "Missing steerable field should default to true for older backends")
+        }
+    }
+
+    func testStartTurnConflictDecodesSteerableFalse() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "detail": {
+                    "message": "This conversation already has a running turn that cannot be steered.",
+                    "active_turn_id": "turn-non-steerable",
+                    "active_turn_first_seq": 4,
+                    "steerable": false
+                  }
+                }
+                """,
+                statusCode: 409
+            )
+        }
+
+        do {
+            _ = try await makeClient().startTurn(
+                turnID: "turn-rival",
+                prompt: "Change direction",
+                conversationID: "web_conv_conflict",
+                profileID: "default_assistant",
+                attachments: []
+            )
+            XCTFail("startTurn should throw turnAlreadyRunning on 409")
+        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID, let steerable) {
+            XCTAssertEqual(activeTurnID, "turn-non-steerable")
+            XCTAssertFalse(steerable)
         }
     }
 
@@ -977,6 +1010,76 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(payload?["conversation_id"] as? String, "web_conv_steer")
         XCTAssertEqual(payload?["prompt"] as? String, "focus on tomorrow")
         XCTAssertTrue(result.accepted)
+    }
+
+    func testSteerTurnSendsInputIDAndDistinguishes409HeaderCodes() async throws {
+        var payload: [String: Any]?
+        ChatMockBackendURLProtocol.respond { request in
+            payload = try Self.jsonObject(from: request) as? [String: Any]
+            return .json(
+                #"{"turn_id":"turn-steer","conversation_id":"web_conv_steer","accepted":true}"#
+            )
+        }
+        _ = try await makeClient().steerTurn(
+            turnID: "turn-steer",
+            conversationID: "web_conv_steer",
+            prompt: "focus on tomorrow",
+            inputID: "input-uuid-1"
+        )
+        XCTAssertEqual(payload?["input_id"] as? String, "input-uuid-1")
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                #"{"detail":"Turn is running but cannot be steered."}"#,
+                statusCode: 409,
+                headers: ["X-Steer-Error-Code": "turn_not_steerable"]
+            )
+        }
+        do {
+            _ = try await makeClient().steerTurn(
+                turnID: "turn-steer",
+                conversationID: "web_conv_steer",
+                prompt: "focus on tomorrow",
+                inputID: "input-uuid-2"
+            )
+            XCTFail("Expected turnNotSteerable")
+        } catch ChatAPIError.turnNotSteerable(let detail) {
+            XCTAssertEqual(detail, "Turn is running but cannot be steered.")
+        }
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                #"{"detail":"Turn is not running."}"#,
+                statusCode: 409,
+                headers: ["X-Steer-Error-Code": "turn_not_running"]
+            )
+        }
+        do {
+            _ = try await makeClient().steerTurn(
+                turnID: "turn-steer",
+                conversationID: "web_conv_steer",
+                prompt: "focus on tomorrow",
+                inputID: "input-uuid-3"
+            )
+            XCTFail("Expected turnNotRunning")
+        } catch ChatAPIError.turnNotRunning(let detail) {
+            XCTAssertEqual(detail, "Turn is not running.")
+        }
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"detail":"Legacy conflict"}"#, statusCode: 409)
+        }
+        do {
+            _ = try await makeClient().steerTurn(
+                turnID: "turn-steer",
+                conversationID: "web_conv_steer",
+                prompt: "focus on tomorrow"
+            )
+            XCTFail("Expected generic 409 server error when header is absent")
+        } catch ChatAPIError.server(let statusCode, let detail, _) {
+            XCTAssertEqual(statusCode, 409)
+            XCTAssertEqual(detail, "Legacy conflict")
+        }
     }
 
     func testConnectEventsSendsAckSeqAndEventTypeFilter() async throws {
@@ -1085,6 +1188,162 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(queryItems["limit"], "100")
         XCTAssertNotNil(queryItems["after"])
         XCTAssertTrue(queryItems["after"]?.hasPrefix("2023-11-14T") == true)
+    }
+
+    func testGetMessagesPageSendsAfterIDAlongsideAfter() async throws {
+        var queryItems: [String: String] = [:]
+        ChatMockBackendURLProtocol.respond { request in
+            queryItems = Self.queryItems(from: request)
+            return .json(
+                #"{"conversation_id":"web_conv_after_id","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+            )
+        }
+
+        let after = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try await makeClient().getMessagesPage(
+            conversationID: "web_conv_after_id",
+            afterID: 42,
+            after: after,
+            limit: 100
+        )
+
+        XCTAssertEqual(queryItems["after_id"], "42")
+        XCTAssertEqual(queryItems["limit"], "100")
+        XCTAssertNotNil(queryItems["after"])
+    }
+
+    func testFetchMessagesAdvancesAfterIDAndBreaksOnRepeatedAnchorOrDuplicatePage() async throws {
+        var requests: [[String: String]] = []
+        ChatMockBackendURLProtocol.respond { request in
+            let items = Self.queryItems(from: request)
+            requests.append(items)
+            switch requests.count {
+            case 1:
+                // Same timestamp across messages, advancing by internal_id.
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_page",
+                      "messages":[
+                        {"internal_id":11,"role":"user","content":"A","timestamp":"2026-06-08T12:00:00Z"},
+                        {"internal_id":12,"role":"assistant","content":"B","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":2,"total_messages":4,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            case 2:
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_page",
+                      "messages":[
+                        {"internal_id":13,"role":"user","content":"C","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":4,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            default:
+                // Simulated legacy/buggy server returning already-seen rows with has_more_after=true.
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_page",
+                      "messages":[
+                        {"internal_id":13,"role":"user","content":"C","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":4,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            }
+        }
+
+        let after = Date(timeIntervalSince1970: 1_780_920_000)
+        let page = try await makeClient().fetchMessages(
+            conversationID: "web_conv_page",
+            afterID: 10,
+            after: after,
+            pageSize: 2
+        )
+
+        XCTAssertEqual(page.messages.map(\.internalID), ["11", "12", "13"])
+        XCTAssertFalse(page.reachedEnd, "Breaking early while has_more_after=true must report stalled pagination.")
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0]["after_id"], "10")
+        XCTAssertEqual(requests[1]["after_id"], "12")
+        XCTAssertEqual(requests[2]["after_id"], "13")
+        XCTAssertNotNil(requests[0]["after"])
+        XCTAssertNotNil(requests[1]["after"])
+    }
+
+    func testFetchMessagesReportsReachedEndWhenHasMoreAfterIsFalse() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "conversation_id":"web_conv_done",
+                  "messages":[
+                    {"internal_id":14,"role":"assistant","content":"Done","timestamp":"2026-06-08T12:00:05Z"}
+                  ],
+                  "count":1,"total_messages":14,"has_more_before":false,"has_more_after":false
+                }
+                """
+            )
+        }
+
+        let page = try await makeClient().fetchMessages(
+            conversationID: "web_conv_done",
+            afterID: 13,
+            after: nil,
+            pageSize: 10
+        )
+
+        XCTAssertEqual(page.messages.map(\.internalID), ["14"])
+        XCTAssertTrue(page.reachedEnd)
+    }
+
+    func testGetMessagesDecodesActiveTurnSteerableFalseAndDefaultsTrue() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "conversation_id":"web_conv_steerable",
+                  "messages":[],
+                  "count":0,
+                  "total_messages":0,
+                  "has_more_before":false,
+                  "has_more_after":false,
+                  "active_turns":[
+                    {
+                      "turn_id":"turn-steerable-default",
+                      "started_at":"2026-06-08T12:00:00Z",
+                      "latest_seq":1,
+                      "status":"running"
+                    },
+                    {
+                      "turn_id":"turn-not-steerable",
+                      "started_at":"2026-06-08T12:00:01Z",
+                      "latest_seq":2,
+                      "status":"running",
+                      "steerable":false
+                    }
+                  ]
+                }
+                """
+            )
+        }
+
+        let response = try await makeClient().getMessagesPage(
+            conversationID: "web_conv_steerable",
+            after: nil,
+            limit: 100
+        )
+
+        XCTAssertEqual(response.activeTurns.count, 2)
+        XCTAssertTrue(response.activeTurns[0].steerable)
+        XCTAssertFalse(response.activeTurns[1].steerable)
     }
 
     func testGetMessagesDecodesActiveTurns() async throws {
