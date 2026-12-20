@@ -20,7 +20,12 @@ protocol WatchChatAPIService {
         attachments: [ChatAttachment],
         modelTier: String?
     ) async throws -> ChatTurnStart
-    func steerTurn(turnID: String, conversationID: String, prompt: String) async throws -> ChatTurnSteerResult
+    func steerTurn(
+        turnID: String,
+        conversationID: String,
+        prompt: String,
+        inputID: String?
+    ) async throws -> ChatTurnSteerResult
     func cancelTurn(turnID: String, conversationID: String) async throws -> ChatTurnCancelResult
     func subscribeToTurn(
         conversationID: String,
@@ -109,6 +114,7 @@ final class WatchChatViewModel {
 
     @ObservationIgnored private let api: WatchChatAPIService
     @ObservationIgnored private(set) var activeTurnID: String?
+    @ObservationIgnored private var activeTurnSteerable = true
     @ObservationIgnored private var activeStreamID: UUID?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var hasLoadedOnce = false
@@ -327,7 +333,14 @@ final class WatchChatViewModel {
         guard !trimmed.isEmpty, !isSending else { return }
 
         if isStreaming, let activeTurnID, let conversationID = activeConversationID {
-            await steerRunningTurn(prompt: trimmed, turnID: activeTurnID, conversationID: conversationID)
+            if activeTurnSteerable {
+                await steerRunningTurn(prompt: trimmed, turnID: activeTurnID, conversationID: conversationID)
+            } else {
+                if draft.isEmpty {
+                    draft = trimmed
+                }
+                errorMessage = ChatAPIError.turnNotSteerable(detail: nil).localizedDescription
+            }
             return
         }
 
@@ -484,10 +497,19 @@ final class WatchChatViewModel {
                     assistantMessageID: assistantMessageID
                 ).value
             }
-        } catch ChatAPIError.turnAlreadyRunning(let runningTurnID) {
+        } catch ChatAPIError.turnAlreadyRunning(let runningTurnID, let steerable) {
             isSending = false
-            messages.removeAll { $0.id == assistantMessageID }
-            await steerRunningTurn(prompt: prompt, turnID: runningTurnID, conversationID: targetConversationID)
+            if steerable {
+                messages.removeAll { $0.id == assistantMessageID }
+                await steerRunningTurn(prompt: prompt, turnID: runningTurnID, conversationID: targetConversationID)
+            } else {
+                restoreFailedSend(
+                    prompt: prompt,
+                    userMessageID: userMessageID,
+                    assistantMessageID: assistantMessageID,
+                    error: ChatAPIError.turnNotSteerable(detail: nil)
+                )
+            }
             await loadMessages(for: targetConversationID, markRead: true, attachActiveTurns: true)
         } catch {
             isSending = false
@@ -505,7 +527,12 @@ final class WatchChatViewModel {
 
     private func steerRunningTurn(prompt: String, turnID: String, conversationID: String) async {
         do {
-            _ = try await api.steerTurn(turnID: turnID, conversationID: conversationID, prompt: prompt)
+            _ = try await api.steerTurn(
+                turnID: turnID,
+                conversationID: conversationID,
+                prompt: prompt,
+                inputID: UUID().uuidString.lowercased()
+            )
         } catch {
             if !Task.isCancelled {
                 if draft.isEmpty {
@@ -545,7 +572,8 @@ final class WatchChatViewModel {
             conversationID: conversationID,
             turnID: runningTurn.turnID,
             fromSeq: resumeSeq,
-            assistantMessageID: assistantMessageID
+            assistantMessageID: assistantMessageID,
+            steerable: runningTurn.steerable
         )
     }
 
@@ -554,13 +582,15 @@ final class WatchChatViewModel {
         conversationID: String,
         turnID: String,
         fromSeq: Int,
-        assistantMessageID: String
+        assistantMessageID: String,
+        steerable: Bool = true
     ) -> Task<Void, Never> {
         streamTask?.cancel()
         let streamID = UUID()
         activeStreamID = streamID
         isStreaming = true
         activeTurnID = turnID
+        activeTurnSteerable = steerable
         activeToolLabel = nil
 
         let task = Task { @MainActor [weak self] in
@@ -569,6 +599,7 @@ final class WatchChatViewModel {
                 if self.activeStreamID == streamID {
                     self.isStreaming = false
                     self.activeTurnID = nil
+                    self.activeTurnSteerable = true
                     self.activeToolLabel = nil
                     self.activeStreamID = nil
                     self.streamTask = nil
@@ -682,6 +713,7 @@ final class WatchChatViewModel {
             self.markAssistantFinished(messageID: assistantMessageID)
             self.isStreaming = false
             self.activeTurnID = nil
+            self.activeTurnSteerable = true
             self.activeToolLabel = nil
             self.activeStreamID = nil
             self.streamTask = nil
@@ -740,6 +772,7 @@ final class WatchChatViewModel {
         isStreaming = false
         isSending = false
         activeTurnID = nil
+        activeTurnSteerable = true
         activeToolLabel = nil
     }
 

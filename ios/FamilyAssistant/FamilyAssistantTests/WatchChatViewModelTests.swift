@@ -122,7 +122,14 @@ final class WatchChatViewModelTests: XCTestCase {
     func testTurnAlreadyRunningSteersAndReattaches() async {
         let api = FakeWatchChatAPI()
         api.homeResponse = ChatHomeResponse(enabled: false, conversationID: nil)
-        api.startTurnError = ChatAPIError.turnAlreadyRunning(activeTurnID: "running_turn_1")
+        api.startTurnError = ChatAPIError.turnAlreadyRunning(activeTurnID: "running_turn_1", steerable: true)
+        api.streamEvents = [
+            streamEvent(.text, turnID: "running_turn_1", seq: 3, text: "Updated for Friday."),
+            streamEvent(.turnEnded, turnID: "running_turn_1", seq: 4, status: "completed"),
+        ]
+
+        let model = WatchChatViewModel(api: api)
+        await model.openConversation(id: "web_conv_9", title: "Chat", profileID: "default_assistant")
         api.activeTurnsByConversation["web_conv_9"] = [
             [
                 "turn_id": "running_turn_1",
@@ -131,23 +138,80 @@ final class WatchChatViewModelTests: XCTestCase {
                 "status": "running",
             ],
         ]
-        api.streamEvents = [
-            streamEvent(.text, turnID: "running_turn_1", seq: 3, text: "Updated for Friday."),
-            streamEvent(.turnEnded, turnID: "running_turn_1", seq: 4, status: "completed"),
-        ]
-
-        let model = WatchChatViewModel(api: api)
-        await model.openConversation(id: "web_conv_9", title: "Chat", profileID: "default_assistant")
         model.draft = "Actually check Friday instead"
         await model.sendDraft()
         await model.waitForActiveStream()
 
+        XCTAssertEqual(api.startedTurns.count, 1)
         XCTAssertEqual(api.steeredTurns.count, 1)
         XCTAssertEqual(api.steeredTurns.first?.turnID, "running_turn_1")
         XCTAssertEqual(api.steeredTurns.first?.prompt, "Actually check Friday instead")
+        XCTAssertNotNil(api.steeredTurns.first?.inputID)
         XCTAssertEqual(api.subscribeFromSeqs, [3])
         XCTAssertEqual(api.acknowledgedSeqs.first?.seq, 4)
         XCTAssertFalse(model.isStreaming)
+    }
+
+    func testTurnAlreadyRunningNonSteerablePreservesDraftAndReattaches() async {
+        let api = FakeWatchChatAPI()
+        api.homeResponse = ChatHomeResponse(enabled: false, conversationID: nil)
+        api.startTurnError = ChatAPIError.turnAlreadyRunning(activeTurnID: "running_turn_2", steerable: false)
+        api.streamEvents = [
+            streamEvent(.text, turnID: "running_turn_2", seq: 3, text: "Still finishing."),
+            streamEvent(.turnEnded, turnID: "running_turn_2", seq: 4, status: "completed"),
+        ]
+
+        let model = WatchChatViewModel(api: api)
+        await model.openConversation(id: "web_conv_10", title: "Chat", profileID: "default_assistant")
+        api.activeTurnsByConversation["web_conv_10"] = [
+            [
+                "turn_id": "running_turn_2",
+                "started_at": "2026-12-19T10:00:00Z",
+                "latest_seq": 3,
+                "status": "running",
+                "steerable": false,
+            ],
+        ]
+        model.draft = "Follow-up question"
+        await model.sendDraft()
+        await model.waitForActiveStream()
+
+        XCTAssertEqual(api.startedTurns.count, 1)
+        XCTAssertTrue(api.steeredTurns.isEmpty)
+        XCTAssertEqual(model.draft, "Follow-up question")
+        XCTAssertEqual(model.errorMessage, ChatAPIError.turnNotSteerable(detail: nil).localizedDescription)
+        XCTAssertEqual(api.subscribeFromSeqs, [3])
+        XCTAssertEqual(api.acknowledgedSeqs.first?.seq, 4)
+        XCTAssertFalse(model.isStreaming)
+    }
+
+    func testSendingWhileAttachedToNonSteerableTurnPreservesDraft() async {
+        let api = FakeWatchChatAPI()
+        api.homeResponse = ChatHomeResponse(enabled: false, conversationID: nil)
+        api.activeTurnsByConversation["web_conv_11"] = [
+            [
+                "turn_id": "running_turn_3",
+                "started_at": "2026-12-19T10:00:00Z",
+                "latest_seq": 1,
+                "status": "running",
+                "steerable": false,
+            ],
+        ]
+        api.streamEvents = [
+            streamEvent(.text, turnID: "running_turn_3", seq: 1, text: "Working..."),
+            streamEvent(.turnEnded, turnID: "running_turn_3", seq: 2, status: "completed"),
+        ]
+
+        let model = WatchChatViewModel(api: api)
+        await model.openConversation(id: "web_conv_11", title: "Chat", profileID: "default_assistant")
+        model.draft = "Wait a second"
+        await model.sendDraft()
+        await model.waitForActiveStream()
+
+        XCTAssertTrue(api.startedTurns.isEmpty)
+        XCTAssertTrue(api.steeredTurns.isEmpty)
+        XCTAssertEqual(model.draft, "Wait a second")
+        XCTAssertEqual(model.errorMessage, ChatAPIError.turnNotSteerable(detail: nil).localizedDescription)
     }
 
     func testOpeningThreadWithRunningTurnAttachesStreamAndReceivesReply() async {
@@ -419,7 +483,7 @@ private final class FakeWatchChatAPI: WatchChatAPIService {
 
     var getHomeCallCount = 0
     var startedTurns: [(turnID: String, prompt: String, conversationID: String)] = []
-    var steeredTurns: [(turnID: String, conversationID: String, prompt: String)] = []
+    var steeredTurns: [(turnID: String, conversationID: String, prompt: String, inputID: String?)] = []
     var subscribeFromSeqs: [Int] = []
     var acknowledgedSeqs: [(conversationID: String, seq: Int)] = []
     var markedRead: [(conversationID: String, messageID: Int?)] = []
@@ -497,8 +561,13 @@ private final class FakeWatchChatAPI: WatchChatAPIService {
         )
     }
 
-    func steerTurn(turnID: String, conversationID: String, prompt: String) async throws -> ChatTurnSteerResult {
-        steeredTurns.append((turnID, conversationID, prompt))
+    func steerTurn(
+        turnID: String,
+        conversationID: String,
+        prompt: String,
+        inputID: String?
+    ) async throws -> ChatTurnSteerResult {
+        steeredTurns.append((turnID, conversationID, prompt, inputID))
         return ChatTurnSteerResult(turnID: turnID, conversationID: conversationID, accepted: true)
     }
 
