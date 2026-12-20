@@ -3378,7 +3378,7 @@ final class ChatViewModel {
                 turnID: turnID,
                 assistantMessageID: assistantMessageID,
                 lastSeq: &lastSeq
-            )
+            ).outcome
             session.lastAppliedSeq = lastSeq
             // Resume the live token stream across mid-turn drops instead of
             // stranding on the disconnected indicator. The turn keeps running
@@ -3407,9 +3407,13 @@ final class ChatViewModel {
             // (finding F3). One attempt only — a repeated 401 after refresh is a real
             // rejection that latched `authRequired` and must stop the loop.
             var authRefreshAttempted = false
+            var authFailureIsTerminal = false
             if !authRefreshAttempted, Self.authStatusForFailure(outcome) != nil {
                 authRefreshAttempted = true
-                outcome = await resolveAuthFailure(outcome, capturedEpoch: firstSubscribeEpoch)
+                (outcome, authFailureIsTerminal) = await resolveAuthFailure(
+                    outcome,
+                    capturedEpoch: firstSubscribeEpoch
+                )
                 session.lastAppliedSeq = lastSeq
             }
             while outcome == .dropped || outcome == .interrupted {
@@ -3425,9 +3429,8 @@ final class ChatViewModel {
                     }
                 }
                 let seqBeforeResume = lastSeq
-                let resumeStartedAt = Date()
                 let resumeSubscribeEpoch = authManager.authEpoch
-                outcome = await runTurnSubscription(
+                let resumeAttempt = await runTurnSubscription(
                     conversationID: id,
                     fromSeq: lastSeq.map { $0 + 1 } ?? start.firstSeq,
                     ackSeq: lastSeq,
@@ -3435,16 +3438,38 @@ final class ChatViewModel {
                     assistantMessageID: assistantMessageID,
                     lastSeq: &lastSeq
                 )
+                let resumeEndedAt = Date()
+                outcome = resumeAttempt.outcome
                 session.lastAppliedSeq = lastSeq
-                if !authRefreshAttempted, Self.authStatusForFailure(outcome) != nil {
-                    authRefreshAttempted = true
-                    outcome = await resolveAuthFailure(outcome, capturedEpoch: resumeSubscribeEpoch)
+                if Self.authStatusForFailure(outcome) != nil {
+                    if !authRefreshAttempted {
+                        authRefreshAttempted = true
+                        (outcome, authFailureIsTerminal) = await resolveAuthFailure(
+                            outcome,
+                            capturedEpoch: resumeSubscribeEpoch
+                        )
+                    } else {
+                        let rejectedToken: String? = if case .failed(_, let error) = outcome {
+                            (error as? ChatAPIError)?.rejectedAccessToken
+                        } else {
+                            nil
+                        }
+                        if await authManager.sessionEndedAfterRejection(
+                            ownerEpoch: resumeSubscribeEpoch,
+                            rejectedAccessToken: rejectedToken
+                        ) {
+                            authManager.markAuthRequiredIfCurrent(capturedEpoch: resumeSubscribeEpoch)
+                            authFailureIsTerminal = true
+                        }
+                    }
                     session.lastAppliedSeq = lastSeq
                     guard !Task.isCancelled, currentStreamToken == streamToken else {
                         return
                     }
                 }
-                let heldOpen = Date().timeIntervalSince(resumeStartedAt) >= streamResumeLivenessSeconds
+                let heldOpen = resumeAttempt.connectedAt.map {
+                    resumeEndedAt.timeIntervalSince($0) >= streamResumeLivenessSeconds
+                } ?? false
                 if lastSeq != seqBeforeResume || heldOpen {
                     noProgressResumes = 0
                     resumeDelay = liveReconnectInitialDelaySeconds
@@ -3514,7 +3539,7 @@ final class ChatViewModel {
                 // the same steer as a normal draft.
                 clearRecoverableSteers()
                 session.lastAppliedSeq = lastSeq
-                if Self.authStatusForFailure(outcome) != nil {
+                if Self.authStatusForFailure(outcome) != nil && (authFailureIsTerminal || authManager.authRequired) {
                     // A stream 401/403 whose forced refresh was rejected: the auth
                     // layer latched `authRequired`, which drives the re-auth
                     // affordance. Finalize the bubble (no lingering spinner) but
@@ -3669,7 +3694,8 @@ final class ChatViewModel {
     /// unauthorized request (finding F3).
     private static func authStatusForFailure(_ outcome: TurnSubscriptionOutcome) -> Int? {
         guard case .failed(_, let error) = outcome,
-              case ChatAPIError.server(let statusCode, _, _)? = error,
+              let apiError = error as? ChatAPIError,
+              let statusCode = apiError.httpStatusCode,
               statusCode == 401 || statusCode == 403
         else {
             return nil
@@ -3694,18 +3720,27 @@ final class ChatViewModel {
     private func resolveAuthFailure(
         _ outcome: TurnSubscriptionOutcome,
         capturedEpoch: Int
-    ) async -> TurnSubscriptionOutcome {
+    ) async -> (outcome: TurnSubscriptionOutcome, isTerminalAuth: Bool) {
         guard Self.authStatusForFailure(outcome) != nil else {
-            return outcome
+            return (outcome, false)
+        }
+        let rejectedAccessToken: String? = if case .failed(_, let error) = outcome {
+            (error as? ChatAPIError)?.rejectedAccessToken
+        } else {
+            nil
         }
         do {
-            try await authManager.refreshIfNeeded(force: true, ownerEpoch: capturedEpoch)
-            return .dropped
+            try await authManager.refreshIfNeeded(
+                force: true,
+                ownerEpoch: capturedEpoch,
+                rejectedAccessToken: rejectedAccessToken
+            )
+            return (.dropped, false)
         } catch AuthError.authRejected, AuthError.noCredentials {
             authManager.markAuthRequiredIfCurrent(capturedEpoch: capturedEpoch)
-            return outcome
+            return (outcome, true)
         } catch {
-            return outcome
+            return (outcome, false)
         }
     }
 
@@ -3713,7 +3748,9 @@ final class ChatViewModel {
     /// a ``TurnSubscriptionOutcome`` instead of throwing. Only a fatal,
     /// non-recoverable failure (e.g. auth) becomes `.failed`; a dropped or
     /// interrupted connection becomes a recoverable outcome because the durable
-    /// turn keeps running server-side.
+    /// turn keeps running server-side. Also returns `connectedAt` (nil if the
+    /// stream failed before headers arrived) so callers measure stream liveness
+    /// from an established connection, not from pre-connect timeout latency.
     private func runTurnSubscription(
         conversationID id: String,
         fromSeq: Int,
@@ -3721,7 +3758,7 @@ final class ChatViewModel {
         turnID: String,
         assistantMessageID: String,
         lastSeq: inout Int?
-    ) async -> TurnSubscriptionOutcome {
+    ) async -> (outcome: TurnSubscriptionOutcome, connectedAt: Date?) {
         var diagnostics = ChatStreamDiagnostics()
         do {
             let events = try await apiClient.subscribeToTurn(
@@ -3748,7 +3785,7 @@ final class ChatViewModel {
                     diagnostics: diagnostics
                 )
             }
-            return outcome
+            return (outcome, diagnostics.connectedAt)
         } catch is CancellationError {
             reportStreamOutcome(
                 phase: "send-subscribe",
@@ -3757,7 +3794,7 @@ final class ChatViewModel {
                 fromSeq: fromSeq,
                 diagnostics: diagnostics
             )
-            return .interrupted
+            return (.interrupted, diagnostics.connectedAt)
         } catch let error as ChatAPIError {
             let outcome: TurnSubscriptionOutcome
             if case .server(let statusCode, _, _) = error, statusCode == 410 {
@@ -3780,7 +3817,7 @@ final class ChatViewModel {
                 fromSeq: fromSeq,
                 diagnostics: diagnostics
             )
-            return outcome
+            return (outcome, diagnostics.connectedAt)
         } catch {
             // A network drop establishing or reading the stream. The turn is
             // durable, so recover by reloading history.
@@ -3791,7 +3828,7 @@ final class ChatViewModel {
                 fromSeq: fromSeq,
                 diagnostics: diagnostics
             )
-            return .interrupted
+            return (.interrupted, diagnostics.connectedAt)
         }
     }
 
@@ -6007,7 +6044,7 @@ final class ChatViewModel {
             return (urlErrorName(urlError.code), "URLError")
         }
         if let apiError = error as? ChatAPIError {
-            if case .server(let statusCode, _, _) = apiError {
+            if let statusCode = apiError.httpStatusCode {
                 return ("http\(statusCode)", "ChatAPIError")
             }
             return ("validation", "ChatAPIError")
@@ -6502,7 +6539,7 @@ final class ChatViewModel {
             turnID: turnID,
             assistantMessageID: assistantMessageID,
             lastSeq: &lastSeq
-        )
+        ).outcome
         session.lastAppliedSeq = lastSeq
 
         var noProgressResumes = 0
@@ -6510,9 +6547,13 @@ final class ChatViewModel {
         // A stream-GET 401/403 on the reconcile subscribe routes to one forced
         // credential refresh; on success the turn is resumable (finding F3).
         var authRefreshAttempted = false
+        var authFailureIsTerminal = false
         if !authRefreshAttempted, Self.authStatusForFailure(outcome) != nil {
             authRefreshAttempted = true
-            outcome = await resolveAuthFailure(outcome, capturedEpoch: firstSubscribeEpoch)
+            (outcome, authFailureIsTerminal) = await resolveAuthFailure(
+                outcome,
+                capturedEpoch: firstSubscribeEpoch
+            )
             session.lastAppliedSeq = lastSeq
         }
         while outcome == .dropped || outcome == .interrupted {
@@ -6528,9 +6569,8 @@ final class ChatViewModel {
                 }
             }
             let seqBeforeResume = lastSeq
-            let resumeStartedAt = Date()
             let resumeSubscribeEpoch = authManager.authEpoch
-            outcome = await runTurnSubscription(
+            let resumeAttempt = await runTurnSubscription(
                 conversationID: id,
                 fromSeq: lastSeq.map { $0 + 1 } ?? firstSeqFallback,
                 ackSeq: lastSeq,
@@ -6538,16 +6578,38 @@ final class ChatViewModel {
                 assistantMessageID: assistantMessageID,
                 lastSeq: &lastSeq
             )
+            let resumeEndedAt = Date()
+            outcome = resumeAttempt.outcome
             session.lastAppliedSeq = lastSeq
-            if !authRefreshAttempted, Self.authStatusForFailure(outcome) != nil {
-                authRefreshAttempted = true
-                outcome = await resolveAuthFailure(outcome, capturedEpoch: resumeSubscribeEpoch)
+            if Self.authStatusForFailure(outcome) != nil {
+                if !authRefreshAttempted {
+                    authRefreshAttempted = true
+                    (outcome, authFailureIsTerminal) = await resolveAuthFailure(
+                        outcome,
+                        capturedEpoch: resumeSubscribeEpoch
+                    )
+                } else {
+                    let rejectedToken: String? = if case .failed(_, let error) = outcome {
+                        (error as? ChatAPIError)?.rejectedAccessToken
+                    } else {
+                        nil
+                    }
+                    if await authManager.sessionEndedAfterRejection(
+                        ownerEpoch: resumeSubscribeEpoch,
+                        rejectedAccessToken: rejectedToken
+                    ) {
+                        authManager.markAuthRequiredIfCurrent(capturedEpoch: resumeSubscribeEpoch)
+                        authFailureIsTerminal = true
+                    }
+                }
                 session.lastAppliedSeq = lastSeq
                 guard !Task.isCancelled, currentStreamToken == streamToken else {
                     return
                 }
             }
-            let heldOpen = Date().timeIntervalSince(resumeStartedAt) >= streamResumeLivenessSeconds
+            let heldOpen = resumeAttempt.connectedAt.map {
+                resumeEndedAt.timeIntervalSince($0) >= streamResumeLivenessSeconds
+            } ?? false
             if lastSeq != seqBeforeResume || heldOpen {
                 noProgressResumes = 0
                 resumeDelay = liveReconnectInitialDelaySeconds
@@ -6575,7 +6637,7 @@ final class ChatViewModel {
                 assistantMessageID: assistantMessageID
             )
         case let .failed(message, error):
-            if Self.authStatusForFailure(outcome) != nil {
+            if Self.authStatusForFailure(outcome) != nil && (authFailureIsTerminal || authManager.authRequired) {
                 finalizeBubbleAuthRejected(message, assistantMessageID: assistantMessageID)
             } else {
                 presentInlineSendFailure(

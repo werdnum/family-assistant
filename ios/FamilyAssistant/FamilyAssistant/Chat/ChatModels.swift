@@ -2073,10 +2073,12 @@ extension JSONDecoder {
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let value = try container.decode(String.self)
-            if let date = ISO8601DateFormatter.chat.date(from: value) {
+            // Value-type format styles avoid sharing mutable `ISO8601DateFormatter`
+            // instances across concurrent SSE decoding tasks.
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value) {
                 return date
             }
-            if let date = ISO8601DateFormatter.chatWithFractionalSeconds.date(from: value) {
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(value) {
                 return date
             }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(value)")
@@ -2091,20 +2093,6 @@ extension JSONEncoder {
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
-}
-
-private extension ISO8601DateFormatter {
-    static let chat: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
-    static let chatWithFractionalSeconds: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
 }
 
 /// One stretch of a message as it happened: text the assistant wrote, or a run

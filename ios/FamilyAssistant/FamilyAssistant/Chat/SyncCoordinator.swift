@@ -604,12 +604,18 @@ final class SyncCoordinator {
                     // survives a successful refresh is not the session's (see
                     // `AuthManager.sessionEndedAfterRejection`), so it backs off like
                     // any other drop, re-asking the refresh endpoint each time.
-                    if case ChatAPIError.server(let statusCode, _, _) = error,
+                    if let apiError = error as? ChatAPIError,
+                       let statusCode = apiError.httpStatusCode,
                        statusCode == 401 || statusCode == 403 {
+                        let rejectedToken = apiError.rejectedAccessToken
                         if !authRefreshAlreadyAttempted {
                             authRefreshAlreadyAttempted = true
                             do {
-                                try await self.authManager.refreshIfNeeded(force: true, ownerEpoch: loopEpoch)
+                                try await self.authManager.refreshIfNeeded(
+                                    force: true,
+                                    ownerEpoch: loopEpoch,
+                                    rejectedAccessToken: rejectedToken
+                                )
                                 self.reportStreamDisconnect(
                                     channel: "follow",
                                     generation: generation,
@@ -627,7 +633,7 @@ final class SyncCoordinator {
                             }
                         } else if await self.authManager.sessionEndedAfterRejection(
                             ownerEpoch: loopEpoch,
-                            rejectedAccessToken: nil
+                            rejectedAccessToken: rejectedToken
                         ) {
                             self.authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
                             deliberateStop = true
@@ -764,12 +770,18 @@ final class SyncCoordinator {
                     // one coalesced refresh and retry at once on success, otherwise
                     // stop — the delegate has latched `authRequired`. A rejection that
                     // survives a successful refresh backs off like any other drop.
-                    if case ChatAPIError.server(let statusCode, _, _) = error,
+                    if let apiError = error as? ChatAPIError,
+                       let statusCode = apiError.httpStatusCode,
                        statusCode == 401 || statusCode == 403 {
+                        let rejectedToken = apiError.rejectedAccessToken
                         if !authRefreshAlreadyAttempted {
                             authRefreshAlreadyAttempted = true
                             do {
-                                try await self.authManager.refreshIfNeeded(force: true, ownerEpoch: loopEpoch)
+                                try await self.authManager.refreshIfNeeded(
+                                    force: true,
+                                    ownerEpoch: loopEpoch,
+                                    rejectedAccessToken: rejectedToken
+                                )
                                 self.reportStreamDisconnect(
                                     channel: "activity",
                                     generation: generation,
@@ -795,7 +807,7 @@ final class SyncCoordinator {
                             }
                         } else if await self.authManager.sessionEndedAfterRejection(
                             ownerEpoch: loopEpoch,
-                            rejectedAccessToken: nil
+                            rejectedAccessToken: rejectedToken
                         ) {
                             self.authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
                             self.apply(.activityDropped(generation: generation, cleanEOF: false))
@@ -1199,7 +1211,7 @@ final class SyncCoordinator {
             return "cancelled"
         }
         if let apiError = error as? ChatAPIError,
-           case .server(let statusCode, _, _) = apiError {
+           let statusCode = apiError.httpStatusCode {
             switch statusCode {
             case 410: return "http410"
             case 401: return "http401"

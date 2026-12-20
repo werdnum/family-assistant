@@ -5022,6 +5022,133 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
     }
 
+    func testSlowConnectTimeoutsDoNotResetSendStreamResumeBudget() async throws {
+        // A pre-connect failure (e.g. a 504 gateway timeout) never establishes an
+        // SSE stream (`connectedAt == nil`). Setting `streamResumeLivenessSeconds: 0`
+        // tests this deterministically without sleeps: if liveness were measured
+        // from pre-connect start time, any duration >= 0 would reset
+        // `noProgressResumes` and loop forever.
+        let streamRequests = AtomicCounter()
+        var streamedTurnID = "turn-slow-504"
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                streamedTurnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(
+                    #"{"turn_id":"\#(streamedTurnID)","conversation_id":"web_conv_slow_504","first_seq":0}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_slow_504/messages"):
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_slow_504","messages":[{"internal_id":1,"role":"user","content":"Hi","timestamp":"2026-06-08T12:00:00Z"},{"internal_id":2,"role":"assistant","content":"Recovered after 504s","timestamp":"2026-06-08T12:00:01Z"}],"count":2,"total_messages":2,"has_more_before":false,"has_more_after":false}
+                    """
+                )
+            default:
+                if request.httpMethod == "GET", path == "/api/v1/chat/conversations/web_conv_slow_504/stream" {
+                    let query = Self.queryItems(from: request)
+                    guard query["follow"] == "false" else {
+                        return .text("")
+                    }
+                    let attempt = streamRequests.increment()
+                    if attempt > 10 {
+                        return .json(#"{"detail":"unbounded retry loop"}"#, statusCode: 422)
+                    }
+                    return .json(#"{"detail":"gateway timeout"}"#, statusCode: 504)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_slow_504",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001,
+            maxConsecutiveStreamResumes: 2,
+            streamResumeLivenessSeconds: 0
+        )
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        // 1 initial subscribe + 2 no-progress resumes = 3 total attempts, then
+        // gives up and reloads persisted history instead of looping forever.
+        XCTAssertEqual(streamRequests.value, 3)
+        XCTAssertEqual(model.messages.map(\.text), ["Hi", "Recovered after 504s"])
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testSlowConnectTimeoutsDoNotResetFailedSendRecoveryResumeBudget() async throws {
+        // Same liveness guard in `reconcileFailedSend`: with
+        // `streamResumeLivenessSeconds: 0`, pre-connect 504s (`connectedAt == nil`)
+        // must still exhaust `maxConsecutiveStreamResumes` and fall back to history
+        // reload deterministically without fixed sleeps.
+        let sendStreamRequests = AtomicCounter()
+        var streamedTurnID = "turn-reconcile-504"
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                streamedTurnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(
+                    #"{"turn_id":"\#(streamedTurnID)","conversation_id":"web_conv_reconcile_504","first_seq":0}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_reconcile_504/messages"):
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_reconcile_504","messages":[{"internal_id":1,"role":"user","content":"Hi","timestamp":"2026-06-08T12:00:00Z"},{"internal_id":2,"role":"assistant","content":"Recovered on reconcile","timestamp":"2026-06-08T12:00:01Z"}],"count":2,"total_messages":2,"has_more_before":false,"has_more_after":false}
+                    """
+                )
+            default:
+                if request.httpMethod == "GET", path == "/api/v1/chat/conversations/web_conv_reconcile_504/stream" {
+                    let query = Self.queryItems(from: request)
+                    guard query["follow"] == "false" else {
+                        return .text("")
+                    }
+                    let attempt = sendStreamRequests.increment()
+                    if attempt == 1 {
+                        // Trigger an inline postAccepted failed-send state.
+                        return .json(#"{"detail":"unprocessable"}"#, statusCode: 422)
+                    }
+                    if attempt > 10 {
+                        return .json(#"{"detail":"unbounded retry loop"}"#, statusCode: 422)
+                    }
+                    return .json(#"{"detail":"gateway timeout"}"#, statusCode: 504)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_reconcile_504",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001,
+            maxConsecutiveStreamResumes: 2,
+            streamResumeLivenessSeconds: 0
+        )
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        let failedAssistant = try XCTUnwrap(model.messages.last { $0.role == .assistant })
+        let retryPayload = try XCTUnwrap(model.failedSend(for: failedAssistant))
+        XCTAssertTrue(retryPayload.postAccepted)
+
+        await model.retryFailedSend(turnID: retryPayload.turnID)
+        try await waitUntil { !model.isStreaming }
+
+        // 1 initial 422 + 1 reconcile initial subscribe + 2 reconcile resumes = 4.
+        XCTAssertEqual(sendStreamRequests.value, 4)
+        XCTAssertTrue(model.messages.contains { $0.text == "Recovered on reconcile" })
+        XCTAssertNil(model.errorMessage)
+    }
+
     func testSend410ReloadsHistoryWithoutError() async throws {
         // The turn's events rotated out of the hub buffer (410). There is nothing
         // to replay, but the reply is durably persisted — reload history rather
@@ -12330,6 +12457,64 @@ final class ChatViewModelTests: XCTestCase {
             model.messages.contains { $0.text.contains("Recovered") },
             "the turn resumed after the refresh and completed"
         )
+    }
+
+    func testSubscriptionSecond401AfterHonouredRefreshPreservesRetryAffordance() async throws {
+        // When the edge gateway returns 401 transiently (e.g. JWKS fetch blip during
+        // a backend restart), the first 401 refreshes successfully and resumes, and
+        // the second 401 still sees the refresh endpoint honour the session
+        // (`authManager.authRequired == false`). Because auth is NOT terminal, the
+        // failed bubble must preserve the Retry affordance instead of stripping it.
+        seedFreshValidToken()
+        KeychainHelper.save(key: "fa_refresh_token", string: "fresh-refresh-0")
+        let streamAttempts = AtomicCounter()
+        let refreshCount = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                return .json(
+                    #"{"turn_id":"turn-f3-blip","conversation_id":"web_conv_f3_blip","first_seq":0}"#
+                )
+            case ("POST", "/api/auth/refresh"):
+                let count = refreshCount.increment()
+                return .json(
+                    #"{"api_token":"fresh-token-\#(count)","refresh_token":"fresh-refresh-\#(count)","expires_in":7200}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            default:
+                if request.httpMethod == "GET", path.hasSuffix("/stream") {
+                    guard Self.queryItems(from: request)["follow"] == "false" else {
+                        return .text("")
+                    }
+                    _ = streamAttempts.increment()
+                    return .json(#"{"detail":"jwks fetch failed"}"#, statusCode: 401)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_f3_blip",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001
+        )
+        model.activateSyncForTesting()
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        XCTAssertEqual(streamAttempts.value, 2)
+        XCTAssertEqual(refreshCount.value, 2)
+        XCTAssertNotEqual(model.syncPresentation, .authRequired)
+        XCTAssertNil(model.errorMessage)
+        let assistant = try XCTUnwrap(model.messages.last { $0.role == .assistant })
+        let failedSend = try XCTUnwrap(
+            model.failedSend(for: assistant),
+            "a non-terminal second 401 after an honoured refresh must preserve the Retry affordance"
+        )
+        XCTAssertTrue(failedSend.postAccepted)
     }
 
     func testServerFailedTurnRetryAffordanceSurvivesMerge() async throws {

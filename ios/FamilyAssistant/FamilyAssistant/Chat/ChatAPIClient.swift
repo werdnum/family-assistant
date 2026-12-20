@@ -96,6 +96,10 @@ struct ChatAPIClient {
     /// Smaller than a list page: search shows its first page while the rest
     /// waits for scrolling, so the first page is what the person waits for.
     static let conversationSearchPageSize = 50
+    /// Chunk size for batching SSE bytes before feeding ``SSEParser`` when a
+    /// line has no newline yet (e.g. a large single-line JSON tool result).
+    /// Newlines still flush immediately so tokens and heartbeats incur no delay.
+    private nonisolated static let streamReadChunkSize = 4096
     private static let iso8601Formatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -851,18 +855,20 @@ struct ChatAPIClient {
             url: apiURL("/api/v1/chat/activity/stream"),
             method: "GET"
         )
+        let rejectedAccessToken = Self.bearerAccessToken(from: request)
         // auth-wall-stream-chokepoint: validatedStreamResponse sniffs the prefix.
         let (bytes, response) = try await streamSession.bytes(for: request)
         let (initialBytes, iterator) = try await validatedStreamResponse(
             bytes,
-            response: response
+            response: response,
+            rejectedAccessToken: rejectedAccessToken
         )
 
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            let task = Task.detached(priority: .userInitiated) {
                 do {
                     var iterator = iterator
-                    try await streamActivityEvents(
+                    try await Self.streamActivityEvents(
                         initialBytes: initialBytes,
                         iterator: &iterator,
                         continuation: continuation
@@ -878,7 +884,7 @@ struct ChatAPIClient {
         }
     }
 
-    private func streamActivityEvents(
+    private nonisolated static func streamActivityEvents(
         initialBytes: Data,
         iterator: inout URLSession.AsyncBytes.AsyncIterator,
         continuation: AsyncThrowingStream<ChatActivityStreamEvent, Error>.Continuation
@@ -891,40 +897,39 @@ struct ChatAPIClient {
                 awaitingFirstContentByte: &awaitingFirstContentByte
             )
         }
-        var pendingUTF8 = initialBytes
-        if let chunk = String(data: pendingUTF8, encoding: .utf8) {
-            pendingUTF8.removeAll(keepingCapacity: true)
-            for event in parser.append(chunk) {
-                continuation.yield(Self.activityStreamEvent(from: event))
+        if !initialBytes.isEmpty {
+            for event in parser.append(initialBytes) {
+                continuation.yield(activityStreamEvent(from: event))
             }
         }
+        var pendingChunk = Data()
+        pendingChunk.reserveCapacity(streamReadChunkSize)
         while let byte = try await iterator.next() {
             try rejectAuthWallMarkupStart(
                 byte,
                 awaitingFirstContentByte: &awaitingFirstContentByte
             )
-            pendingUTF8.append(byte)
-            guard let chunk = String(data: pendingUTF8, encoding: .utf8) else {
-                continue
-            }
-            pendingUTF8.removeAll(keepingCapacity: true)
-            for event in parser.append(chunk) {
-                continuation.yield(Self.activityStreamEvent(from: event))
+            pendingChunk.append(byte)
+            if byte == UInt8(ascii: "\n") || pendingChunk.count >= streamReadChunkSize {
+                for event in parser.append(pendingChunk) {
+                    continuation.yield(activityStreamEvent(from: event))
+                }
+                pendingChunk.removeAll(keepingCapacity: true)
             }
         }
-        if !pendingUTF8.isEmpty {
-            for event in parser.append(String(decoding: pendingUTF8, as: UTF8.self)) {
-                continuation.yield(Self.activityStreamEvent(from: event))
+        if !pendingChunk.isEmpty {
+            for event in parser.append(pendingChunk) {
+                continuation.yield(activityStreamEvent(from: event))
             }
         }
         for event in parser.flush() {
-            continuation.yield(Self.activityStreamEvent(from: event))
+            continuation.yield(activityStreamEvent(from: event))
         }
     }
 
     /// Preserve decoded control frames as health signals while distinguishing
     /// them from conversation changes that require an authoritative list refresh.
-    private static func activityStreamEvent(from event: ServerSentEvent) -> ChatActivityStreamEvent {
+    private nonisolated static func activityStreamEvent(from event: ServerSentEvent) -> ChatActivityStreamEvent {
         guard event.event == "conversation_activity" else {
             return .control
         }
@@ -1004,6 +1009,7 @@ struct ChatAPIClient {
             throw ChatAPIError.invalidServerURL
         }
         let request = try await authManager.authorizedRequest(url: url, method: "GET")
+        let rejectedAccessToken = Self.bearerAccessToken(from: request)
 
         // Establish and validate the connection before returning the stream.
         // Callers rely on errors surfacing here so reconnect backoff is not reset
@@ -1012,15 +1018,16 @@ struct ChatAPIClient {
         let (bytes, response) = try await streamSession.bytes(for: request)
         let (initialBytes, iterator) = try await validatedStreamResponse(
             bytes,
-            response: response
+            response: response,
+            rejectedAccessToken: rejectedAccessToken
         )
 
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            let task = Task.detached(priority: .userInitiated) {
                 do {
                     var iterator = iterator
                     let parser = SSEParser()
-                    try await streamServerSentEvents(
+                    try await Self.streamServerSentEvents(
                         initialBytes: initialBytes,
                         iterator: &iterator,
                         parser: parser,
@@ -1285,8 +1292,15 @@ struct ChatAPIClient {
             throw AuthError.noCredentials
         }
 
-        let retryRequest = try await authManager.authorizedRequest(url: url, method: "GET")
-        let (retryData, retryResponse) = try await urlSession.dataExpectingJSON(for: retryRequest, authWallError: ChatAPIError.authWall)
+        var retryRequest = try await authManager.authorizedRequest(url: url, method: "GET")
+        if let timeout {
+            retryRequest.timeoutInterval = timeout
+        }
+        let (retryData, retryResponse) = try await urlSession.dataExpectingJSON(
+            for: retryRequest,
+            authWallError: ChatAPIError.authWall,
+            delegate: timingDelegate(operation: timedOperation)
+        )
         try rejectAuthWall(response: retryResponse, data: retryData)
         if (retryResponse as? HTTPURLResponse)?.statusCode == 401 {
             // The refresh endpoint just honoured these credentials, so the session
@@ -1373,7 +1387,7 @@ struct ChatAPIClient {
         return TimeInterval(raw.trimmingCharacters(in: .whitespaces))
     }
 
-    private func streamServerSentEvents(
+    private nonisolated static func streamServerSentEvents(
         initialBytes: Data,
         iterator: inout URLSession.AsyncBytes.AsyncIterator,
         parser: SSEParser,
@@ -1386,29 +1400,28 @@ struct ChatAPIClient {
                 awaitingFirstContentByte: &awaitingFirstContentByte
             )
         }
-        var pendingUTF8 = initialBytes
-        if let chunk = String(data: pendingUTF8, encoding: .utf8) {
-            pendingUTF8.removeAll(keepingCapacity: true)
-            for event in parser.append(chunk) {
+        if !initialBytes.isEmpty {
+            for event in parser.append(initialBytes) {
                 continuation.yield(parser.decode(event))
             }
         }
+        var pendingChunk = Data()
+        pendingChunk.reserveCapacity(streamReadChunkSize)
         while let byte = try await iterator.next() {
             try rejectAuthWallMarkupStart(
                 byte,
                 awaitingFirstContentByte: &awaitingFirstContentByte
             )
-            pendingUTF8.append(byte)
-            guard let chunk = String(data: pendingUTF8, encoding: .utf8) else {
-                continue
-            }
-            pendingUTF8.removeAll(keepingCapacity: true)
-            for event in parser.append(chunk) {
-                continuation.yield(parser.decode(event))
+            pendingChunk.append(byte)
+            if byte == UInt8(ascii: "\n") || pendingChunk.count >= streamReadChunkSize {
+                for event in parser.append(pendingChunk) {
+                    continuation.yield(parser.decode(event))
+                }
+                pendingChunk.removeAll(keepingCapacity: true)
             }
         }
-        if !pendingUTF8.isEmpty {
-            for event in parser.append(String(decoding: pendingUTF8, as: UTF8.self)) {
+        if !pendingChunk.isEmpty {
+            for event in parser.append(pendingChunk) {
                 continuation.yield(parser.decode(event))
             }
         }
@@ -1417,7 +1430,7 @@ struct ChatAPIClient {
         }
     }
 
-    private func rejectAuthWallMarkupStart(
+    private nonisolated static func rejectAuthWallMarkupStart(
         _ byte: UInt8,
         awaitingFirstContentByte: inout Bool
     ) throws {
@@ -1456,7 +1469,8 @@ struct ChatAPIClient {
 
     private func validatedStreamResponse(
         _ bytes: URLSession.AsyncBytes,
-        response: URLResponse
+        response: URLResponse,
+        rejectedAccessToken: String? = nil
     ) async throws -> (Data, URLSession.AsyncBytes.AsyncIterator) {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ChatAPIError.invalidResponse
@@ -1469,7 +1483,17 @@ struct ChatAPIClient {
             // The shared validator sniffs markup before status-driven error
             // handling, so an edge wall cannot be mistaken for an API-token
             // rejection and clear otherwise-valid app credentials.
-            try validate(response: httpResponse, data: errorBody)
+            do {
+                try validate(response: httpResponse, data: errorBody)
+            } catch let ChatAPIError.server(statusCode, detail, _)
+                where statusCode == 401 || statusCode == 403
+            {
+                throw ChatAPIError.streamAuthRejected(
+                    statusCode: statusCode,
+                    detail: detail,
+                    rejectedAccessToken: rejectedAccessToken
+                )
+            }
             throw ChatAPIError.invalidResponse
         }
 
@@ -1992,6 +2016,26 @@ enum ChatAPIError: LocalizedError, Equatable {
     /// header (seconds) when the server attached one — chiefly on a 429 — so the
     /// classifier can honor the server's backoff instead of a hard-coded default.
     case server(statusCode: Int, detail: String?, retryAfter: TimeInterval?)
+    /// An HTTP 401/403 on an SSE stream connect, carrying the bearer token that
+    /// was presented so single-flight refresh avoids redundant POSTs once a
+    /// sibling request has rotated credentials.
+    case streamAuthRejected(statusCode: Int, detail: String?, rejectedAccessToken: String?)
+
+    var httpStatusCode: Int? {
+        switch self {
+        case .server(let statusCode, _, _), .streamAuthRejected(let statusCode, _, _):
+            statusCode
+        default:
+            nil
+        }
+    }
+
+    var rejectedAccessToken: String? {
+        if case .streamAuthRejected(_, _, let token) = self {
+            return token
+        }
+        return nil
+    }
 
     var errorDescription: String? {
         switch self {
@@ -2005,7 +2049,8 @@ enum ChatAPIError: LocalizedError, Equatable {
             message
         case .turnAlreadyRunning:
             "This conversation already has a running turn."
-        case .server(let statusCode, let detail, _):
+        case .server(let statusCode, let detail, _),
+             .streamAuthRejected(let statusCode, let detail, _):
             if let detail, !detail.isEmpty {
                 detail
             } else {

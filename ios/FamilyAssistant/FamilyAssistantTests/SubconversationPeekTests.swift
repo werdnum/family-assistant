@@ -407,4 +407,208 @@ final class SubconversationPeekTests: XCTestCase {
         XCTAssertEqual(vm.messages.last?.text, "Recovered after transient failure.")
         XCTAssertEqual(messagesFetches, 3)
     }
+
+    func testPeekStream401RefreshesTokenAndReconnects() async throws {
+        KeychainHelper.save(key: "fa_refresh_token", string: "peek-refresh-token")
+        let lock = NSLock()
+        var streamAuthHeaders: [String] = []
+        var refreshRequests = 0
+        var messagesFetches = 0
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/auth/refresh" {
+                lock.withLock { refreshRequests += 1 }
+                return .json(#"{"api_token":"rotated-peek-token","refresh_token":"rotated-refresh","expires_in":7200}"#)
+            }
+            if path == "/api/v1/chat/conversations/conv-auth/subconversations/sub-auth/messages" {
+                let fetch = lock.withLock { () -> Int in
+                    messagesFetches += 1
+                    return messagesFetches
+                }
+                let status = fetch == 1 ? "running" : "completed"
+                let activeTurns = fetch == 1
+                    ? #"[{"turn_id":"sub-turn-auth","status":"running","started_at":"2026-11-20T09:00:02Z","first_seq":1,"latest_seq":1}]"#
+                    : "[]"
+                return .json(
+                    """
+                    {
+                      "conversation_id": "conv-auth",
+                      "subconversation_id": "sub-auth",
+                      "delegation": {
+                        "delegation_id": "deleg-auth",
+                        "target_profile_id": "engineer",
+                        "status": "\(status)",
+                        "request_preview": "Check auth",
+                        "created_at": "2026-11-20T09:00:00Z",
+                        "started_at": "2026-11-20T09:00:02Z",
+                        "completed_at": null,
+                        "cancel_requested": false,
+                        "children_total": 0,
+                        "children_finished": 0,
+                        "subconversation_id": "sub-auth"
+                      },
+                      "delegation_error": null,
+                      "request_text": "Check auth",
+                      "child_delegations": [],
+                      "messages": [
+                        {
+                          "internal_id": 30,
+                          "role": "assistant",
+                          "content": "Done after token refresh.",
+                          "timestamp": "2026-11-20T09:00:10Z",
+                          "turn_id": "sub-turn-auth",
+                          "processing_profile_id": "engineer"
+                        }
+                      ],
+                      "count": 1,
+                      "total_messages": 1,
+                      "has_more_before": false,
+                      "has_more_after": false,
+                      "active_turns": \(activeTurns)
+                    }
+                    """
+                )
+            }
+            if path == "/api/v1/chat/conversations/conv-auth/subconversations/sub-auth/stream" {
+                let authHeader = request.value(forHTTPHeaderField: "Authorization") ?? ""
+                let attempt = lock.withLock { () -> Int in
+                    streamAuthHeaders.append(authHeader)
+                    return streamAuthHeaders.count
+                }
+                if attempt == 1 {
+                    return .json(#"{"detail":"expired"}"#, statusCode: 401)
+                }
+                return .text(
+                    """
+                    event: text
+                    data: {"seq":1,"turn_id":"sub-turn-auth","content":"Done after token refresh."}
+
+                    event: turn_ended
+                    data: {"seq":2,"turn_id":"sub-turn-auth","status":"complete"}
+
+                    """
+                )
+            }
+            return .json("{}", statusCode: 404)
+        }
+
+        let auth = makeAuthManager()
+        let client = ChatAPIClient(authManager: auth)
+        let seed = ChatPendingDelegation(
+            delegationID: "deleg-auth",
+            targetProfileID: "engineer",
+            status: "running",
+            requestPreview: "Check auth",
+            createdAt: Date(),
+            subconversationID: "sub-auth"
+        )
+        let vm = SubconversationPeekViewModel(
+            conversationID: "conv-auth",
+            subconversationID: "sub-auth",
+            seedDelegation: seed,
+            authManager: auth,
+            apiClient: client,
+            reconnectBaseDelaySeconds: 0.01
+        )
+
+        vm.start()
+        defer { vm.stop() }
+
+        try await waitUntil { vm.isTerminal && !vm.isListening }
+        XCTAssertEqual(lock.withLock { refreshRequests }, 1)
+        XCTAssertEqual(
+            lock.withLock { streamAuthHeaders },
+            ["Bearer \(apiToken)", "Bearer rotated-peek-token"],
+            "peek stream must refresh and reconnect with the rotated bearer token"
+        )
+        XCTAssertFalse(auth.authRequired)
+        XCTAssertEqual(vm.statusLabel, "Completed")
+    }
+
+    func testPeekStream401WithRejectedRefreshLatchesAuthRequiredAndStops() async throws {
+        KeychainHelper.save(key: "fa_refresh_token", string: "revoked-refresh-token")
+        let lock = NSLock()
+        var streamAttempts = 0
+        var refreshRequests = 0
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/auth/refresh" {
+                lock.withLock { refreshRequests += 1 }
+                return .json(#"{"detail":"revoked"}"#, statusCode: 401)
+            }
+            if path == "/api/v1/chat/conversations/conv-revoked/subconversations/sub-revoked/messages" {
+                return .json(
+                    """
+                    {
+                      "conversation_id": "conv-revoked",
+                      "subconversation_id": "sub-revoked",
+                      "delegation": {
+                        "delegation_id": "deleg-revoked",
+                        "target_profile_id": "engineer",
+                        "status": "running",
+                        "request_preview": "Check revoked",
+                        "created_at": "2026-11-20T09:00:00Z",
+                        "started_at": "2026-11-20T09:00:02Z",
+                        "completed_at": null,
+                        "cancel_requested": false,
+                        "children_total": 0,
+                        "children_finished": 0,
+                        "subconversation_id": "sub-revoked"
+                      },
+                      "delegation_error": null,
+                      "request_text": "Check revoked",
+                      "child_delegations": [],
+                      "messages": [],
+                      "count": 0,
+                      "total_messages": 0,
+                      "has_more_before": false,
+                      "has_more_after": false,
+                      "active_turns": [
+                        {
+                          "turn_id": "sub-turn-revoked",
+                          "status": "running",
+                          "started_at": "2026-11-20T09:00:02Z",
+                          "first_seq": 1,
+                          "latest_seq": 1
+                        }
+                      ]
+                    }
+                    """
+                )
+            }
+            if path == "/api/v1/chat/conversations/conv-revoked/subconversations/sub-revoked/stream" {
+                lock.withLock { streamAttempts += 1 }
+                return .json(#"{"detail":"expired"}"#, statusCode: 401)
+            }
+            return .json("{}", statusCode: 404)
+        }
+
+        let auth = makeAuthManager()
+        let client = ChatAPIClient(authManager: auth)
+        let seed = ChatPendingDelegation(
+            delegationID: "deleg-revoked",
+            targetProfileID: "engineer",
+            status: "running",
+            requestPreview: "Check revoked",
+            createdAt: Date(),
+            subconversationID: "sub-revoked"
+        )
+        let vm = SubconversationPeekViewModel(
+            conversationID: "conv-revoked",
+            subconversationID: "sub-revoked",
+            seedDelegation: seed,
+            authManager: auth,
+            apiClient: client,
+            reconnectBaseDelaySeconds: 10
+        )
+
+        vm.start()
+        defer { vm.stop() }
+
+        try await waitUntil { auth.authRequired && !vm.isListening }
+        XCTAssertEqual(lock.withLock { streamAttempts }, 1)
+        XCTAssertEqual(lock.withLock { refreshRequests }, 1)
+    }
 }

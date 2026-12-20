@@ -1233,6 +1233,122 @@ final class SyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.activityHealth, .connected)
     }
 
+    func testFollowStreamForwardsRejectedAccessTokenOnFirstAndSubsequent401() async {
+        // When another request already rotated the stored token before the follow
+        // stream handles its 401, forwarding the rejected token lets AuthManager
+        // short-circuit without firing a redundant refresh POST — both on the
+        // first forced refresh and on a subsequent rejection via
+        // `sessionEndedAfterRejection`.
+        seedStoredAuth()
+        let authManager = makeAuthManager()
+        let refreshRequests = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            XCTAssertEqual(request.url?.path, "/api/auth/refresh")
+            _ = refreshRequests.increment()
+            return .json(#"{"api_token":"unexpected-refresh","refresh_token":"rotated-refresh","expires_in":7200}"#)
+        }
+        let coordinator = SyncCoordinator(
+            authManager: authManager,
+            pathMonitor: StubPathMonitor(isSatisfied: true),
+            followReconnectInitialDelaySeconds: 0,
+            followReconnectMaxDelaySeconds: 0,
+            reconnectDelay: { _ in await Task.yield() }
+        )
+        let delegate = RecordingSyncStreamDelegate()
+        delegate.followOpenHandler = { openCount in
+            switch openCount {
+            case 1:
+                // Sibling rotated keychain to "token-v2" before this 401 is handled.
+                KeychainHelper.save(key: "fa_api_token", string: "token-v2")
+                throw ChatAPIError.streamAuthRejected(
+                    statusCode: 401,
+                    detail: nil,
+                    rejectedAccessToken: "rejected-api-token"
+                )
+            case 2:
+                // Second consecutive 401 (hits `sessionEndedAfterRejection`) while a
+                // sibling already rotated keychain to "token-v3".
+                KeychainHelper.save(key: "fa_api_token", string: "token-v3")
+                throw ChatAPIError.streamAuthRejected(
+                    statusCode: 401,
+                    detail: nil,
+                    rejectedAccessToken: "token-v2"
+                )
+            default:
+                return AsyncThrowingStream { _ in }
+            }
+        }
+        let connected = expectation(description: "follow stream connected after two stale rejections")
+        connected.expectedFulfillmentCount = 3
+        delegate.onFollowOpen = { connected.fulfill() }
+        coordinator.delegate = delegate
+
+        coordinator.startFollowStream(conversationID: "conv-1")
+        await fulfillment(of: [connected], timeout: 2)
+        coordinator.cancelStreams()
+
+        XCTAssertEqual(
+            refreshRequests.value,
+            0,
+            "forwarding rejectedAccessToken on both first and subsequent 401s avoids redundant refresh POSTs"
+        )
+        XCTAssertFalse(authManager.authRequired)
+    }
+
+    func testActivityStreamForwardsRejectedAccessTokenOnFirstAndSubsequent403() async {
+        seedStoredAuth()
+        let authManager = makeAuthManager()
+        let refreshRequests = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            XCTAssertEqual(request.url?.path, "/api/auth/refresh")
+            _ = refreshRequests.increment()
+            return .json(#"{"api_token":"unexpected-refresh","refresh_token":"rotated-refresh","expires_in":7200}"#)
+        }
+        let coordinator = SyncCoordinator(
+            authManager: authManager,
+            pathMonitor: StubPathMonitor(isSatisfied: true),
+            followReconnectInitialDelaySeconds: 0,
+            followReconnectMaxDelaySeconds: 0,
+            reconnectDelay: { _ in await Task.yield() }
+        )
+        let delegate = RecordingSyncStreamDelegate()
+        delegate.activityOpenHandler = { openCount in
+            switch openCount {
+            case 1:
+                KeychainHelper.save(key: "fa_api_token", string: "token-v2")
+                throw ChatAPIError.streamAuthRejected(
+                    statusCode: 403,
+                    detail: nil,
+                    rejectedAccessToken: "rejected-api-token"
+                )
+            case 2:
+                KeychainHelper.save(key: "fa_api_token", string: "token-v3")
+                throw ChatAPIError.streamAuthRejected(
+                    statusCode: 403,
+                    detail: nil,
+                    rejectedAccessToken: "token-v2"
+                )
+            default:
+                return AsyncThrowingStream { _ in }
+            }
+        }
+        let connected = expectation(description: "activity stream connected after two stale rejections")
+        connected.expectedFulfillmentCount = 3
+        delegate.onActivityOpen = { connected.fulfill() }
+        coordinator.delegate = delegate
+
+        coordinator.startActivityStream()
+        await fulfillment(of: [connected], timeout: 2)
+        coordinator.cancelStreams()
+
+        XCTAssertEqual(
+            refreshRequests.value,
+            0,
+            "forwarding rejectedAccessToken on both first and subsequent 403s avoids redundant refresh POSTs"
+        )
+        XCTAssertFalse(authManager.authRequired)
+    }
+
     private func makeAuthManager() -> AuthManager {
         let authManager = AuthManager()
         authManager.serverURL = serverURL
@@ -1341,6 +1457,7 @@ private final class RecordingSyncStreamDelegate: SyncStreamDelegate {
     var followIterationError: Error?
     var activityIterationError: Error?
     var activityIterationEvents: [ChatActivityStreamEvent] = []
+    var followOpenHandler: ((Int) throws -> AsyncThrowingStream<ChatStreamEvent, Error>)?
     var activityOpenHandler: ((Int) throws -> AsyncThrowingStream<ChatActivityStreamEvent, Error>)?
     /// When > 0, `followOpenError` is thrown only for the first N opens; later opens
     /// fall through to the hang/finish path. Lets a test exercise "401 then a
@@ -1371,6 +1488,9 @@ private final class RecordingSyncStreamDelegate: SyncStreamDelegate {
         onFollowOpen?()
         activeConversationID = conversationID
         lastFollowConversationID = conversationID
+        if let followOpenHandler {
+            return try followOpenHandler(followOpenCount)
+        }
         if let followOpenError, followOpenErrorLimit == 0 || followOpenCount <= followOpenErrorLimit {
             throw followOpenError
         }

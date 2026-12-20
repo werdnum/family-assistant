@@ -67,7 +67,13 @@ struct ChatConfirmationResult: Equatable {
 }
 
 final class SSEParser {
-    private var buffer = ""
+    private static let lf: UInt8 = 0x0A
+    private static let cr: UInt8 = 0x0D
+    private static let maxRetainedBufferCapacity = 65_536
+
+    private var buffer: [UInt8] = []
+    private var pendingCR = false
+    private var previousByteWasLF = false
     // turn_id of the event currently being decoded, threaded into baseEvent so
     // every event carries its owning turn for client-side filtering.
     private var currentTurnID: String?
@@ -75,34 +81,99 @@ final class SSEParser {
     // the highest received seq after processing turn_ended.
     private var currentSeq: Int?
 
-    func append(_ chunk: String) -> [ServerSentEvent] {
-        buffer += chunk
-        // Normalize across the accumulated buffer, not per chunk: with a
-        // byte-at-a-time feed the CR and LF of a CRLF arrive in separate chunks,
-        // so per-chunk replacement never matches. A trailing lone "\r" is left
-        // in the buffer until its following byte arrives.
-        buffer = buffer.replacingOccurrences(of: "\r\n", with: "\n")
-        var events: [ServerSentEvent] = []
+    nonisolated func append(_ data: Data) -> [ServerSentEvent] {
+        data.withUnsafeBytes { rawBuffer in
+            consumeBytes(rawBuffer.bindMemory(to: UInt8.self))
+        }
+    }
 
-        while let range = buffer.range(of: "\n\n") {
-            let rawEvent = String(buffer[..<range.lowerBound])
-            buffer.removeSubrange(buffer.startIndex..<range.upperBound)
-            if let event = parse(rawEvent) {
-                events.append(event)
+    nonisolated func append(_ chunk: String) -> [ServerSentEvent] {
+        var copy = chunk
+        return copy.withUTF8 { bytes in
+            consumeBytes(bytes)
+        }
+    }
+
+    nonisolated func flush() -> [ServerSentEvent] {
+        if pendingCR {
+            buffer.append(Self.cr)
+            pendingCR = false
+            previousByteWasLF = false
+        }
+        guard !buffer.isEmpty else {
+            previousByteWasLF = false
+            return []
+        }
+        let rawEvent = String(decoding: buffer, as: UTF8.self)
+        resetBuffer()
+        guard !rawEvent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+        return parse(rawEvent).map { [$0] } ?? []
+    }
+
+    private func consumeBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> [ServerSentEvent] {
+        var events: [ServerSentEvent] = []
+        var index = 0
+        let count = bytes.count
+
+        while index < count {
+            let byte = bytes[index]
+            if pendingCR {
+                pendingCR = false
+                if byte == Self.lf {
+                    emitOrAppendLF(into: &events)
+                    index += 1
+                    continue
+                }
+                buffer.append(Self.cr)
+                previousByteWasLF = false
             }
+
+            if byte == Self.cr {
+                pendingCR = true
+                index += 1
+                continue
+            }
+
+            if byte == Self.lf {
+                emitOrAppendLF(into: &events)
+                index += 1
+                continue
+            }
+
+            let runStart = index
+            index += 1
+            while index < count && bytes[index] != Self.cr && bytes[index] != Self.lf {
+                index += 1
+            }
+            buffer.append(contentsOf: bytes[runStart..<index])
+            previousByteWasLF = false
         }
 
         return events
     }
 
-    func flush() -> [ServerSentEvent] {
-        guard !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            buffer = ""
-            return []
+    private func emitOrAppendLF(into events: inout [ServerSentEvent]) {
+        if previousByteWasLF {
+            if buffer.last == Self.lf {
+                buffer.removeLast()
+            }
+            let rawEvent = String(decoding: buffer, as: UTF8.self)
+            resetBuffer()
+            if let event = parse(rawEvent) {
+                events.append(event)
+            }
+        } else {
+            buffer.append(Self.lf)
+            previousByteWasLF = true
         }
-        let rawEvent = buffer
-        buffer = ""
-        return parse(rawEvent).map { [$0] } ?? []
+    }
+
+    private func resetBuffer() {
+        let keepCapacity = buffer.capacity <= Self.maxRetainedBufferCapacity
+        buffer.removeAll(keepingCapacity: keepCapacity)
+        previousByteWasLF = false
     }
 
     func decode(_ event: ServerSentEvent) -> ChatStreamEvent {
