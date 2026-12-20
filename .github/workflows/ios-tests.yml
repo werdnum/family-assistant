@@ -54,6 +54,8 @@ jobs:
     # resolved dynamically below rather than hardcoded to a device name.
     runs-on: macos-26
     timeout-minutes: 20
+    outputs:
+      artifact-name: ${{ steps.artifact.outputs.name }}
     defaults:
       run:
         working-directory: ios/FamilyAssistant
@@ -139,10 +141,13 @@ jobs:
           tar -cf - -C "${RUNNER_TEMP}" FamilyAssistant.xctestproducts \
             | gzip -1 > "${RUNNER_TEMP}/ios-test-products.tar.gz"
           ls -lh "${RUNNER_TEMP}/ios-test-products.tar.gz"
+      - name: Set test products artifact name
+        id: artifact
+        run: echo "name=ios-test-products-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - name: Upload test products
         uses: actions/upload-artifact@v7
         with:
-          name: ios-test-products-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.artifact.outputs.name }}
           path: ${{ runner.temp }}/ios-test-products.tar.gz
           retention-days: 1
           compression-level: 0
@@ -179,7 +184,7 @@ jobs:
       - name: Download test products
         uses: actions/download-artifact@v8
         with:
-          name: ios-test-products-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.build-for-testing.outputs.artifact-name }}
           path: ${{ runner.temp }}
       - name: Extract test products
         run: tar -xzf "${RUNNER_TEMP}/ios-test-products.tar.gz" -C "${RUNNER_TEMP}"
@@ -243,7 +248,7 @@ jobs:
       - name: Download test products
         uses: actions/download-artifact@v8
         with:
-          name: ios-test-products-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.build-for-testing.outputs.artifact-name }}
           path: ${{ runner.temp }}
       - name: Extract test products
         run: tar -xzf "${RUNNER_TEMP}/ios-test-products.tar.gz" -C "${RUNNER_TEMP}"
