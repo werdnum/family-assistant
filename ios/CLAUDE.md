@@ -8,7 +8,7 @@ structure notes and `docs/design/ios-*.md` for per-feature designs.
 
 CI (`.github/workflows/ios-tests.yml`) runs on `macos-26` against an iOS Simulator: `watch-build`
 and `build-for-testing` run in parallel (the latter producing a relocatable `.xctestproducts` bundle
-with `-scheme FamilyAssistant` and cached SwiftPM packages), then `unit-tests` and a 4-way
+with `-scheme FamilyAssistant` and cached SwiftPM packages), then `unit-tests` and a 3-way
 dynamically sharded `ui-tests` matrix run `test-without-building` in parallel. Unit tests live in
 `FamilyAssistantTests/`, UI tests in `FamilyAssistantUITests/`.
 

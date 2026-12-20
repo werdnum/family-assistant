@@ -192,9 +192,18 @@ jobs:
             exit 1
           fi
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
-          # Kick off simulator boot asynchronously so it overlaps with artifact
-          # download and extraction below.
+          # Kick off simulator boot asynchronously so it overlaps with checkout,
+          # artifact download, and extraction below.
           xcrun simctl boot "$UDID" || true
+      - name: Checkout code
+        # Source-inspection unit tests (e.g. ChatAPIClientTests reading #filePath)
+        # inspect the checked-out Swift sources at runtime.
+        uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ inputs.main-sha }}
       - name: Download test products
         uses: actions/download-artifact@v8
         with:
@@ -224,17 +233,19 @@ jobs:
           if-no-files-found: ignore
 
   ui-tests:
-    name: ui-tests (${{ matrix.shard }}/4)
+    # 3 UI shards + 1 unit-tests job = 4 concurrent macos-26 runners, fitting
+    # within GitHub's free public-repo macOS concurrency limit with zero queue.
+    name: ui-tests (${{ matrix.shard }}/3)
     needs: build-for-testing
     runs-on: macos-26
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
     env:
       SHARD_INDEX: ${{ matrix.shard }}
-      SHARD_COUNT: 4
+      SHARD_COUNT: 3
     steps:
       - name: Select and start booting iOS simulator
         id: sim
@@ -270,35 +281,39 @@ jobs:
         run: xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
       - name: Enumerate and run UI test shard
         # UI tests drive a full simulator and are subject to launch/render
-        # timeouts when the CI runner is slow. Dynamically shard the enumerated
-        # test identifiers across runners so newly added tests are always covered,
+        # timeouts when the CI runner is slow. Dynamically shard the compiled
+        # XCTest methods across runners (via nm + swift-demangle rather than
+        # `xcodebuild -enumerate-tests`, which takes ~2 min per shard to launch
+        # the runner app an extra time) so newly added tests are always covered,
         # and retry failed tests in-process (up to 3 attempts) so transient
         # simulator flakiness self-heals.
         run: |
           set -euo pipefail
-          xcodebuild test-without-building \
-            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -only-testing:FamilyAssistantUITests \
-            -enumerate-tests \
-            -test-enumeration-style flat \
-            -test-enumeration-format json \
-            -test-enumeration-output-path "${RUNNER_TEMP}/ui-tests.json"
+          UITEST_BIN=$(find "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            -path "*/FamilyAssistantUITests.xctest/FamilyAssistantUITests" -type f | head -n 1)
+          if [ -z "$UITEST_BIN" ]; then
+            echo "Could not locate compiled FamilyAssistantUITests binary" >&2
+            exit 1
+          fi
 
+          nm -U "$UITEST_BIN" | xcrun swift-demangle > "${RUNNER_TEMP}/ui-symbols.txt"
           python3 - <<'PY' > "${RUNNER_TEMP}/shard-tests.txt"
-          import json, os, sys
+          import os, re, sys
 
           shard_index = int(os.environ["SHARD_INDEX"]) - 1
           shard_count = int(os.environ["SHARD_COUNT"])
-          data = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "ui-tests.json")))
-          tests = sorted({
-              entry["identifier"].removesuffix("()")
-              for group in data.get("values", [])
-              for entry in group.get("enabledTests", [])
-              if entry.get("identifier")
-          })
+          pattern = re.compile(
+              r"@objc FamilyAssistantUITests\.([A-Za-z0-9_]+)\.(test[A-Za-z0-9_]+)\("
+              r"(?:completionHandler: [^)]*)?\) (?:throws )?-> \(\)$"
+          )
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "ui-symbols.txt")) as f:
+              tests = sorted({
+                  f"FamilyAssistantUITests/{m.group(1)}/{m.group(2)}"
+                  for line in f
+                  if (m := pattern.search(line.strip()))
+              })
           if not tests:
-              print("No UI tests enumerated from FamilyAssistantUITests", file=sys.stderr)
+              print("No UI tests discovered in FamilyAssistantUITests binary", file=sys.stderr)
               sys.exit(1)
           shard_tests = [t for idx, t in enumerate(tests) if idx % shard_count == shard_index]
           print(f"Shard {shard_index + 1}/{shard_count}: {len(shard_tests)} of {len(tests)} UI tests", file=sys.stderr)
