@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 #if DEBUG
 enum UITestConfiguration {
@@ -35,6 +38,12 @@ enum UITestConfiguration {
         }
 
         guard isEnabled else { return }
+
+        #if canImport(UIKit)
+        MainActor.assumeIsolated {
+            UIView.setAnimationsEnabled(false)
+        }
+        #endif
 
         URLProtocol.registerClass(UITestBackendURLProtocol.self)
         UITestBackendURLProtocol.reset()

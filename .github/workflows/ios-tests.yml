@@ -14,20 +14,49 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  ios-tests:
-    name: ios-tests
+  watch-build:
+    name: watch-build
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ios/FamilyAssistant
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ inputs.main-sha }}
+      - name: Restore SwiftPM package cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/SourcePackages
+          key: ios-spm-${{ hashFiles('ios/FamilyAssistant/FamilyAssistant.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+      - name: Install watchOS platform
+        run: xcodebuild -downloadPlatform watchOS
+      - name: Build watch app and complications
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistantWatch \
+            -destination 'generic/platform=watchOS' \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedDataWatch" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO
+
+  build-for-testing:
+    name: build-for-testing
     # macos-26 (Apple Silicon, Xcode 26.x) is the current GA image. The exact
     # simulator lineup changes with each Xcode release, so the simulator is
     # resolved dynamically below rather than hardcoded to a device name.
     runs-on: macos-26
-    # Headroom over the ~9-minute happy path: the UI step can retry failing
-    # tests up to 3 iterations, which adds wall-clock time on a slow runner.
-    timeout-minutes: 40
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: ios/FamilyAssistant
-    env:
-      DERIVED_DATA: build/DerivedDataCI
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -58,16 +87,13 @@ jobs:
         run: |
           xcodebuild -version
           xcrun simctl list devices available
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/SourcePackages
+          key: ios-spm-${{ hashFiles('ios/FamilyAssistant/FamilyAssistant.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
       - name: Install watchOS platform
         run: xcodebuild -downloadPlatform watchOS
-      - name: Build watch app and complications
-        run: |
-          xcodebuild build \
-            -project FamilyAssistant.xcodeproj \
-            -scheme FamilyAssistantWatch \
-            -destination 'generic/platform=watchOS' \
-            -derivedDataPath "$DERIVED_DATA" \
-            CODE_SIGNING_ALLOWED=NO
       - name: Select iOS simulator
         id: sim
         run: |
@@ -88,56 +114,201 @@ jobs:
             exit 1
           fi
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
-      - name: Boot simulator
-        # Pre-boot and wait for the simulator to be ready before testing. A cold,
-        # lazily-booted simulator makes the first app launch the slowest and most
-        # failure-prone, which is the dominant source of UI-test flakiness here.
-        # `bootstatus -b` boots the device if needed and blocks until it is ready.
-        run: xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
       - name: Build for testing
+        # Building without booting a simulator avoids simulator daemon CPU
+        # contention during compilation. ARCHS=arm64 + ONLY_ACTIVE_ARCH=YES keeps
+        # the embedded watch simulator target from compiling a second x86_64 slice,
+        # and DEBUG_INFORMATION_FORMAT=dwarf skips generating ~50 MB of dSYMs.
         run: |
           set -o pipefail
           xcodebuild build-for-testing \
             -project FamilyAssistant.xcodeproj \
             -scheme FamilyAssistant \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -derivedDataPath "$DERIVED_DATA" \
-            CODE_SIGNING_ALLOWED=NO
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            ARCHS=arm64 \
+            DEBUG_INFORMATION_FORMAT=dwarf
+      - name: Package test products
+        # Preserve internal relative symlinks inside the .xctestproducts bundle
+        # across upload/download by archiving with tar.
+        run: |
+          tar -cf - -C "${RUNNER_TEMP}" FamilyAssistant.xctestproducts \
+            | gzip -1 > "${RUNNER_TEMP}/ios-test-products.tar.gz"
+          ls -lh "${RUNNER_TEMP}/ios-test-products.tar.gz"
+      - name: Upload test products
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-test-products-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ios-test-products.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  unit-tests:
+    name: unit-tests
+    needs: build-for-testing
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Select and start booting iOS simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          candidates = [
+              device
+              for runtime, devs in devices.items()
+              if 'iOS' in runtime
+              for device in devs
+              if device.get('isAvailable') and device['name'].startswith('iPhone')
+          ]
+          print(candidates[0]['udid'] if candidates else '')
+          ")
+          if [ -z "$UDID" ]; then
+            echo "No available iPhone simulator found" >&2
+            exit 1
+          fi
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          # Kick off simulator boot asynchronously so it overlaps with artifact
+          # download and extraction below.
+          xcrun simctl boot "$UDID" || true
+      - name: Download test products
+        uses: actions/download-artifact@v8
+        with:
+          name: ios-test-products-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Extract test products
+        run: tar -xzf "${RUNNER_TEMP}/ios-test-products.tar.gz" -C "${RUNNER_TEMP}"
+      - name: Wait for simulator ready
+        run: xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
       - name: Run unit tests
         # Unit tests are fast and reliable, so they gate the merge strictly with
         # no retries — a unit failure is a real regression, never masked.
         run: |
           set -o pipefail
           xcodebuild test-without-building \
-            -project FamilyAssistant.xcodeproj \
-            -scheme FamilyAssistant \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -derivedDataPath "$DERIVED_DATA" \
             -only-testing:FamilyAssistantTests \
-            -resultBundlePath TestResults-unit.xcresult
-      - name: Run UI tests
-        # UI tests drive a full simulator and are subject to launch/render
-        # timeouts when the CI runner is slow. Retry failed tests in-process
-        # (up to 3 attempts) so transient simulator flakiness self-heals instead
-        # of failing the whole job and forcing a manual re-run.
-        run: |
-          set -o pipefail
-          xcodebuild test-without-building \
-            -project FamilyAssistant.xcodeproj \
-            -scheme FamilyAssistant \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -derivedDataPath "$DERIVED_DATA" \
-            -only-testing:FamilyAssistantUITests \
-            -retry-tests-on-failure \
-            -test-iterations 3 \
-            -resultBundlePath TestResults-ui.xcresult
-      - name: Upload test results
+            -resultBundlePath "${RUNNER_TEMP}/TestResults-unit.xcresult"
+      - name: Upload unit test results
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-test-results-${{ github.run_id }}
-          path: |
-            ios/FamilyAssistant/TestResults-unit.xcresult
-            ios/FamilyAssistant/TestResults-ui.xcresult
+          name: ios-unit-test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/TestResults-unit.xcresult
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
+          if-no-files-found: ignore
+
+  ui-tests:
+    name: ui-tests (${{ matrix.shard }}/4)
+    needs: build-for-testing
+    runs-on: macos-26
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_COUNT: 4
+    steps:
+      - name: Select and start booting iOS simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          candidates = [
+              device
+              for runtime, devs in devices.items()
+              if 'iOS' in runtime
+              for device in devs
+              if device.get('isAvailable') and device['name'].startswith('iPhone')
+          ]
+          print(candidates[0]['udid'] if candidates else '')
+          ")
+          if [ -z "$UDID" ]; then
+            echo "No available iPhone simulator found" >&2
+            exit 1
+          fi
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          # Kick off simulator boot asynchronously so it overlaps with artifact
+          # download and extraction below.
+          xcrun simctl boot "$UDID" || true
+      - name: Download test products
+        uses: actions/download-artifact@v8
+        with:
+          name: ios-test-products-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Extract test products
+        run: tar -xzf "${RUNNER_TEMP}/ios-test-products.tar.gz" -C "${RUNNER_TEMP}"
+      - name: Wait for simulator ready
+        run: xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+      - name: Enumerate and run UI test shard
+        # UI tests drive a full simulator and are subject to launch/render
+        # timeouts when the CI runner is slow. Dynamically shard the enumerated
+        # test identifiers across runners so newly added tests are always covered,
+        # and retry failed tests in-process (up to 3 attempts) so transient
+        # simulator flakiness self-heals.
+        run: |
+          set -euo pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:FamilyAssistantUITests \
+            -enumerate-tests \
+            -test-enumeration-style flat \
+            -test-enumeration-format json \
+            -test-enumeration-output-path "${RUNNER_TEMP}/ui-tests.json"
+
+          python3 - <<'PY' > "${RUNNER_TEMP}/shard-tests.txt"
+          import json, os, sys
+
+          shard_index = int(os.environ["SHARD_INDEX"]) - 1
+          shard_count = int(os.environ["SHARD_COUNT"])
+          data = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "ui-tests.json")))
+          tests = sorted({
+              entry["identifier"].removesuffix("()")
+              for group in data.get("values", [])
+              for entry in group.get("enabledTests", [])
+              if entry.get("identifier")
+          })
+          if not tests:
+              print("No UI tests enumerated from FamilyAssistantUITests", file=sys.stderr)
+              sys.exit(1)
+          shard_tests = [t for idx, t in enumerate(tests) if idx % shard_count == shard_index]
+          print(f"Shard {shard_index + 1}/{shard_count}: {len(shard_tests)} of {len(tests)} UI tests", file=sys.stderr)
+          for t in shard_tests:
+              print(t)
+          PY
+
+          ONLY_TESTING_ARGS=()
+          while IFS= read -r test_id; do
+            [ -n "$test_id" ] && ONLY_TESTING_ARGS+=("-only-testing:${test_id}")
+          done < "${RUNNER_TEMP}/shard-tests.txt"
+
+          if [ "${#ONLY_TESTING_ARGS[@]}" -eq 0 ]; then
+            echo "Shard ${SHARD_INDEX}/${SHARD_COUNT} has no tests to run."
+            exit 0
+          fi
+
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            "${ONLY_TESTING_ARGS[@]}" \
+            -retry-tests-on-failure \
+            -test-iterations 3 \
+            -resultBundlePath "${RUNNER_TEMP}/TestResults-ui-shard-${SHARD_INDEX}.xcresult"
+      - name: Upload UI test shard results
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-ui-test-results-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/TestResults-ui-shard-${{ matrix.shard }}.xcresult
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: ignore

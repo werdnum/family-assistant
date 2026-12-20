@@ -168,7 +168,6 @@ jobs:
             ios:
               - 'ios/**'
               - '.github/workflows/ios-tests.yml'
-              - '.github/workflows/ci-with-devcontainer.yml'
               - '.github/actions/merge-main-for-stacked-pr/**'
   build-ci-container:
     needs: [prepare, detect-changes]
