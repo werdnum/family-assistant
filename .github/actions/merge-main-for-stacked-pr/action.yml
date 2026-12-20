@@ -1,0 +1,48 @@
+name: Merge main into stacked PR checkout
+description: >
+  For stacked pull requests whose base branch is not main, merges origin/main
+  into HEAD so CI builds and tests the combined tree that will land on main.
+inputs:
+  main-sha:
+    description: Optional commit SHA of main to merge (defaults to origin/main)
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Merge main into stacked PR
+      shell: bash
+      env:
+        MAIN_SHA: ${{ inputs.main-sha }}
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE"
+
+        HEAD_SHA=$(git rev-parse HEAD)
+        if [ -f "$(git rev-parse --git-dir)/shallow" ]; then
+          git fetch --no-tags --unshallow origin "$HEAD_SHA" \
+            || git fetch --no-tags --unshallow origin "$GITHUB_REF"
+        fi
+
+        if [ -n "$MAIN_SHA" ]; then
+          git fetch --no-tags origin "$MAIN_SHA"
+          TARGET="$MAIN_SHA"
+        else
+          git fetch --no-tags origin main
+          TARGET="FETCH_HEAD"
+        fi
+
+        if git merge-base --is-ancestor "$TARGET" HEAD; then
+          echo "Stacked PR checkout already includes main ($TARGET)."
+          exit 0
+        fi
+
+        echo "Merging main ($TARGET) into stacked PR checkout (base: ${GITHUB_BASE_REF:-unknown})..."
+        if ! git -c user.name="github-actions[bot]" \
+                 -c user.email="github-actions[bot]@users.noreply.github.com" \
+                 merge --no-edit --no-ff "$TARGET"; then
+          echo "::error::Stacked PR conflicts with main ($TARGET). Rebase the stack onto main (e.g. 'gh stack sync') and push." >&2
+          git merge --abort || true
+          exit 1
+        fi

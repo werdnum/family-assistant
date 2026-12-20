@@ -45,9 +45,20 @@ jobs:
       gemini_client: ${{ steps.filter.outputs.gemini_client }}
       llm_integration: ${{ steps.filter.outputs.llm_integration }}
       ios: ${{ steps.filter.outputs.ios }}
+      main_sha: ${{ steps.main_ref.outputs.sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Resolve main SHA for stacked PRs
+        id: main_ref
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        run: |
+          MAIN_SHA=$(git ls-remote origin refs/heads/main | awk '{print $1}')
+          if [ -z "$MAIN_SHA" ]; then
+            echo "Failed to resolve origin/main SHA" >&2
+            exit 1
+          fi
+          echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
       - name: Detect code changes
         uses: dorny/paths-filter@v4
         id: code_changes
@@ -159,6 +170,7 @@ jobs:
               - 'ios/**'
               - '.github/workflows/ios-tests.yml'
               - '.github/workflows/ci-with-devcontainer.yml'
+              - '.github/actions/merge-main-for-stacked-pr/**'
   build-ci-container:
     needs: [prepare, detect-changes]
     if: needs.detect-changes.outputs.has_code_changes == 'true' || needs.detect-changes.outputs.ast_grep_changes == 'true'
@@ -185,6 +197,11 @@ jobs:
           df -h
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Log in to Container Registry
@@ -251,6 +268,11 @@ jobs:
           df -h
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Log in to Container Registry
@@ -300,6 +322,11 @@ jobs:
           df -h
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Log in to Container Registry
@@ -330,6 +357,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -369,6 +401,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -431,6 +468,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -552,6 +594,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -677,6 +724,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -760,6 +812,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -840,6 +897,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -900,6 +962,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Load CI image
         uses: ./.github/actions/load-ci-image
         with:
@@ -951,11 +1018,17 @@ jobs:
   # alembic heads, which stops the app at startup. This catches a PR whose merge with main has two
   # when CI runs; alembic-heads.yml re-checks open PRs each time main moves.
   alembic-single-head:
+    needs: detect-changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Check alembic has exactly one head
         run: python3 scripts/check_alembic_heads.py tree HEAD
 
@@ -992,6 +1065,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ needs.detect-changes.outputs.main_sha }}
       - name: Run image smoke test
         uses: ./.github/actions/smoke-test-action
         with:
@@ -1003,6 +1081,8 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.ios == 'true'
     uses: ./.github/workflows/ios-tests.yml
+    with:
+      main-sha: ${{ needs.detect-changes.outputs.main_sha }}
 
   # Require all test jobs to pass
   all-tests:

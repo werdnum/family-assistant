@@ -1,6 +1,12 @@
 name: iOS Tests
 on:
   workflow_call:
+    inputs:
+      main-sha:
+        description: Optional commit SHA of main to merge on stacked PRs
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
 concurrency:
   group: ios-tests-${{ github.event.pull_request.number || github.ref }}
@@ -25,6 +31,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+      - name: Merge main into stacked PR checkout
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        uses: ./.github/actions/merge-main-for-stacked-pr
+        with:
+          main-sha: ${{ inputs.main-sha }}
       - name: Check no file imports both SwiftUI and Markdown
         # Markdown.Text and SwiftUI.Text collide, and for a String argument the
         # non-generic Markdown.Text(_:) is the better overload, so Text(someString)
