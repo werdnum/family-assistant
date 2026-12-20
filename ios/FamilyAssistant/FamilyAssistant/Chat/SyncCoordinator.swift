@@ -82,6 +82,12 @@ protocol SyncStreamDelegate: AnyObject {
     /// `authRequired`; no error modal is raised).
     func gateAuthIfNeeded(generation: Int) async throws
 
+    /// Return whether the coordinator should maintain a per-conversation follow
+    /// stream right now. Home returns `false` while covered by a pushed
+    /// conversation so its account-level activity stream stays alive while its
+    /// own follow stream is paused.
+    func shouldRunFollowStream() -> Bool
+
     /// Run the SAME coalesced foreground resync the orchestrator drives, requested
     /// from inside the coordinator on an `NWPathMonitor` unsatisfied→satisfied
     /// recovery (§4.4 "the same resync runs on NWPathMonitor recovery"). Coalesces
@@ -89,6 +95,10 @@ protocol SyncStreamDelegate: AnyObject {
     /// work once. Distinct from `runResync()` (the bare loop restart) — recovery
     /// gets the full snapshot pass, not just a reconnect.
     func runCoalescedResync(reason: SyncCoordinator.RestartReason)
+}
+
+extension SyncStreamDelegate {
+    func shouldRunFollowStream() -> Bool { true }
 }
 
 @MainActor
@@ -148,6 +158,7 @@ final class SyncCoordinator {
         case resyncHandoff
         case initial
         case newConversation
+        case coveredByPushed
     }
 
     enum SyncEvent {
@@ -213,6 +224,7 @@ final class SyncCoordinator {
     private let authManager: AuthManager
     private let reconnectDelay: @MainActor (Double) async -> Void
     private let streamTerminationTimeoutSeconds: Double
+    let requiresActivityStream: Bool
     private let breadcrumb: ChatSyncBreadcrumb?
     /// Seeded with the presentation a freshly-constructed coordinator computes (both
     /// channels `.idle`, nothing else in play), so the first breadcrumb reports a real
@@ -257,6 +269,7 @@ final class SyncCoordinator {
         },
         streamTerminationTimeoutSeconds: Double = 5,
         channelWarningGraceSeconds: Double = 1.5,
+        requiresActivityStream: Bool = true,
         breadcrumb: ChatSyncBreadcrumb? = nil
     ) {
         self.authManager = authManager
@@ -266,6 +279,7 @@ final class SyncCoordinator {
         self.reconnectDelay = reconnectDelay
         self.streamTerminationTimeoutSeconds = streamTerminationTimeoutSeconds
         self.channelWarningGraceSeconds = channelWarningGraceSeconds
+        self.requiresActivityStream = requiresActivityStream
         self.breadcrumb = breadcrumb
     }
 
@@ -376,25 +390,40 @@ final class SyncCoordinator {
         reportPresentationIfChanged()
     }
 
+    /// Whether the coordinator currently has an active follow-stream target.
+    /// A nil delegate is treated conservatively as requiring a follow stream.
+    private var hasActiveFollowTarget: Bool {
+        guard let delegate else {
+            return true
+        }
+        return delegate.currentConversationID() != nil && delegate.shouldRunFollowStream()
+    }
+
     /// Whether the channels relevant to the current selection are fully connected.
-    /// When no conversation is selected only activity health matters; otherwise both
-    /// follow and activity must be connected. A nil delegate is treated as a
-    /// conversation being selected (conservatively require both).
+    /// When `!requiresActivityStream` (pushed threads), only follow health matters.
+    /// When no conversation is selected or follow is paused while covered, only
+    /// activity health matters; otherwise both follow and activity must be connected.
     private var channelsAreLive: Bool {
-        let isNoConversation = delegate != nil && delegate?.currentConversationID() == nil
-        return isNoConversation
-            ? activityHealth == .connected
-            : followHealth == .connected && activityHealth == .connected
+        let needsFollow = hasActiveFollowTarget
+        if !requiresActivityStream {
+            return needsFollow ? followHealth == .connected : true
+        }
+        return needsFollow
+            ? followHealth == .connected && activityHealth == .connected
+            : activityHealth == .connected
     }
 
     /// Whether any channel relevant to the current selection is `.down` (as opposed
     /// to merely `.reconnecting` or not-yet-started `.idle`). Mirrors the selection
     /// logic in `channelsAreLive`.
     private var anyRelevantChannelDown: Bool {
-        let isNoConversation = delegate != nil && delegate?.currentConversationID() == nil
-        return isNoConversation
-            ? activityHealth == .down
-            : followHealth == .down || activityHealth == .down
+        let needsFollow = hasActiveFollowTarget
+        if !requiresActivityStream {
+            return needsFollow ? followHealth == .down : false
+        }
+        return needsFollow
+            ? followHealth == .down || activityHealth == .down
+            : activityHealth == .down
     }
 
     /// True while an immediate-precedence presentation state (background, auth,
@@ -700,6 +729,9 @@ final class SyncCoordinator {
     /// (Re)start the account-global activity stream. Owns the same capped-backoff
     /// reconnect loop; list refresh on connect and on every ping is delegated.
     func startActivityStream(reason: RestartReason = .initial) {
+        guard requiresActivityStream else {
+            return
+        }
         // Same generation hole as `startFollowStream`: a replaced activity task's
         // in-flight callbacks would still pass the check and let a stale signal ack
         // into the new stream. Bump the activity generation so the replacement owns
@@ -883,16 +915,27 @@ final class SyncCoordinator {
         reportPresentationIfChanged()
     }
 
-    /// Cancel both owned streams (deinit / logout).
-    func cancelStreams(reason: RestartReason = .authRequired) {
+    /// Cancel both owned streams (deinit / logout / background).
+    /// Pass `bumpGenerations: false` when the caller (e.g. `apply(.backgrounded)`)
+    /// has already bumped channel generations for this transition so the
+    /// generation counter increments once cleanly.
+    func cancelStreams(reason: RestartReason = .authRequired, bumpGenerations: Bool = true) {
         if followTask != nil {
-            bumpFollowGeneration(reason: reason)
+            if bumpGenerations {
+                bumpFollowGeneration(reason: reason)
+            } else {
+                reportStreamRestart(channel: "follow", reason: reason, generation: followGeneration)
+            }
             if followHealth == .connected {
                 followHealth = .reconnecting
             }
         }
         if activityTask != nil {
-            bumpActivityGeneration(reason: reason)
+            if bumpGenerations {
+                bumpActivityGeneration(reason: reason)
+            } else {
+                reportStreamRestart(channel: "activity", reason: reason, generation: activityGeneration)
+            }
             if activityHealth == .connected {
                 activityHealth = .reconnecting
             }
@@ -969,10 +1012,14 @@ final class SyncCoordinator {
 
         let reason = pendingResyncRestartReason ?? .resyncHandoff
         pendingResyncRestartReason = nil
-        if let conversationID = delegate?.currentConversationID() {
+        if let conversationID = delegate?.currentConversationID(),
+           delegate?.shouldRunFollowStream() ?? true
+        {
             startFollowStream(conversationID: conversationID, reason: reason)
         }
-        startActivityStream(reason: reason)
+        if requiresActivityStream {
+            startActivityStream(reason: reason)
+        }
     }
     @discardableResult
     func apply(_ event: SyncEvent) -> [SyncEffect] {
@@ -992,16 +1039,19 @@ final class SyncCoordinator {
         case .backgrounded:
             lifecycle = .background
             cameFromBackground = true
-            // On a real background: stop scheduling advisory work (bump BOTH channel
-            // generations so the per-channel fences reject any late events from the
-            // streams we tear down), suspend the in-flight send through the
-            // dedicated path (preserving its ActiveTurnSession), and cancel the
-            // advisory follow/activity streams (push notifications take over
+            // On a real background: stop scheduling advisory work (bump channel
+            // generations once so the per-channel fences reject any late events
+            // from the streams we tear down), suspend the in-flight send through
+            // the dedicated path (preserving its ActiveTurnSession), and cancel
+            // the advisory follow/activity streams (push notifications take over
             // delivery). See design 4.3.
-            // Bump silently here (fencing only); the `.cancelStreams` effect below
-            // emits the single, correctly-labeled `background` restart breadcrumb.
+            // Bump silently here (fencing only); the `.cancelStreams` effect
+            // passes `bumpGenerations: false` and emits the single, correctly-
+            // labeled `background` restart breadcrumb without double-bumping.
             bumpFollowGeneration()
-            bumpActivityGeneration()
+            if requiresActivityStream {
+                bumpActivityGeneration()
+            }
             return [.suspendSend, .cancelStreams]
 
         case let .reachabilityChanged(reachability):
@@ -1020,25 +1070,28 @@ final class SyncCoordinator {
                 // there would make the recovery wake (which only restarts
                 // non-connected channels) skip both loops and flip presentation back
                 // to `.live` over dead sockets. Offline presentation already wins
-                // while unsatisfied, so marking both healths down here is invisible
-                // now and makes the recovery wake actually restart both loops. Health
+                // while unsatisfied, so marking healths down here is invisible
+                // now and makes the recovery wake actually restart the loops. Health
                 // becomes connected again only via a real follow/activity connect.
                 followHealth = .down
-                activityHealth = .down
+                if requiresActivityStream {
+                    activityHealth = .down
+                }
             }
             // Satisfied is only a retry hint (never marks channels healthy), but a
             // loop sleeping at capped backoff would otherwise stay down for up to
             // one max-delay interval, re-showing the stuck indicator. On the
             // unsatisfied→satisfied transition (foregrounded), run the SAME coalesced
-            // resync foreground uses (§4.4): bump BOTH channel generations so late
+            // resync foreground uses (§4.4): bump channel generations so late
             // events from the down streams are fenced, then request the
-            // orchestrator's full snapshot pass. The resync re-establishes and
-            // reconnects both loops (subsuming the bare `wakeReconnectLoops` retry)
+            // orchestrator's full snapshot pass. The resync reconnects the loops
             // AND refetches the authoritative list, so a list mutated while offline
             // converges. Health still comes only from actual connects.
             if reachability == .satisfied, wasUnsatisfied, lifecycle == .foreground {
                 bumpFollowGeneration(reason: .reachabilityRecovery)
-                bumpActivityGeneration(reason: .reachabilityRecovery)
+                if requiresActivityStream {
+                    bumpActivityGeneration(reason: .reachabilityRecovery)
+                }
                 delegate?.runCoalescedResync(reason: .reachabilityRecovery)
             }
             return []
@@ -1053,10 +1106,9 @@ final class SyncCoordinator {
             // could not connect (their requests 401'd), so any loop is now asleep
             // at capped backoff and would otherwise stay down for up to one
             // max-delay interval, keeping the stuck indicator up after sign-in.
-            // Route like the reachability recovery (§4.4): bump both channel
+            // Route like the reachability recovery (§4.4): bump channel
             // generations to fence the down streams' late events, then request the
-            // orchestrator's coalesced resync (re-establishes + reconnects both
-            // loops and refetches the list). Health still comes only from real
+            // orchestrator's coalesced resync. Health still comes only from real
             // connects. Gate on the `pendingReauthRestart` latch (set when
             // `.authRequired` fired) rather than `authState`, because the
             // intervening `.refreshing` signal has already moved `authState` off
@@ -1069,7 +1121,9 @@ final class SyncCoordinator {
             if pendingReauthRestart, lifecycle == .foreground, reachability != .unsatisfied {
                 pendingReauthRestart = false
                 bumpFollowGeneration(reason: .authOK)
-                bumpActivityGeneration(reason: .authOK)
+                if requiresActivityStream {
+                    bumpActivityGeneration(reason: .authOK)
+                }
                 delegate?.runCoalescedResync(reason: .authOK)
             }
             return []
@@ -1081,13 +1135,15 @@ final class SyncCoordinator {
             // events even after `authRequired` latches — and because its health
             // still reads `.connected`, the later `.authOK` wake (which only
             // restarts non-connected channels) would skip the restart, so events
-            // would keep flowing under stale credentials. Cancel both streams and
+            // would keep flowing under stale credentials. Cancel streams and
             // mark their healths down so the `.authOK` wake actually reconnects
             // under fresh credentials. Bumping the generations (via cancelStreams)
             // also fences any in-flight callbacks from the old-session tasks.
             cancelStreams(reason: .authRequired)
             followHealth = .down
-            activityHealth = .down
+            if requiresActivityStream {
+                activityHealth = .down
+            }
             pendingReauthRestart = true
             return []
 

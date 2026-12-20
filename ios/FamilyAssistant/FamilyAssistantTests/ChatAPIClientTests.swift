@@ -523,6 +523,7 @@ final class ChatAPIClientTests: XCTestCase {
         ChatMockBackendURLProtocol.respond { request in
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.url?.path, "/api/v1/profiles")
+            XCTAssertEqual(Self.queryItems(from: request)["include_tools"], "false")
             return .json(
                 """
                 {

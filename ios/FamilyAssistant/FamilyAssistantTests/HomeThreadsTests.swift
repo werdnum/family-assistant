@@ -1316,12 +1316,11 @@ final class HomeThreadsTests: XCTestCase {
 
         // A resync catches up on pings the activity stream missed while it was down.
         let snapshotApplied = await model.applyListSnapshot()
-        await model.applyRecentListSnapshot()
 
         XCTAssertTrue(refreshed)
         XCTAssertTrue(snapshotApplied)
         XCTAssertTrue(listRequests.values.isEmpty)
-        XCTAssertEqual(activitySignals, 3)
+        XCTAssertEqual(activitySignals, 2)
     }
 
     func testHomeThreadsStoreRefreshRecentForActivityUsesSinglePageOfOrdinaryConversations() async {
@@ -2811,6 +2810,763 @@ final class HomeThreadsTests: XCTestCase {
     ) -> ChatToolCall {
         ChatToolCall(id: id, name: name, argumentsText: "{}", resultText: result, attachments: [], status: status)
     }
+
+    // MARK: - PR 4: Thread loading, Home partial suspension, store coalescing & turn-watch bounds
+
+    func testHomeThreadsStoreCoalescesConcurrentRefreshesWithSingleTrailingPass() async throws {
+        let requestCount = LockedStrings()
+        let firstEntered = expectation(description: "first threads fetch entered")
+        let releaseFirst = DispatchSemaphore(value: 0)
+        defer { releaseFirst.signal() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            guard request.url?.path == "/api/v1/chat/home/threads" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            requestCount.append("threads")
+            let count = requestCount.values.count
+            if count == 1 {
+                firstEntered.fulfill()
+                _ = releaseFirst.wait(timeout: .now() + 5)
+                return .json("""
+                {"home_conversation_id":"web_conv_home","threads":[
+                  {"conversation_id":"t1","home_conversation_id":"web_conv_home","title":"V1",
+                   "profile_id":"research","state":"waiting","source_tool_call_id":null,
+                   "seed_request":"Do t1","preview":null,
+                   "created_at":"2026-06-08T12:00:00Z","updated_at":"2026-06-08T12:00:00Z"}
+                ]}
+                """)
+            }
+            return .json("""
+            {"home_conversation_id":"web_conv_home","threads":[
+              {"conversation_id":"t1","home_conversation_id":"web_conv_home","title":"V2",
+               "profile_id":"research","state":"waiting","source_tool_call_id":null,
+               "seed_request":"Do t1","preview":null,
+               "created_at":"2026-06-08T12:00:00Z","updated_at":"2026-06-08T12:01:00Z"}
+            ]}
+            """)
+        }
+
+        let store = makeStore()
+        let first = Task { await store.refreshThreads() }
+        await fulfillment(of: [firstEntered], timeout: 5)
+
+        // Two additional refreshes arrive while fetch #1 is still in flight; they
+        // must coalesce into ONE trailing fetch instead of issuing 3 concurrent ones.
+        let second = Task { await store.refreshThreads() }
+        let third = Task { await store.refreshThreads() }
+        await Task.yield()
+        XCTAssertEqual(requestCount.values.count, 1, "No overlapping second GET /home/threads may fire while one is in flight.")
+
+        releaseFirst.signal()
+        await first.value
+        await second.value
+        await third.value
+
+        XCTAssertEqual(requestCount.values.count, 2, "3 overlapping callers must produce 1 initial + 1 trailing fetch.")
+        XCTAssertEqual(store.threads.first?.title, "V2")
+    }
+
+    func testHomeThreadsStoreStaleConversationResponseCannotOverwriteNewerResponse() async throws {
+        let calls = LockedStrings()
+        let firstEntered = expectation(description: "first conversations fetch entered")
+        let releaseFirst = DispatchSemaphore(value: 0)
+        defer { releaseFirst.signal() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            guard request.url?.path == "/api/v1/chat/conversations" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            calls.append("conv")
+            let index = calls.values.count
+            if index == 1 {
+                firstEntered.fulfill()
+                _ = releaseFirst.wait(timeout: .now() + 5)
+                return .json(#"{"conversations":[{"conversation_id":"stale","last_message":"Stale","last_timestamp":"2026-06-08T11:00:00Z","message_count":1}],"count":1}"#)
+            }
+            return .json(#"{"conversations":[{"conversation_id":"fresh","last_message":"Fresh","last_timestamp":"2026-06-08T12:00:00Z","message_count":2}],"count":1}"#)
+        }
+
+        let store = makeStore()
+        let first = Task { await store.refreshConversations() }
+        await fulfillment(of: [firstEntered], timeout: 5)
+
+        // Start and finish a newer refresh before the older one returns.
+        await store.refreshConversations()
+        XCTAssertEqual(store.conversations.map(\.conversationID), ["fresh"])
+
+        releaseFirst.signal()
+        await first.value
+
+        XCTAssertEqual(
+            store.conversations.map(\.conversationID),
+            ["fresh"],
+            "Stale earlier response must never overwrite newer conversations response."
+        )
+    }
+
+    func testHomeThreadsStoreStaleThreadsRefreshCannotOverwriteMarkDoneMutation() async throws {
+        let threadsCalls = LockedStrings()
+        let staleEntered = expectation(description: "stale threads fetch entered")
+        let trailingEntered = expectation(description: "trailing threads fetch entered")
+        let releaseStale = DispatchSemaphore(value: 0)
+        let releaseTrailing = DispatchSemaphore(value: 0)
+        defer {
+            releaseStale.signal()
+            releaseTrailing.signal()
+        }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/chat/home/threads" {
+                threadsCalls.append("threads")
+                let call = threadsCalls.values.count
+                if call == 1 {
+                    return .json("""
+                    {"home_conversation_id":"web_conv_home","threads":[
+                      \(self.threadJSON(id: "t1", state: "waiting"))
+                    ]}
+                    """)
+                }
+                if call == 2 {
+                    staleEntered.fulfill()
+                    _ = releaseStale.wait(timeout: .now() + 5)
+                    return .json("""
+                    {"home_conversation_id":"web_conv_home","threads":[
+                      \(self.threadJSON(id: "t1", state: "waiting"))
+                    ]}
+                    """)
+                }
+                trailingEntered.fulfill()
+                _ = releaseTrailing.wait(timeout: .now() + 5)
+                return .json("""
+                {"home_conversation_id":"web_conv_home","threads":[
+                  \(self.threadJSON(id: "t1", state: "done"))
+                ]}
+                """)
+            }
+            if path == "/api/v1/chat/home/threads/t1/done" {
+                return .json(self.threadJSON(id: "t1", state: "done"))
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let store = makeStore()
+        await store.refreshThreads()
+        XCTAssertEqual(store.thread(conversationID: "t1")?.state, .waiting)
+
+        let staleFetch = Task { await store.refreshThreads() }
+        await fulfillment(of: [staleEntered], timeout: 5)
+
+        let markDoneTask = Task { await store.markDone("t1") }
+        try await waitUntil { store.thread(conversationID: "t1")?.state == .done }
+
+        // Release stale fetch #2 (which returns "waiting"). The generation fence
+        // must reject it so t1 stays `.done` while trailing fetch #3 is in flight.
+        releaseStale.signal()
+        await fulfillment(of: [trailingEntered], timeout: 5)
+        XCTAssertEqual(
+            store.thread(conversationID: "t1")?.state,
+            .done,
+            "A stale in-flight threads response must never overwrite a newer markDone mutation."
+        )
+
+        releaseTrailing.signal()
+        await staleFetch.value
+        await markDoneTask.value
+
+        XCTAssertEqual(store.thread(conversationID: "t1")?.state, .done)
+    }
+
+    func testHomeThreadsStoreCapsConcurrentTurnWatchesAndCancelsOnBackground() async throws {
+        let streamOpens = LockedStrings()
+        ChatMockBackendURLProtocol.respond { request in
+            if let path = request.url?.path, path.hasSuffix("/stream") {
+                streamOpens.append(path)
+                return .hangingStream("", controller: HangingStream())
+            }
+            if request.url?.path == "/api/v1/chat/home/threads" {
+                return .json(#"{"home_conversation_id":"home","threads":[]}"#)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+
+        let store = HomeThreadsStore(
+            homeConversationID: "home",
+            apiClient: ChatAPIClient(authManager: makeAuthManager()),
+            maxConcurrentTurnWatches: 3
+        )
+        for index in 1 ... 5 {
+            store.watchTurnEnd(conversationID: "t\(index)", turnID: "turn-\(index)", firstSeq: 0)
+        }
+
+        XCTAssertEqual(store.activeTurnWatchCount, 3)
+        XCTAssertTrue(store.isWatchingTurn(in: "t1"))
+        XCTAssertTrue(store.isWatchingTurn(in: "t2"))
+        XCTAssertTrue(store.isWatchingTurn(in: "t3"))
+        XCTAssertFalse(store.isWatchingTurn(in: "t4"), "Excess turn watches above cap must rely on Home activity stream.")
+        XCTAssertFalse(store.isWatchingTurn(in: "t5"))
+
+        try await waitUntil { streamOpens.values.count == 3 }
+
+        // Wire Home's onBackground callback and verify background cancels all turn watches.
+        let homeModel = makeViewModel(conversationID: "home", role: .home)
+        homeModel.onBackground = { [weak store] in
+            store?.cancelTurnWatches()
+        }
+        homeModel.scenePhaseChanged(old: .active, new: .background)
+
+        XCTAssertEqual(store.activeTurnWatchCount, 0)
+        XCTAssertFalse(store.isWatchingTurn(in: "t1"))
+    }
+
+    func testPushedThreadWithSeededProfilesMakesZeroProfileAndZeroActivityRequests() async throws {
+        let profileRequests = LockedStrings()
+        let activityRequests = LockedStrings()
+        let followRequests = LockedStrings()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                profileRequests.append(path)
+                return .json(Self.profilesWithTiersJSON)
+            case ("GET", "/api/v1/chat/activity/stream"):
+                activityRequests.append(path)
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/thread_seeded/messages"):
+                return .json(
+                    """
+                    {
+                      "conversation_id": "thread_seeded",
+                      "conversation_kind": "thread",
+                      "latest_user_profile_id": "default_assistant",
+                      "conversation_model_tier": "deep",
+                      "messages": [
+                        {"internal_id": 1, "role": "user", "content": "Hello", "timestamp": "2026-06-08T12:00:00Z", "processing_profile_id": "default_assistant"}
+                      ],
+                      "count": 1,
+                      "total_messages": 1,
+                      "has_more_before": false,
+                      "has_more_after": false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/thread_seeded/stream"):
+                followRequests.append(path)
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/thread_seeded/pending-delegations"):
+                return .json(#"{"conversation_id":"thread_seeded","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let home = makeViewModel(conversationID: "home", role: .home)
+        await home.loadProfiles()
+        let seeded = try XCTUnwrap(home.seededProfiles)
+        profileRequests.reset()
+
+        let pushed = ChatViewModel(
+            authManager: makeAuthManager(),
+            conversationID: "thread_seeded",
+            role: .pushed,
+            seededProfiles: seeded,
+            pathMonitor: StubPathMonitor(isSatisfied: true)
+        )
+        models.append(pushed)
+        await pushed.bootstrap()
+        try await waitUntil { followRequests.values.count == 1 }
+
+        XCTAssertTrue(profileRequests.values.isEmpty, "Pushed thread seeded from Home must make 0 /api/v1/profiles requests.")
+        XCTAssertTrue(activityRequests.values.isEmpty, "Pushed thread must open 0 activity streams.")
+        XCTAssertEqual(pushed.modelTierChoice, "deep")
+        XCTAssertEqual(pushed.messages.map(\.text), ["Hello"])
+    }
+
+    func testColdPushedThreadLoadsProfilesConcurrentlyWithMessagesAndAdoptsTierWhenProfilesArrive() async throws {
+        let profilesEntered = expectation(description: "profiles requested")
+        let messagesCompleted = expectation(description: "messages completed before profiles released")
+        let releaseProfiles = DispatchSemaphore(value: 0)
+        defer { releaseProfiles.signal() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                profilesEntered.fulfill()
+                _ = releaseProfiles.wait(timeout: .now() + 5)
+                return .json(Self.profilesWithTiersJSON)
+            case ("GET", "/api/v1/chat/conversations/thread_cold/messages"):
+                if request.url?.query?.contains("after=") != true {
+                    messagesCompleted.fulfill()
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id": "thread_cold",
+                      "conversation_kind": "thread",
+                      "latest_user_profile_id": "default_assistant",
+                      "conversation_model_tier": "deep",
+                      "messages": [
+                        {"internal_id": 1, "role": "user", "content": "Fast", "timestamp": "2026-06-08T12:00:00Z", "processing_profile_id": "default_assistant"}
+                      ],
+                      "count": 1,
+                      "total_messages": 1,
+                      "has_more_before": false,
+                      "has_more_after": false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/thread_cold/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/thread_cold/pending-delegations"):
+                return .json(#"{"conversation_id":"thread_cold","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let pushed = makeViewModel(conversationID: "thread_cold", role: .pushed)
+        let bootTask = Task { await pushed.bootstrap() }
+
+        await fulfillment(of: [profilesEntered, messagesCompleted], timeout: 5)
+        // Messages MUST already be rendered while profiles is still held open!
+        try await waitUntil { pushed.messages.map(\.text) == ["Fast"] }
+        XCTAssertNil(pushed.modelTierChoice, "Tier cannot be adopted until profiles arrive.")
+
+        releaseProfiles.signal()
+        await bootTask.value
+
+        XCTAssertEqual(
+            pushed.modelTierChoice,
+            "deep",
+            "Model tier must be adopted once concurrent profilesLoad settles."
+        )
+    }
+
+    func testHomePartialSuspensionKeepsActivityPausesFollowAndPollsAndResumesOnPop() async throws {
+        let activityOpens = LockedStrings()
+        let homeFollowOpens = LockedStrings()
+        let homeMessageFetches = LockedStrings()
+        let listRefreshes = LockedStrings()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(Self.oneProfileJSON)
+            case ("GET", "/api/v1/chat/activity/stream"):
+                activityOpens.append(path)
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/home_partial/stream"):
+                homeFollowOpens.append(path)
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/home_partial/messages"):
+                homeMessageFetches.append(request.url?.query ?? "")
+                return .json(
+                    #"{"conversation_id":"home_partial","conversation_kind":"home","latest_user_profile_id":"default_assistant","messages":[{"internal_id":1,"role":"user","content":"Hi Home","timestamp":"2026-06-08T12:00:00Z"}],"count":1,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/home_partial/pending-delegations"):
+                return .json(#"{"conversation_id":"home_partial","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let home = makeViewModel(conversationID: "home_partial", role: .home)
+        home.onListRefresh = { listRefreshes.append("refresh") }
+        await home.bootstrap()
+        try await waitUntil {
+            activityOpens.values.count == 1
+                && homeFollowOpens.values.count == 1
+                && home.syncCoordinator.activityHealth == .connected
+                && home.syncCoordinator.followHealth == .connected
+                && homeMessageFetches.values.count >= 2
+                && home.isPollingPendingConfirmationsForTesting
+        }
+
+        // Covering Home with a pushed thread pauses Home's follow stream + polls,
+        // while keeping Home's activity stream alive.
+        home.setCoveredByPushedConversation(true)
+        XCTAssertFalse(home.isPollingPendingConfirmationsForTesting)
+        XCTAssertEqual(home.syncCoordinator.activityHealth, .connected)
+
+        let followOpensBeforeResync = homeFollowOpens.values.count
+        let messageFetchesBeforeResync = homeMessageFetches.values.count
+
+        // Background + foreground while covered: Home's resync refreshes the
+        // thread list and restarts activity, but skips Home's follow stream and
+        // Home's message snapshot, and keeps polls paused.
+        home.scenePhaseChanged(old: .active, new: .background)
+        home.scenePhaseChanged(old: .inactive, new: .active)
+        try await waitUntil { activityOpens.values.count >= 2 && listRefreshes.values.count >= 1 }
+        XCTAssertEqual(homeFollowOpens.values.count, followOpensBeforeResync)
+        XCTAssertEqual(homeMessageFetches.values.count, messageFetchesBeforeResync)
+        XCTAssertFalse(home.isPollingPendingConfirmationsForTesting)
+
+        // Popping back to Home resumes Home's follow stream, catch-up, and polls.
+        home.setCoveredByPushedConversation(false)
+        try await waitUntil {
+            homeFollowOpens.values.count == followOpensBeforeResync + 1
+                && homeMessageFetches.values.count > messageFetchesBeforeResync
+                && home.isPollingPendingConfirmationsForTesting
+        }
+    }
+
+    func testHomeColdDeepLinkStartsCoveredWithoutFollowStreamOrPolls() async throws {
+        let activityOpens = LockedStrings()
+        let homeFollowOpens = LockedStrings()
+        let confirmationPolls = LockedStrings()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(Self.oneProfileJSON)
+            case ("GET", "/api/v1/chat/activity/stream"):
+                activityOpens.append(path)
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/home_cold/stream"):
+                homeFollowOpens.append(path)
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/home_cold/messages"):
+                return .json(
+                    #"{"conversation_id":"home_cold","conversation_kind":"home","latest_user_profile_id":"default_assistant","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/home_cold/pending-delegations"):
+                return .json(#"{"conversation_id":"home_cold","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                confirmationPolls.append(path)
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let home = makeViewModel(conversationID: "home_cold", role: .home)
+        // Mirrors HomeRootView.init when initial path is non-empty (cold deep link).
+        home.setCoveredByPushedConversation(true)
+        await home.bootstrap()
+        try await waitUntil { activityOpens.values.count == 1 }
+
+        XCTAssertTrue(homeFollowOpens.values.isEmpty, "Cold deep-linked Home must not open its follow stream while covered.")
+        XCTAssertTrue(confirmationPolls.values.isEmpty, "Cold deep-linked Home must not poll confirmations while covered.")
+        XCTAssertFalse(home.isPollingPendingConfirmationsForTesting)
+
+        home.setCoveredByPushedConversation(false)
+        try await waitUntil {
+            homeFollowOpens.values.count == 1 && home.isPollingPendingConfirmationsForTesting
+        }
+    }
+
+    func testHomeThreadsStoreIncrementalRecentRefreshDoesNotDiscardFullRefresh() async throws {
+        let page2Entered = expectation(description: "full refresh page 2 entered")
+        let releasePage2 = DispatchSemaphore(value: 0)
+        defer { releasePage2.signal() }
+        let fullPage2Done = LockedFlag()
+
+        let makeRowJSON: @Sendable (Int, String) -> String = { index, message in
+            let id = String(format: "ord_%03d", index)
+            let minute = index % 60
+            let hour = 10 + (index / 60)
+            let ts = String(format: "2026-06-08T%02d:%02d:00Z", hour, minute)
+            return #"{"conversation_id":"\#(id)","last_message":"\#(message)","last_timestamp":"\#(ts)","message_count":1}"#
+        }
+        let page1Rows = (0 ..< 100).map { makeRowJSON($0, "Initial \($0)") }.joined(separator: ",")
+        let page2Rows = (100 ..< 120).map { makeRowJSON($0, "Older \($0)") }.joined(separator: ",")
+
+        ChatMockBackendURLProtocol.respond { request in
+            guard request.url?.path == "/api/v1/chat/conversations" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            let items = Dictionary(
+                uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                    .compactMap { item in item.value.map { (item.name, $0) } }
+            )
+            let offset = items["offset"] ?? "0"
+            if offset == "100" {
+                page2Entered.fulfill()
+                _ = releasePage2.wait(timeout: .now() + 5)
+                fullPage2Done.set()
+                return .json(#"{"conversations":[\#(page2Rows)],"count":120}"#)
+            }
+            if fullPage2Done.isSet {
+                // Recent refresh after full refresh returns an updated newest row.
+                let updated = #"{"conversation_id":"ord_000","last_message":"Updated newest","last_timestamp":"2026-06-08T23:59:00Z","message_count":2}"#
+                return .json(#"{"conversations":[\#(updated)],"count":120}"#)
+            }
+            return .json(#"{"conversations":[\#(page1Rows)],"count":120}"#)
+        }
+
+        let store = makeStore()
+        let fullTask = Task { await store.refreshConversations() }
+        await fulfillment(of: [page2Entered], timeout: 5)
+
+        // Activity ping triggers incremental refresh while full pagination is mid-flight.
+        let recentTask = Task { await store.refreshRecentConversations() }
+        await Task.yield()
+
+        releasePage2.signal()
+        await fullTask.value
+        await recentTask.value
+
+        XCTAssertEqual(
+            store.conversations.count,
+            120,
+            "Incremental recent refresh must not invalidate an in-flight full >100-row refresh."
+        )
+        XCTAssertEqual(
+            store.conversations.first?.conversationID,
+            "ord_000"
+        )
+        XCTAssertEqual(
+            store.conversations.first?.lastMessage,
+            "Updated newest",
+            "Trailing incremental update must still apply on top of the full refresh."
+        )
+        XCTAssertTrue(store.conversations.contains { $0.conversationID == "ord_119" })
+    }
+
+    func testRoutedPromptRouteIsConsumedOnlyOnceSubmittedNotWhileQueued() async throws {
+        let historyEntered = expectation(description: "Home history load entered")
+        let historyHeld = LockedFlag()
+        let releaseHistory = DispatchSemaphore(value: 0)
+        defer { releaseHistory.signal() }
+        let postedPrompts = LockedStrings()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(Self.oneProfileJSON)
+            case ("GET", "/api/v1/chat/activity/stream"),
+                 ("GET", "/api/v1/chat/conversations/home_queued/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/home_queued/messages"):
+                if request.url?.query?.contains("after=") != true
+                    && request.url?.query?.contains("limit=1") != true
+                    && !historyHeld.isSet
+                {
+                    historyHeld.set()
+                    historyEntered.fulfill()
+                    _ = releaseHistory.wait(timeout: .now() + 5)
+                }
+                return .json(
+                    #"{"conversation_id":"home_queued","conversation_kind":"home","latest_user_profile_id":"default_assistant","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/home_queued/pending-delegations"):
+                return .json(#"{"conversation_id":"home_queued","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            case ("POST", "/api/v1/chat/turns"):
+                if let body = try? JSONSerialization.jsonObject(with: request.bodyData) as? [String: Any],
+                   let prompt = body["prompt"] as? String
+                {
+                    postedPrompts.append(prompt)
+                }
+                return .json(#"{"turn_id":"t-queued","conversation_id":"home_queued","first_seq":0,"already_complete":true}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let base = URL(string: "https://assistant.example.test")!
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: URL(string: "https://assistant.example.test/chat?q=Buy%20milk")!, relativeTo: base))
+        let routed = router.chatSelection
+
+        let home = makeViewModel(conversationID: "home_queued", role: .home)
+        let bootTask = Task { await home.bootstrap() }
+        await fulfillment(of: [historyEntered], timeout: 5)
+
+        // Route arrives while Home is still loading: prompt is queued, NOT yet submitted.
+        await home.sendPromptInPlace("Buy milk") {
+            router.consumeOneShotChatRoute(routed)
+        }
+        XCTAssertEqual(home.heldRoutedPrompts, ["Buy milk"])
+        XCTAssertEqual(
+            router.chatSelection.initialPrompt,
+            "Buy milk",
+            "One-shot prompt must NOT be consumed while still queued unsent."
+        )
+
+        // Finish bootstrap so Home drains and submits the queued prompt.
+        releaseHistory.signal()
+        await bootTask.value
+        try await waitUntil { postedPrompts.values == ["Buy milk"] && router.chatSelection == ChatRoute() }
+
+        XCTAssertTrue(home.heldRoutedPrompts.isEmpty)
+        XCTAssertNil(router.chatSelection.initialPrompt, "Route must be consumed once submitted.")
+    }
+
+    func testPendingHomeSendCompletingAfterBackgroundDoesNotOpenTurnWatch() async throws {
+        let postEntered = expectation(description: "start thread POST entered")
+        let releasePost = DispatchSemaphore(value: 0)
+        defer { releasePost.signal() }
+        let watchStreamOpens = LockedStrings()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/home/threads"):
+                postEntered.fulfill()
+                _ = releasePost.wait(timeout: .now() + 5)
+                return .json("""
+                {
+                  "thread": \(self.threadJSON(id: "t_bg", state: "working")),
+                  "turn": {"turn_id": "turn-bg", "conversation_id": "t_bg", "first_seq": 0, "already_complete": false}
+                }
+                """)
+            case ("GET", "/api/v1/chat/home/threads"):
+                return .json("""
+                {"home_conversation_id":"web_conv_home","threads":[\(self.threadJSON(id: "t_bg", state: "working"))]}
+                """)
+            default:
+                if path.hasSuffix("/stream") {
+                    watchStreamOpens.append(path)
+                    return .hangingStream("", controller: HangingStream())
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let home = makeViewModel(conversationID: "web_conv_home", role: .home)
+        let store = makeStore()
+        store.homeModel = home
+        home.onBackground = { [weak store] in store?.cancelTurnWatches() }
+
+        let sendTask = Task {
+            await store.startThreadInHome(HomeThreadStart(
+                turnID: "turn-bg",
+                profileID: "default_assistant",
+                prompt: "Background send"
+            ))
+        }
+        await fulfillment(of: [postEntered], timeout: 5)
+
+        // App backgrounds while the start-thread POST is still in flight.
+        home.scenePhaseChanged(old: .active, new: .background)
+        releasePost.signal()
+        let started = await sendTask.value
+
+        XCTAssertTrue(started)
+        XCTAssertEqual(
+            store.activeTurnWatchCount,
+            0,
+            "A POST completing while Home is backgrounded must not open a turn watch."
+        )
+        XCTAssertTrue(
+            watchStreamOpens.values.isEmpty,
+            "No turn-watch SSE stream may be opened while Home is backgrounded."
+        )
+    }
+
+    func testQueuedRoutedPromptCallbackDoesNotRetainReplacedHomeModel() async throws {
+        let base = URL(string: "https://assistant.example.test")!
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: URL(string: "https://assistant.example.test/chat?q=Buy%20milk")!, relativeTo: base))
+        let routed = router.chatSelection
+        let consumeRoute: (ChatRoute) -> Void = { router.consumeOneShotChatRoute($0) }
+
+        var oldHome: ChatViewModel? = ChatViewModel(
+            authManager: makeAuthManager(),
+            conversationID: "home_replaced",
+            role: .home,
+            pathMonitor: StubPathMonitor(isSatisfied: true)
+        )
+        weak let weakOldHome = oldHome
+
+        // Queue while Home has not bootstrapped yet (mirrors HomeViews' explicit
+        // `let consumeRoute = onConsumeOneShotRoute` capture).
+        await oldHome?.sendPromptInPlace("Buy milk") {
+            consumeRoute(routed)
+        }
+        XCTAssertEqual(oldHome?.heldRoutedPrompts, ["Buy milk"])
+        XCTAssertEqual(router.chatSelection.initialPrompt, "Buy milk")
+
+        // Replacing Home (e.g. SharedConversationView unmounting HomeRootView)
+        // must release the old model cleanly with no retain cycle, leaving the
+        // unconsumed route intact for the replacement Home view.
+        oldHome = nil
+        XCTAssertNil(weakOldHome, "Queued routed prompt handler must not retain the old Home model.")
+        XCTAssertEqual(router.chatSelection.initialPrompt, "Buy milk")
+    }
+
+    func testRecentRefreshSuccessDoesNotClearFailedFullRefreshState() async {
+        let shouldFailFull = LockedFlag()
+        shouldFailFull.set()
+        let fullDone = LockedFlag()
+        let page2Failed = LockedFlag()
+
+        ChatMockBackendURLProtocol.respond { request in
+            guard request.url?.path == "/api/v1/chat/conversations" else {
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+            let items = Dictionary(
+                uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                    .compactMap { item in item.value.map { (item.name, $0) } }
+            )
+            let offset = items["offset"] ?? "0"
+            if offset == "100" {
+                if shouldFailFull.isSet {
+                    page2Failed.set()
+                    return .json(#"{"detail":"boom"}"#, statusCode: 500)
+                }
+                fullDone.set()
+                return .json(#"{"conversations":[{"conversation_id":"ord_100","last_message":"Older","last_timestamp":"2026-06-08T10:00:00Z","message_count":1}],"count":101}"#)
+            }
+            let rows = (0 ..< 100).map { i in
+                let id = String(format: "ord_%03d", i)
+                return #"{"conversation_id":"\#(id)","last_message":"Msg \#(i)","last_timestamp":"2026-06-08T12:00:00Z","message_count":1}"#
+            }.joined(separator: ",")
+            return .json(#"{"conversations":[\#(rows)],"count":101}"#)
+        }
+
+        let store = makeStore()
+        await store.refreshConversations()
+        XCTAssertTrue(page2Failed.isSet)
+        XCTAssertTrue(store.conversationsRefreshFailed)
+
+        // A succeeding recent refresh must NOT clear the failed full-refresh flag.
+        await store.refreshRecentConversations()
+        XCTAssertTrue(
+            store.conversationsRefreshFailed,
+            "Recent-page refresh success must not hide an incomplete/failed full refresh."
+        )
+
+        // Once a full refresh succeeds, the failure flag clears.
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"conversations":[{"conversation_id":"ord_000","last_message":"Fresh","last_timestamp":"2026-06-08T12:00:00Z","message_count":1}],"count":1}"#)
+        }
+        await store.refreshConversations()
+        XCTAssertFalse(store.conversationsRefreshFailed)
+    }
+
+    private static let profilesWithTiersJSON = """
+    {
+      "profiles": [
+        {
+          "id": "default_assistant",
+          "description": "Default",
+          "available_tools": [],
+          "enabled_mcp_servers": [],
+          "delegation_only": false,
+          "default_model_tier": "standard",
+          "model_tiers": [
+            {"id": "standard", "label": "Standard", "description": ""},
+            {"id": "deep", "label": "Deep", "description": ""}
+          ]
+        }
+      ],
+      "default_profile_id": "default_assistant"
+    }
+    """
 
     private func resetStoredState() {
         KeychainHelper.delete(key: "fa_api_token")

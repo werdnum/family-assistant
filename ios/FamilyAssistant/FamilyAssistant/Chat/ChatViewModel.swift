@@ -88,6 +88,14 @@ final class ChatViewModel {
     @ObservationIgnored private var serverRunningTurnIDs: Set<String> = []
     /// False while this model's screen is off-stack (see ``setScreenVisible(_:)``).
     @ObservationIgnored private var isScreenVisible = true
+    /// True while Home is underneath a pushed conversation: Home keeps its
+    /// account-level activity stream alive so the pushed thread gets list
+    /// updates, while pausing Home's own follow stream, message snapshots, and
+    /// confirmation/delegation polls.
+    @ObservationIgnored private var isCoveredByPushedConversation = false
+    /// Called when this model tears down streams for app backgrounding so Home
+    /// can cancel background turn watches.
+    @ObservationIgnored var onBackground: (@MainActor () -> Void)?
     /// How long the check before a send may take. It only guards against a rival
     /// turn, which the turn-start endpoint refuses anyway, so it must never hold a
     /// send for long.
@@ -117,6 +125,20 @@ final class ChatViewModel {
     /// until that list has loaded once, so nothing is offered on a guess.
     private(set) var householdContextProfileIDs: Set<String>?
     var defaultProfileID = "default_assistant"
+
+    /// Snapshot of already-loaded profile data that Home can seed into newly
+    /// pushed conversation models so opening a thread needs zero `/v1/profiles`
+    /// requests when Home already has profiles.
+    var seededProfiles: SeededChatProfiles? {
+        guard !profiles.isEmpty else {
+            return nil
+        }
+        return SeededChatProfiles(
+            profiles: profiles,
+            defaultProfileID: defaultProfileID,
+            householdContextProfileIDs: householdContextProfileIDs
+        )
+    }
     // The profile the active conversation runs under: it drives the picker label
     // and is sent on every turn. The backend partitions a conversation's history
     // by `processing_profile_id` (see `get_recent_history`), so a follow-up sent
@@ -151,6 +173,10 @@ final class ChatViewModel {
     /// whatever the server last recorded, which a failed send could leave
     /// different from what the control shows.
     @ObservationIgnored private var namesModelTier = false
+    /// Whether the user explicitly picked a tier (including the default `nil`)
+    /// in the current conversation/profile scope, so deferred bootstrap profile
+    /// arrival never overwrites an explicit user choice back to a historical tier.
+    @ObservationIgnored private var hasExplicitModelTierSelection = false
     var conversationID: String? {
         didSet {
             clearModelTierChoiceIfScopeChanged(oldValue != conversationID)
@@ -207,15 +233,24 @@ final class ChatViewModel {
     /// Monotonic counter bumped on full message replacements and conversation
     /// switches so an in-flight older-page fetch cannot insert into a replaced transcript.
     @ObservationIgnored private var messageLoadEpoch = 0
+    /// Monotonic fetch sequence and last applied sequence for the current
+    /// conversation, preventing an older delayed full `loadMessages` response
+    /// from erasing a newer reply already applied by `turn_ended` + merge/load.
+    @ObservationIgnored private var historyFetchSeq = 0
+    @ObservationIgnored private var lastAppliedHistoryFetchSeq = 0
     /// Whether `bootstrap` has finished once: the conversation is loaded and
     /// its profile adopted. An input to `isReadyForRoutedPrompt`.
-    @ObservationIgnored private var hasBootstrapped = false {
+    @ObservationIgnored private(set) var hasBootstrapped = false {
         didSet { routedPromptReadinessMayHaveChanged() }
     }
     /// Prompts routed into this conversation (a `?q=` link, an App Intent) that
     /// are held until it is ready to take them. Observed so the composer can say
     /// one is waiting rather than holding it silently.
     private(set) var heldRoutedPrompts: [String] = []
+    /// Completion callbacks fired once a held routed prompt is actually submitted,
+    /// so callers (e.g. `HomeRootView`) consume the one-shot route only after
+    /// submission rather than discarding a queued prompt prematurely.
+    @ObservationIgnored private var routedPromptSubmitHandlers: [String: [@MainActor () -> Void]] = [:]
     /// Turns the server or the follow stream says are running here, whoever
     /// started them. An input to `isReadyForRoutedPrompt`: a turn running on
     /// another device holds a routed prompt as much as one of our own does.
@@ -394,6 +429,7 @@ final class ChatViewModel {
     // `deinit` so a discarded model's closure stops driving its dead coordinator.
     @ObservationIgnored private var authObserverToken: UUID?
     @ObservationIgnored private var pendingConfirmationsTask: Task<Void, Never>?
+    @ObservationIgnored private var shouldPollPendingConfirmations = false
     @ObservationIgnored private var pendingDelegationsPollTask: Task<Void, Never>?
     // Consecutive advisory-read failures tracked PER operation (list refresh,
     // recent-list refresh, approvals poll, profile load, catch-up merges). A single
@@ -506,6 +542,10 @@ final class ChatViewModel {
     // conversation.
     @ObservationIgnored private var endedTurnIDs: Set<String> = []
     @ObservationIgnored private var endedTurnStatusByTurnID: [String: String] = [:]
+    /// Monotonic epoch bumped whenever a turn ends so a delayed HTTP snapshot
+    /// started before `turn_ended` cannot resurrect the finished turn.
+    @ObservationIgnored private var turnLifecycleEpoch = 0
+    @ObservationIgnored private var turnEndedEpochByTurnID: [String: Int] = [:]
 
     private enum Keys {
         static let lastConversationID = "lastConversationId"
@@ -527,36 +567,6 @@ final class ChatViewModel {
         let inputID: String?
         let turnID: String?
         let seq: Int?
-    }
-
-    enum ResyncStreamEstablishment<Stream> {
-        case connected(Stream?)
-        case timeout
-        case cancelled
-    }
-
-    @MainActor
-    private final class ResyncStreamEstablishmentRace<Stream> {
-        private var resolution: ResyncStreamEstablishment<Stream>?
-        private var continuation: CheckedContinuation<ResyncStreamEstablishment<Stream>, Never>?
-
-        func wait() async -> ResyncStreamEstablishment<Stream> {
-            if let resolution {
-                return resolution
-            }
-            return await withCheckedContinuation { continuation in
-                self.continuation = continuation
-            }
-        }
-
-        func resolve(_ resolution: ResyncStreamEstablishment<Stream>) {
-            guard self.resolution == nil else {
-                return
-            }
-            self.resolution = resolution
-            continuation?.resume(returning: resolution)
-            continuation = nil
-        }
     }
 
     // How recently the last conversation must have been active for it to reopen
@@ -593,7 +603,6 @@ final class ChatViewModel {
     // out the production delay.
     @ObservationIgnored private let liveReconnectInitialDelaySeconds: Double
     @ObservationIgnored private let liveReconnectMaxDelaySeconds: Double
-    @ObservationIgnored private let resyncEstablishTimeoutSeconds: Double
 
     // While a send is in flight the watch stream is resumed across mid-turn drops
     // (see `runSendTurn`). This caps the number of *consecutive* resumes that end
@@ -679,6 +688,14 @@ final class ChatViewModel {
         pendingDelegationsPollTask != nil
     }
 
+    var isPollingPendingConfirmationsForTesting: Bool {
+        pendingConfirmationsTask != nil
+    }
+
+    var isCoveredByPushedConversationForTesting: Bool {
+        isCoveredByPushedConversation
+    }
+
     /// Test-only: register the coordinator's auth observer (and start the path
     /// monitor) the way `bootstrap()` does, WITHOUT starting the account-global
     /// activity stream. Tests that exercise `sendDraft` in isolation (no
@@ -696,11 +713,11 @@ final class ChatViewModel {
         initialPrompt: String? = nil,
         startsNewConversation: Bool = false,
         role: Role = .standalone,
+        seededProfiles: SeededChatProfiles? = nil,
         liveReconnectInitialDelaySeconds: Double = 2,
         liveReconnectMaxDelaySeconds: Double = 30,
         maxConsecutiveStreamResumes: Int = 5,
         streamResumeLivenessSeconds: Double = 2,
-        resyncEstablishTimeoutSeconds: Double = 8,
         streamTextFlushInterval: Duration = .milliseconds(50),
         errorReporter: ErrorReporter = .shared,
         pathMonitor: PathMonitoring? = nil,
@@ -714,7 +731,6 @@ final class ChatViewModel {
         self.liveReconnectMaxDelaySeconds = liveReconnectMaxDelaySeconds
         self.maxConsecutiveStreamResumes = maxConsecutiveStreamResumes
         self.streamResumeLivenessSeconds = streamResumeLivenessSeconds
-        self.resyncEstablishTimeoutSeconds = resyncEstablishTimeoutSeconds
         self.streamTextFlushInterval = streamTextFlushInterval
         self.errorReporter = errorReporter
         self.authManager = authManager
@@ -757,8 +773,15 @@ final class ChatViewModel {
             pathMonitor: pathMonitor ?? NetworkPathMonitor(),
             followReconnectInitialDelaySeconds: liveReconnectInitialDelaySeconds,
             followReconnectMaxDelaySeconds: liveReconnectMaxDelaySeconds,
+            requiresActivityStream: role != .pushed,
             breadcrumb: syncBreadcrumb
         )
+        if let seededProfiles, !seededProfiles.profiles.isEmpty {
+            defaultProfileID = seededProfiles.defaultProfileID
+            profiles = seededProfiles.profiles
+            modelTierLabels = Self.modelTierLabels(from: seededProfiles.profiles)
+            householdContextProfileIDs = seededProfiles.householdContextProfileIDs
+        }
         let storedProfileID = PreferredProfile.id
         preferredProfileID = storedProfileID
         // Starts at the preferred profile; if launch restores a conversation,
@@ -852,27 +875,50 @@ final class ChatViewModel {
     }
 
     func bootstrap(initialPrompt: String? = nil) async {
+        guard !Task.isCancelled, isScreenVisible else {
+            return
+        }
         activateSync()
         // Open the account-global activity stream FIRST, before the awaited fetches
-        // below. It depends on neither the profile list nor the conversation list, and
-        // in production `refreshConversations` alone runs a ~2s median round trip — so
-        // starting it last left the launch window (the whole of bootstrap) with no
-        // stream even attempted, and the connection indicator showing a warning for
-        // seconds on every cold launch. Started here it connects in tens of
-        // milliseconds, alongside the fetches rather than behind them.
+        // below (no-op on `.pushed`, which relies on Home's activity stream).
         syncCoordinator.startActivityStream(reason: .initial)
-        async let profilesLoad: Void = loadProfiles()
+        let needsProfileLoad = profiles.isEmpty
+        let initialConversationID =
+            (conversationID != nil && conversationSelection != nil && !opensGeneratedLaunchDraft)
+            ? conversationID
+            : nil
+        async let profilesLoad: Void = loadProfilesIfNeeded(needsProfileLoad)
         async let conversationsLoad: Bool = refreshConversations()
-        await profilesLoad
         // Only load through the normal selection path when launch restored or
         // explicitly opened a real conversation. Auto-created empty drafts stay
         // visible without becoming the persisted "last conversation" until the
-        // user sends.
-        if let conversationID, conversationSelection != nil, !opensGeneratedLaunchDraft {
-            await selectConversation(conversationID, shouldLoadMessages: true)
+        // user sends. Do NOT wait for profiles before loading messages: messages
+        // paint immediately and model-tier adoption re-runs if profiles arrive
+        // later.
+        if let initialConversationID {
+            await selectConversation(initialConversationID, shouldLoadMessages: true)
+        }
+        await profilesLoad
+        guard !Task.isCancelled, isScreenVisible else {
+            return
+        }
+        // Run deferred profile/tier adoption immediately once profiles land,
+        // without waiting on a slow conversation list, and never overwrite an
+        // explicit user tier selection (including picking the default `nil`).
+        if needsProfileLoad, let initialConversationID, conversationID == initialConversationID {
+            if role == .home {
+                adoptConversationProfile()
+            }
+            if !hasExplicitModelTierSelection, modelTierChoice == nil {
+                adoptConversationModelTier()
+            }
         }
         _ = await conversationsLoad
-        startPendingConfirmationsPolling()
+        guard !Task.isCancelled, isScreenVisible else {
+            return
+        }
+        shouldPollPendingConfirmations = true
+        startPendingConfirmationsPollingIfEligible()
         if let initialPrompt, shouldProcessInitialPrompt(initialPrompt) {
             lastProcessedInitialPrompt = initialPrompt
             draftText = initialPrompt
@@ -890,17 +936,31 @@ final class ChatViewModel {
         hasBootstrapped = true
     }
 
+    private func loadProfilesIfNeeded(_ needed: Bool) async {
+        guard needed else {
+            return
+        }
+        await loadProfiles()
+    }
+
     /// Send `prompt` in the open conversation rather than a new one, as a
     /// request routed into Home is. A prompt already sent this way is not sent
     /// again when the same route is applied twice.
     ///
-    /// The prompt is held until `isReadyForRoutedPrompt`, and is marked sent
-    /// only once it has actually gone out.
-    func sendPromptInPlace(_ prompt: String) async {
-        guard shouldProcessInitialPrompt(prompt), !heldRoutedPrompts.contains(prompt) else {
+    /// The prompt is held until `isReadyForRoutedPrompt`, and `onSubmitted` is
+    /// invoked only once it has actually been submitted (or immediately when the
+    /// prompt was already processed earlier).
+    func sendPromptInPlace(_ prompt: String, onSubmitted: (@MainActor () -> Void)? = nil) async {
+        guard shouldProcessInitialPrompt(prompt) else {
+            onSubmitted?()
             return
         }
-        heldRoutedPrompts.append(prompt)
+        if let onSubmitted {
+            routedPromptSubmitHandlers[prompt, default: []].append(onSubmitted)
+        }
+        if !heldRoutedPrompts.contains(prompt) {
+            heldRoutedPrompts.append(prompt)
+        }
         await drainRoutedPrompts()
     }
 
@@ -954,6 +1014,10 @@ final class ChatViewModel {
         while isReadyForRoutedPrompt, let prompt = heldRoutedPrompts.first {
             guard shouldProcessInitialPrompt(prompt) else {
                 heldRoutedPrompts.removeFirst()
+                let handlers = routedPromptSubmitHandlers.removeValue(forKey: prompt) ?? []
+                for handler in handlers {
+                    handler()
+                }
                 continue
             }
             // Sent on its own: whatever the user has in the composer stays there.
@@ -965,6 +1029,10 @@ final class ChatViewModel {
             }
             heldRoutedPrompts.removeAll { $0 == prompt }
             lastProcessedInitialPrompt = prompt
+            let handlers = routedPromptSubmitHandlers.removeValue(forKey: prompt) ?? []
+            for handler in handlers {
+                handler()
+            }
         }
     }
 
@@ -1017,6 +1085,7 @@ final class ChatViewModel {
             return true
         }
         isLoadingConversations = true
+        defer { isLoadingConversations = false }
         let succeeded: Bool
         do {
             conversations = try await apiClient.listConversations()
@@ -1024,6 +1093,9 @@ final class ChatViewModel {
             markConversationListRefreshed(operation: .conversationsRefresh)
             succeeded = true
         } catch {
+            guard !Self.isCancellation(error) else {
+                return false
+            }
             handleConversationListRefreshFailure(
                 operation: .conversationsRefresh,
                 error: error,
@@ -1032,7 +1104,6 @@ final class ChatViewModel {
             errorReporter.report(error, component: "Chat.conversations")
             succeeded = false
         }
-        isLoadingConversations = false
         return succeeded
     }
 
@@ -1091,6 +1162,9 @@ final class ChatViewModel {
             errorMessage = nil
             markConversationListRefreshed(operation: .recentConversationsRefresh)
         } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
             handleConversationListRefreshFailure(
                 operation: .recentConversationsRefresh,
                 error: error,
@@ -1248,6 +1322,7 @@ final class ChatViewModel {
         liveFollowBubbleByTurnID.removeAll()
         endedTurnIDs.removeAll()
         endedTurnStatusByTurnID.removeAll()
+        turnEndedEpochByTurnID.removeAll()
         resetTurnControlState()
         displayedMessageNewerOffset = 0
         hasMoreEarlierMessagesOnServer = false
@@ -1255,6 +1330,7 @@ final class ChatViewModel {
         persistedBackendMessages.removeAll()
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
+        lastAppliedHistoryFetchSeq = historyFetchSeq
         if isSwitchingConversation {
             persistedBackendMessages.removeAll()
             swapDraft(leaving: conversationID, entering: id)
@@ -1293,7 +1369,16 @@ final class ChatViewModel {
         // (its mapping left dangling). Loading first means live tokens only ever
         // append onto already-loaded history.
         if shouldLoadMessages {
+            guard !Task.isCancelled, isScreenVisible, conversationID == id else {
+                if activeMessageLoads == 0 {
+                    isLoadingMessages = false
+                }
+                return
+            }
             await loadMessages(conversationID: id)
+            guard !Task.isCancelled, isScreenVisible else {
+                return
+            }
             // Adopt the opened conversation's profile so follow-ups continue in
             // it. Guarded on the id still being active because `loadMessages`
             // suspends and the user may have switched away meanwhile.
@@ -1302,8 +1387,13 @@ final class ChatViewModel {
                 adoptConversationModelTier()
             }
         }
-        startLiveEvents(reason: isSwitchingConversation ? .conversationSwitch : .initial)
-        Task { [weak self] in await self?.loadPendingDelegations() }
+        guard !Task.isCancelled, isScreenVisible, conversationID == id else {
+            return
+        }
+        if !isCoveredByPushedConversation {
+            startLiveEvents(reason: isSwitchingConversation ? .conversationSwitch : .initial)
+            Task { [weak self] in await self?.loadPendingDelegations() }
+        }
     }
 
     /// Set the active profile from the conversation just loaded into `messages`.
@@ -1361,7 +1451,7 @@ final class ChatViewModel {
     private func adoptConversationModelTier() {
         // A tier chosen in Home held for its own turn only (see
         // `modelTierForSend`), so reopening Home starts on the default.
-        guard role != .home else {
+        guard role != .home, !hasExplicitModelTierSelection else {
             return
         }
         let latest = messages.last {
@@ -1404,6 +1494,7 @@ final class ChatViewModel {
         liveFollowBubbleByTurnID.removeAll()
         endedTurnIDs.removeAll()
         endedTurnStatusByTurnID.removeAll()
+        turnEndedEpochByTurnID.removeAll()
         resetTurnControlState()
         displayedMessageNewerOffset = 0
         hasMoreEarlierMessagesOnServer = false
@@ -1411,6 +1502,7 @@ final class ChatViewModel {
         persistedBackendMessages.removeAll()
         isLoadingEarlierMessages = false
         messageLoadEpoch += 1
+        lastAppliedHistoryFetchSeq = historyFetchSeq
         if !preservingDraft {
             swapDraft(leaving: conversationID, entering: nil)
         }
@@ -1595,6 +1687,7 @@ final class ChatViewModel {
     /// produce one, but a profile whose tiers narrowed under a held selection
     /// must not keep sending it.
     func selectModelTier(_ tierID: String?) {
+        hasExplicitModelTierSelection = true
         guard let tierID,
               tierID != defaultModelTierID,
               selectableModelTiers.contains(where: { $0.id == tierID })
@@ -1612,6 +1705,7 @@ final class ChatViewModel {
         }
         modelTierChoice = nil
         namesModelTier = false
+        hasExplicitModelTierSelection = false
     }
 
     /// The tier this send names.
@@ -1673,6 +1767,9 @@ final class ChatViewModel {
                 isLoadingMessages = false
             }
         }
+        let snapshotStartEpoch = turnLifecycleEpoch
+        historyFetchSeq += 1
+        let fetchSeq = historyFetchSeq
         do {
             let response = try await apiClient.getMessages(
                 conversationID: id,
@@ -1684,6 +1781,13 @@ final class ChatViewModel {
             guard self.conversationID == id else {
                 return
             }
+            // A newer history load or delta merge already applied for this
+            // conversation while this full load was in flight; applying this
+            // older snapshot would erase the newer reply.
+            guard fetchSeq > lastAppliedHistoryFetchSeq else {
+                return
+            }
+            lastAppliedHistoryFetchSeq = fetchSeq
             if role != .standalone {
                 conversationKind = response.conversationKind
                 threadSummary = response.thread
@@ -1692,19 +1796,23 @@ final class ChatViewModel {
                 hasConversationMetadata = true
                 conversationMetadataLoadFailed = false
             }
+            let effectiveActiveTurns = filterNonStaleActiveTurns(
+                response.activeTurns,
+                snapshotStartEpoch: snapshotStartEpoch
+            )
             hasMoreEarlierMessagesOnServer = response.hasMoreBefore
             persistedBackendMessages = response.messages
             oldestLoadedPersistedMessageID = persistedBackendMessages.compactMap { Int($0.internalID) }.first
             let rendered = Self.renderMessages(
                 from: persistedBackendMessages,
-                runningTurnIDs: Self.runningTurnIDs(in: response.activeTurns)
+                runningTurnIDs: Self.runningTurnIDs(in: effectiveActiveTurns)
             )
             let combined = withLiveFollowBubbles(rendered)
             reconcileUserQuestions(from: combined, authoritative: rendered, replace: true)
             replaceMessagesPreservingPagedBackWindow(combined)
             persistedMessagesConversationID = response.messages.isEmpty ? nil : id
             browserLiveView.apply(frame: response.browserView)
-            await attachDiscoveredActiveTurns(response.activeTurns)
+            await attachDiscoveredActiveTurns(effectiveActiveTurns)
             errorMessage = nil
             // A prior failed load of THIS thread may have left a stale inline banner
             // (e.g. an access-changed 403 or a load error). The thread just reloaded
@@ -1713,6 +1821,9 @@ final class ChatViewModel {
             threadInlineMessage = nil
             recordAdvisorySuccess(operation: .messagesLoad)
         } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
             guard self.conversationID == id else {
                 return
             }
@@ -1758,6 +1869,21 @@ final class ChatViewModel {
     /// A SUSPENDED session (its transport torn down for a background but its
     /// `ActiveTurnSession` preserved) is reconciled here against the authoritative
     /// snapshot before the foreign-turn loop: see `reconcileSuspendedSession`.
+    /// Filter out turns reported as running by a snapshot that started before
+    /// this client observed `turn_ended` for them, so a delayed HTTP snapshot
+    /// racing the follow stream can never resurrect a finished turn.
+    private func filterNonStaleActiveTurns(
+        _ activeTurns: [ChatActiveTurnInfo],
+        snapshotStartEpoch: Int
+    ) -> [ChatActiveTurnInfo] {
+        activeTurns.filter { turn in
+            guard let endedEpoch = turnEndedEpochByTurnID[turn.turnID] else {
+                return true
+            }
+            return endedEpoch <= snapshotStartEpoch
+        }
+    }
+
     private func attachDiscoveredActiveTurns(_ activeTurns: [ChatActiveTurnInfo]) async {
         knownRunningTurnIDs = Self.runningTurnIDs(in: activeTurns)
         serverRunningTurnIDs = knownRunningTurnIDs
@@ -2142,6 +2268,9 @@ final class ChatViewModel {
             await loadMessages(conversationID: id, userInitiated: userInitiated)
             return
         }
+        let snapshotStartEpoch = turnLifecycleEpoch
+        historyFetchSeq += 1
+        let fetchSeq = historyFetchSeq
         do {
             let (delta, activeTurns) = try await fetchMessages(conversationID: id, after: after)
             // A conversation switch during the await would otherwise merge this
@@ -2149,12 +2278,16 @@ final class ChatViewModel {
             guard conversationID == id else {
                 return
             }
+            let effectiveActiveTurns = filterNonStaleActiveTurns(
+                activeTurns,
+                snapshotStartEpoch: snapshotStartEpoch
+            )
             // Surface running turns the server reports on the incremental path too:
             // reconnect / 410 catch-up flow through here (not `loadMessages`), so a
             // turn discovered during the PRIMARY reconnect path must render a
             // progressive placeholder before any token arrives. Same narrow guards
             // as the full-load path (selected, not locally owned, not ended).
-            await attachDiscoveredActiveTurns(activeTurns)
+            await attachDiscoveredActiveTurns(effectiveActiveTurns)
             // `attachDiscoveredActiveTurns` can itself await (a suspended turn's
             // queued Stop/steer flush issues HTTP), so re-check the selection before
             // applying this thread's delta: a switch during that await would
@@ -2179,7 +2312,7 @@ final class ChatViewModel {
             guard !isSendActivelyStreaming else {
                 return
             }
-            let runningIDs = Self.runningTurnIDs(in: activeTurns)
+            let runningIDs = Self.runningTurnIDs(in: effectiveActiveTurns)
             let movedTurnIDs = Set(delta.filter { $0.movedToThread != nil }.compactMap(\.turnID))
             if !movedTurnIDs.isEmpty {
                 persistedBackendMessages.removeAll { row in
@@ -2210,9 +2343,13 @@ final class ChatViewModel {
             let updatedQuestionIDs = Set(rendered.compactMap { $0.userQuestion?.requestID })
             await reconcilePendingUserQuestions(conversationID: id, skipping: updatedQuestionIDs)
             persistedMessagesConversationID = id
+            lastAppliedHistoryFetchSeq = max(lastAppliedHistoryFetchSeq, fetchSeq)
             errorMessage = nil
             recordAdvisorySuccess(operation: .messagesMerge)
         } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
             if userInitiated {
                 handleUserReadFailure(
                     operation: .messagesMerge,
@@ -2277,6 +2414,7 @@ final class ChatViewModel {
 
     func loadProfiles() async {
         isLoadingProfiles = true
+        defer { isLoadingProfiles = false }
         do {
             let response = try await apiClient.listProfiles()
             defaultProfileID = response.defaultProfileID
@@ -2296,6 +2434,9 @@ final class ChatViewModel {
             errorMessage = nil
             recordAdvisorySuccess(operation: .profilesLoad)
         } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
             // Profile load is an advisory read (§4.5): a failure is never modal. The
             // held selection is kept and the backend falls back to its default on
             // send, so a transient load failure degrades health rather than blocking.
@@ -2306,7 +2447,6 @@ final class ChatViewModel {
             )
             errorReporter.report(error, component: "Chat.profiles")
         }
-        isLoadingProfiles = false
     }
 
     /// Load the profile list if it is still missing. It is otherwise fetched
@@ -4355,6 +4495,8 @@ final class ChatViewModel {
 
     private func markTurnEnded(_ turnID: String, status: String?) {
         endedTurnIDs.insert(turnID)
+        turnLifecycleEpoch += 1
+        turnEndedEpochByTurnID[turnID] = turnLifecycleEpoch
         if let status {
             endedTurnStatusByTurnID[turnID] = status
         }
@@ -4970,14 +5112,61 @@ final class ChatViewModel {
         }
     }
 
-    private func startPendingConfirmationsPolling() {
-        pendingConfirmationsTask?.cancel()
+    private var isEligibleToPoll: Bool {
+        isScreenVisible && !isCoveredByPushedConversation && syncCoordinator.lifecycle == .foreground
+    }
+
+    private func startPendingConfirmationsPollingIfEligible() {
+        guard shouldPollPendingConfirmations, isEligibleToPoll else {
+            return
+        }
+        guard pendingConfirmationsTask == nil else {
+            return
+        }
         pendingConfirmationsTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.loadPendingConfirmations()
-                try? await Task.sleep(for: .seconds(15))
+                do {
+                    try await Task.sleep(for: .seconds(15))
+                } catch {
+                    return
+                }
             }
         }
+    }
+
+    private func startPendingDelegationsPollingIfEligible() {
+        guard !pendingDelegations.isEmpty, isEligibleToPoll else {
+            return
+        }
+        guard pendingDelegationsPollTask == nil else {
+            return
+        }
+        pendingDelegationsPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(15))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else {
+                    return
+                }
+                await self?.loadPendingDelegations()
+            }
+        }
+    }
+
+    private func pausePolling() {
+        pendingConfirmationsTask?.cancel()
+        pendingConfirmationsTask = nil
+        pendingDelegationsPollTask?.cancel()
+        pendingDelegationsPollTask = nil
+    }
+
+    private func resumePollingIfEligible() {
+        startPendingConfirmationsPollingIfEligible()
+        startPendingDelegationsPollingIfEligible()
     }
 
     private func loadPendingConfirmations() async {
@@ -4986,6 +5175,9 @@ final class ChatViewModel {
             errorMessage = nil
             recordAdvisorySuccess(operation: .pendingApprovalsPoll)
         } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
             // The ~15s approvals poll is a background advisory read (prod cluster G):
             // its failure must NEVER modal (§4.5). A persistent run degrades
             // coordinator health instead; recovery clears it on the next good poll.
@@ -5014,6 +5206,9 @@ final class ChatViewModel {
             setPendingDelegations(delegations)
             recordAdvisorySuccess(operation: .pendingDelegationsPoll)
         } catch {
+            guard !Self.isCancellation(error) else {
+                return
+            }
             // A progress hint; the result itself still arrives as a message, so
             // keep the last known list and never modal.
             handleAdvisoryReadFailure(operation: .pendingDelegationsPoll, error: error)
@@ -5033,16 +5228,8 @@ final class ChatViewModel {
         if delegations.isEmpty {
             pendingDelegationsPollTask?.cancel()
             pendingDelegationsPollTask = nil
-        } else if pendingDelegationsPollTask == nil {
-            pendingDelegationsPollTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(15))
-                    guard !Task.isCancelled else {
-                        return
-                    }
-                    await self?.loadPendingDelegations()
-                }
-            }
+        } else {
+            startPendingDelegationsPollingIfEligible()
         }
     }
 
@@ -5070,7 +5257,9 @@ final class ChatViewModel {
     /// first so the fence rejects those stragglers, matching the other triggers.
     func requestManualReconnect() async {
         syncCoordinator.bumpFollowGeneration(reason: .manualReconnect)
-        syncCoordinator.bumpActivityGeneration(reason: .manualReconnect)
+        if syncCoordinator.requiresActivityStream {
+            syncCoordinator.bumpActivityGeneration(reason: .manualReconnect)
+        }
         await reconnectLiveUpdates(trigger: .manualReconnect)
     }
 
@@ -5257,7 +5446,36 @@ final class ChatViewModel {
             execute(effect)
         }
         if new == .active {
-            Task { await ensureProfilesLoaded() }
+            resumePollingIfEligible()
+            // Skip the initial mount fire (`old == new`) so it does not race a
+            // redundant `/api/v1/profiles` request against `bootstrap()`.
+            if old != new {
+                Task { [weak self] in await self?.ensureProfilesLoaded() }
+            }
+        }
+    }
+
+    /// Pause Home's per-conversation follow stream, message snapshots, and
+    /// confirmation/delegation polls while a pushed conversation sits on top of
+    /// it, keeping Home's account-level activity stream alive so the pushed view
+    /// still gets thread title/state/action updates via `HomeThreadsStore`.
+    func setCoveredByPushedConversation(_ covered: Bool) {
+        guard covered != isCoveredByPushedConversation else {
+            return
+        }
+        isCoveredByPushedConversation = covered
+        if covered {
+            syncCoordinator.cancelFollowStream(reason: .coveredByPushed)
+            pausePolling()
+            syncCoordinator.noteConversationRelevanceChanged()
+        } else {
+            syncCoordinator.noteConversationRelevanceChanged()
+            if isScreenVisible && syncCoordinator.lifecycle == .foreground {
+                if !isLoadingMessages, currentConversationID() != nil {
+                    startLiveEvents(reason: .coveredByPushed)
+                }
+                resumePollingIfEligible()
+            }
         }
     }
 
@@ -5278,8 +5496,15 @@ final class ChatViewModel {
             "event": visible ? "screen_shown" : "screen_hidden",
             "conversation_id": conversationID ?? "none",
         ])
+        if !visible {
+            resyncOrchestrator.cancelInFlight()
+            pausePolling()
+        }
         for effect in syncCoordinator.scenePhaseChanged(didBackground: !visible, isActive: visible) {
             execute(effect)
+        }
+        if visible {
+            resumePollingIfEligible()
         }
     }
 
@@ -5299,10 +5524,13 @@ final class ChatViewModel {
         case .suspendSend:
             suspendActiveSend()
         case .cancelStreams:
-            // This effect is emitted only by the background-teardown path, so the
-            // teardown's restart breadcrumbs are attributed to `background`, not
-            // `foreground` (which would misdirect the churn investigation).
-            syncCoordinator.cancelStreams(reason: .background)
+            // `apply(.backgrounded)` already bumped channel generations once;
+            // pass `bumpGenerations: false` to avoid a redundant double bump
+            // while still emitting the `background` restart breadcrumb.
+            syncCoordinator.cancelStreams(reason: .background, bumpGenerations: false)
+            resyncOrchestrator.cancelInFlight()
+            pausePolling()
+            onBackground?()
         case .runResync:
             // Capture the model weakly: a discarded screen's queued effect must not
             // retain it and keep a resync (and its SSE sockets) alive past teardown.
@@ -5330,7 +5558,9 @@ final class ChatViewModel {
         // every `local_` row, which would delete the in-flight assistant placeholder
         // the send transport is rendering into (same guard as applyMessagesSnapshot
         // and the other passive-refresh paths). The list refresh below is safe.
-        if let conversationID, conversationID == self.conversationID, !isSendActivelyStreaming {
+        if let conversationID, conversationID == self.conversationID, !isSendActivelyStreaming,
+           !isCoveredByPushedConversation
+        {
             await mergeNewMessages(conversationID: conversationID, userInitiated: false)
         }
         await refreshRecentConversations()
@@ -7166,6 +7396,10 @@ extension ChatViewModel: SyncStreamDelegate {
         opensGeneratedLaunchDraft ? nil : conversationID
     }
 
+    func shouldRunFollowStream() -> Bool {
+        !isCoveredByPushedConversation
+    }
+
     func openFollowStream(
         conversationID: String,
         generation _: Int
@@ -7292,11 +7526,13 @@ extension ChatViewModel: ResyncHost {
     }
 
     var resyncSelectedConversationID: String? {
-        // Mirror `currentConversationID()`: a generated launch draft has no server row
-        // yet, so the foreground resync must NOT snapshot/follow its client-only id
-        // (that 404s the follow + message-snapshot path and can degrade advisory
-        // health) until the first accepted turn makes it server-backed.
-        opensGeneratedLaunchDraft ? nil : conversationID
+        // Mirror `currentConversationID()` and skip Home's own message snapshot
+        // while a pushed conversation covers Home.
+        (opensGeneratedLaunchDraft || isCoveredByPushedConversation) ? nil : conversationID
+    }
+
+    var resyncIncludesListSnapshot: Bool {
+        role != .pushed
     }
 
     func awaitStreamTermination() async {
@@ -7329,109 +7565,12 @@ extension ChatViewModel: ResyncHost {
         )
     }
 
-    func establishFollowStream(
-        conversationID: String,
-        generation _: Int
-    ) async -> AsyncThrowingStream<ChatStreamEvent, Error>? {
-        // Reuse the delegate's connect (cursor-resumed, returns after headers). A
-        // failed connect leaves this channel unbuffered; the coordinator's loop
-        // reconnects it on handover.
-        let timeout = resyncEstablishTimeoutSeconds
-        let client = apiClient
-        let fromSeq = followResumeFromSeq()
-        let ackSeq = highestAppliedSeq ?? -1
-        let result = await Self.raceResyncStreamEstablishment(timeoutSeconds: timeout) {
-            try? await client.connectEvents(
-                conversationID: conversationID,
-                fromSeq: fromSeq,
-                ackSeq: ackSeq
-            )
-        }
-        switch result {
-        case let .connected(stream):
-            return stream
-        case .timeout:
-            syncBreadcrumb(
-                "Chat.resyncStep",
-                ["step": "establishFollow", "edge": "timeout"]
-            )
-            return nil
-        case .cancelled:
-            return nil
-        }
-    }
-
-    func establishActivityStream(
-        generation _: Int
-    ) async -> AsyncThrowingStream<ChatActivityStreamEvent, Error>? {
-        let timeout = resyncEstablishTimeoutSeconds
-        let client = apiClient
-        let result = await Self.raceResyncStreamEstablishment(timeoutSeconds: timeout) {
-            try? await client.connectActivityStream()
-        }
-        switch result {
-        case let .connected(stream):
-            return stream
-        case .timeout:
-            syncBreadcrumb(
-                "Chat.resyncStep",
-                ["step": "establishActivity", "edge": "timeout"]
-            )
-            return nil
-        case .cancelled:
-            return nil
-        }
-    }
-
-    /// Race a stream connect against its establishment timeout without a
-    /// structured scope. The losing connect is cancelled but never awaited, so a
-    /// transport that ignores cancellation cannot extend the timeout. Both racers
-    /// and the resolver are main-actor isolated, making the one-shot continuation
-    /// handoff race-free.
-    static func raceResyncStreamEstablishment<Stream>(
-        timeoutSeconds: Double,
-        connect: @escaping @MainActor () async -> Stream?
-    ) async -> ResyncStreamEstablishment<Stream> {
-        let race = ResyncStreamEstablishmentRace<Stream>()
-        let connectTask = Task { @MainActor in
-            race.resolve(.connected(await connect()))
-        }
-        let timeoutTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .seconds(timeoutSeconds))
-            } catch {
-                return
-            }
-            race.resolve(.timeout)
-        }
-        let resolution = await withTaskCancellationHandler {
-            await race.wait()
-        } onCancel: {
-            connectTask.cancel()
-            timeoutTask.cancel()
-            Task { @MainActor in
-                race.resolve(.cancelled)
-            }
-        }
-        connectTask.cancel()
-        timeoutTask.cancel()
-        return resolution
-    }
-
     func applyListSnapshot() async -> Bool {
         // Advisory (§4.4 step 4): a failed resume-time snapshot degrades from
         // per-channel health and breadcrumbs, but must never modal.
         let refreshed = await refreshConversations()
         await onListRefresh?()
         return refreshed
-    }
-
-    func applyRecentListSnapshot() async {
-        // The first resync snapshot already applied full-replacement semantics.
-        // This post-handoff fallback only closes the activity no-replay window, so
-        // merge the bounded recent page instead of paginating the full history again.
-        await refreshRecentConversations()
-        await (onRecentListRefresh ?? onListRefresh)?()
     }
 
     func applyMessagesSnapshot(conversationID: String) async {
@@ -7443,27 +7582,10 @@ extension ChatViewModel: ResyncHost {
         // (reconcileSuspendedSession, handleFollowEvent, shouldSurfaceFollowDrop all
         // no-op while `isSendActivelyStreaming`); a foregrounded reachability/auth
         // recovery is the path that would otherwise reach this mid-send.
-        guard !isSendActivelyStreaming else {
+        guard !isSendActivelyStreaming, !isCoveredByPushedConversation else {
             return
         }
         await mergeNewMessages(conversationID: conversationID, userInitiated: false)
-    }
-
-    func drainFollowEvent(
-        _ event: ChatStreamEvent,
-        conversationID: String,
-        generation: Int
-    ) async {
-        // Same steady-state handler the coordinator's follow loop uses, so
-        // generation fencing and turn routing are identical to the live path. On M3
-        // that handler's follow-up list/message refreshes are already advisory
-        // (`userInitiated: false`), so a drained turn_ended's refresh degrades
-        // silently through the classifier — no modal (finding 10).
-        _ = await handleFollowEvent(event, conversationID: conversationID, generation: generation)
-    }
-
-    func drainActivitySignal(generation: Int) async {
-        await activityStreamDidSignal(generation: generation)
     }
 
     func restartStreams() {
@@ -7481,6 +7603,13 @@ extension ChatViewModel: ResyncHost {
     func resyncPhaseDidFinish() {
         syncCoordinator.apply(.syncFinished)
     }
+}
+
+/// Profile metadata seeded from Home into a newly pushed conversation model.
+struct SeededChatProfiles: Equatable {
+    let profiles: [ChatProfile]
+    let defaultProfileID: String
+    let householdContextProfileIDs: Set<String>?
 }
 
 /// A composer's contents, handed between models.
