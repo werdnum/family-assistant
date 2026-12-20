@@ -523,6 +523,7 @@ final class ChatAPIClientTests: XCTestCase {
         ChatMockBackendURLProtocol.respond { request in
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.url?.path, "/api/v1/profiles")
+            XCTAssertEqual(Self.queryItems(from: request)["include_tools"], "false")
             return .json(
                 """
                 {
@@ -930,8 +931,41 @@ final class ChatAPIClientTests: XCTestCase {
                 attachments: []
             )
             XCTFail("startTurn should expose the running turn from a 409 response")
-        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID) {
+        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID, let steerable) {
             XCTAssertEqual(activeTurnID, "turn-already-running")
+            XCTAssertTrue(steerable, "Missing steerable field should default to true for older backends")
+        }
+    }
+
+    func testStartTurnConflictDecodesSteerableFalse() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "detail": {
+                    "message": "This conversation already has a running turn that cannot be steered.",
+                    "active_turn_id": "turn-non-steerable",
+                    "active_turn_first_seq": 4,
+                    "steerable": false
+                  }
+                }
+                """,
+                statusCode: 409
+            )
+        }
+
+        do {
+            _ = try await makeClient().startTurn(
+                turnID: "turn-rival",
+                prompt: "Change direction",
+                conversationID: "web_conv_conflict",
+                profileID: "default_assistant",
+                attachments: []
+            )
+            XCTFail("startTurn should throw turnAlreadyRunning on 409")
+        } catch ChatAPIError.turnAlreadyRunning(let activeTurnID, let steerable) {
+            XCTAssertEqual(activeTurnID, "turn-non-steerable")
+            XCTAssertFalse(steerable)
         }
     }
 
@@ -976,6 +1010,76 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(payload?["conversation_id"] as? String, "web_conv_steer")
         XCTAssertEqual(payload?["prompt"] as? String, "focus on tomorrow")
         XCTAssertTrue(result.accepted)
+    }
+
+    func testSteerTurnSendsInputIDAndDistinguishes409HeaderCodes() async throws {
+        var payload: [String: Any]?
+        ChatMockBackendURLProtocol.respond { request in
+            payload = try Self.jsonObject(from: request) as? [String: Any]
+            return .json(
+                #"{"turn_id":"turn-steer","conversation_id":"web_conv_steer","accepted":true}"#
+            )
+        }
+        _ = try await makeClient().steerTurn(
+            turnID: "turn-steer",
+            conversationID: "web_conv_steer",
+            prompt: "focus on tomorrow",
+            inputID: "input-uuid-1"
+        )
+        XCTAssertEqual(payload?["input_id"] as? String, "input-uuid-1")
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                #"{"detail":"Turn is running but cannot be steered."}"#,
+                statusCode: 409,
+                headers: ["X-Steer-Error-Code": "turn_not_steerable"]
+            )
+        }
+        do {
+            _ = try await makeClient().steerTurn(
+                turnID: "turn-steer",
+                conversationID: "web_conv_steer",
+                prompt: "focus on tomorrow",
+                inputID: "input-uuid-2"
+            )
+            XCTFail("Expected turnNotSteerable")
+        } catch ChatAPIError.turnNotSteerable(let detail) {
+            XCTAssertEqual(detail, "Turn is running but cannot be steered.")
+        }
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                #"{"detail":"Turn is not running."}"#,
+                statusCode: 409,
+                headers: ["X-Steer-Error-Code": "turn_not_running"]
+            )
+        }
+        do {
+            _ = try await makeClient().steerTurn(
+                turnID: "turn-steer",
+                conversationID: "web_conv_steer",
+                prompt: "focus on tomorrow",
+                inputID: "input-uuid-3"
+            )
+            XCTFail("Expected turnNotRunning")
+        } catch ChatAPIError.turnNotRunning(let detail) {
+            XCTAssertEqual(detail, "Turn is not running.")
+        }
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"detail":"Legacy conflict"}"#, statusCode: 409)
+        }
+        do {
+            _ = try await makeClient().steerTurn(
+                turnID: "turn-steer",
+                conversationID: "web_conv_steer",
+                prompt: "focus on tomorrow"
+            )
+            XCTFail("Expected generic 409 server error when header is absent")
+        } catch ChatAPIError.server(let statusCode, let detail, _) {
+            XCTAssertEqual(statusCode, 409)
+            XCTAssertEqual(detail, "Legacy conflict")
+        }
     }
 
     func testConnectEventsSendsAckSeqAndEventTypeFilter() async throws {
@@ -1084,6 +1188,162 @@ final class ChatAPIClientTests: XCTestCase {
         XCTAssertEqual(queryItems["limit"], "100")
         XCTAssertNotNil(queryItems["after"])
         XCTAssertTrue(queryItems["after"]?.hasPrefix("2023-11-14T") == true)
+    }
+
+    func testGetMessagesPageSendsAfterIDAlongsideAfter() async throws {
+        var queryItems: [String: String] = [:]
+        ChatMockBackendURLProtocol.respond { request in
+            queryItems = Self.queryItems(from: request)
+            return .json(
+                #"{"conversation_id":"web_conv_after_id","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+            )
+        }
+
+        let after = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try await makeClient().getMessagesPage(
+            conversationID: "web_conv_after_id",
+            afterID: 42,
+            after: after,
+            limit: 100
+        )
+
+        XCTAssertEqual(queryItems["after_id"], "42")
+        XCTAssertEqual(queryItems["limit"], "100")
+        XCTAssertNotNil(queryItems["after"])
+    }
+
+    func testFetchMessagesAdvancesAfterIDAndBreaksOnRepeatedAnchorOrDuplicatePage() async throws {
+        var requests: [[String: String]] = []
+        ChatMockBackendURLProtocol.respond { request in
+            let items = Self.queryItems(from: request)
+            requests.append(items)
+            switch requests.count {
+            case 1:
+                // Same timestamp across messages, advancing by internal_id.
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_page",
+                      "messages":[
+                        {"internal_id":11,"role":"user","content":"A","timestamp":"2026-06-08T12:00:00Z"},
+                        {"internal_id":12,"role":"assistant","content":"B","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":2,"total_messages":4,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            case 2:
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_page",
+                      "messages":[
+                        {"internal_id":13,"role":"user","content":"C","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":4,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            default:
+                // Simulated legacy/buggy server returning already-seen rows with has_more_after=true.
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_page",
+                      "messages":[
+                        {"internal_id":13,"role":"user","content":"C","timestamp":"2026-06-08T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":4,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            }
+        }
+
+        let after = Date(timeIntervalSince1970: 1_780_920_000)
+        let page = try await makeClient().fetchMessages(
+            conversationID: "web_conv_page",
+            afterID: 10,
+            after: after,
+            pageSize: 2
+        )
+
+        XCTAssertEqual(page.messages.map(\.internalID), ["11", "12", "13"])
+        XCTAssertFalse(page.reachedEnd, "Breaking early while has_more_after=true must report stalled pagination.")
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0]["after_id"], "10")
+        XCTAssertEqual(requests[1]["after_id"], "12")
+        XCTAssertEqual(requests[2]["after_id"], "13")
+        XCTAssertNotNil(requests[0]["after"])
+        XCTAssertNotNil(requests[1]["after"])
+    }
+
+    func testFetchMessagesReportsReachedEndWhenHasMoreAfterIsFalse() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "conversation_id":"web_conv_done",
+                  "messages":[
+                    {"internal_id":14,"role":"assistant","content":"Done","timestamp":"2026-06-08T12:00:05Z"}
+                  ],
+                  "count":1,"total_messages":14,"has_more_before":false,"has_more_after":false
+                }
+                """
+            )
+        }
+
+        let page = try await makeClient().fetchMessages(
+            conversationID: "web_conv_done",
+            afterID: 13,
+            after: nil,
+            pageSize: 10
+        )
+
+        XCTAssertEqual(page.messages.map(\.internalID), ["14"])
+        XCTAssertTrue(page.reachedEnd)
+    }
+
+    func testGetMessagesDecodesActiveTurnSteerableFalseAndDefaultsTrue() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                """
+                {
+                  "conversation_id":"web_conv_steerable",
+                  "messages":[],
+                  "count":0,
+                  "total_messages":0,
+                  "has_more_before":false,
+                  "has_more_after":false,
+                  "active_turns":[
+                    {
+                      "turn_id":"turn-steerable-default",
+                      "started_at":"2026-06-08T12:00:00Z",
+                      "latest_seq":1,
+                      "status":"running"
+                    },
+                    {
+                      "turn_id":"turn-not-steerable",
+                      "started_at":"2026-06-08T12:00:01Z",
+                      "latest_seq":2,
+                      "status":"running",
+                      "steerable":false
+                    }
+                  ]
+                }
+                """
+            )
+        }
+
+        let response = try await makeClient().getMessagesPage(
+            conversationID: "web_conv_steerable",
+            after: nil,
+            limit: 100
+        )
+
+        XCTAssertEqual(response.activeTurns.count, 2)
+        XCTAssertTrue(response.activeTurns[0].steerable)
+        XCTAssertFalse(response.activeTurns[1].steerable)
     }
 
     func testGetMessagesDecodesActiveTurns() async throws {
@@ -1696,6 +1956,173 @@ final class ChatAPIClientTests: XCTestCase {
 
         XCTAssertEqual(requestedOffsets.value, 3)
         XCTAssertEqual(conversations.map(\.conversationID), ["c1", "c2", "c3", "c4", "c5", "c6"])
+    }
+
+    func testAuthorizedGET401RetryPreservesTimeoutAndTimingDelegate() async throws {
+        final class TimingRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ChatRequestTiming] = []
+
+            func append(_ timing: ChatRequestTiming) -> Int {
+                lock.withLock {
+                    items.append(timing)
+                    return items.count
+                }
+            }
+
+            var values: [ChatRequestTiming] {
+                lock.withLock { items }
+            }
+        }
+
+        seedRefreshToken()
+        let recordedTimeoutsLock = NSLock()
+        var recordedTimeouts: [TimeInterval] = []
+        let recordedTimings = TimingRecorder()
+        let messagesRequests = AtomicCounter()
+        let refreshRequests = AtomicCounter()
+
+        ChatMockBackendURLProtocol.respond { request in
+            switch request.url?.path {
+            case "/api/auth/refresh":
+                _ = refreshRequests.increment()
+                return .json(#"{"api_token":"rotated-token","refresh_token":"rotated-refresh","expires_in":7200}"#)
+            case "/api/v1/chat/conversations/web_conv_retry_timeout/messages":
+                recordedTimeoutsLock.withLock {
+                    recordedTimeouts.append(request.timeoutInterval)
+                }
+                if messagesRequests.increment() == 1 {
+                    return .json(#"{"detail":"expired"}"#, statusCode: 401)
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_retry_timeout",
+                      "messages":[],
+                      "count":0,
+                      "total_messages":0,
+                      "has_more_before":false,
+                      "has_more_after":false
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let twoTimingsRecorded = expectation(description: "timing delegate invoked for initial and retry GET")
+        var client = makeClient()
+        client.requestTimingObserver = { timing in
+            if recordedTimings.append(timing) == 2 {
+                twoTimingsRecorded.fulfill()
+            }
+        }
+
+        let response = try await client.getMessagesPage(
+            conversationID: "web_conv_retry_timeout",
+            after: nil,
+            limit: 50,
+            timeout: 5,
+            timedOperation: "messages_poll"
+        )
+
+        await fulfillment(of: [twoTimingsRecorded], timeout: 2)
+
+        XCTAssertEqual(response.conversationID, "web_conv_retry_timeout")
+        XCTAssertEqual(refreshRequests.value, 1)
+        XCTAssertEqual(messagesRequests.value, 2)
+        XCTAssertEqual(
+            recordedTimeoutsLock.withLock { recordedTimeouts },
+            [5, 5],
+            "both the initial request and the 401 retry must keep the 5s timeout"
+        )
+        XCTAssertEqual(recordedTimings.values.map(\.operation), ["messages_poll", "messages_poll"])
+    }
+
+    func testEventStream401And403CaptureRejectedAccessToken() async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"detail":"expired"}"#, statusCode: 401)
+        }
+
+        do {
+            _ = try await makeClient().connectEvents(conversationID: "web_conv_401")
+            XCTFail("Expected connectEvents 401 to throw")
+        } catch let error as ChatAPIError {
+            XCTAssertEqual(error.httpStatusCode, 401)
+            XCTAssertEqual(error.rejectedAccessToken, apiToken)
+            XCTAssertEqual(error.errorDescription, "expired")
+        }
+
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(#"{"detail":"forbidden"}"#, statusCode: 403)
+        }
+
+        do {
+            _ = try await makeClient().connectActivityStream()
+            XCTFail("Expected connectActivityStream 403 to throw")
+        } catch let error as ChatAPIError {
+            XCTAssertEqual(error.httpStatusCode, 403)
+            XCTAssertEqual(error.rejectedAccessToken, apiToken)
+            XCTAssertEqual(error.errorDescription, "forbidden")
+        }
+    }
+
+    func testEventStreamDecodesLargeSingleLineToolResultAndMultiByteUTF8() async throws {
+        let largeResult = String(repeating: "x", count: 36_000) + "🎉世界"
+        ChatMockBackendURLProtocol.respond { _ in
+            .text(
+                """
+                event: tool_result
+                data: {"turn_id":"turn-big","tool_call_id":"call-big","result":"\(largeResult)","seq":1}
+
+                event: turn_ended
+                data: {"turn_id":"turn-big","status":"complete","seq":2}
+
+                """
+            )
+        }
+
+        let stream = try await makeClient().subscribeToTurn(conversationID: "web_conv_big", fromSeq: 0)
+        var events: [ChatStreamEvent] = []
+        for try await event in stream {
+            events.append(event)
+        }
+
+        XCTAssertEqual(events.map(\.type), [.toolResult, .turnEnded])
+        XCTAssertEqual(events.first?.toolResult, largeResult)
+    }
+
+    func testChatDecoderParsesWholeSecondFractionalAndOffsetISO8601DatesConcurrently() async throws {
+        struct TimestampEnvelope: Decodable, Sendable {
+            let timestamp: Date
+        }
+
+        let cases: [(String, TimeInterval)] = [
+            ("2026-06-08T12:00:00Z", 1_780_920_000.0),
+            ("2026-06-08T12:00:00.25Z", 1_780_920_000.25),
+            ("2026-06-08T12:00:00.125000Z", 1_780_920_000.125),
+            ("2026-06-08T14:00:00+02:00", 1_780_920_000.0),
+            ("2026-06-08T07:00:00.500000-05:00", 1_780_920_000.5),
+        ]
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    for (raw, expectedEpoch) in cases {
+                        let data = Data(#"{"timestamp":"\#(raw)"}"#.utf8)
+                        let decoded = try JSONDecoder.chatDecoder.decode(TimestampEnvelope.self, from: data)
+                        XCTAssertEqual(
+                            decoded.timestamp.timeIntervalSince1970,
+                            expectedEpoch,
+                            accuracy: 0.0005,
+                            "failed to parse ISO-8601 timestamp: \(raw)"
+                        )
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     private func makeClient() -> ChatAPIClient {

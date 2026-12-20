@@ -1864,12 +1864,16 @@ final class ChatViewModelTests: XCTestCase {
     }
 
     func testNormalSendRecoversServerRunningTurnAndSteersIt() async throws {
+        let preflightLookups = AtomicCounter()
         let steerRequests = AtomicCounter()
         let turnStarts = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/web_conv_lost_handle/messages"):
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightLookups.increment()
+                }
                 return .json(
                     """
                     {
@@ -1890,7 +1894,19 @@ final class ChatViewModelTests: XCTestCase {
                 )
             case ("POST", "/api/v1/chat/turns"):
                 turnStarts.increment()
-                return .json(#"{"detail":"must not start a rival turn"}"#, statusCode: 500)
+                return .json(
+                    """
+                    {
+                      "detail": {
+                        "message": "This conversation already has a running turn.",
+                        "active_turn_id": "turn-running-remotely",
+                        "active_turn_first_seq": 0,
+                        "steerable": true
+                      }
+                    }
+                    """,
+                    statusCode: 409
+                )
             case ("POST", "/api/v1/chat/turns/turn-running-remotely/steer"):
                 steerRequests.increment()
                 let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
@@ -1910,22 +1926,26 @@ final class ChatViewModelTests: XCTestCase {
         model.draftText = "focus on the new request"
 
         await model.sendDraft()
+        try await waitUntil { steerRequests.value == 1 }
 
-        XCTAssertEqual(turnStarts.value, 0)
+        XCTAssertEqual(preflightLookups.value, 0, "Sends must not issue a /messages?limit=1 preflight before POST /turns.")
+        XCTAssertEqual(turnStarts.value, 1)
         XCTAssertEqual(steerRequests.value, 1)
         XCTAssertTrue(model.isStreaming)
         XCTAssertEqual(model.draftText, "")
     }
 
     func testRecoveredTurnFinishingBeforeSteerSendsPromptAsFollowUp() async throws {
-        let messageLookups = AtomicCounter()
+        let preflightLookups = AtomicCounter()
         let turnStarts = AtomicCounter()
         let steerRequests = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/web_conv_recovered_finished/messages"):
-                let lookup = messageLookups.increment()
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightLookups.increment()
+                }
                 return .json(
                     """
                     {
@@ -1935,17 +1955,27 @@ final class ChatViewModelTests: XCTestCase {
                       "total_messages":0,
                       "has_more_before":false,
                       "has_more_after":false,
-                      "active_turns":\(lookup == 1 ? "[{\"turn_id\":\"turn-finished-before-steer\",\"started_at\":\"2026-08-01T23:25:26Z\",\"latest_seq\":0,\"status\":\"running\"}]" : "[]")
+                      "active_turns":[]
                     }
                     """
                 )
             case ("POST", "/api/v1/chat/turns/turn-finished-before-steer/steer"):
                 steerRequests.increment()
-                return .json(#"{"detail":"Turn is not running"}"#, statusCode: 409)
+                return .json(
+                    #"{"detail":"Turn is not running"}"#,
+                    statusCode: 409,
+                    headers: ["X-Steer-Error-Code": "turn_not_running"]
+                )
             case ("POST", "/api/v1/chat/turns"):
-                turnStarts.increment()
+                let startAttempt = turnStarts.increment()
                 let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
                 XCTAssertEqual(payload["prompt"] as? String, "send as a follow-up")
+                if startAttempt == 1 {
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-finished-before-steer","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
                 let turnID = try XCTUnwrap(payload["turn_id"] as? String)
                 return .json(
                     #"{"turn_id":"\#(turnID)","conversation_id":"web_conv_recovered_finished","first_seq":0}"#
@@ -1961,10 +1991,10 @@ final class ChatViewModelTests: XCTestCase {
         model.draftText = "send as a follow-up"
 
         await model.sendDraft()
-        try await waitUntil { turnStarts.value == 1 }
+        try await waitUntil { turnStarts.value == 2 }
 
+        XCTAssertEqual(preflightLookups.value, 0)
         XCTAssertEqual(steerRequests.value, 1)
-        XCTAssertGreaterThanOrEqual(messageLookups.value, 2)
         XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), [])
         XCTAssertEqual(model.draftText, "")
     }
@@ -1998,27 +2028,29 @@ final class ChatViewModelTests: XCTestCase {
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/\(conversationID)/messages"):
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightLookups.increment()
+                }
                 if Self.queryItems(from: request)["limit"] == String(ChatAPIClient.initialMessagePageSize) {
                     guard fullLoads.increment() == 1 else {
                         return .json(messagesBody("[]"))
                     }
                     return .hangingStream(messagesBody("[]"), controller: catchUpLoad)
                 }
-                guard preflightLookups.increment() == 1 else {
-                    return .json(messagesBody("[]"))
-                }
-                return .json(
-                    messagesBody(
-                        #"[{"turn_id":"turn-ends-during-load","started_at":"2026-08-01T23:25:26Z","latest_seq":0,"status":"running"}]"#
-                    )
-                )
+                return .json(messagesBody("[]"))
             case ("POST", "/api/v1/chat/turns/turn-ends-during-load/steer"):
                 steerRequests.increment()
                 return .hangingStream(#"{"detail":"Turn is not running"}"#, statusCode: 409, controller: steer)
             case ("POST", "/api/v1/chat/turns"):
-                turnStarts.increment()
+                let attempt = turnStarts.increment()
                 let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
                 XCTAssertEqual(payload["prompt"] as? String, "send after the load")
+                if attempt == 1 {
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-ends-during-load","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
                 let turnID = try XCTUnwrap(payload["turn_id"] as? String)
                 return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(conversationID)","first_seq":0}"#)
             case ("GET", "/api/v1/chat/conversations/\(conversationID)/stream"):
@@ -2030,23 +2062,23 @@ final class ChatViewModelTests: XCTestCase {
 
         let model = makeViewModel(conversationID: conversationID)
         model.draftText = "send after the load"
-        let send = Task { await model.sendDraft() }
+        await model.sendDraft()
         try await waitUntil {
             steerRequests.value == 1 && fullLoads.value == 1 && model.isLoadingMessages
         }
+        XCTAssertEqual(preflightLookups.value, 0)
 
         steer.finish()
-        await send.value
-        XCTAssertFalse(model.isStreaming)
+        try await waitUntil { !model.isStreaming }
         // Let the drain scheduled when the reattached turn retired run against
         // the still-loading model.
         for _ in 0..<5 {
             await Task.yield()
         }
-        XCTAssertEqual(turnStarts.value, 0)
+        XCTAssertEqual(turnStarts.value, 1)
 
         catchUpLoad.finish()
-        try await waitUntil { turnStarts.value == 1 }
+        try await waitUntil { turnStarts.value == 2 }
         XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), [])
     }
 
@@ -2080,6 +2112,9 @@ final class ChatViewModelTests: XCTestCase {
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/\(conversationID)/messages"):
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightLookups.increment()
+                }
                 if Self.queryItems(from: request)["limit"] == String(ChatAPIClient.initialMessagePageSize) {
                     switch fullLoads.increment() {
                     case 1:
@@ -2090,21 +2125,20 @@ final class ChatViewModelTests: XCTestCase {
                         return .json(messagesBody("[]"))
                     }
                 }
-                guard preflightLookups.increment() == 1 else {
-                    return .json(messagesBody("[]"))
-                }
-                return .json(
-                    messagesBody(
-                        #"[{"turn_id":"turn-ends-during-loads","started_at":"2026-08-01T23:25:26Z","latest_seq":0,"status":"running"}]"#
-                    )
-                )
+                return .json(messagesBody("[]"))
             case ("POST", "/api/v1/chat/turns/turn-ends-during-loads/steer"):
                 steerRequests.increment()
                 return .hangingStream(#"{"detail":"Turn is not running"}"#, statusCode: 409, controller: steer)
             case ("POST", "/api/v1/chat/turns"):
-                turnStarts.increment()
+                let attempt = turnStarts.increment()
                 let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
                 XCTAssertEqual(payload["prompt"] as? String, "send after both loads")
+                if attempt == 1 {
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-ends-during-loads","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
                 let turnID = try XCTUnwrap(payload["turn_id"] as? String)
                 return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(conversationID)","first_seq":0}"#)
             case ("GET", "/api/v1/chat/conversations/\(conversationID)/stream"):
@@ -2119,14 +2153,14 @@ final class ChatViewModelTests: XCTestCase {
 
         let model = makeViewModel(conversationID: conversationID)
         model.draftText = "send after both loads"
-        let send = Task { await model.sendDraft() }
+        await model.sendDraft()
         try await waitUntil { steerRequests.value == 1 && fullLoads.value == 1 }
+        XCTAssertEqual(preflightLookups.value, 0)
         let overlappingLoad = Task { await model.loadMessages(userInitiated: false) }
         try await waitUntil { fullLoads.value == 2 }
 
         steer.finish()
-        await send.value
-        XCTAssertFalse(model.isStreaming)
+        try await waitUntil { !model.isStreaming }
 
         // The catch-up load refreshes the conversation list once it returns.
         let listRequestsBeforeFirstLoad = conversationListRequests.value
@@ -2136,68 +2170,55 @@ final class ChatViewModelTests: XCTestCase {
             await Task.yield()
         }
         XCTAssertTrue(model.isLoadingMessages)
-        XCTAssertEqual(turnStarts.value, 0)
+        XCTAssertEqual(turnStarts.value, 1)
 
         secondLoad.finish()
         await overlappingLoad.value
         XCTAssertFalse(model.isLoadingMessages)
-        try await waitUntil { turnStarts.value == 1 }
+        try await waitUntil { turnStarts.value == 2 }
         XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), [])
     }
 
-    func testNormalSendPreflightPreservesDraftEditedDuringLookup() async throws {
-        let lookup = HangingStream()
-        let lookupRequests = AtomicCounter()
+    func testNormalSendSkipsPreflightAndPostsTurnDirectly() async throws {
+        let preflightRequests = AtomicCounter()
         let turnStarts = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
             switch (request.httpMethod ?? "GET", request.url?.path ?? "") {
-            case ("GET", "/api/v1/chat/conversations/web_conv_edit_during_lookup/messages"):
-                lookupRequests.increment()
-                return .hangingStream(
-                    """
-                    {
-                      "conversation_id":"web_conv_edit_during_lookup",
-                      "messages":[],
-                      "count":0,
-                      "total_messages":0,
-                      "has_more_before":false,
-                      "has_more_after":false,
-                      "active_turns":[]
-                    }
-                    """,
-                    controller: lookup
+            case ("GET", "/api/v1/chat/conversations/web_conv_no_preflight/messages"):
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightRequests.increment()
+                }
+                return .json(
+                    #"{"conversation_id":"web_conv_no_preflight","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[]}"#
                 )
             case ("POST", "/api/v1/chat/turns"):
                 turnStarts.increment()
-                return .json(#"{"detail":"must not send stale text"}"#, statusCode: 500)
+                return .json(#"{"detail":"stop here"}"#, statusCode: 500)
             default:
                 return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
             }
         }
 
-        let model = makeViewModel(conversationID: "web_conv_edit_during_lookup")
-        model.draftText = "old draft"
-        let send = Task { await model.sendDraft() }
-        try await waitUntil { lookupRequests.value == 1 }
+        let model = makeViewModel(conversationID: "web_conv_no_preflight")
+        model.draftText = "direct send"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
 
-        model.draftText = "newer draft"
-        lookup.finish()
-        await send.value
-
-        XCTAssertEqual(turnStarts.value, 0)
-        XCTAssertEqual(model.draftText, "newer draft")
-        XCTAssertTrue(model.messages.isEmpty)
+        XCTAssertEqual(preflightRequests.value, 0, "Sends must go directly to POST /turns without a /messages?limit=1 preflight.")
+        XCTAssertEqual(turnStarts.value, 1)
     }
 
     func testTurnStartConflictRecoversRunningTurnAndSteersIt() async throws {
-        let messageLookups = AtomicCounter()
+        let preflightLookups = AtomicCounter()
         let turnStarts = AtomicCounter()
         let steerRequests = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/web_conv_conflict_recovery/messages"):
-                let lookup = messageLookups.increment()
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightLookups.increment()
+                }
                 return .json(
                     """
                     {
@@ -2207,7 +2228,7 @@ final class ChatViewModelTests: XCTestCase {
                       "total_messages":0,
                       "has_more_before":false,
                       "has_more_after":false,
-                      "active_turns":\(lookup == 1 ? "[]" : "[{\"turn_id\":\"turn-won-race\",\"started_at\":\"2026-08-01T23:25:26Z\",\"latest_seq\":0,\"status\":\"running\"}]")
+                      "active_turns":[{"turn_id":"turn-won-race","started_at":"2026-08-01T23:25:26Z","latest_seq":0,"status":"running"}]
                     }
                     """
                 )
@@ -2244,7 +2265,7 @@ final class ChatViewModelTests: XCTestCase {
         await model.sendDraft()
         try await waitUntil { steerRequests.value == 1 }
 
-        XCTAssertGreaterThanOrEqual(messageLookups.value, 1)
+        XCTAssertEqual(preflightLookups.value, 0)
         XCTAssertEqual(turnStarts.value, 1)
         XCTAssertEqual(steerRequests.value, 1)
         XCTAssertTrue(model.isStreaming)
@@ -2546,27 +2567,34 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
-    func testQueuedFollowUpPreflightPreservesNewerDraftAndRequeuesFollowUp() async throws {
+    func testQueuedFollowUpPreservesVisibleDraftWithoutPreflight() async throws {
         let firstStream = HangingStream()
-        let queuedLookup = HangingStream()
+        let secondStream = HangingStream()
+        defer {
+            firstStream.finish()
+            secondStream.finish()
+        }
         let postedTurnID = AtomicString()
-        let messageLookups = AtomicCounter()
+        let preflightLookups = AtomicCounter()
         let turnStarts = AtomicCounter()
+        let postedPrompts = AtomicStringList()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/web_conv_queued_followup_edit/messages"):
-                let lookup = messageLookups.increment()
-                let response =
-                    #"{"conversation_id":"web_conv_queued_followup_edit","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[]}"#
-                if lookup == 3 {
-                    return .hangingStream(response, controller: queuedLookup)
+                if Self.queryItems(from: request)["limit"] == "1" {
+                    preflightLookups.increment()
                 }
-                return .json(response)
+                return .json(
+                    #"{"conversation_id":"web_conv_queued_followup_edit","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[]}"#
+                )
             case ("POST", "/api/v1/chat/turns"):
                 turnStarts.increment()
                 let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
                 let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                if let prompt = payload["prompt"] as? String {
+                    postedPrompts.append(prompt)
+                }
                 postedTurnID.set(turnID)
                 return .json(
                     #"{"turn_id":"\#(turnID)","conversation_id":"web_conv_queued_followup_edit","first_seq":0}"#
@@ -2578,7 +2606,7 @@ final class ChatViewModelTests: XCTestCase {
             case ("GET", "/api/v1/chat/conversations/web_conv_queued_followup_edit/stream"):
                 return .hangingStream(
                     "event: turn_started\ndata: {\"turn_id\":\"\(postedTurnID.value ?? "turn-queued-followup")\",\"seq\":0}\n\n",
-                    controller: firstStream
+                    controller: turnStarts.value <= 1 ? firstStream : secondStream
                 )
             case ("GET", "/api/v1/chat/conversations"):
                 return .json(#"{"conversations":[],"count":0}"#)
@@ -2594,19 +2622,16 @@ final class ChatViewModelTests: XCTestCase {
 
         model.draftText = "queued follow-up"
         await model.sendSteerDraft()
+        // User starts typing a new visible draft while the turn finishes.
+        model.draftText = "newer visible draft"
         firstStream.finish(
             appending:
                 "event: turn_ended\ndata: {\"turn_id\":\"\(postedTurnID.value ?? "")\",\"status\":\"complete\",\"seq\":1}\n\n"
         )
-        try await waitUntil { messageLookups.value == 3 }
+        try await waitUntil { turnStarts.value == 2 }
 
-        model.draftText = "newer visible draft"
-        queuedLookup.finish()
-        try await waitUntil {
-            self.privateStringArray("queuedFollowUpSteers", in: model).contains("queued follow-up")
-        }
-
-        XCTAssertEqual(turnStarts.value, 1)
+        XCTAssertEqual(preflightLookups.value, 0)
+        XCTAssertEqual(postedPrompts.values, ["initial prompt", "queued follow-up"])
         XCTAssertEqual(model.draftText, "newer visible draft")
     }
 
@@ -2706,7 +2731,7 @@ final class ChatViewModelTests: XCTestCase {
             in: spoolDirectory
         )
 
-        XCTAssertEqual(reports.first?.extraData?["reason"], "no_running_server_turn")
+        XCTAssertEqual(reports.first?.extraData?["reason"], "no_local_running_turn")
     }
 
     func testStopTurnRetriesTurnRegistrationRace() async throws {
@@ -5022,6 +5047,133 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
     }
 
+    func testSlowConnectTimeoutsDoNotResetSendStreamResumeBudget() async throws {
+        // A pre-connect failure (e.g. a 504 gateway timeout) never establishes an
+        // SSE stream (`connectedAt == nil`). Setting `streamResumeLivenessSeconds: 0`
+        // tests this deterministically without sleeps: if liveness were measured
+        // from pre-connect start time, any duration >= 0 would reset
+        // `noProgressResumes` and loop forever.
+        let streamRequests = AtomicCounter()
+        var streamedTurnID = "turn-slow-504"
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                streamedTurnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(
+                    #"{"turn_id":"\#(streamedTurnID)","conversation_id":"web_conv_slow_504","first_seq":0}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_slow_504/messages"):
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_slow_504","messages":[{"internal_id":1,"role":"user","content":"Hi","timestamp":"2026-06-08T12:00:00Z"},{"internal_id":2,"role":"assistant","content":"Recovered after 504s","timestamp":"2026-06-08T12:00:01Z"}],"count":2,"total_messages":2,"has_more_before":false,"has_more_after":false}
+                    """
+                )
+            default:
+                if request.httpMethod == "GET", path == "/api/v1/chat/conversations/web_conv_slow_504/stream" {
+                    let query = Self.queryItems(from: request)
+                    guard query["follow"] == "false" else {
+                        return .text("")
+                    }
+                    let attempt = streamRequests.increment()
+                    if attempt > 10 {
+                        return .json(#"{"detail":"unbounded retry loop"}"#, statusCode: 422)
+                    }
+                    return .json(#"{"detail":"gateway timeout"}"#, statusCode: 504)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_slow_504",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001,
+            maxConsecutiveStreamResumes: 2,
+            streamResumeLivenessSeconds: 0
+        )
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        // 1 initial subscribe + 2 no-progress resumes = 3 total attempts, then
+        // gives up and reloads persisted history instead of looping forever.
+        XCTAssertEqual(streamRequests.value, 3)
+        XCTAssertEqual(model.messages.map(\.text), ["Hi", "Recovered after 504s"])
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testSlowConnectTimeoutsDoNotResetFailedSendRecoveryResumeBudget() async throws {
+        // Same liveness guard in `reconcileFailedSend`: with
+        // `streamResumeLivenessSeconds: 0`, pre-connect 504s (`connectedAt == nil`)
+        // must still exhaust `maxConsecutiveStreamResumes` and fall back to history
+        // reload deterministically without fixed sleeps.
+        let sendStreamRequests = AtomicCounter()
+        var streamedTurnID = "turn-reconcile-504"
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                streamedTurnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(
+                    #"{"turn_id":"\#(streamedTurnID)","conversation_id":"web_conv_reconcile_504","first_seq":0}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_reconcile_504/messages"):
+                return .json(
+                    """
+                    {"conversation_id":"web_conv_reconcile_504","messages":[{"internal_id":1,"role":"user","content":"Hi","timestamp":"2026-06-08T12:00:00Z"},{"internal_id":2,"role":"assistant","content":"Recovered on reconcile","timestamp":"2026-06-08T12:00:01Z"}],"count":2,"total_messages":2,"has_more_before":false,"has_more_after":false}
+                    """
+                )
+            default:
+                if request.httpMethod == "GET", path == "/api/v1/chat/conversations/web_conv_reconcile_504/stream" {
+                    let query = Self.queryItems(from: request)
+                    guard query["follow"] == "false" else {
+                        return .text("")
+                    }
+                    let attempt = sendStreamRequests.increment()
+                    if attempt == 1 {
+                        // Trigger an inline postAccepted failed-send state.
+                        return .json(#"{"detail":"unprocessable"}"#, statusCode: 422)
+                    }
+                    if attempt > 10 {
+                        return .json(#"{"detail":"unbounded retry loop"}"#, statusCode: 422)
+                    }
+                    return .json(#"{"detail":"gateway timeout"}"#, statusCode: 504)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_reconcile_504",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001,
+            maxConsecutiveStreamResumes: 2,
+            streamResumeLivenessSeconds: 0
+        )
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        let failedAssistant = try XCTUnwrap(model.messages.last { $0.role == .assistant })
+        let retryPayload = try XCTUnwrap(model.failedSend(for: failedAssistant))
+        XCTAssertTrue(retryPayload.postAccepted)
+
+        await model.retryFailedSend(turnID: retryPayload.turnID)
+        try await waitUntil { !model.isStreaming }
+
+        // 1 initial 422 + 1 reconcile initial subscribe + 2 reconcile resumes = 4.
+        XCTAssertEqual(sendStreamRequests.value, 4)
+        XCTAssertTrue(model.messages.contains { $0.text == "Recovered on reconcile" })
+        XCTAssertNil(model.errorMessage)
+    }
+
     func testSend410ReloadsHistoryWithoutError() async throws {
         // The turn's events rotated out of the hub buffer (410). There is nothing
         // to replay, but the reply is durably persisted — reload history rather
@@ -7018,19 +7170,20 @@ final class ChatViewModelTests: XCTestCase {
         let baseline = followConnects.value
 
         // Realistic resume: two firings. Only the latched foreground runs a resync,
-        // which makes two follow connects (buffering subscribe + handover restart).
+        // which restarts the permanent follow loop directly (+1 follow connect, no
+        // throwaway buffering stream).
         model?.scenePhaseChanged(old: .active, new: .background)
         model?.scenePhaseChanged(old: .background, new: .inactive)
         model?.scenePhaseChanged(old: .inactive, new: .active)
-        try await waitUntil { followConnects.value == baseline + 2 }
-        XCTAssertEqual(followConnects.value, baseline + 2)
+        try await waitUntil { followConnects.value == baseline + 1 }
+        XCTAssertEqual(followConnects.value, baseline + 1)
 
         // An `.inactive -> .active` blip with no prior background triggers none.
         model?.scenePhaseChanged(old: .active, new: .inactive)
         model?.scenePhaseChanged(old: .inactive, new: .active)
         // Give any erroneous resync a chance to fire before asserting it didn't.
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(followConnects.value, baseline + 2)
+        XCTAssertEqual(followConnects.value, baseline + 1)
 
         followController.finish()
         model = nil
@@ -8185,37 +8338,80 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
-    func testFinalResyncListSnapshotUsesOneBoundedRecentPage() async {
-        let requestCount = AtomicCounter()
-        let nonInitialPageCount = AtomicCounter()
+    func testResyncPaintsMessagesSnapshotImmediatelyWhenSSEConnectStalls() async throws {
+        let stallNextStream = AtomicFlag(false)
+        let streamDone = AtomicFlag(false)
+        let streamRelease = DispatchSemaphore(value: 0)
+        defer {
+            streamDone.value = true
+            for _ in 0 ..< 10 {
+                streamRelease.signal()
+            }
+        }
+        let streamOpens = AtomicCounter()
+        let snapshotServed = AtomicFlag(false)
         ChatMockBackendURLProtocol.respond { request in
-            guard request.httpMethod == "GET",
-                  request.url?.path == "/api/v1/chat/conversations"
-            else {
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            switch (method, path) {
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_fast/stream"):
+                streamOpens.increment()
+                if stallNextStream.value && !streamDone.value {
+                    _ = streamRelease.wait(timeout: .now() + 5)
+                    throw URLError(.cancelled)
+                }
+                if streamDone.value {
+                    throw URLError(.cancelled)
+                }
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/web_conv_fast/messages"):
+                if Self.queryItems(from: request)["after"] == nil {
+                    return .json(
+                        #"{"conversation_id":"web_conv_fast","messages":[{"internal_id":1,"role":"user","content":"Initial","timestamp":"2026-06-08T12:00:00Z"}],"count":1,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if !stallNextStream.value {
+                    return .json(
+                        #"{"conversation_id":"web_conv_fast","messages":[],"count":0,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                snapshotServed.value = true
+                return .json(
+                    #"{"conversation_id":"web_conv_fast","messages":[{"internal_id":2,"role":"assistant","content":"Fresh on resume","timestamp":"2026-06-08T12:01:00Z"}],"count":1,"total_messages":2,"has_more_before":false,"has_more_after":false}"#
+                )
+            default:
                 return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
             }
-
-            requestCount.increment()
-            let offset = Self.queryItems(from: request)["offset"]
-            if offset != "0" {
-                nonInitialPageCount.increment()
-                return .json(#"{"conversations":[],"count":2}"#)
-            }
-            return .json(
-                #"{"conversations":[{"conversation_id":"web_conv_recent","last_message":"Recent","last_timestamp":"2026-08-08T07:00:00Z","message_count":1}],"count":2}"#
-            )
         }
 
-        let model = makeViewModel(conversationID: nil)
+        let model = makeViewModel(conversationID: "web_conv_fast", role: .pushed)
+        await model.selectConversation("web_conv_fast")
+        try await waitUntil { streamOpens.value == 1 }
+        XCTAssertEqual(model.messages.map(\.text), ["Initial"])
 
-        await model.applyRecentListSnapshot()
+        // Now stall SSE headers completely on resync: HTTP messages snapshot must
+        // complete and paint immediately without waiting for SSE headers.
+        stallNextStream.value = true
+        await model.reconnectLiveUpdates(trigger: .foreground)
 
-        XCTAssertEqual(requestCount.value, 1)
+        XCTAssertTrue(snapshotServed.value)
         XCTAssertEqual(
-            nonInitialPageCount.value, 0,
-            "The post-handoff fallback must not continue into full-history pagination."
+            model.messages.map(\.text),
+            ["Initial", "Fresh on resume"],
+            "HTTP snapshot must paint immediately even when SSE headers stall."
         )
-        XCTAssertEqual(model.conversations.map(\.conversationID), ["web_conv_recent"])
+        // Only the permanent loop opens the stream (1 initial + 1 resync, no throwaway stream).
+        XCTAssertLessThanOrEqual(streamOpens.value, 2)
+
+        // Tear down cleanly before defer releases the stalled stream.
+        model.setScreenVisible(false)
+        streamDone.value = true
+        for _ in 0 ..< 10 {
+            streamRelease.signal()
+        }
+        await model.syncCoordinator.awaitStreamTermination()
     }
 
     func testReachabilityRecoveryRunsFullCoalescedResync() async throws {
@@ -9245,19 +9441,21 @@ final class ChatViewModelTests: XCTestCase {
         try await waitUntil { resynced.value > before }
     }
 
-    func testTheSendPreflightHasAShortTimeout() async throws {
-        let preflightTimeout = AtomicStringList()
+    func testSendDoesNotIssueMessagesPreflightBeforePostingTurn() async throws {
+        let preflightCount = AtomicCounter()
+        let turnStarts = AtomicCounter()
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("GET", "/api/v1/chat/conversations/web_conv_pre/messages"):
                 if Self.queryItems(from: request)["limit"] == "1" {
-                    preflightTimeout.append(String(request.timeoutInterval))
+                    preflightCount.increment()
                 }
                 return .json(
                     #"{"conversation_id":"web_conv_pre","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
                 )
             case ("POST", "/api/v1/chat/turns"):
+                turnStarts.increment()
                 return .json(#"{"detail":"stop here"}"#, statusCode: 500)
             case ("GET", "/api/v1/chat/conversations"):
                 return .json(#"{"conversations":[],"count":0}"#)
@@ -9271,7 +9469,8 @@ final class ChatViewModelTests: XCTestCase {
         await model.sendDraft()
         try await waitUntil { !model.isStreaming }
 
-        XCTAssertEqual(preflightTimeout.values, [String(ChatViewModel.sendPreflightTimeoutSeconds)])
+        XCTAssertEqual(preflightCount.value, 0)
+        XCTAssertEqual(turnStarts.value, 1)
     }
 
     func testResendDuringStreamSupersedesWithoutClobbering() async throws {
@@ -9847,15 +10046,14 @@ final class ChatViewModelTests: XCTestCase {
         // involuntary drop.
         let followController = HangingStream()
         let activityController = HangingStream()
-        let followConnects = AtomicCounter()
+        let didTriggerDrop = AtomicFlag(false)
         ChatMockBackendURLProtocol.respond { request in
             let path = request.url?.path ?? ""
             if request.httpMethod == "GET", path == "/api/v1/chat/activity/stream" {
                 return .hangingStream("", controller: activityController)
             }
             if request.httpMethod == "GET", path.hasSuffix("/stream") {
-                let n = followConnects.increment()
-                if n == 1 {
+                if !didTriggerDrop.value {
                     return .hangingStream("", controller: followController)
                 }
                 // Later reconnects hang so the drop below is observable before a
@@ -9887,10 +10085,15 @@ final class ChatViewModelTests: XCTestCase {
         await model?.bootstrap()
         await model?.selectConversation("web_conv_eof")
 
-        try await waitUntil(timeout: 6) { model?.syncPresentation == .live }
+        try await waitUntil(timeout: 6) {
+            model?.syncCoordinator.followHealth == .connected
+                && model?.syncCoordinator.activityHealth == .connected
+                && model?.syncPresentation == .live
+        }
 
         // Close the held follow stream cleanly (empty EOF). The reconnect backoff
         // is long, so the indicator stays off `.live` while we observe.
+        didTriggerDrop.value = true
         followController.finish()
         try await waitUntil(timeout: 4) { model?.syncPresentation != .live }
         XCTAssertNotEqual(model?.syncPresentation, .live)
@@ -12332,6 +12535,64 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    func testSubscriptionSecond401AfterHonouredRefreshPreservesRetryAffordance() async throws {
+        // When the edge gateway returns 401 transiently (e.g. JWKS fetch blip during
+        // a backend restart), the first 401 refreshes successfully and resumes, and
+        // the second 401 still sees the refresh endpoint honour the session
+        // (`authManager.authRequired == false`). Because auth is NOT terminal, the
+        // failed bubble must preserve the Retry affordance instead of stripping it.
+        seedFreshValidToken()
+        KeychainHelper.save(key: "fa_refresh_token", string: "fresh-refresh-0")
+        let streamAttempts = AtomicCounter()
+        let refreshCount = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                return .json(
+                    #"{"turn_id":"turn-f3-blip","conversation_id":"web_conv_f3_blip","first_seq":0}"#
+                )
+            case ("POST", "/api/auth/refresh"):
+                let count = refreshCount.increment()
+                return .json(
+                    #"{"api_token":"fresh-token-\#(count)","refresh_token":"fresh-refresh-\#(count)","expires_in":7200}"#
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            default:
+                if request.httpMethod == "GET", path.hasSuffix("/stream") {
+                    guard Self.queryItems(from: request)["follow"] == "false" else {
+                        return .text("")
+                    }
+                    _ = streamAttempts.increment()
+                    return .json(#"{"detail":"jwks fetch failed"}"#, statusCode: 401)
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(
+            conversationID: "web_conv_f3_blip",
+            liveReconnectInitialDelaySeconds: 0.001,
+            liveReconnectMaxDelaySeconds: 0.001
+        )
+        model.activateSyncForTesting()
+        model.draftText = "Hi"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        XCTAssertEqual(streamAttempts.value, 2)
+        XCTAssertEqual(refreshCount.value, 2)
+        XCTAssertNotEqual(model.syncPresentation, .authRequired)
+        XCTAssertNil(model.errorMessage)
+        let assistant = try XCTUnwrap(model.messages.last { $0.role == .assistant })
+        let failedSend = try XCTUnwrap(
+            model.failedSend(for: assistant),
+            "a non-terminal second 401 after an honoured refresh must preserve the Retry affordance"
+        )
+        XCTAssertTrue(failedSend.postAccepted)
+    }
+
     func testServerFailedTurnRetryAffordanceSurvivesMerge() async throws {
         // Finding F4: a turn that FAILED server-side (turn_ended carrying an error)
         // records its retry affordance under the DURABLE turn id, so it survives
@@ -12648,12 +12909,12 @@ final class ChatViewModelTests: XCTestCase {
             status: "completed"
         )
 
-        await model.drainFollowEvent(
+        _ = await model.handleFollowEvent(
             turnEnded,
             conversationID: "web_conv_drain_silent",
             generation: model.syncCoordinator.followGeneration
         )
-        await model.drainActivitySignal(generation: model.syncCoordinator.activityGeneration)
+        await model.activityStreamDidSignal(generation: model.syncCoordinator.activityGeneration)
 
         XCTAssertNil(model.errorMessage)
         try await Task.sleep(for: .milliseconds(100))
@@ -13045,6 +13306,7 @@ final class ChatViewModelTests: XCTestCase {
     private func makeViewModelWithSpooledReporter(
         conversationID: String?,
         spoolDirectory: URL,
+        role: ChatViewModel.Role = .standalone,
         dedupeWindow: TimeInterval = 0,
         liveReconnectInitialDelaySeconds: Double = 2,
         liveReconnectMaxDelaySeconds: Double = 30,
@@ -13058,6 +13320,7 @@ final class ChatViewModelTests: XCTestCase {
         return track(ChatViewModel(
             authManager: authManager,
             conversationID: conversationID,
+            role: role,
             liveReconnectInitialDelaySeconds: liveReconnectInitialDelaySeconds,
             liveReconnectMaxDelaySeconds: liveReconnectMaxDelaySeconds,
             maxConsecutiveStreamResumes: maxConsecutiveStreamResumes,
@@ -14384,6 +14647,630 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    // MARK: - PR 4: Cancellation, initial scenePhase, polling pause/resume, resync cancel turnaround
+
+    func testBenignCancellationOnBackOutReportsNoErrorsNoInlineBannerAndNoZombieFollowStream() async throws {
+        let spoolDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vm-cancel-backout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: spoolDirectory) }
+
+        let messagesEntered = expectation(description: "messages load entered")
+        let releaseMessages = DispatchSemaphore(value: 0)
+        defer { releaseMessages.signal() }
+        let followStreamOpens = AtomicCounter()
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                throw URLError(.cancelled)
+            case ("GET", "/api/v1/chat/conversations/web_conv_backout/messages"):
+                messagesEntered.fulfill()
+                _ = releaseMessages.wait(timeout: .now() + 5)
+                throw URLError(.cancelled)
+            case ("GET", "/api/v1/chat/conversations/web_conv_backout/stream"):
+                followStreamOpens.increment()
+                return .hangingStream("", controller: HangingStream())
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModelWithSpooledReporter(
+            conversationID: "web_conv_backout",
+            spoolDirectory: spoolDirectory,
+            role: .pushed
+        )
+
+        let bootTask = Task { await model.bootstrap() }
+        await fulfillment(of: [messagesEntered], timeout: 5)
+
+        // Simulate user popping the pushed view mid-load.
+        model.setScreenVisible(false)
+        bootTask.cancel()
+        releaseMessages.signal()
+        await bootTask.value
+
+        XCTAssertEqual(followStreamOpens.value, 0, "A popped/cancelled view must never open a zombie follow stream.")
+        XCTAssertNil(model.threadInlineMessage)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.conversationMetadataLoadFailed)
+        XCTAssertFalse(model.syncCoordinator.advisoryHealthDegraded)
+        let reports = spooledReports(in: spoolDirectory)
+        XCTAssertFalse(
+            reports.contains {
+                ["Chat.messages", "Chat.profiles", "Chat.inlineErrorPresented", "Chat.alertPresented"]
+                    .contains($0.componentName)
+            },
+            "Benign cancellation must not report errors or present inline banners, got: \(reports.map(\.componentName))"
+        )
+    }
+
+    func testInitialMountScenePhaseActiveDoesNotTriggerRedundantProfilesRequest() async throws {
+        let profileRequests = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                profileRequests.increment()
+                return .json(
+                    #"{"profiles":[{"id":"default_assistant","description":"Default","available_tools":[],"enabled_mcp_servers":[],"delegation_only":false}],"default_profile_id":"default_assistant"}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_mount/messages"):
+                return .json(
+                    #"{"conversation_id":"web_conv_mount","conversation_kind":"thread","latest_user_profile_id":"default_assistant","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_mount/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_mount", role: .pushed)
+        // Mirrors SwiftUI `.onChange(of: scenePhase, initial: true)` firing on
+        // initial mount alongside `.task { await model.bootstrap() }`.
+        model.scenePhaseChanged(old: .active, new: .active)
+        await model.bootstrap()
+
+        XCTAssertEqual(
+            profileRequests.value,
+            1,
+            "Initial mount `old == new` active scenePhase must not fire a redundant /v1/profiles request alongside bootstrap()."
+        )
+    }
+
+    func testPollingTasksPauseOnBackgroundAndHideAndResumeOnForegroundAndShow() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(#"{"profiles":[],"default_profile_id":"default_assistant"}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_poll/messages"):
+                return .json(
+                    #"{"conversation_id":"web_conv_poll","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_poll/stream"),
+                 ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+        ChatMockBackendURLProtocol.respondToPendingDelegations { _ in
+            .json(
+                #"{"conversation_id":"web_conv_poll","delegations":[{"delegation_id":"del-1","target_profile_id":"research","status":"running","request_preview":"Checking","created_at":"2026-06-08T12:00:00Z","cancel_requested":false,"children_total":0,"children_finished":0}]}"#
+            )
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_poll")
+        await model.bootstrap()
+        try await waitUntil {
+            model.isPollingPendingConfirmationsForTesting && model.isPollingPendingDelegationsForTesting
+        }
+
+        // Backgrounding pauses both polling tasks.
+        model.scenePhaseChanged(old: .active, new: .background)
+        XCTAssertFalse(model.isPollingPendingConfirmationsForTesting)
+        XCTAssertFalse(model.isPollingPendingDelegationsForTesting)
+
+        // Foregrounding resumes both polling tasks.
+        model.scenePhaseChanged(old: .inactive, new: .active)
+        XCTAssertTrue(model.isPollingPendingConfirmationsForTesting)
+        XCTAssertTrue(model.isPollingPendingDelegationsForTesting)
+
+        // Hiding the screen pauses both polling tasks.
+        model.setScreenVisible(false)
+        XCTAssertFalse(model.isPollingPendingConfirmationsForTesting)
+        XCTAssertFalse(model.isPollingPendingDelegationsForTesting)
+
+        // Showing the screen resumes both polling tasks.
+        model.setScreenVisible(true)
+        XCTAssertTrue(model.isPollingPendingConfirmationsForTesting)
+        XCTAssertTrue(model.isPollingPendingDelegationsForTesting)
+    }
+
+    func testBackgroundCancelsInFlightResyncAndImmediateForegroundStartsFreshResync() async throws {
+        let deltaFetches = AtomicCounter()
+        let firstDeltaEntered = expectation(description: "first resync delta entered")
+        let stalledSnapshot = HangingStream()
+        let foregrounded = AtomicFlag(false)
+        defer { stalledSnapshot.finish() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_bg_fg/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/web_conv_bg_fg/pending-delegations"):
+                return .json(#"{"conversation_id":"web_conv_bg_fg","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_bg_fg/messages"):
+                if Self.queryItems(from: request)["after"] == nil {
+                    return .json(
+                        #"{"conversation_id":"web_conv_bg_fg","messages":[{"internal_id":1,"role":"user","content":"Start","timestamp":"2026-06-08T12:00:00Z"}],"count":1,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                let fetch = deltaFetches.increment()
+                if fetch == 1 {
+                    // Initial follow-connect catch-up after selectConversation.
+                    return .json(
+                        #"{"conversation_id":"web_conv_bg_fg","messages":[],"count":0,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if !foregrounded.value {
+                    // First resync's snapshot hangs (cancellably via HangingStream)
+                    // until background cancels it.
+                    if fetch == 2 {
+                        firstDeltaEntered.fulfill()
+                    }
+                    return .hangingStream("", controller: stalledSnapshot)
+                }
+                return .json(
+                    #"{"conversation_id":"web_conv_bg_fg","messages":[{"internal_id":2,"role":"assistant","content":"After immediate foreground","timestamp":"2026-06-08T12:01:00Z"}],"count":1,"total_messages":2,"has_more_before":false,"has_more_after":false}"#
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_bg_fg", role: .pushed)
+        await model.selectConversation("web_conv_bg_fg")
+        try await waitUntil { deltaFetches.value >= 1 }
+
+        // Start a resync whose snapshot stalls.
+        let stalledResync = Task { await model.reconnectLiveUpdates(trigger: .foreground) }
+        await fulfillment(of: [firstDeltaEntered], timeout: 5)
+
+        // Background cancels the in-flight resync, then immediately foreground
+        // before the cancelled resync finishes unwinding.
+        model.scenePhaseChanged(old: .active, new: .background)
+        foregrounded.value = true
+        model.scenePhaseChanged(old: .inactive, new: .active)
+
+        // The fresh foreground resync must run and apply the new message right away!
+        try await waitUntil { model.messages.map(\.text) == ["Start", "After immediate foreground"] }
+
+        stalledSnapshot.finish()
+        await stalledResync.value
+    }
+
+    func testDelayedResyncSnapshotDoesNotResurrectTurnFinishedOnFollowStream() async throws {
+        // P2 #1: Modified Option B runs restartStreams() and applyMessagesSnapshot()
+        // concurrently. A delayed /messages snapshot that saw `turn-race` as running
+        // returning AFTER the follow stream delivered `turn_ended` + completed reply
+        // must NOT resurrect the loading bubble or strand held routed prompts.
+        let staleSnapshotEntered = expectation(description: "delayed snapshot entered")
+        let releaseStaleSnapshot = DispatchSemaphore(value: 0)
+        defer { releaseStaleSnapshot.signal() }
+        let followTurnEnded = AtomicFlag(false)
+        let deltaFetchCount = AtomicCounter()
+        let followStream = HangingStream()
+        defer { followStream.finish() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_stale_turn/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_stale_turn/messages"):
+                if Self.queryItems(from: request)["after"] == nil {
+                    return .json(
+                        #"{"conversation_id":"web_conv_stale_turn","messages":[{"internal_id":1,"role":"user","content":"Question","timestamp":"2026-06-08T12:00:00Z"}],"count":1,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                let n = deltaFetchCount.increment()
+                if n == 1 {
+                    // Initial follow-connect catch-up after selectConversation.
+                    return .json(
+                        #"{"conversation_id":"web_conv_stale_turn","messages":[],"count":0,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if !followTurnEnded.value {
+                    // This is the delayed snapshot started BEFORE `turn_ended`: hold it
+                    // open and return a stale `active_turns: [running]` payload.
+                    staleSnapshotEntered.fulfill()
+                    _ = releaseStaleSnapshot.wait(timeout: .now() + 5)
+                    return .json(
+                        """
+                        {
+                          "conversation_id": "web_conv_stale_turn",
+                          "messages": [],
+                          "count": 0,
+                          "total_messages": 1,
+                          "has_more_before": false,
+                          "has_more_after": false,
+                          "active_turns": [
+                            {"turn_id": "turn-race", "status": "running", "pending_steers": []}
+                          ]
+                        }
+                        """
+                    )
+                }
+                // Follow-stream `turn_ended` merge returns the persisted completed reply.
+                return .json(
+                    """
+                    {
+                      "conversation_id": "web_conv_stale_turn",
+                      "messages": [
+                        {"internal_id": 2, "role": "assistant", "content": "Finished answer", "timestamp": "2026-06-08T12:01:00Z", "turn_id": "turn-race"}
+                      ],
+                      "count": 1,
+                      "total_messages": 2,
+                      "has_more_before": false,
+                      "has_more_after": false,
+                      "active_turns": []
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_stale_turn", role: .pushed)
+        await model.selectConversation("web_conv_stale_turn")
+        try await waitUntil { deltaFetchCount.value >= 1 }
+
+        // Start a delayed messages snapshot before `turn_ended` arrives.
+        let delayedSnapshotTask = Task {
+            await model.applyMessagesSnapshot(conversationID: "web_conv_stale_turn")
+        }
+        await fulfillment(of: [staleSnapshotEntered], timeout: 5)
+
+        // While the snapshot is in flight, the follow stream delivers `turn_ended`
+        // and merges the completed reply.
+        followTurnEnded.value = true
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-race",
+            seq: 10,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "completed"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_stale_turn",
+            generation: model.syncCoordinator.followGeneration
+        )
+        XCTAssertEqual(model.messages.map(\.text), ["Question", "Finished answer"])
+
+        // Now release the delayed snapshot that still claims `turn-race` is running.
+        releaseStaleSnapshot.signal()
+        await delayedSnapshotTask.value
+
+        XCTAssertEqual(
+            model.messages.map(\.text),
+            ["Question", "Finished answer"],
+            "Stale snapshot must not resurrect a loading bubble for a finished turn."
+        )
+        XCTAssertFalse(
+            model.messages.contains { $0.id.hasPrefix("local_follow_") },
+            "No resurrected local_follow bubble may exist after stale snapshot."
+        )
+        XCTAssertFalse(model.isBrowserActivityRunning, "knownRunningTurnIDs must not resurrect the finished turn.")
+    }
+
+    func testLateBootstrapConversationListCompletionDoesNotOverwriteExplicitDefaultTierSelection() async throws {
+        // P2 #5: In standalone chat, profiles + messages can finish while the
+        // conversation list is still loading. History restores `deep`, then the
+        // user explicitly selects default (`nil`). When the conversation list
+        // finishes, bootstrap must NOT overwrite the user's explicit default choice.
+        let listEntered = expectation(description: "conversation list fetch entered")
+        let listFetchCount = AtomicCounter()
+        let releaseList = DispatchSemaphore(value: 0)
+        defer { releaseList.signal() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(
+                    """
+                    {
+                      "profiles": [
+                        {
+                          "id": "default_assistant",
+                          "description": "Default",
+                          "available_tools": [],
+                          "enabled_mcp_servers": [],
+                          "delegation_only": false,
+                          "default_model_tier": "standard",
+                          "model_tiers": [
+                            {"id": "standard", "label": "Standard", "description": ""},
+                            {"id": "deep", "label": "Deep", "description": ""}
+                          ]
+                        }
+                      ],
+                      "default_profile_id": "default_assistant"
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                if listFetchCount.increment() == 1 {
+                    listEntered.fulfill()
+                    _ = releaseList.wait(timeout: .now() + 5)
+                }
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_race/messages"):
+                return .json(
+                    """
+                    {
+                      "conversation_id": "web_conv_tier_race",
+                      "messages": [
+                        {"internal_id": 1, "role": "user", "content": "Hi", "timestamp": "2026-06-08T12:00:00Z", "processing_profile_id": "default_assistant"},
+                        {"internal_id": 2, "role": "assistant", "content": "Hello", "timestamp": "2026-06-08T12:00:05Z", "processing_profile_id": "default_assistant", "reasoning_info": {"model_tier": "deep", "model_tier_source": "user"}}
+                      ],
+                      "count": 2,
+                      "total_messages": 2,
+                      "has_more_before": false,
+                      "has_more_after": false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_race/stream"),
+                 ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_tier_race", role: .standalone)
+        let bootTask = Task { await model.bootstrap() }
+        await fulfillment(of: [listEntered], timeout: 5)
+
+        // Profiles + messages finish while conversation list is still held open:
+        // history restores `deep`.
+        try await waitUntil { model.modelTierChoice == "deep" }
+
+        // User explicitly switches back to default (`nil`) before list finishes.
+        model.selectModelTier(nil)
+        XCTAssertNil(model.modelTierChoice)
+
+        // Now release conversation list so bootstrap finishes.
+        releaseList.signal()
+        await bootTask.value
+
+        XCTAssertNil(
+            model.modelTierChoice,
+            "Late bootstrap completion must not overwrite an explicit user default-tier selection."
+        )
+    }
+
+    func testDelayedFullLoadDoesNotEraseCompletedReplyMergedAfterTurnEnded() async throws {
+        // P2 #1 (full-load variant): on a conversation with no prior persisted
+        // timestamp, `applyMessagesSnapshot` falls back to full `loadMessages`.
+        // If that full load is delayed while `turn_ended` + follow-stream merge
+        // applies the completed reply, the stale full load returning later must
+        // NOT overwrite and erase the completed reply.
+        let staleLoadEntered = expectation(description: "delayed full load entered")
+        let releaseStaleLoad = DispatchSemaphore(value: 0)
+        defer { releaseStaleLoad.signal() }
+        let fullLoadCount = AtomicCounter()
+        let followStream = HangingStream()
+        defer { followStream.finish() }
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_empty_stale/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_empty_stale/messages"):
+                let call = fullLoadCount.increment()
+                if call == 1 {
+                    // Initial selectConversation load: empty conversation (no persisted timestamp yet).
+                    return .json(
+                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if call == 2 {
+                    // Initial follow-connect catch-up: still empty.
+                    return .json(
+                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                if call == 3 {
+                    // Delayed resync snapshot (falls back to full loadMessages because no
+                    // persisted timestamp exists yet): hold open until after turn_ended merges.
+                    staleLoadEntered.fulfill()
+                    _ = releaseStaleLoad.wait(timeout: .now() + 5)
+                    return .json(
+                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[{"turn_id":"turn-empty","status":"running","pending_steers":[]}]}"#
+                    )
+                }
+                // Follow-stream `turn_ended` merge loads the completed reply.
+                return .json(
+                    """
+                    {
+                      "conversation_id": "web_conv_empty_stale",
+                      "messages": [
+                        {"internal_id": 10, "role": "user", "content": "Hello", "timestamp": "2026-06-08T12:00:00Z", "turn_id": "turn-empty"},
+                        {"internal_id": 11, "role": "assistant", "content": "Completed reply", "timestamp": "2026-06-08T12:00:05Z", "turn_id": "turn-empty"}
+                      ],
+                      "count": 2,
+                      "total_messages": 2,
+                      "has_more_before": false,
+                      "has_more_after": false,
+                      "active_turns": []
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_empty_stale", role: .pushed)
+        await model.selectConversation("web_conv_empty_stale")
+        try await waitUntil { fullLoadCount.value >= 2 }
+        XCTAssertTrue(model.messages.isEmpty)
+
+        let delayedSnapshot = Task {
+            await model.applyMessagesSnapshot(conversationID: "web_conv_empty_stale")
+        }
+        await fulfillment(of: [staleLoadEntered], timeout: 5)
+
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-empty",
+            seq: 5,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "completed"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_empty_stale",
+            generation: model.syncCoordinator.followGeneration
+        )
+        XCTAssertEqual(model.messages.map(\.text), ["Hello", "Completed reply"])
+
+        releaseStaleLoad.signal()
+        await delayedSnapshot.value
+
+        XCTAssertEqual(
+            model.messages.map(\.text),
+            ["Hello", "Completed reply"],
+            "Delayed full loadMessages must not erase a newer completed reply already applied."
+        )
+        XCTAssertFalse(model.messages.contains { $0.id.hasPrefix("local_follow_") })
+    }
+
+    func testExplicitTierSelectionBeforeInitialMessagesLoadIsNotOverwrittenByHistoryAdoption() async throws {
+        // P2 #5 (profiles-first variant): when profiles arrive before initial
+        // loadMessages finishes, an explicit user tier selection made during
+        // that window must NOT be overwritten when loadMessages calls
+        // adoptConversationModelTier().
+        let messagesEntered = expectation(description: "initial messages load entered")
+        let messagesHeld = AtomicFlag(false)
+        let messagesStream = HangingStream()
+        defer { messagesStream.finish() }
+        let messagesJSON = """
+        {
+          "conversation_id": "web_conv_tier_early",
+          "messages": [
+            {"internal_id": 1, "role": "user", "content": "Hi", "timestamp": "2026-06-08T12:00:00Z", "processing_profile_id": "default_assistant"},
+            {"internal_id": 2, "role": "assistant", "content": "Hello", "timestamp": "2026-06-08T12:00:05Z", "processing_profile_id": "default_assistant", "reasoning_info": {"model_tier": "deep", "model_tier_source": "user"}}
+          ],
+          "count": 2,
+          "total_messages": 2,
+          "has_more_before": false,
+          "has_more_after": false
+        }
+        """
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(
+                    """
+                    {
+                      "profiles": [
+                        {
+                          "id": "default_assistant",
+                          "description": "Default",
+                          "available_tools": [],
+                          "enabled_mcp_servers": [],
+                          "delegation_only": false,
+                          "default_model_tier": "standard",
+                          "model_tiers": [
+                            {"id": "standard", "label": "Standard", "description": ""},
+                            {"id": "deep", "label": "Deep", "description": ""}
+                          ]
+                        }
+                      ],
+                      "default_profile_id": "default_assistant"
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_early/messages"):
+                if Self.queryItems(from: request)["after"] == nil && !messagesHeld.value {
+                    messagesHeld.value = true
+                    messagesEntered.fulfill()
+                    return ChatMockResponse(
+                        statusCode: 200,
+                        data: Data(),
+                        headers: ["Content-Type": "application/json"],
+                        hangingStream: messagesStream
+                    )
+                }
+                return .json(messagesJSON)
+            case ("GET", "/api/v1/chat/conversations/web_conv_tier_early/stream"),
+                 ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_tier_early", role: .standalone)
+        let bootTask = Task { await model.bootstrap() }
+        await fulfillment(of: [messagesEntered], timeout: 5)
+        try await waitUntil { !model.profiles.isEmpty }
+
+        // User explicitly selects default tier (`nil`) before initial messages load finishes.
+        model.selectModelTier(nil)
+        XCTAssertNil(model.modelTierChoice)
+
+        messagesStream.finish(appending: messagesJSON)
+        await bootTask.value
+
+        XCTAssertNil(
+            model.modelTierChoice,
+            "Initial history adoptConversationModelTier() must not overwrite an explicit user tier selection."
+        )
+    }
+
     private func privateStringArray(_ name: String, in model: ChatViewModel) -> [String] {
         for child in Mirror(reflecting: model).children where child.label == name {
             guard let value = child.value as? [String] else {
@@ -14394,6 +15281,1329 @@ final class ChatViewModelTests: XCTestCase {
         }
         XCTFail("Private property \(name) was not found")
         return []
+    }
+
+    // MARK: - PR 5 Turn & History Reconciliation Tests
+
+    func testLocalSendCompletionAppliesOwnMergeNewMessagesReconciliation() async throws {
+        let postedTurnID = AtomicString()
+        let deltaQueries = AtomicStringList()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_local_merge/messages"):
+                let items = Self.queryItems(from: request)
+                if let afterID = items["after_id"] {
+                    deltaQueries.append(afterID)
+                    let turnID = postedTurnID.value ?? "turn-local"
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_local_merge",
+                          "messages":[
+                            {"internal_id":2,"turn_id":"\(turnID)","role":"user","content":"Follow up","timestamp":"2026-08-01T12:00:01Z"},
+                            {"internal_id":3,"turn_id":"\(turnID)","role":"assistant","content":"Canonical reply","timestamp":"2026-08-01T12:00:02Z","reasoning_info":{"model_tier":"deep","model_tier_source":"user"}}
+                          ],
+                          "count":2,"total_messages":3,"has_more_before":false,"has_more_after":false
+                        }
+                        """
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_local_merge",
+                      "messages":[
+                        {"internal_id":1,"turn_id":"turn-prev","role":"assistant","content":"Prior","timestamp":"2026-08-01T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                postedTurnID.set(turnID)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_local_merge","first_seq":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_local_merge/stream"):
+                let turnID = postedTurnID.value ?? "turn-local"
+                return .text(
+                    "event: text\ndata: {\"turn_id\":\"\(turnID)\",\"seq\":0,\"content\":\"Streamed\"}\n\n"
+                        + "event: turn_ended\ndata: {\"turn_id\":\"\(turnID)\",\"seq\":1,\"status\":\"complete\"}\n\n"
+                )
+            case ("POST", "/api/v1/chat/ack"):
+                return .json("{}")
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_local_merge")
+        await model.loadMessages()
+        XCTAssertEqual(model.messages.map(\.id), ["msg_1"])
+
+        model.draftText = "Follow up"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        XCTAssertEqual(deltaQueries.values, ["1"], "Completing send should delta-fetch using after_id=1.")
+        XCTAssertEqual(
+            model.messages.map(\.id),
+            ["msg_1", "msg_2", "msg_3"],
+            "Completing local send must not discard its own mergeNewMessages reconciliation."
+        )
+        XCTAssertEqual(model.messages.last?.text, "Canonical reply")
+        XCTAssertEqual(model.messages.last?.modelTier, "deep")
+    }
+
+    func testRecoverByReloadingHistoryAppliesOwnMergeNewMessages() async throws {
+        let postedTurnID = AtomicString()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_recover_merge/messages"):
+                let items = Self.queryItems(from: request)
+                if items["after_id"] == "1" {
+                    let turnID = postedTurnID.value ?? "turn-already"
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_recover_merge",
+                          "messages":[
+                            {"internal_id":2,"turn_id":"\(turnID)","role":"user","content":"Retry me","timestamp":"2026-08-01T12:00:01Z"},
+                            {"internal_id":3,"turn_id":"\(turnID)","role":"assistant","content":"Recovered reply","timestamp":"2026-08-01T12:00:02Z"}
+                          ],
+                          "count":2,"total_messages":3,"has_more_before":false,"has_more_after":false
+                        }
+                        """
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_recover_merge",
+                      "messages":[
+                        {"internal_id":1,"turn_id":"turn-0","role":"assistant","content":"Initial","timestamp":"2026-08-01T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                postedTurnID.set(turnID)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_recover_merge","first_seq":0,"already_complete":true}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_recover_merge")
+        await model.loadMessages()
+        model.draftText = "Retry me"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        XCTAssertEqual(model.messages.map(\.id), ["msg_1", "msg_2", "msg_3"])
+        XCTAssertEqual(model.messages.last?.text, "Recovered reply")
+    }
+
+    func testSteerRetryReusesStableInputIDAcrossAttempts() async throws {
+        let stream = HangingStream()
+        defer { stream.finish() }
+        let postedTurnID = AtomicString()
+        let streamOpened = AtomicFlag(false)
+        let seenInputIDs = AtomicStringList()
+        let steerAttempts = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                postedTurnID.set(turnID)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_steer_idemp","first_seq":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_idemp/stream"):
+                streamOpened.value = true
+                return .hangingStream(
+                    "event: turn_started\ndata: {\"turn_id\":\"\(postedTurnID.value ?? "t")\",\"seq\":0}\n\n",
+                    controller: stream
+                )
+            case ("POST", _) where path.hasPrefix("/api/v1/chat/turns/") && path.hasSuffix("/steer"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                if let inputID = payload["input_id"] as? String {
+                    seenInputIDs.append(inputID)
+                }
+                if steerAttempts.increment() == 1 {
+                    return .json(#"{"detail":"transient"}"#, statusCode: 503)
+                }
+                return .json(#"{"turn_id":"\#(postedTurnID.value ?? "t")","conversation_id":"web_conv_steer_idemp","accepted":true}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_steer_idemp")
+        model.draftText = "Start"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && streamOpened.value }
+
+        model.draftText = "Retry this steer safely"
+        await model.sendSteerDraft()
+        try await waitUntil { seenInputIDs.values.count == 2 }
+
+        let captured = seenInputIDs.values
+        let firstInputID = try XCTUnwrap(captured.first)
+        let secondInputID = try XCTUnwrap(captured.dropFirst().first)
+        XCTAssertEqual(captured.count, 2)
+        XCTAssertFalse(firstInputID.isEmpty)
+        XCTAssertEqual(firstInputID, secondInputID, "All retry attempts for one steer must share the same input_id.")
+    }
+
+    func testStartTurnConflictWithNonSteerableTurnPreservesDraftAttachmentsAndDoesNotSteer() async throws {
+        let steerRequests = AtomicCounter()
+        let turnStarts = AtomicCounter()
+        let followStream = HangingStream()
+        defer { followStream.finish() }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                turnStarts.increment()
+                return .json(
+                    """
+                    {
+                      "detail": {
+                        "message": "This conversation already has a running turn that cannot be steered.",
+                        "active_turn_id": "turn-non-steerable",
+                        "active_turn_first_seq": 0,
+                        "steerable": false
+                      }
+                    }
+                    """,
+                    statusCode: 409
+                )
+            case ("POST", "/api/v1/chat/turns/turn-non-steerable/steer"):
+                steerRequests.increment()
+                return .json(#"{"detail":"must not steer"}"#, statusCode: 500)
+            case ("GET", "/api/v1/chat/conversations/web_conv_non_steerable/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_non_steerable/messages"):
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_non_steerable",
+                      "messages":[],
+                      "count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,
+                      "active_turns":[{"turn_id":"turn-non-steerable","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running","steerable":false}]
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_non_steerable")
+        let attachment = ChatAttachment(
+            id: "att-1",
+            attachmentID: "srv-att-1",
+            type: .image,
+            name: "photo.jpg",
+            contentURL: "/api/attachments/srv-att-1",
+            mimeType: "image/jpeg",
+            size: 123,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        model.draftText = "Please check this photo"
+        model.draftAttachments = [attachment]
+
+        await model.sendDraft()
+        try await waitUntil { model.steerErrorMessage != nil }
+
+        XCTAssertEqual(turnStarts.value, 1)
+        XCTAssertEqual(steerRequests.value, 0, "Must never POST /steer for a non-steerable turn.")
+        XCTAssertTrue(model.isStreaming, "Should adopt/follow the running turn.")
+        XCTAssertFalse(model.isActiveTurnSteerable)
+        XCTAssertEqual(model.draftText, "Please check this photo")
+        XCTAssertEqual(model.draftAttachments, [attachment])
+        XCTAssertEqual(model.steerErrorMessage, ChatViewModel.nonSteerableTurnMessage)
+    }
+
+    func testSteerReturningTurnNotSteerablePreservesDraftAndDoesNotLoop() async throws {
+        let stream = HangingStream()
+        defer { stream.finish() }
+        let postedTurnID = AtomicString()
+        let streamOpened = AtomicFlag(false)
+        let steerRequests = AtomicCounter()
+        let turnStarts = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                turnStarts.increment()
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                postedTurnID.set(turnID)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_steer_not_steerable","first_seq":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_not_steerable/stream"):
+                streamOpened.value = true
+                return .hangingStream(
+                    "event: turn_started\ndata: {\"turn_id\":\"\(postedTurnID.value ?? "t")\",\"seq\":0}\n\n",
+                    controller: stream
+                )
+            case ("POST", _) where path.hasPrefix("/api/v1/chat/turns/") && path.hasSuffix("/steer"):
+                steerRequests.increment()
+                return .json(
+                    #"{"detail":"Turn is running but cannot be steered; wait for it to finish."}"#,
+                    statusCode: 409,
+                    headers: ["X-Steer-Error-Code": "turn_not_steerable"]
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_steer_not_steerable")
+        model.draftText = "First"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && streamOpened.value }
+
+        model.draftText = "Try steering"
+        await model.sendSteerDraft()
+        try await waitUntil { steerRequests.value == 1 && !model.isActiveTurnSteerable }
+
+        XCTAssertEqual(steerRequests.value, 1)
+        XCTAssertEqual(turnStarts.value, 1, "turn_not_steerable must not trigger a resend turn.")
+        XCTAssertEqual(model.draftText, "Try steering")
+        XCTAssertFalse(model.isActiveTurnSteerable)
+        XCTAssertEqual(model.steerErrorMessage, "Turn is running but cannot be steered; wait for it to finish.")
+        XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), [])
+
+        // A second steer attempt against the same known-non-steerable turn short-circuits locally.
+        await model.sendSteerDraft()
+        XCTAssertEqual(steerRequests.value, 1)
+    }
+
+    func testLegacyBackendConflictSteerLoopIsBoundedToOneHop() async throws {
+        let turnStarts = AtomicCounter()
+        let steerRequests = AtomicCounter()
+        let followStream = HangingStream()
+        defer { followStream.finish() }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                turnStarts.increment()
+                // Legacy backend omits `steerable` (defaults true).
+                return .json(
+                    #"{"detail":{"message":"running","active_turn_id":"turn-legacy-busy"}}"#,
+                    statusCode: 409
+                )
+            case ("POST", "/api/v1/chat/turns/turn-legacy-busy/steer"):
+                steerRequests.increment()
+                // Legacy backend omits `X-Steer-Error-Code` on 409.
+                return .json(#"{"detail":"Cannot steer"}"#, statusCode: 409)
+            case ("GET", "/api/v1/chat/conversations/web_conv_legacy_loop/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_legacy_loop/messages"):
+                return .json(
+                    #"{"conversation_id":"web_conv_legacy_loop","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[{"turn_id":"turn-legacy-busy","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}]}"#
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_legacy_loop")
+        model.draftText = "Bound this loop"
+        await model.sendDraft()
+
+        try await waitUntil { model.steerErrorMessage == ChatViewModel.nonSteerableTurnMessage }
+        XCTAssertEqual(turnStarts.value, 2, "Must perform at most 1 conflict->steer->409->resend hop.")
+        XCTAssertEqual(steerRequests.value, 1, "Must stop steering after the single hop hits 409 again.")
+        XCTAssertEqual(model.draftText, "Bound this loop")
+        XCTAssertTrue(model.isStreaming)
+    }
+
+    func testMergeNewMessagesFallsBackToFullLoadWhenPersistedConversationIDMismatches() async throws {
+        let convBFailFirst = AtomicFlag(true)
+        let convBQueries = AtomicStringList()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/conv-a/messages"):
+                return .json(
+                    """
+                    {
+                      "conversation_id":"conv-a",
+                      "messages":[{"internal_id":99,"role":"user","content":"From A","timestamp":"2026-08-01T12:00:00Z"}],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/conv-b/messages"):
+                convBQueries.append(request.url?.query ?? "")
+                if convBFailFirst.value {
+                    convBFailFirst.value = false
+                    return .json(#"{"detail":"temporary error"}"#, statusCode: 500)
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"conv-b",
+                      "messages":[{"internal_id":5,"role":"user","content":"From B","timestamp":"2026-08-01T11:00:00Z"}],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/conv-a/stream"),
+                 ("GET", "/api/v1/chat/conversations/conv-b/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/conv-a/pending-delegations"),
+                 ("GET", "/api/v1/chat/conversations/conv-b/pending-delegations"):
+                return .json(#"{"conversation_id":"conv-b","delegations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "conv-a")
+        await model.selectConversation("conv-a")
+        XCTAssertEqual(model.persistedMessagesConversationID, "conv-a")
+        XCTAssertEqual(model.messages.map(\.text), ["From A"])
+
+        // Switch to conv-b; initial load fails so conv-a's bubbles remain rendered
+        // while persistedMessagesConversationID is nil (does not match conv-b).
+        await model.selectConversation("conv-b")
+        XCTAssertNil(model.persistedMessagesConversationID)
+
+        // Now trigger a delta merge on conv-b; it must NOT send conv-a's after_id/after!
+        await model.mergeNewHistory()
+
+        XCTAssertGreaterThanOrEqual(convBQueries.values.count, 2)
+        for query in convBQueries.values {
+            XCTAssertFalse(query.contains("after_id=99"), "Must never compute cursor from another conversation.")
+            XCTAssertFalse(query.contains("after="), "Must fall back to full load when persistedMessagesConversationID != id.")
+        }
+        XCTAssertEqual(model.persistedMessagesConversationID, "conv-b")
+        XCTAssertEqual(model.messages.map(\.text), ["From B"])
+    }
+
+    func testLoadMessagesDirectlyAdoptsProfileAndModelTierRespectingExplicitChoice() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/thread-direct/messages"):
+                return .json(
+                    """
+                    {
+                      "conversation_id":"thread-direct",
+                      "conversation_kind":"thread",
+                      "latest_user_profile_id":"research",
+                      "conversation_model_tier":"deep",
+                      "messages":[
+                        {"internal_id":1,"role":"assistant","content":"Hi","timestamp":"2026-08-01T12:00:00Z","processing_profile_id":"research"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let seeded = SeededChatProfiles(
+            profiles: [
+                ChatProfile(
+                    id: "research",
+                    description: "Research",
+                    llmModel: nil,
+                    availableTools: [],
+                    enabledMCPServers: [],
+                    delegationOnly: false,
+                    modelTiers: [
+                        ChatModelTier(id: "standard", label: "Standard", tierDescription: nil),
+                        ChatModelTier(id: "deep", label: "Deep", tierDescription: nil),
+                    ],
+                    defaultModelTier: "standard"
+                ),
+            ],
+            defaultProfileID: "default_assistant",
+            householdContextProfileIDs: ["default_assistant"]
+        )
+        let authManager = AuthManager()
+        authManager.serverURL = serverURL
+        let model = track(ChatViewModel(
+            authManager: authManager,
+            conversationID: "thread-direct",
+            role: .pushed,
+            seededProfiles: seeded,
+            pathMonitor: StubPathMonitor(isSatisfied: true)
+        ))
+
+        // Direct loadMessages() (not selectConversation) must adopt both profile and tier.
+        await model.loadMessages()
+        XCTAssertEqual(model.selectedProfileID, "research")
+        XCTAssertEqual(model.modelTierChoice, "deep")
+
+        // User explicitly picks default (nil); a subsequent reload must NOT clobber it.
+        model.selectModelTier(nil)
+        XCTAssertNil(model.modelTierChoice)
+
+        await model.loadMessages()
+        XCTAssertEqual(model.selectedProfileID, "research")
+        XCTAssertNil(model.modelTierChoice, "Explicit default tier selection must survive loadMessages().")
+    }
+
+    func testAttachDiscoveredActiveTurnsReFencesAfterReconcileSuspendedSessionAwait() async throws {
+        let startResponse = HangingStream()
+        let steerFlush = HangingStream()
+        let followStream = HangingStream()
+        defer {
+            startResponse.finish()
+            steerFlush.finish()
+            followStream.finish()
+        }
+        let postedTurnID = AtomicString()
+        let steerFlushStarted = AtomicFlag(false)
+        let otherTurnEnded = AtomicFlag(false)
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                postedTurnID.set(turnID)
+                return .hangingStream(
+                    #"{"turn_id":"\#(turnID)","conversation_id":"web_conv_refence","first_seq":0}"#,
+                    controller: startResponse
+                )
+            case ("POST", _) where path.hasPrefix("/api/v1/chat/turns/") && path.hasSuffix("/steer"):
+                steerFlushStarted.value = true
+                return .hangingStream(
+                    #"{"turn_id":"\#(postedTurnID.value ?? "t")","conversation_id":"web_conv_refence","accepted":true}"#,
+                    controller: steerFlush
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_refence/messages"):
+                let ownTurn = postedTurnID.value ?? "own"
+                let activeTurnsJSON: String
+                if otherTurnEnded.value {
+                    activeTurnsJSON = #"[{"turn_id":"\#(ownTurn)","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}]"#
+                } else {
+                    activeTurnsJSON = """
+                    [
+                      {"turn_id":"\(ownTurn)","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"},
+                      {"turn_id":"turn-other-ends-mid-await","started_at":"2026-08-01T12:00:01Z","latest_seq":1,"status":"running"}
+                    ]
+                    """
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_refence",
+                      "messages":[],
+                      "count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,
+                      "active_turns":\(activeTurnsJSON)
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_refence/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_refence/pending-delegations"):
+                return .json(#"{"conversation_id":"web_conv_refence","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_refence")
+        model.draftText = "Hello"
+        await model.sendDraft()
+        try await waitUntil { postedTurnID.value != nil }
+
+        // Queue a pre-registration steer, then suspend the send before POST /turns finishes.
+        model.draftText = "queued steer"
+        await model.sendSteerDraft()
+        model.suspendActiveSend()
+        startResponse.finish()
+
+        // Start loadMessages, which suspends inside attachDiscoveredActiveTurns -> reconcileSuspendedSession -> steerFlush.
+        let loadTask = Task { await model.loadMessages() }
+        try await waitUntil { steerFlushStarted.value }
+
+        // While suspended inside attachDiscoveredActiveTurns, turn-other-ends-mid-await ends on the follow stream.
+        otherTurnEnded.value = true
+        let endedEvent = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-other-ends-mid-await",
+            seq: 5,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "complete"
+        )
+        _ = await model.handleFollowEvent(
+            endedEvent,
+            conversationID: "web_conv_refence",
+            generation: model.syncCoordinator.followGeneration
+        )
+
+        steerFlush.finish()
+        await loadTask.value
+
+        XCTAssertFalse(
+            model.messages.contains { $0.id == "local_follow_turn-other-ends-mid-await" },
+            "A turn that ended while attachDiscoveredActiveTurns awaited must not be resurrected."
+        )
+    }
+
+    func testFailedPreAcceptanceLocalBubblesSurviveReloadAndDeltaUntilCanonicalRowsAppear() async throws {
+        let postedTurnID = AtomicString()
+        let includeCanonicalFailedTurn = AtomicFlag(false)
+        let includeOtherDelta = AtomicFlag(false)
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                postedTurnID.set(payload["turn_id"] as? String)
+                return .json(#"{"detail":"backend down"}"#, statusCode: 500)
+            case ("GET", "/api/v1/chat/conversations/web_conv_failed_local/messages"):
+                let items = Self.queryItems(from: request)
+                if items["after_id"] != nil {
+                    if includeCanonicalFailedTurn.value, let failedID = postedTurnID.value {
+                        return .json(
+                            """
+                            {
+                              "conversation_id":"web_conv_failed_local",
+                              "messages":[
+                                {"internal_id":3,"turn_id":"\(failedID)","role":"user","content":"Lost send","timestamp":"2026-08-01T12:00:05Z"},
+                                {"internal_id":4,"turn_id":"\(failedID)","role":"assistant","content":"Saved answer","timestamp":"2026-08-01T12:00:06Z"}
+                              ],
+                              "count":2,"total_messages":4,"has_more_before":false,"has_more_after":false
+                            }
+                            """
+                        )
+                    }
+                    if includeOtherDelta.value {
+                        return .json(
+                            """
+                            {
+                              "conversation_id":"web_conv_failed_local",
+                              "messages":[
+                                {"internal_id":2,"turn_id":"turn-other","role":"assistant","content":"Other device","timestamp":"2026-08-01T12:00:02Z"}
+                              ],
+                              "count":1,"total_messages":2,"has_more_before":false,"has_more_after":false
+                            }
+                            """
+                        )
+                    }
+                    return .json(
+                        #"{"conversation_id":"web_conv_failed_local","messages":[],"count":0,"total_messages":1,"has_more_before":false,"has_more_after":false}"#
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_failed_local",
+                      "messages":[
+                        {"internal_id":1,"turn_id":"turn-old","role":"assistant","content":"Old","timestamp":"2026-08-01T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_failed_local")
+        await model.loadMessages()
+        model.draftText = "Lost send"
+        await model.sendDraft()
+        try await waitUntil { !model.isStreaming }
+
+        let failedTurnID = try XCTUnwrap(postedTurnID.value)
+        XCTAssertNotNil(model.failedSends[failedTurnID])
+        XCTAssertEqual(model.failedSends[failedTurnID]?.postAccepted, false)
+
+        // 1. Full reload without canonical rows for failedTurnID preserves local_ user & assistant bubbles.
+        await model.loadMessages()
+        XCTAssertTrue(model.messages.contains { $0.id.hasPrefix("local_user_") && $0.turnID == failedTurnID })
+        XCTAssertTrue(model.messages.contains { $0.id.hasPrefix("local_assistant_") && $0.turnID == failedTurnID })
+        XCTAssertNotNil(model.failedSends[failedTurnID])
+
+        // 2. Delta merge for an unrelated turn also preserves the failed local_ bubbles.
+        includeOtherDelta.value = true
+        await model.mergeNewHistory()
+        XCTAssertTrue(model.messages.contains { $0.id == "msg_2" })
+        XCTAssertTrue(model.messages.contains { $0.id.hasPrefix("local_user_") && $0.turnID == failedTurnID })
+        XCTAssertTrue(model.messages.contains { $0.id.hasPrefix("local_assistant_") && $0.turnID == failedTurnID })
+        XCTAssertNotNil(model.failedSends[failedTurnID])
+
+        // 3. Once canonical persisted rows for failedTurnID arrive, local_ placeholders & failedSends clean up.
+        includeCanonicalFailedTurn.value = true
+        await model.mergeNewHistory()
+        XCTAssertFalse(model.messages.contains { $0.id.hasPrefix("local_") && $0.turnID == failedTurnID })
+        XCTAssertTrue(model.messages.contains { $0.id == "msg_3" && $0.turnID == failedTurnID })
+        XCTAssertTrue(model.messages.contains { $0.id == "msg_4" && $0.turnID == failedTurnID })
+        XCTAssertNil(model.failedSends[failedTurnID])
+    }
+
+    func testPassiveTurnEndedDefersAckAndHighestAppliedSeqUntilMergeSucceeds() async throws {
+        let failDelta = AtomicFlag(true)
+        let ackSeqs = AtomicStringList()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_defer_ack/messages"):
+                let items = Self.queryItems(from: request)
+                if items["after_id"] != nil {
+                    if failDelta.value {
+                        return .json(#"{"detail":"db timeout"}"#, statusCode: 503)
+                    }
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_defer_ack",
+                          "messages":[
+                            {"internal_id":2,"turn_id":"turn-remote","role":"assistant","content":"Done","timestamp":"2026-08-01T12:00:05Z"}
+                          ],
+                          "count":1,"total_messages":2,"has_more_before":false,"has_more_after":false
+                        }
+                        """
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_defer_ack",
+                      "messages":[
+                        {"internal_id":1,"turn_id":"turn-0","role":"assistant","content":"Init","timestamp":"2026-08-01T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            case ("POST", "/api/v1/chat/ack"):
+                if let payload = try? Self.jsonObject(from: request) as? [String: Any],
+                   let seq = payload["ack_seq"] as? Int
+                {
+                    ackSeqs.append(String(seq))
+                }
+                return .json("{}")
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_defer_ack/pending-delegations"):
+                return .json(#"{"conversation_id":"web_conv_defer_ack","delegations":[]}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_defer_ack")
+        await model.loadMessages()
+
+        let failedEvent = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-remote",
+            seq: 42,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "complete"
+        )
+        _ = await model.handleFollowEvent(
+            failedEvent,
+            conversationID: "web_conv_defer_ack",
+            generation: model.syncCoordinator.followGeneration
+        )
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertTrue(ackSeqs.values.isEmpty, "Failed passive history merge must not ack turn_ended.")
+        let seqAfterFailure = Mirror(reflecting: model).children
+            .first { $0.label == "highestAppliedSeq" }?.value as? Int
+        XCTAssertNil(seqAfterFailure, "Failed passive history merge must not advance highestAppliedSeq.")
+
+        failDelta.value = false
+        let succeedingEvent = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-remote",
+            seq: 43,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "complete"
+        )
+        _ = await model.handleFollowEvent(
+            succeedingEvent,
+            conversationID: "web_conv_defer_ack",
+            generation: model.syncCoordinator.followGeneration
+        )
+        try await waitUntil { ackSeqs.values == ["43"] }
+        let seqAfterSuccess = Mirror(reflecting: model).children
+            .first { $0.label == "highestAppliedSeq" }?.value as? Int
+        XCTAssertEqual(seqAfterSuccess, 43)
+    }
+
+    func testRoutedPromptConflictHoldsPromptWithoutSteeringUntilTurnEnds() async throws {
+        let otherTurnRunning = AtomicFlag(false)
+        let conflictFirst = AtomicFlag(true)
+        let steerRequests = AtomicCounter()
+        let postedPrompts = AtomicStringList()
+        let followStream = HangingStream()
+        let activityStream = HangingStream()
+        defer {
+            followStream.finish()
+            activityStream.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(#"{"profiles":[],"default_profile_id":"default_assistant"}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_routed_conflict/messages"):
+                let activeTurns = otherTurnRunning.value
+                    ? #"[{"turn_id":"turn-other-device","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}]"#
+                    : "[]"
+                return .json(
+                    #"{"conversation_id":"web_conv_routed_conflict","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":\#(activeTurns)}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_routed_conflict/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: activityStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_routed_conflict/pending-delegations"):
+                return .json(#"{"conversation_id":"web_conv_routed_conflict","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                if let prompt = payload["prompt"] as? String {
+                    postedPrompts.append(prompt)
+                }
+                if conflictFirst.value {
+                    conflictFirst.value = false
+                    otherTurnRunning.value = true
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-other-device","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_routed_conflict","first_seq":0,"already_complete":true}"#)
+            case ("POST", _) where path.hasSuffix("/steer"):
+                steerRequests.increment()
+                return .json(#"{"detail":"must not steer routed prompt"}"#, statusCode: 500)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_routed_conflict")
+        await model.bootstrap()
+        model.draftText = "User's unfinished draft"
+
+        await model.sendPromptInPlace("Routed question")
+        try await waitUntil { model.heldRoutedPrompts == ["Routed question"] }
+
+        XCTAssertEqual(steerRequests.value, 0, "Routed prompt must never steer a running turn.")
+        XCTAssertEqual(model.draftText, "User's unfinished draft", "Composer draft must remain untouched.")
+
+        otherTurnRunning.value = false
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-other-device",
+            seq: 5,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "complete"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_routed_conflict",
+            generation: model.syncCoordinator.followGeneration
+        )
+
+        try await waitUntil { postedPrompts.values.count == 2 && model.heldRoutedPrompts.isEmpty }
+        XCTAssertEqual(postedPrompts.values, ["Routed question", "Routed question"])
+        XCTAssertEqual(model.draftText, "User's unfinished draft")
+    }
+
+    func testHeldRoutedPromptFromSuggestedResponseDoesNotLeakAcrossConversationSwitch() async throws {
+        let convABusy = AtomicFlag(false)
+        let convAPosted = AtomicCounter()
+        let convBPosted = AtomicCounter()
+        let followStreamA = HangingStream()
+        let followStreamB = HangingStream()
+        let activityStream = HangingStream()
+        defer {
+            followStreamA.finish()
+            followStreamB.finish()
+            activityStream.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(#"{"profiles":[],"default_profile_id":"default_assistant"}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_hold_a/messages"):
+                let activeTurns = convABusy.value
+                    ? #"[{"turn_id":"turn-busy-a","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}]"#
+                    : "[]"
+                return .json(#"{"conversation_id":"web_conv_hold_a","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":\#(activeTurns)}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_hold_b/messages"):
+                return .json(#"{"conversation_id":"web_conv_hold_b","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[]}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_hold_a/stream"):
+                return .hangingStream("", controller: followStreamA)
+            case ("GET", "/api/v1/chat/conversations/web_conv_hold_b/stream"):
+                return .hangingStream("", controller: followStreamB)
+            case ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: activityStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_hold_a/pending-delegations"),
+                 ("GET", "/api/v1/chat/conversations/web_conv_hold_b/pending-delegations"):
+                return .json(#"{"conversation_id":"web_conv_hold_a","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let convID = payload["conversation_id"] as? String ?? ""
+                if convID == "web_conv_hold_a" {
+                    convAPosted.increment()
+                    convABusy.value = true
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-busy-a","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
+                convBPosted.increment()
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(convID)","first_seq":0,"already_complete":true}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_hold_a")
+        await model.bootstrap()
+
+        await model.sendSuggestedResponse("Suggested reply for A")
+        try await waitUntil { model.heldRoutedPrompts == ["Suggested reply for A"] }
+        XCTAssertEqual(convAPosted.value, 1)
+
+        // Switching to idle conversation B must discard A's held prompt rather than draining it into B.
+        await model.selectConversation("web_conv_hold_b", shouldLoadMessages: true)
+        try await waitUntil { model.conversationID == "web_conv_hold_b" && !model.isLoadingMessages }
+
+        XCTAssertEqual(model.heldRoutedPrompts, [])
+        XCTAssertEqual(convBPosted.value, 0, "A held routed prompt from conversation A must never be sent into conversation B.")
+    }
+
+    func testRetryingFailedRoutedSendPreservesRoutingSemanticsOnConflict() async throws {
+        let turnStarts = AtomicCounter()
+        let steerRequests = AtomicCounter()
+        let otherTurnRunning = AtomicFlag(false)
+        let postedPrompts = AtomicStringList()
+        let followStream = HangingStream()
+        let activityStream = HangingStream()
+        defer {
+            followStream.finish()
+            activityStream.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/profiles"):
+                return .json(#"{"profiles":[],"default_profile_id":"default_assistant"}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_routed_retry/messages"):
+                let activeTurns = otherTurnRunning.value
+                    ? #"[{"turn_id":"turn-other-retry","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}]"#
+                    : "[]"
+                return .json(
+                    #"{"conversation_id":"web_conv_routed_retry","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":\#(activeTurns)}"#
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_routed_retry/stream"):
+                return .hangingStream("", controller: followStream)
+            case ("GET", "/api/v1/chat/activity/stream"):
+                return .hangingStream("", controller: activityStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_routed_retry/pending-delegations"):
+                return .json(#"{"conversation_id":"web_conv_routed_retry","delegations":[]}"#)
+            case ("GET", "/api/v1/chat/confirmations/pending"):
+                return .json(#"{"confirmations":[]}"#)
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                if let prompt = payload["prompt"] as? String {
+                    postedPrompts.append(prompt)
+                }
+                let attempt = turnStarts.increment()
+                if attempt == 1 {
+                    return .json(#"{"detail":"transient server error"}"#, statusCode: 500)
+                }
+                if attempt == 2 {
+                    otherTurnRunning.value = true
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-other-retry","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_routed_retry","first_seq":0,"already_complete":true}"#)
+            case ("POST", _) where path.hasSuffix("/steer"):
+                steerRequests.increment()
+                return .json(#"{"detail":"must not steer retried routed send"}"#, statusCode: 500)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_routed_retry")
+        await model.bootstrap()
+        model.draftText = "Unrelated composer draft"
+
+        await model.sendSuggestedResponse("Routed retry text")
+        try await waitUntil { !model.failedSends.isEmpty && !model.isStreaming }
+        let failedTurnID = try XCTUnwrap(model.failedSends.keys.first)
+        XCTAssertTrue(model.failedSends[failedTurnID]?.isRouted == true)
+
+        await model.retryFailedSend(turnID: failedTurnID)
+        try await waitUntil { model.heldRoutedPrompts == ["Routed retry text"] }
+
+        XCTAssertEqual(steerRequests.value, 0, "Retrying a failed routed send must hold on 409 instead of steering.")
+        XCTAssertEqual(model.draftText, "Unrelated composer draft")
+
+        otherTurnRunning.value = false
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-other-retry",
+            seq: 9,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "complete"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_routed_retry",
+            generation: model.syncCoordinator.followGeneration
+        )
+        try await waitUntil { turnStarts.value == 3 && model.heldRoutedPrompts.isEmpty }
+        XCTAssertEqual(postedPrompts.values, ["Routed retry text", "Routed retry text", "Routed retry text"])
+        XCTAssertEqual(model.draftText, "Unrelated composer draft")
+    }
+
+    func testNonSteerableRejectionDoesNotDuplicateMultilineDraft() async throws {
+        // Part 1: Direct steer rejection of a multiline draft.
+        let directStream = HangingStream()
+        defer { directStream.finish() }
+        let directStreamOpened = AtomicFlag(false)
+        let directSteerRequests = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"web_conv_multiline_direct","first_seq":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_multiline_direct/stream"):
+                directStreamOpened.value = true
+                return .hangingStream("", controller: directStream)
+            case ("POST", _) where path.hasSuffix("/steer"):
+                directSteerRequests.increment()
+                return .json(
+                    #"{"detail":"Cannot steer"}"#,
+                    statusCode: 409,
+                    headers: ["X-Steer-Error-Code": "turn_not_steerable"]
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let directModel = makeViewModel(conversationID: "web_conv_multiline_direct")
+        directModel.draftText = "Start"
+        await directModel.sendDraft()
+        try await waitUntil { directModel.isStreaming && directStreamOpened.value }
+
+        directModel.draftText = "first\nsecond"
+        await directModel.sendSteerDraft()
+        try await waitUntil { directSteerRequests.value == 1 && !directModel.isActiveTurnSteerable }
+        XCTAssertEqual(directModel.draftText, "first\nsecond")
+
+        // Calling sendSteerDraft again on the known non-steerable turn must also leave the multiline draft intact.
+        await directModel.sendSteerDraft()
+        XCTAssertEqual(directModel.draftText, "first\nsecond")
+
+        // Part 2: POST /turns 409 -> /steer returning turn_not_steerable with a multiline draft.
+        let conflictStream = HangingStream()
+        defer { conflictStream.finish() }
+        let conflictSteerRequests = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                return .json(
+                    #"{"detail":{"message":"running","active_turn_id":"turn-conflict-multiline","steerable":true}}"#,
+                    statusCode: 409
+                )
+            case ("POST", "/api/v1/chat/turns/turn-conflict-multiline/steer"):
+                conflictSteerRequests.increment()
+                return .json(
+                    #"{"detail":"Turn cannot be steered"}"#,
+                    statusCode: 409,
+                    headers: ["X-Steer-Error-Code": "turn_not_steerable"]
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_multiline_conflict/stream"):
+                return .hangingStream("", controller: conflictStream)
+            case ("GET", "/api/v1/chat/conversations/web_conv_multiline_conflict/messages"):
+                return .json(
+                    #"{"conversation_id":"web_conv_multiline_conflict","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[{"turn_id":"turn-conflict-multiline","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}]}"#
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let conflictModel = makeViewModel(conversationID: "web_conv_multiline_conflict")
+        conflictModel.draftText = "line one\nline two"
+        await conflictModel.sendDraft()
+        try await waitUntil { conflictSteerRequests.value == 1 && !conflictModel.isActiveTurnSteerable }
+        XCTAssertEqual(conflictModel.draftText, "line one\nline two", "Conflict->turn_not_steerable recovery must not duplicate multiline drafts.")
+    }
+
+    func testPassiveTurnEndWithStalledPaginationReturnsFalseAndWithholdsAck() async throws {
+        let ackRequests = AtomicCounter()
+        let isInitialLoad = AtomicFlag(true)
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/chat/conversations/web_conv_stalled/messages"):
+                if isInitialLoad.value {
+                    isInitialLoad.value = false
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_stalled",
+                          "messages":[
+                            {"internal_id":1,"role":"user","content":"Hello","timestamp":"2026-08-01T12:00:00Z"}
+                          ],
+                          "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                        }
+                        """
+                    )
+                }
+                // Stalled pagination: repeats already-seen row with has_more_after=true.
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_stalled",
+                      "messages":[
+                        {"internal_id":1,"role":"user","content":"Hello","timestamp":"2026-08-01T12:00:00Z"}
+                      ],
+                      "count":1,"total_messages":2,"has_more_before":false,"has_more_after":true
+                    }
+                    """
+                )
+            case ("POST", "/api/v1/chat/ack"):
+                ackRequests.increment()
+                return .json("{}")
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_stalled")
+        await model.loadMessages()
+        XCTAssertEqual(model.messages.map(\.id), ["msg_1"])
+
+        let turnEnded = ChatStreamEvent(
+            type: .turnEnded,
+            turnID: "turn-stalled",
+            seq: 55,
+            text: nil,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: "complete"
+        )
+        _ = await model.handleFollowEvent(
+            turnEnded,
+            conversationID: "web_conv_stalled",
+            generation: model.syncCoordinator.followGeneration
+        )
+
+        let highestSeq = Mirror(reflecting: model).children
+            .first { $0.label == "highestAppliedSeq" }?.value as? Int
+        XCTAssertNotEqual(highestSeq, 55, "Stalled pagination must not advance highestAppliedSeq.")
+        XCTAssertEqual(ackRequests.value, 0, "Stalled pagination must not acknowledge turn_ended.")
+    }
+
+    func testFailedSendRetainsFailedAssistantBubbleWhenOnlyPersistedUserRowArrives() async throws {
+        let postedTurnID = AtomicString()
+        let historyStage = AtomicCounter()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                postedTurnID.set(payload["turn_id"] as? String)
+                return .json(#"{"detail":"producer died after saving user row"}"#, statusCode: 500)
+            case ("GET", "/api/v1/chat/conversations/web_conv_partial_fail/messages"):
+                let turnID = postedTurnID.value ?? "missing"
+                if historyStage.value == 0 {
+                    return .json(
+                        """
+                        {
+                          "conversation_id":"web_conv_partial_fail",
+                          "messages":[
+                            {"internal_id":10,"role":"user","content":"My question","timestamp":"2026-08-01T12:00:00Z","turn_id":"\(turnID)"}
+                          ],
+                          "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false
+                        }
+                        """
+                    )
+                }
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_partial_fail",
+                      "messages":[
+                        {"internal_id":10,"role":"user","content":"My question","timestamp":"2026-08-01T12:00:00Z","turn_id":"\(turnID)"},
+                        {"internal_id":11,"role":"assistant","content":"Authoritative reply","timestamp":"2026-08-01T12:00:02Z","turn_id":"\(turnID)"}
+                      ],
+                      "count":2,"total_messages":2,"has_more_before":false,"has_more_after":false
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_partial_fail")
+        model.draftText = "My question"
+        await model.sendDraft()
+        try await waitUntil { !model.failedSends.isEmpty && !model.isStreaming }
+        let failedTurnID = try XCTUnwrap(postedTurnID.value)
+
+        // Stage 0: Reload history containing ONLY the persisted user row for failedTurnID.
+        await model.loadMessages()
+        XCTAssertTrue(model.messages.contains(where: { $0.id == "msg_10" && $0.role == .user }))
+        XCTAssertFalse(model.messages.contains(where: { $0.id.hasPrefix("local_user_") && $0.turnID == failedTurnID }))
+        XCTAssertTrue(
+            model.messages.contains(where: { $0.id.hasPrefix("local_assistant_") && $0.turnID == failedTurnID && $0.status == .failed }),
+            "local_assistant_ error bubble must remain until an authoritative persisted assistant row appears."
+        )
+        XCTAssertNotNil(model.failedSends[failedTurnID], "Retry state must remain until an authoritative persisted assistant row appears.")
+
+        // Stage 1: Reload history once the authoritative persisted assistant row appears.
+        historyStage.set(1)
+        await model.loadMessages()
+        XCTAssertEqual(model.messages.map(\.id), ["msg_10", "msg_11"])
+        XCTAssertNil(model.failedSends[failedTurnID])
+    }
+
+    func testFailedSendWithRunningActiveTurnReplacesFailedBubbleWithoutDuplicatingAssistant() async throws {
+        let postedTurnID = AtomicString()
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                postedTurnID.set(payload["turn_id"] as? String)
+                return .json(#"{"detail":"gateway timeout after server accepted turn"}"#, statusCode: 504)
+            case ("GET", "/api/v1/chat/conversations/web_conv_running_recovery/messages"):
+                let turnID = postedTurnID.value ?? "missing"
+                return .json(
+                    """
+                    {
+                      "conversation_id":"web_conv_running_recovery",
+                      "messages":[
+                        {"internal_id":20,"role":"user","content":"Recovering turn","timestamp":"2026-08-01T12:00:00Z","turn_id":"\(turnID)"}
+                      ],
+                      "count":1,"total_messages":1,"has_more_before":false,"has_more_after":false,
+                      "active_turns":[
+                        {"turn_id":"\(turnID)","started_at":"2026-08-01T12:00:00Z","latest_seq":0,"status":"running"}
+                      ]
+                    }
+                    """
+                )
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_running_recovery")
+        model.draftText = "Recovering turn"
+        await model.sendDraft()
+        try await waitUntil { !model.failedSends.isEmpty && !model.isStreaming }
+        let failedTurnID = try XCTUnwrap(postedTurnID.value)
+
+        await model.loadMessages()
+
+        let assistantBubbles = model.messages.filter { $0.role == .assistant && $0.turnID == failedTurnID }
+        XCTAssertEqual(
+            assistantBubbles.count,
+            1,
+            "Reloading a user-only history with a running active_turn must replace the failed placeholder with a single live-follow bubble."
+        )
+        XCTAssertTrue(assistantBubbles.first?.id.hasPrefix("local_follow_") == true)
+        XCTAssertFalse(model.messages.contains(where: { $0.id.hasPrefix("local_assistant_") && $0.turnID == failedTurnID }))
+        XCTAssertNil(model.failedSends[failedTurnID])
     }
 
     private func waitUntil(

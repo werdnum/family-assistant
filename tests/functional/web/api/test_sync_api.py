@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from family_assistant.config_models import ConversationThreadsConfig
 from family_assistant.llm.messages import AssistantMessage, UserMessage
 from family_assistant.storage.database import Database
 from family_assistant.storage.message_history import message_history_table
@@ -404,3 +405,57 @@ async def test_a_sync_stream_says_when_the_server_is_shutting_down(
     assert response.text.endswith(
         'event: stream_dropped\ndata: {"reason": "server_shutdown"}\n\n'
     )
+
+
+async def test_sync_preserves_untruncated_thread_preview_while_home_threads_truncates(
+    client: AsyncClient, db: Database, app_fixture: FastAPI
+) -> None:
+    app_fixture.state.config = app_fixture.state.config.model_copy(
+        update={"conversation_threads": ConversationThreadsConfig(enabled=True)}
+    )
+    home = (await client.get("/api/v1/chat/home")).json()["conversation_id"]
+    now = datetime.now(UTC)
+    thread_id = f"web_conv_{uuid.uuid4().hex[:8]}"
+    long_reply = "R" * 900
+
+    await db.conversation_threads.create_thread(
+        conversation_id=thread_id,
+        home_conversation_id=home,
+        interface_type="web",
+        owner_user_id=OWNER,
+        profile_id="browser_profile",
+        title="Long thread",
+        title_taint=None,
+        anchor_message_id=None,
+        delegation_id=None,
+        now=now,
+        source_tool_call_id="call_sync_preview",
+    )
+    await db.message_history.add_message(
+        UserMessage.from_trusted_user(content="Start long thread"),
+        interface_type="web",
+        conversation_id=thread_id,
+        timestamp=now,
+        user_id=OWNER,
+    )
+    await db.message_history.add_message(
+        AssistantMessage(content=long_reply),
+        interface_type="web",
+        conversation_id=thread_id,
+        timestamp=now + timedelta(seconds=1),
+    )
+
+    sync_body = await _sync(client)
+    sync_row = next(
+        row for row in sync_body.conversations if row.conversation_id == thread_id
+    )
+    assert sync_row.thread is not None
+    assert sync_row.thread.one_shot is False
+    assert sync_row.thread.preview == long_reply
+
+    home_threads = (await client.get("/api/v1/chat/home/threads")).json()["threads"]
+    home_entry = next(
+        entry for entry in home_threads if entry["conversation_id"] == thread_id
+    )
+    assert home_entry["one_shot"] is False
+    assert home_entry["preview"] == ("R" * 499) + "…"

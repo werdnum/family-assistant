@@ -26,13 +26,37 @@ final class HomeThreadsStore {
     /// The thread sheet Home shows, when a message or the composer asked for one.
     var presentedSheet: HomeThreadSheet?
 
+    static let defaultMaxConcurrentTurnWatches = 6
+
     @ObservationIgnored private let apiClient: ChatAPIClient
     @ObservationIgnored private let errorReporter: ErrorReporter
+    @ObservationIgnored private let maxConcurrentTurnWatches: Int
+    @ObservationIgnored private var threadsRefreshGeneration = 0
+    @ObservationIgnored private nonisolated(unsafe) var inFlightThreadsRefreshTask: Task<Bool, Never>?
+    @ObservationIgnored private var needsTrailingThreadsRefresh = false
+    @ObservationIgnored private var fullConversationsRefreshGeneration = 0
+    @ObservationIgnored private var recentConversationsRefreshGeneration = 0
+    @ObservationIgnored private var activeFullConversationsRefreshes = 0
+    @ObservationIgnored private var fullConversationsWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored private var activeConversationsRefreshes = 0
 
-    init(homeConversationID: String, apiClient: ChatAPIClient, errorReporter: ErrorReporter = .shared) {
+    init(
+        homeConversationID: String,
+        apiClient: ChatAPIClient,
+        errorReporter: ErrorReporter = .shared,
+        maxConcurrentTurnWatches: Int = HomeThreadsStore.defaultMaxConcurrentTurnWatches
+    ) {
         self.homeConversationID = homeConversationID
         self.apiClient = apiClient
         self.errorReporter = errorReporter
+        self.maxConcurrentTurnWatches = max(0, maxConcurrentTurnWatches)
+    }
+
+    deinit {
+        inFlightThreadsRefreshTask?.cancel()
+        for task in turnWatches.values {
+            task.cancel()
+        }
     }
 
     var waitingCount: Int {
@@ -60,6 +84,11 @@ final class HomeThreadsStore {
     /// answer that arrived under a sheet is marked read once it is uncovered.
     var isHomeCoveredBySheet = false
 
+    /// Whether a pushed conversation sits over Home. Observed, so a quick
+    /// answer that arrived while a thread was pushed over Home is marked read
+    /// only after the user pops back to Home.
+    var isHomeCoveredByPushedConversation = false
+
     func thread(forSourceToolCallID toolCallID: String) -> ChatThreadSummary? {
         threads.first { $0.sourceToolCallID == toolCallID }
     }
@@ -75,17 +104,53 @@ final class HomeThreadsStore {
         openConversation?(conversationID)
     }
 
-    func refreshThreads() async {
-        do {
-            threads = try await apiClient.listHomeThreads().threads
-            threadsRefreshFailed = false
-        } catch {
-            guard !Self.isCancellation(error) else {
-                return
-            }
-            threadsRefreshFailed = true
-            errorReporter.report(error, component: "Chat.homeThreads")
+    @discardableResult
+    func refreshThreads() async -> Bool {
+        if let inFlight = inFlightThreadsRefreshTask {
+            needsTrailingThreadsRefresh = true
+            return await inFlight.value
         }
+        let task = Task { [weak self] () -> Bool in
+            guard let self else {
+                return false
+            }
+            return await self.runThreadsRefreshLoop()
+        }
+        inFlightThreadsRefreshTask = task
+        return await task.value
+    }
+
+    private func runThreadsRefreshLoop() async -> Bool {
+        defer {
+            inFlightThreadsRefreshTask = nil
+            needsTrailingThreadsRefresh = false
+        }
+        var lastSucceeded = false
+        while !Task.isCancelled {
+            needsTrailingThreadsRefresh = false
+            threadsRefreshGeneration += 1
+            let generation = threadsRefreshGeneration
+            do {
+                let fetched = try await apiClient.listHomeThreads().threads
+                if generation == threadsRefreshGeneration {
+                    threads = fetched
+                    threadsRefreshFailed = false
+                    lastSucceeded = true
+                } else {
+                    lastSucceeded = false
+                }
+            } catch {
+                lastSucceeded = false
+                if !Self.isCancellation(error), generation == threadsRefreshGeneration {
+                    threadsRefreshFailed = true
+                    errorReporter.report(error, component: "Chat.homeThreads")
+                }
+            }
+            if !needsTrailingThreadsRefresh {
+                break
+            }
+        }
+        return lastSucceeded
     }
 
     /// Threads a "Mark done" request is out for, so it is not sent twice.
@@ -179,7 +244,7 @@ final class HomeThreadsStore {
                 attachments: reply.attachments,
                 modelTier: reply.modelTier
             )
-        } catch ChatAPIError.turnAlreadyRunning(_) {
+        } catch ChatAPIError.turnAlreadyRunning(_, _) {
             actionFailure = ThreadActionFailure(
                 title: "Couldn’t Send Reply",
                 message: "That question is still being answered. Open it to add to it, or wait for the answer."
@@ -201,7 +266,16 @@ final class HomeThreadsStore {
     }
 
     /// Turns started from Home in threads nobody has open, by thread.
-    @ObservationIgnored private var turnWatches: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private nonisolated(unsafe) var turnWatches: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var turnWatchIDs: [String: UUID] = [:]
+
+    /// Whether Home is currently foregrounded and permitted to open new
+    /// background turn watches. When `homeModel` is attached, a thread-start or
+    /// reply POST that completes after background teardown must not reopen an
+    /// active SSE stream while suspended.
+    private var canOpenTurnWatches: Bool {
+        homeModel.map { $0.syncCoordinator.lifecycle == .foreground } ?? true
+    }
 
     /// Wait, without showing it, for a turn of a thread nobody has open to
     /// end, then read the thread list again so its card shows the outcome.
@@ -210,9 +284,17 @@ final class HomeThreadsStore {
     /// otherwise. A stream that fails also ends the wait: the stored record
     /// is then the only way to learn the outcome.
     func watchTurnEnd(conversationID: String, turnID: String, firstSeq: Int) {
-        turnWatches[conversationID]?.cancel()
+        if let existing = turnWatches.removeValue(forKey: conversationID) {
+            existing.cancel()
+            turnWatchIDs[conversationID] = nil
+        }
+        guard canOpenTurnWatches, turnWatches.count < maxConcurrentTurnWatches else {
+            return
+        }
         let apiClient = apiClient
-        turnWatches[conversationID] = Task { [weak self] in
+        let watchID = UUID()
+        let task = Task { [weak self] in
+            var ackSeq: Int?
             do {
                 let events = try await apiClient.subscribeToTurn(
                     conversationID: conversationID,
@@ -223,9 +305,7 @@ final class HomeThreadsStore {
                     if let endedTurnID = event.turnID, endedTurnID != turnID {
                         continue
                     }
-                    if let seq = event.seq, self?.homeIsInFront() == true {
-                        try? await apiClient.acknowledge(conversationID: conversationID, ackSeq: seq)
-                    }
+                    ackSeq = event.seq
                     break
                 }
             } catch {
@@ -236,9 +316,37 @@ final class HomeThreadsStore {
             guard !Task.isCancelled, let self else {
                 return
             }
-            self.turnWatches[conversationID] = nil
-            await self.refreshThreads()
+            defer {
+                if self.turnWatchIDs[conversationID] == watchID {
+                    self.turnWatches[conversationID] = nil
+                    self.turnWatchIDs[conversationID] = nil
+                }
+            }
+            let refreshed = await self.refreshThreads()
+            // Acknowledge only after the thread refresh succeeds and Home is
+            // visible & uncovered, so a transient fetch failure does not
+            // suppress server recovery or push delivery.
+            if refreshed,
+               let seq = ackSeq,
+               !self.isHomeCoveredBySheet,
+               !self.isHomeCoveredByPushedConversation,
+               self.homeIsInFront()
+            {
+                try? await apiClient.acknowledge(conversationID: conversationID, ackSeq: seq)
+            }
         }
+        turnWatches[conversationID] = task
+        turnWatchIDs[conversationID] = watchID
+    }
+
+    /// Cancel all active background turn watches (called on Home backgrounding
+    /// so SSE sockets are released while the app is suspended).
+    func cancelTurnWatches() {
+        for task in turnWatches.values {
+            task.cancel()
+        }
+        turnWatches.removeAll()
+        turnWatchIDs.removeAll()
     }
 
     /// Whether a turn of `conversationID` is being watched from Home.
@@ -246,32 +354,147 @@ final class HomeThreadsStore {
         turnWatches[conversationID] != nil
     }
 
-    /// Mark-read requests out for quick answers, so one is not sent twice.
-    @ObservationIgnored private var markingAnswersRead: Set<String> = []
+    /// Number of active turn watches currently open.
+    var activeTurnWatchCount: Int {
+        turnWatches.count
+    }
 
-    /// A quick question's answer is on screen: mark its thread read, so it
-    /// doesn't wait on the user for something they have seen. Only while
-    /// Home is in front of the user, and only once the answer is there.
+    private final class AnswerMarkReadSlot {
+        private var finished = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func wait() async {
+            guard !finished else {
+                return
+            }
+            await withCheckedContinuation { continuation in
+                if finished {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+
+        func finish() {
+            guard !finished else {
+                return
+            }
+            finished = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+    }
+
+    /// Tail of the per-conversation serialization chain for `answerShown`.
+    /// Each invocation chains behind the previous slot and only clears its own
+    /// tail entry, so SwiftUI `.task(id:)` cancellation of an earlier mark-read
+    /// never wipes a newer visible task's pending work.
+    @ObservationIgnored private var activeAnswerMarkReadTailByConversationID: [String: AnswerMarkReadSlot] = [:]
+
+    /// A quick question's answer is on screen: mark its thread read through the
+    /// rendered latest visible message ID, so it doesn't wait on the user for
+    /// something they have seen. Only while Home is in front and uncovered, and
+    /// only once an assistant answer is actually present.
     func answerShown(_ thread: ChatThreadSummary) async {
-        guard thread.presentationState != .working, thread.unreadCount > 0, homeIsInFront(),
-              !markingAnswersRead.contains(thread.conversationID)
-        else {
+        guard !Task.isCancelled, canMarkAnswerShown(thread) else {
             return
         }
-        markingAnswersRead.insert(thread.conversationID)
-        defer { markingAnswersRead.remove(thread.conversationID) }
+        let conversationID = thread.conversationID
+        let previousSlot = activeAnswerMarkReadTailByConversationID[conversationID]
+        let mySlot = AnswerMarkReadSlot()
+        activeAnswerMarkReadTailByConversationID[conversationID] = mySlot
+        defer {
+            mySlot.finish()
+            if activeAnswerMarkReadTailByConversationID[conversationID] === mySlot {
+                activeAnswerMarkReadTailByConversationID.removeValue(forKey: conversationID)
+            }
+        }
+
+        if let previousSlot {
+            await previousSlot.wait()
+        }
+
+        // Re-check cancellation, visibility, and whether an earlier serialized
+        // request already cleared unread state for this target. Always send
+        // `thread.latestVisibleMessageID` (the rendered message passed to
+        // `answerShown`), never substituting a newer, potentially unseen snapshot.
+        guard !Task.isCancelled, canMarkAnswerShown(thread) else {
+            return
+        }
+        if let current = self.thread(conversationID: conversationID),
+           current.unreadCount == 0,
+           !Self.isNewerMarkReadTarget(thread, than: current)
+        {
+            return
+        }
+
+        let markedThrough = thread.latestVisibleMessageID
         do {
             let read = try await apiClient.markConversationRead(
-                conversationID: thread.conversationID,
-                throughMessageID: nil
+                conversationID: conversationID,
+                throughMessageID: markedThrough
             )
-            applyUnreadCount(read.unreadCount, for: thread.conversationID)
+            // Guard against a late mark-read response zeroing out a newer reply
+            // that arrived while this POST was in flight.
+            if !isMarkReadResponseStale(for: thread, markedThrough: markedThrough) {
+                applyUnreadCount(read.unreadCount, for: conversationID)
+            }
         } catch {
             guard !Self.isCancellation(error) else {
                 return
             }
             errorReporter.report(error, component: "Chat.markAnswerRead")
         }
+    }
+
+    private func canMarkAnswerShown(_ thread: ChatThreadSummary) -> Bool {
+        thread.presentationState != .working
+            && thread.quickAnswer != nil
+            && thread.unreadCount > 0
+            && !isHomeCoveredBySheet
+            && !isHomeCoveredByPushedConversation
+            && homeIsInFront()
+    }
+
+    private func isMarkReadResponseStale(
+        for target: ChatThreadSummary,
+        markedThrough: Int?
+    ) -> Bool {
+        guard let current = self.thread(conversationID: target.conversationID) else {
+            return false
+        }
+        if let markedThrough,
+           let currentLatestID = current.latestVisibleMessageID,
+           currentLatestID > markedThrough
+        {
+            return true
+        }
+        if markedThrough == nil,
+           current.latestVisibleMessageID != nil || current.updatedAt > target.updatedAt
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func isNewerMarkReadTarget(
+        _ candidate: ChatThreadSummary,
+        than previous: ChatThreadSummary
+    ) -> Bool {
+        if let candidateID = candidate.latestVisibleMessageID {
+            if let previousID = previous.latestVisibleMessageID {
+                return candidateID > previousID
+            }
+            return true
+        }
+        if previous.latestVisibleMessageID != nil {
+            return false
+        }
+        return candidate.updatedAt > previous.updatedAt
     }
 
     /// Move the Home turn `messageID` belongs to into `conversationID`. Home
@@ -303,7 +526,15 @@ final class HomeThreadsStore {
         return homeModel?.shownText(ofPersistedMessage: anchor)
     }
 
+    private func noteLocalThreadsMutation() {
+        threadsRefreshGeneration += 1
+        if inFlightThreadsRefreshTask != nil {
+            needsTrailingThreadsRefresh = true
+        }
+    }
+
     private func insertOrReplace(_ thread: ChatThreadSummary) {
+        noteLocalThreadsMutation()
         if let index = threads.firstIndex(where: { $0.conversationID == thread.conversationID }) {
             threads[index] = thread
         } else {
@@ -318,6 +549,7 @@ final class HomeThreadsStore {
         else {
             return
         }
+        noteLocalThreadsMutation()
         threads[index].unreadCount = unreadCount
     }
 
@@ -325,17 +557,35 @@ final class HomeThreadsStore {
         guard let index = threads.firstIndex(where: { $0.conversationID == thread.conversationID }) else {
             return
         }
+        noteLocalThreadsMutation()
         threads[index] = thread
     }
 
     func refreshConversations() async {
+        fullConversationsRefreshGeneration += 1
+        let generation = fullConversationsRefreshGeneration
+        activeFullConversationsRefreshes += 1
+        activeConversationsRefreshes += 1
         isLoadingConversations = true
-        defer { isLoadingConversations = false }
+        defer {
+            activeFullConversationsRefreshes -= 1
+            if activeFullConversationsRefreshes == 0 {
+                resumeFullConversationsWaiters()
+            }
+            activeConversationsRefreshes -= 1
+            if activeConversationsRefreshes == 0 {
+                isLoadingConversations = false
+            }
+        }
         do {
-            conversations = try await apiClient.listOrdinaryConversations()
+            let fetched = try await apiClient.listOrdinaryConversations()
+            guard generation == fullConversationsRefreshGeneration else {
+                return
+            }
+            conversations = fetched
             conversationsRefreshFailed = false
         } catch {
-            guard !Self.isCancellation(error) else {
+            guard !Self.isCancellation(error), generation == fullConversationsRefreshGeneration else {
                 return
             }
             conversationsRefreshFailed = true
@@ -344,16 +594,45 @@ final class HomeThreadsStore {
     }
 
     func refreshRecentConversations() async {
+        // An incremental recent-page refresh must never invalidate or discard an
+        // authoritative in-flight full refresh (which paginates >100 rows and
+        // reconciles deletions). Wait for any active full refresh to land first,
+        // then merge the newest page on top of it.
+        if activeFullConversationsRefreshes > 0 {
+            await waitForActiveFullConversationsRefreshes()
+            guard !Task.isCancelled else {
+                return
+            }
+        }
+        let baselineFullGeneration = fullConversationsRefreshGeneration
+        recentConversationsRefreshGeneration += 1
+        let recentGeneration = recentConversationsRefreshGeneration
+        activeConversationsRefreshes += 1
         isLoadingConversations = true
-        defer { isLoadingConversations = false }
+        defer {
+            activeConversationsRefreshes -= 1
+            if activeConversationsRefreshes == 0 {
+                isLoadingConversations = false
+            }
+        }
         do {
             let recent = try await apiClient.listRecentOrdinaryConversations()
+            guard baselineFullGeneration == fullConversationsRefreshGeneration,
+                  recentGeneration == recentConversationsRefreshGeneration
+            else {
+                return
+            }
             let recentIDs = Set(recent.map(\.conversationID))
             let untouched = conversations.filter { !recentIDs.contains($0.conversationID) }
             conversations = (recent + untouched).sorted { $0.lastTimestamp > $1.lastTimestamp }
-            conversationsRefreshFailed = false
+            // Do not clear `conversationsRefreshFailed` here: only a successful
+            // authoritative full `refreshConversations()` proves older rows and
+            // deletions are in sync.
         } catch {
-            guard !Self.isCancellation(error) else {
+            guard !Self.isCancellation(error),
+                  baselineFullGeneration == fullConversationsRefreshGeneration,
+                  recentGeneration == recentConversationsRefreshGeneration
+            else {
                 return
             }
             conversationsRefreshFailed = true
@@ -361,11 +640,42 @@ final class HomeThreadsStore {
         }
     }
 
+    private func waitForActiveFullConversationsRefreshes() async {
+        while activeFullConversationsRefreshes > 0, !Task.isCancelled {
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if activeFullConversationsRefreshes == 0 || Task.isCancelled {
+                        continuation.resume()
+                        return
+                    }
+                    fullConversationsWaiters[waiterID] = continuation
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.resumeFullConversationsWaiter(id: waiterID)
+                }
+            }
+        }
+    }
+
+    private func resumeFullConversationsWaiter(id: UUID) {
+        fullConversationsWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func resumeFullConversationsWaiters() {
+        let waiters = Array(fullConversationsWaiters.values)
+        fullConversationsWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
     /// Refresh on an activity ping: a thread run starting or ending, or any
     /// conversation of the caller's changing.
     func refreshForActivity() async {
         if listsConversations {
-            async let threadsRefresh: Void = refreshThreads()
+            async let threadsRefresh: Bool = refreshThreads()
             async let conversationsRefresh: Void = refreshConversations()
             _ = await (threadsRefresh, conversationsRefresh)
         } else {
@@ -377,7 +687,7 @@ final class HomeThreadsStore {
     /// only the most recent page of ordinary conversations when listed.
     func refreshRecentForActivity() async {
         if listsConversations {
-            async let threadsRefresh: Void = refreshThreads()
+            async let threadsRefresh: Bool = refreshThreads()
             async let conversationsRefresh: Void = refreshRecentConversations()
             _ = await (threadsRefresh, conversationsRefresh)
         } else {

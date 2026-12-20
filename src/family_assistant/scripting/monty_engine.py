@@ -204,6 +204,17 @@ def _safe_json_decode(value: Any) -> Any:  # noqa: ANN401 - JSON decode returns 
         ) from None
 
 
+# Host functions that only transform the values a script passes them, so an
+# exception from one is always about the script's data and never a host outage.
+_DATA_FUNCTIONS = frozenset({
+    "json_encode",
+    "json_decode",
+    "base64_encode",
+    "base64_decode",
+    "base64_decode_bytes",
+})
+
+
 def _base64_encode(data: str | bytes) -> str:
     """Encode a string or bytes to a base64 string."""
     if isinstance(data, str):
@@ -397,6 +408,11 @@ class MontyEngine:
             if asyncio.iscoroutine(result):
                 result = await result
         except Exception as e:
+            if progress.function_name in _DATA_FUNCTIONS:
+                # A data helper fails only on what the script passed it, such as
+                # a tool's "Error: ..." string handed to json_decode. The script
+                # can catch it, and if it does not, its caller logs the failure.
+                return await progress.resume({"exception": e})
             # Logged here because once resumed into the sandbox it reaches the
             # caller indistinguishable from a script's own error. Exception type
             # does not tell a host outage from a script's bad arguments, so every

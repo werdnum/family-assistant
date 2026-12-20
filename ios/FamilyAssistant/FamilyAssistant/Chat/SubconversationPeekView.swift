@@ -224,8 +224,13 @@ final class SubconversationPeekViewModel {
         needsSnapshotReconcile = false
         updateIdlePollTask(generation: generation)
         var attempt = 0
+        var authRefreshAttempted = false
 
         while generation == runGeneration, !Task.isCancelled, attempt <= Self.maxReconnectAttempts {
+            if authManager.authRequired {
+                break
+            }
+            let loopEpoch = authManager.authEpoch
             do {
                 if needsSnapshotReconcile {
                     let reconciled = try await apiClient.getSubconversationMessages(
@@ -259,6 +264,7 @@ final class SubconversationPeekViewModel {
                     guard generation == runGeneration, !Task.isCancelled else {
                         return
                     }
+                    authRefreshAttempted = false
                     if let seq = event.seq {
                         nextFromSeq = seq + 1
                     }
@@ -338,6 +344,39 @@ final class SubconversationPeekViewModel {
                 }
                 nextFromSeq = -1
                 attempt = 0
+            } catch let apiError as ChatAPIError
+                where apiError.httpStatusCode == 401 || apiError.httpStatusCode == 403
+            {
+                guard generation == runGeneration, !Task.isCancelled else { return }
+                let rejectedToken = apiError.rejectedAccessToken
+                if !authRefreshAttempted {
+                    authRefreshAttempted = true
+                    do {
+                        try await authManager.refreshIfNeeded(
+                            force: true,
+                            ownerEpoch: loopEpoch,
+                            rejectedAccessToken: rejectedToken
+                        )
+                        continue
+                    } catch AuthError.authRejected, AuthError.noCredentials {
+                        authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
+                        break
+                    } catch {
+                        // Transient refresh failure falls through to bounded backoff below.
+                    }
+                } else if await authManager.sessionEndedAfterRejection(
+                    ownerEpoch: loopEpoch,
+                    rejectedAccessToken: rejectedToken
+                ) {
+                    authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
+                    break
+                }
+                attempt += 1
+                if attempt > Self.maxReconnectAttempts {
+                    break
+                }
+                let delaySeconds = min(reconnectBaseDelaySeconds * pow(2.0, Double(attempt - 1)), 10.0)
+                try? await Task.sleep(for: .seconds(delaySeconds))
             } catch {
                 guard generation == runGeneration, !Task.isCancelled else { return }
                 attempt += 1

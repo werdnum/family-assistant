@@ -658,8 +658,8 @@ async def test_user_message_insert_failure_ends_hub_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """If the pre-producer user-message insert fails, the just-registered hub
-    turn is ended — not left wedged at 'running' with no producer task or
-    safety-net callback to ever end it."""
+    turn is ended (publishing ``turn_ended(status='failed')``) AND discarded so
+    it neither wedges at 'running' nor poisons the ``turn_id`` for retries."""
 
     async def boom(*_args: object, **_kwargs: object) -> int:
         raise RuntimeError("insert exploded")
@@ -668,24 +668,41 @@ async def test_user_message_insert_failure_ends_hub_turn(
 
     turn_id = str(uuid.uuid4())
     conversation_id = f"conv_insertfail_{uuid.uuid4().hex[:8]}"
-    # The ASGI test transport re-raises unhandled app exceptions; either way the
-    # hub turn must be cleaned up.
-    with contextlib.suppress(RuntimeError):
-        resp = await api_test_client.post(
-            "/api/v1/chat/turns",
-            json={
-                "turn_id": turn_id,
-                "conversation_id": conversation_id,
-                "prompt": "hi",
-                "interface_type": "web",
-            },
-        )
-        assert resp.status_code == 500, resp.text
-
     hub: ConversationStreamHub = app_fixture.state.conversation_stream_hub
-    turn = hub.get_turn(conversation_id, turn_id)
-    assert turn is not None
-    assert turn.status != "running", "Hub turn must be ended, not wedged at running"
+    sub = await hub.subscribe(conversation_id, from_seq=0)
+    try:
+        # The ASGI test transport re-raises unhandled app exceptions; either way the
+        # hub turn must be ended and discarded.
+        with contextlib.suppress(RuntimeError):
+            resp = await api_test_client.post(
+                "/api/v1/chat/turns",
+                json={
+                    "turn_id": turn_id,
+                    "conversation_id": conversation_id,
+                    "prompt": "hi",
+                    "interface_type": "web",
+                },
+            )
+            assert resp.status_code == 500, resp.text
+
+        events = []
+        while not sub.queue.empty():
+            events.append(sub.queue.get_nowait())
+        assert any(
+            e.type == "turn_ended"
+            and e.turn_id == turn_id
+            and e.payload.get("status") == "failed"
+            for e in events
+        ), f"Expected failed turn_ended on insert failure, got {events}"
+    finally:
+        hub.unsubscribe(conversation_id, sub.queue)
+
+    assert hub.get_turn(conversation_id, turn_id) is None, (
+        "Failed pre-commit turn must be discarded so the turn_id can be retried"
+    )
+    assert not hub.has_running_turn(conversation_id), (
+        "Conversation must not be wedged with a running turn"
+    )
 
 
 async def test_cancel_before_producer_runs_does_not_wedge_turn() -> None:
@@ -1435,6 +1452,8 @@ async def test_steer_finished_turn_returns_409(
         json={"conversation_id": conversation_id, "prompt": "too late"},
     )
     assert steer.status_code == 409, steer.text
+    assert steer.headers.get("X-Steer-Error-Code") == "turn_not_running"
+    assert isinstance(steer.json()["detail"], str)
 
 
 async def test_steer_unknown_turn_returns_404(
@@ -1501,21 +1520,41 @@ async def test_second_turn_while_one_is_running_returns_409(
                 "interface_type": "web",
             },
         )
+        messages_during = await api_test_client.get(
+            f"/api/v1/chat/conversations/{conversation_id}/messages",
+            params={"limit": 10},
+        )
     finally:
         release.set()
 
     assert rival.status_code == 409, rival.text
     detail = rival.json()["detail"]
     assert detail["active_turn_id"] == turn_id
+    assert detail["steerable"] is True
     # The client resubscribes from here, so it follows the running turn alone
     # instead of replaying the conversation from seq 0.
     running = hub.get_turn(conversation_id, turn_id)
     assert running is not None
     assert detail["active_turn_first_seq"] == running.first_seq
 
+    assert messages_during.status_code == 200, messages_during.text
+    running_info = next(
+        t for t in messages_during.json()["active_turns"] if t["turn_id"] == turn_id
+    )
+    assert running_info["steerable"] is True
+
     await wait_for_condition(
         _turn_complete(hub, conversation_id, turn_id), description="turn complete"
     )
+    messages_after = await api_test_client.get(
+        f"/api/v1/chat/conversations/{conversation_id}/messages",
+        params={"limit": 10},
+    )
+    assert messages_after.status_code == 200, messages_after.text
+    finished_info = next(
+        t for t in messages_after.json()["active_turns"] if t["turn_id"] == turn_id
+    )
+    assert finished_info["steerable"] is False
 
 
 async def test_retrying_the_running_turn_id_is_still_idempotent(
@@ -1903,7 +1942,36 @@ async def test_turn_while_a_send_message_is_running_returns_409(
             },
         )
         assert rival.status_code == 409, rival.text
-        assert rival.json()["detail"]["active_turn_id"] == send_turn_id
+        rival_detail = rival.json()["detail"]
+        assert rival_detail["active_turn_id"] == send_turn_id
+        assert rival_detail["steerable"] is False
+
+        # ActiveTurnInfo on /messages also reports steerable=False so clients
+        # know not to present or attempt steering against a non-streaming turn.
+        messages_resp = await api_test_client.get(
+            f"/api/v1/chat/conversations/{conversation_id}/messages",
+            params={"limit": 10},
+        )
+        assert messages_resp.status_code == 200, messages_resp.text
+        active_turn = next(
+            t
+            for t in messages_resp.json()["active_turns"]
+            if t["turn_id"] == send_turn_id
+        )
+        assert active_turn["status"] == "running"
+        assert active_turn["steerable"] is False
+
+        # Attempting to steer a running non-streaming turn still answers 409
+        # with a plain string detail (backwards compatible) plus the
+        # machine-readable X-Steer-Error-Code header distinguishing it from a
+        # finished turn.
+        steer_resp = await api_test_client.post(
+            f"/api/v1/chat/turns/{send_turn_id}/steer",
+            json={"conversation_id": conversation_id, "prompt": "try steering"},
+        )
+        assert steer_resp.status_code == 409, steer_resp.text
+        assert steer_resp.headers.get("X-Steer-Error-Code") == "turn_not_steerable"
+        assert isinstance(steer_resp.json()["detail"], str)
     finally:
         release.set()
 

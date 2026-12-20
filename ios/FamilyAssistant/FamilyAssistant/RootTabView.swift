@@ -60,7 +60,9 @@ struct RootTabView: View {
         } else {
             ChatEntryView(
                 authManager: authManager,
-                route: appRouter.chatSelection
+                route: appRouter.chatSelection,
+                onConsumeOneShotRoute: { appRouter.consumeOneShotChatRoute($0) },
+                onReturnToRoot: { appRouter.clearChatConversationSelection() }
             )
         }
     }

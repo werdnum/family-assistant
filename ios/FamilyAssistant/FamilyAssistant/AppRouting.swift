@@ -18,6 +18,24 @@ struct ChatRoute: Equatable {
     var initialPrompt: String?
     var newConversationRequestID: String?
     var sharedAttachmentBatchID: String?
+    /// Monotonic nonce stamped by `AppRouter` on each explicit chat navigation so
+    /// repeated deliveries targeting the same destination (e.g. a second
+    /// notification for the same thread after returning to Home) still produce a
+    /// distinct route value for SwiftUI `.onChange` observers.
+    var navigationNonce = 0
+
+    var isEmpty: Bool {
+        conversationID == nil
+            && initialPrompt == nil
+            && newConversationRequestID == nil
+            && sharedAttachmentBatchID == nil
+    }
+
+    var hasOneShotCommand: Bool {
+        initialPrompt != nil
+            || newConversationRequestID != nil
+            || sharedAttachmentBatchID != nil
+    }
 
     static func route(for url: URL, relativeTo baseURL: URL) -> ChatRoute? {
         guard url.matchesOrigin(of: baseURL),
@@ -131,6 +149,7 @@ final class AppRouter {
     var notesRoute: NotesRoute = .list
     var documentsPath: [WebRoute] = []
     var morePath: [MoreRoute] = []
+    @ObservationIgnored private var nextChatNavigationNonce = 0
 
     /// The tab that owns a given same-origin app URL. Returns `nil` for
     /// foreign-origin URLs (which should be opened externally). Resolution is
@@ -163,7 +182,10 @@ final class AppRouter {
                 sharedConversationRoute = sharedRoute
             } else {
                 sharedConversationRoute = nil
-                chatSelection = ChatRoute.route(for: url, relativeTo: baseURL) ?? ChatRoute()
+                var route = ChatRoute.route(for: url, relativeTo: baseURL) ?? ChatRoute()
+                nextChatNavigationNonce += 1
+                route.navigationNonce = nextChatNavigationNonce
+                chatSelection = route
             }
         case .voice:
             break
@@ -221,13 +243,39 @@ final class AppRouter {
 
     func openSharedAttachments(batchID: String) {
         sharedConversationRoute = nil
+        nextChatNavigationNonce += 1
         chatSelection = ChatRoute(
             conversationID: nil,
             initialPrompt: nil,
             newConversationRequestID: batchID,
-            sharedAttachmentBatchID: batchID
+            sharedAttachmentBatchID: batchID,
+            navigationNonce: nextChatNavigationNonce
         )
         selectedTab = .chat
+    }
+
+    /// Consume one-shot `ChatRoute` commands (`initialPrompt`,
+    /// `newConversationRequestID`, `sharedAttachmentBatchID`) and bare-`/chat`
+    /// delivery nonces once the Chat tab has handled `route`, so unmounting and
+    /// remounting Chat (e.g. opening and closing `SharedConversationView`) never
+    /// replays an already-sent prompt.
+    func consumeOneShotChatRoute(_ route: ChatRoute) {
+        guard chatSelection == route else {
+            return
+        }
+        if chatSelection.hasOneShotCommand || (chatSelection.isEmpty && chatSelection.navigationNonce != 0) {
+            chatSelection = ChatRoute()
+        }
+    }
+
+    /// Clear `chatSelection.conversationID` when the user returns to Home or the
+    /// conversation list, so a subsequent notification for the same thread
+    /// reliably re-pushes it and closing a shared view returns to Home.
+    func clearChatConversationSelection() {
+        guard !chatSelection.hasOneShotCommand, chatSelection.conversationID != nil else {
+            return
+        }
+        chatSelection = ChatRoute()
     }
 
     func closeSharedConversation() {

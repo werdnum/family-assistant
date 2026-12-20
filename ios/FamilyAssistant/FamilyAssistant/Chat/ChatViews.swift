@@ -16,11 +16,15 @@ struct ChatRootView: View {
     let authManager: AuthManager
     let route: ChatRoute
     private let draftSource: ProvisionalDraftSource?
+    private let onConsumeOneShotRoute: (ChatRoute) -> Void
+    private let onReturnToRoot: () -> Void
 
     init(
         authManager: AuthManager,
         route: ChatRoute,
-        draftSource: ProvisionalDraftSource? = nil
+        draftSource: ProvisionalDraftSource? = nil,
+        onConsumeOneShotRoute: @escaping (ChatRoute) -> Void = { _ in },
+        onReturnToRoot: @escaping () -> Void = {}
     ) {
         let model = ChatViewModel(
             authManager: authManager,
@@ -33,6 +37,8 @@ struct ChatRootView: View {
         self.authManager = authManager
         self.route = route
         self.draftSource = draftSource
+        self.onConsumeOneShotRoute = onConsumeOneShotRoute
+        self.onReturnToRoot = onReturnToRoot
     }
 
     var body: some View {
@@ -72,12 +78,16 @@ struct ChatRootView: View {
             draftSource?.model = viewModel
             await viewModel.bootstrap(initialPrompt: route.initialPrompt)
             await importSharedAttachments(for: route)
+            onConsumeOneShotRoute(route)
             // `onChange` below does not fire for a hint already pending at mount
             // (e.g. a push delivered during auth bootstrap or before this view
             // mounted), so consume the current value once the chat UI is ready.
             consumePendingPushHint()
         }
         .onChange(of: route) { _, newRoute in
+            guard newRoute.navigationNonce != 0 || !newRoute.isEmpty else {
+                return
+            }
             Task {
                 await viewModel.applyRoute(
                     conversationID: newRoute.conversationID,
@@ -85,12 +95,16 @@ struct ChatRootView: View {
                     newConversationRequestID: newRoute.newConversationRequestID
                 )
                 await importSharedAttachments(for: newRoute)
+                onConsumeOneShotRoute(newRoute)
             }
         }
         .onChange(of: viewModel.conversationSelection) { _, selection in
             // Opening a thread reveals the detail column; tapping Back to the
             // list clears the selection and returns to the sidebar.
             preferredColumn = selection == nil ? .sidebar : .detail
+            if selection == nil {
+                onReturnToRoot()
+            }
         }
         .onChange(of: notificationManager.pendingPushHint) { _, _ in
             consumePendingPushHint()
@@ -1202,11 +1216,11 @@ struct ChatMessageListLayoutProbe: View {
 }
 #endif
 
-/// Reports whether the bottom sentinel is actually in the viewport. An eager
-/// child of a `ScrollView` stays mounted when scrolled out of view, so its
-/// appearance alone cannot say the reader is at the bottom; iOS 18's scroll
-/// visibility can. iOS 17 falls back to appearance.
-private struct BottomVisibilityReporter: ViewModifier {
+/// Reports whether a view inside a `ScrollView` is actually in the viewport.
+/// An eager child of a `ScrollView` stays mounted when scrolled out of view, so
+/// its appearance alone cannot prove it is visible; iOS 18's scroll visibility
+/// can. iOS 17 falls back to appearance.
+private struct ScrollViewportVisibilityReporter: ViewModifier {
     let report: ((Bool) -> Void)?
 
     func body(content: Content) -> some View {
@@ -1308,7 +1322,7 @@ struct StickyBottomScroll<Content: View>: View {
                     .accessibilityHidden(true)
                     .onAppear { isNearBottom = true }
                     .onDisappear { isNearBottom = false }
-                    .modifier(BottomVisibilityReporter(report: onNearBottomChange))
+                    .modifier(ScrollViewportVisibilityReporter(report: onNearBottomChange))
             }
             .onAppear {
                 // The list can mount already populated (a restored thread, or
@@ -3968,6 +3982,7 @@ struct QuickAnswerCardView: View {
     let store: HomeThreadsStore
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var isAnswerInScrollViewport = false
 
     private var isWorking: Bool { thread.presentationState == .working }
     private var isFailed: Bool { thread.presentationState == .failed }
@@ -3988,10 +4003,12 @@ struct QuickAnswerCardView: View {
                 .accessibilityIdentifier("quick-answer-question")
             VStack(alignment: .leading, spacing: 8) {
                 // On the answer alone: a context menu over the buttons would
-                // hide them from accessibility.
+                // hide them from accessibility, and scroll-visibility tracks
+                // whether the answer itself (not just the question) is in view.
                 answer
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
+                    .modifier(ScrollViewportVisibilityReporter { isAnswerInScrollViewport = $0 })
                     .contextMenu {
                         ThreadMenuItems(thread: thread, store: store)
                     }
@@ -4030,14 +4047,23 @@ struct QuickAnswerCardView: View {
                     .strokeBorder(isReplyTarget ? Color.accentColor.opacity(0.5) : Color(.separator))
             }
         }
-        // The answer is read once it is on screen, so the thread doesn't wait
-        // on the user for something they have seen.
+        // The answer is read once the rendered answer itself is visible in the
+        // viewport on an uncovered, active Home screen, scoped to
+        // `latestVisibleMessageID` so a newer reply arriving later re-triggers
+        // if still visible.
         .task(id: AnswerVisibility(
             unread: thread.unreadCount,
+            hasAnswer: thread.quickAnswer != nil,
+            latestVisibleMessageID: thread.latestVisibleMessageID,
             isWorking: isWorking,
             sceneActive: scenePhase == .active,
-            covered: store.isHomeCoveredBySheet
+            coveredBySheet: store.isHomeCoveredBySheet,
+            coveredByPushed: store.isHomeCoveredByPushedConversation,
+            inViewport: isAnswerInScrollViewport
         )) {
+            guard isAnswerInScrollViewport else {
+                return
+            }
             await store.answerShown(thread)
         }
     }
@@ -4072,9 +4098,13 @@ struct QuickAnswerCardView: View {
 
     private struct AnswerVisibility: Equatable {
         let unread: Int
+        let hasAnswer: Bool
+        let latestVisibleMessageID: Int?
         let isWorking: Bool
         let sceneActive: Bool
-        let covered: Bool
+        let coveredBySheet: Bool
+        let coveredByPushed: Bool
+        let inViewport: Bool
     }
 }
 

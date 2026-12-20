@@ -170,8 +170,74 @@ final class RouteTests: XCTestCase {
         let router = AppRouter()
         XCTAssertTrue(router.navigate(to: try url("/chat?conversation_id=c1&q=hey"), relativeTo: baseURL))
         XCTAssertEqual(router.selectedTab, .chat)
-        XCTAssertEqual(router.chatSelection, ChatRoute(conversationID: "c1", initialPrompt: "hey"))
+        XCTAssertEqual(router.chatSelection.conversationID, "c1")
+        XCTAssertEqual(router.chatSelection.initialPrompt, "hey")
+        XCTAssertGreaterThan(router.chatSelection.navigationNonce, 0)
         XCTAssertNil(router.sharedConversationRoute)
+    }
+
+    func testConsumedOneShotPromptIsNotReplayedAfterOpeningAndClosingSharedConversation() throws {
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: try url("/chat?q=Buy%20milk"), relativeTo: baseURL))
+        XCTAssertEqual(router.chatSelection.initialPrompt, "Buy milk")
+
+        let handledRoute = router.chatSelection
+        router.consumeOneShotChatRoute(handledRoute)
+        XCTAssertEqual(router.chatSelection, ChatRoute())
+
+        XCTAssertTrue(router.navigate(
+            to: try url("/shared/conversations/share-token"),
+            relativeTo: baseURL
+        ))
+        XCTAssertNotNil(router.sharedConversationRoute)
+
+        router.closeSharedConversation()
+        XCTAssertNil(router.sharedConversationRoute)
+        XCTAssertEqual(router.selectedTab, .chat)
+        XCTAssertNil(router.chatSelection.initialPrompt)
+        XCTAssertNil(router.chatSelection.newConversationRequestID)
+        XCTAssertNil(router.chatSelection.sharedAttachmentBatchID)
+    }
+
+    func testConsumeOneShotChatRouteDoesNotClobberNewerPendingRoute() throws {
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: try url("/chat?q=First"), relativeTo: baseURL))
+        let firstRoute = router.chatSelection
+
+        XCTAssertTrue(router.navigate(to: try url("/chat?q=Second"), relativeTo: baseURL))
+        router.consumeOneShotChatRoute(firstRoute)
+
+        XCTAssertEqual(router.chatSelection.initialPrompt, "Second")
+    }
+
+    func testRepeatNotificationForSameConversationProducesDistinctRouteAfterPopBack() throws {
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: try url("/chat?conversation_id=thread-1"), relativeTo: baseURL))
+        let firstRoute = router.chatSelection
+        XCTAssertEqual(firstRoute.conversationID, "thread-1")
+
+        // User pops back to Home.
+        router.clearChatConversationSelection()
+        XCTAssertEqual(router.chatSelection, ChatRoute())
+
+        // Second notification for the same thread arrives.
+        XCTAssertTrue(router.navigate(to: try url("/chat?conversation_id=thread-1"), relativeTo: baseURL))
+        let secondRoute = router.chatSelection
+        XCTAssertEqual(secondRoute.conversationID, "thread-1")
+        XCTAssertNotEqual(firstRoute, secondRoute)
+        XCTAssertGreaterThan(secondRoute.navigationNonce, firstRoute.navigationNonce)
+    }
+
+    func testRepeatNotificationForSameConversationProducesDistinctRouteEvenWithoutPopBackClear() throws {
+        let router = AppRouter()
+        XCTAssertTrue(router.navigate(to: try url("/chat?conversation_id=thread-1"), relativeTo: baseURL))
+        let firstRoute = router.chatSelection
+
+        XCTAssertTrue(router.navigate(to: try url("/chat?conversation_id=thread-1"), relativeTo: baseURL))
+        let secondRoute = router.chatSelection
+
+        XCTAssertEqual(secondRoute.conversationID, "thread-1")
+        XCTAssertNotEqual(firstRoute, secondRoute)
     }
 
     func testNavigateSelectsNativeSharedConversation() throws {

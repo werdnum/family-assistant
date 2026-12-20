@@ -1,5 +1,7 @@
 """Test JSON functions in scripting engines."""
 
+import logging
+
 import pytest
 
 from family_assistant.scripting.errors import ScriptExecutionError
@@ -101,6 +103,25 @@ except ValueError:
 outcome
 """
         assert await engine.evaluate_async(script) == "caught"
+
+    @pytest.mark.asyncio
+    async def test_caught_decode_error_is_not_logged_as_host_failure(
+        self, engine_class: type, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A script that guards its own json_decode leaves nothing in the error log."""
+        engine = engine_class()
+
+        script = """
+try:
+    json_decode("Error: Home Assistant API error - 502 Bad Gateway")
+    outcome = "decoded"
+except ValueError:
+    outcome = "caught"
+outcome
+"""
+        with caplog.at_level(logging.ERROR):
+            assert await engine.evaluate_async(script) == "caught"
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
     @pytest.mark.asyncio
     async def test_json_decode_already_decoded_dict(self, engine_class: type) -> None:
