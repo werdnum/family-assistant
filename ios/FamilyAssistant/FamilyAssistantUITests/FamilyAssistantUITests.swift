@@ -15,7 +15,6 @@ final class FamilyAssistantUITests: XCTestCase {
     override func setUp() {
         super.setUp()
         continueAfterFailure = false
-        launch(initialPath: "/notes")
     }
 
     override func tearDown() {
@@ -24,6 +23,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testNotesListSearchAndDetailFlow() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(app.staticTexts["Shopping"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.staticTexts["School Pickup"].waitForExistence(timeout: 4))
@@ -43,6 +43,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testAddNoteSavesThroughBackendAndShowsDetail() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
 
         app.buttons["Add Note"].tap()
@@ -62,6 +63,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testDeleteNoteRemovesItFromList() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(app.staticTexts["Shopping"].waitForExistence(timeout: 4))
         app.staticTexts["Shopping"].tap()
@@ -76,12 +78,12 @@ final class FamilyAssistantUITests: XCTestCase {
         confirmDelete.tap()
 
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: 4))
-        XCTAssertFalse(app.staticTexts["Shopping"].waitForExistence(timeout: 1))
+        XCTAssertTrue(waitForNonExistence(of: app.staticTexts["Shopping"], timeout: 4))
         XCTAssertTrue(app.staticTexts["School Pickup"].exists)
     }
 
     func testNativeChatLoadsSeededConversationAndToolSurface() {
-        relaunch(initialPath: "/chat?conversation_id=web_conv_seed")
+        launch(initialPath: "/chat?conversation_id=web_conv_seed")
 
         openSeededConversationIfNeeded()
 
@@ -95,7 +97,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testRateAReplyThumbsUpThenDownWithAComment() {
-        relaunch(initialPath: "/chat?conversation_id=web_conv_seed")
+        launch(initialPath: "/chat?conversation_id=web_conv_seed")
 
         openSeededConversationIfNeeded()
         XCTAssertTrue(app.staticTexts["Milk and apples."].waitForExistence(timeout: 20))
@@ -130,7 +132,7 @@ final class FamilyAssistantUITests: XCTestCase {
         // Start a fresh chat so the seeded conversation is listed in the sidebar
         // but not auto-opened: the bug only manifests when a row is opened by a
         // tap (driving the list selection) rather than via a deep link.
-        relaunch(initialPath: "/chat")
+        launch(initialPath: "/chat")
 
         let row = app.descendants(matching: .any).matching(identifier: "conversation-row-web_conv_seed").firstMatch
         showConversationList(row: row)
@@ -167,7 +169,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testNativeChatSendsAndStreamsResponse() {
-        relaunch(initialPath: "/chat?conversation_id=web_conv_seed")
+        launch(initialPath: "/chat?conversation_id=web_conv_seed")
 
         openSeededConversationIfNeeded()
         let composer = app.textViews["chat-composer"]
@@ -199,7 +201,7 @@ final class FamilyAssistantUITests: XCTestCase {
     /// within budget, so the wait below times out (the in-test manifestation of
     /// the device watchdog kill).
     func testFollowUpAfterToolTurnStaysResponsive() {
-        relaunch(initialPath: "/chat?conversation_id=web_conv_tool_heavy")
+        launch(initialPath: "/chat?conversation_id=web_conv_tool_heavy")
 
         openConversationIfNeeded(id: "web_conv_tool_heavy")
 
@@ -232,7 +234,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testNativeChatInitialPromptDeepLinkSendsNewConversation() {
-        relaunch(initialPath: "/chat?q=Deep%20link")
+        launch(initialPath: "/chat?q=Deep%20link")
 
         XCTAssertTrue(app.staticTexts["Native reply to Deep link"].waitForExistence(timeout: 20))
         attachScreenshot(named: "native-chat-initial-prompt")
@@ -247,6 +249,7 @@ final class FamilyAssistantUITests: XCTestCase {
     /// forwarding existed this test timed out because the deep link was
     /// silently dropped.
     func testExternalURLOpenRoutesIntoChat() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
 
         XCUIDevice.shared.system.open(URL(string: "familyassistant://chat?q=External%20link")!)
@@ -275,14 +278,10 @@ final class FamilyAssistantUITests: XCTestCase {
     /// delegate puts real document opens) must pull the app onto the Chat tab
     /// with the file uploaded as a draft attachment.
     func testSharedFileOpensChatWithDraftAttachment() {
-        app.terminate()
-        app = XCUIApplication()
-        app.launchArguments = ["--ui-testing"]
-        app.launchEnvironment = [
-            "FAMILY_ASSISTANT_UITEST_INITIAL_PATH": "/notes",
-            "FAMILY_ASSISTANT_UITEST_SHARED_FILE": "trip-itinerary.txt",
-        ]
-        app.launch()
+        launch(
+            initialPath: "/notes",
+            extraEnvironment: ["FAMILY_ASSISTANT_UITEST_SHARED_FILE": "trip-itinerary.txt"]
+        )
 
         // The share must win over the /notes launch route and land on Chat.
         XCTAssertTrue(
@@ -297,7 +296,7 @@ final class FamilyAssistantUITests: XCTestCase {
     /// draft attachment.
     func testPastingImageAttachesDraftAttachment() {
         UIPasteboard.general.image = solidTestImage()
-        relaunch(initialPath: "/chat")
+        launch(initialPath: "/chat")
 
         let composer = app.textViews["chat-composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
@@ -321,7 +320,7 @@ final class FamilyAssistantUITests: XCTestCase {
     /// edit menu must attach it as a draft attachment without inserting text.
     func testPastingImageDirectlyIntoComposerAttachesDraftAttachment() {
         UIPasteboard.general.image = solidTestImage()
-        relaunch(initialPath: "/chat")
+        launch(initialPath: "/chat")
 
         let composer = app.textViews["chat-composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: Self.readyTimeout))
@@ -353,7 +352,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testChatComposerOffersCameraCapture() {
-        relaunch(initialPath: "/chat")
+        launch(initialPath: "/chat")
 
         XCTAssertTrue(app.textViews["chat-composer"].waitForExistence(timeout: Self.readyTimeout))
         XCTAssertTrue(
@@ -371,6 +370,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testTabBarSwitchesBetweenFeatureTabs() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
 
         let tabBar = app.tabBars.firstMatch
@@ -393,7 +393,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testNativeVoiceDeepLinkShowsMicrophoneFeedback() {
-        relaunch(initialPath: "/voice")
+        launch(initialPath: "/voice")
         acceptMicrophonePermissionIfNeeded()
 
         XCTAssertTrue(app.navigationBars["Voice"].waitForExistence(timeout: Self.readyTimeout))
@@ -402,6 +402,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testMoreTabOpensSettingsAndSignsOut() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
 
         openMoreSettings()
@@ -419,6 +420,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testPerTabNavigationStateIsPreservedAcrossTabSwitches() {
+        launch(initialPath: "/notes")
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
 
         openMoreSettings()
@@ -458,7 +460,7 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testDeepLinkSelectsDocumentsTab() {
-        relaunch(initialPath: "/documents/")
+        launch(initialPath: "/documents/")
 
         // A launch deep link must finish the cold start, the AuthManager session
         // bootstrap, and the tab routing before the Documents tab appears. That
@@ -470,11 +472,11 @@ final class FamilyAssistantUITests: XCTestCase {
     }
 
     func testLargeConfirmationAutoOpensFullScreenScrollsAndCanMinimizeToScrollableBanner() {
-        relaunch(
+        launch(
             initialPath: "/chat?conversation_id=web_conv_seed",
             extraEnvironment: ["FAMILY_ASSISTANT_UITEST_PENDING_CONFIRMATION": "long_args"]
         )
-        openSeededConversationIfNeeded()
+        openSeededConversationIfNeeded(readyElement: app.navigationBars["Approval Needed"])
 
         // Large arguments automatically open full screen so argument values are readable.
         XCTAssertTrue(
@@ -502,7 +504,7 @@ final class FamilyAssistantUITests: XCTestCase {
 
         // Minimizing drops back to the scrollable top banner without immediately re-popping.
         app.buttons["confirmation-fullscreen-minimize"].tap()
-        XCTAssertFalse(app.navigationBars["Approval Needed"].waitForExistence(timeout: 2))
+        XCTAssertTrue(waitForNonExistence(of: app.navigationBars["Approval Needed"], timeout: 5))
 
         let banner = app.descendants(matching: .any)["pending-confirmations-banner"]
         XCTAssertTrue(banner.waitForExistence(timeout: 5))
@@ -520,6 +522,7 @@ final class FamilyAssistantUITests: XCTestCase {
             bannerBottomMarker.isHittable,
             "Even when minimized to the top banner, scrolling should reach the bottom argument value."
         )
+        XCTAssertFalse(app.navigationBars["Approval Needed"].exists)
         attachScreenshot(named: "confirmation-banner-scrolled")
 
         // Re-expanding returns to full screen and approving resolves the confirmation.
@@ -532,18 +535,18 @@ final class FamilyAssistantUITests: XCTestCase {
         XCTAssertTrue(approveButton.waitForExistence(timeout: 5))
         approveButton.tap()
 
-        XCTAssertFalse(app.navigationBars["Approval Needed"].waitForExistence(timeout: 5))
-        XCTAssertFalse(banner.waitForExistence(timeout: 2))
+        XCTAssertTrue(waitForNonExistence(of: app.navigationBars["Approval Needed"], timeout: 5))
+        XCTAssertTrue(waitForNonExistence(of: banner, timeout: 5))
     }
 
     func testCompactConfirmationStaysInScrollableBannerAndCanExpandToFullScreen() {
-        relaunch(
+        launch(
             initialPath: "/chat?conversation_id=web_conv_seed",
             extraEnvironment: ["FAMILY_ASSISTANT_UITEST_PENDING_CONFIRMATION": "compact"]
         )
-        openSeededConversationIfNeeded()
-
         let banner = app.descendants(matching: .any)["pending-confirmations-banner"]
+        openSeededConversationIfNeeded(readyElement: banner)
+
         XCTAssertTrue(banner.waitForExistence(timeout: 15))
         XCTAssertFalse(
             app.navigationBars["Approval Needed"].exists,
@@ -561,8 +564,8 @@ final class FamilyAssistantUITests: XCTestCase {
         XCTAssertTrue(rejectButton.waitForExistence(timeout: 5))
         rejectButton.tap()
 
-        XCTAssertFalse(app.navigationBars["Approval Needed"].waitForExistence(timeout: 5))
-        XCTAssertFalse(banner.waitForExistence(timeout: 2))
+        XCTAssertTrue(waitForNonExistence(of: app.navigationBars["Approval Needed"], timeout: 5))
+        XCTAssertTrue(waitForNonExistence(of: banner, timeout: 5))
     }
 
     private func launch(initialPath: String, extraEnvironment: [String: String] = [:]) {
@@ -576,9 +579,9 @@ final class FamilyAssistantUITests: XCTestCase {
         app.launch()
     }
 
-    private func relaunch(initialPath: String, extraEnvironment: [String: String] = [:]) {
-        app.terminate()
-        launch(initialPath: initialPath, extraEnvironment: extraEnvironment)
+    private func waitForNonExistence(of element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
     }
 
     private func acceptMicrophonePermissionIfNeeded() {
@@ -598,14 +601,14 @@ final class FamilyAssistantUITests: XCTestCase {
         app.tap()
     }
 
-    private func openSeededConversationIfNeeded() {
-        if app.staticTexts["Milk and apples."].waitForExistence(timeout: 2) {
+    private func openSeededConversationIfNeeded(readyElement: XCUIElement? = nil) {
+        if let readyElement, readyElement.waitForExistence(timeout: 3) {
             return
         }
-        if app.staticTexts["Milk and apples."].exists {
+        if app.staticTexts["Milk and apples."].waitForExistence(timeout: 3) {
             return
         }
-        if app.staticTexts["Milk and apples."].waitForExistence(timeout: 1) {
+        if let readyElement, readyElement.exists {
             return
         }
         let row = app.descendants(matching: .any)["conversation-row-web_conv_seed"]
