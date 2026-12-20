@@ -146,6 +146,7 @@ final class WatchKeyboardEngine {
     @ObservationIgnored private var activeStartsAtSentenceStart = true
     @ObservationIgnored private var activeStartIndex: String.Index?
     @ObservationIgnored private var hasExplicitCandidateSelection = false
+    @ObservationIgnored private var suppressActiveAutocorrect = false
 
     @ObservationIgnored private var lastCommittedStartOffset: Int?
     @ObservationIgnored private var lastCommittedLength = 0
@@ -283,8 +284,7 @@ final class WatchKeyboardEngine {
         clearLastCommitted()
 
         if activeTyped.isEmpty {
-            activeStartIndex = text.endIndex
-            activeStartsAtSentenceStart = isAtSentenceStart(text)
+            resumeTrailingWordIfNeeded()
         }
 
         let isUpper = shiftState != .off
@@ -346,6 +346,9 @@ final class WatchKeyboardEngine {
 
         if symbol == "'" {
             reconcilePreviewedActiveTextBeforeEdit()
+            if activeTyped.isEmpty {
+                resumeTrailingWordIfNeeded()
+            }
             if !activeTyped.isEmpty {
                 // Keep contractions/possessives together so the suffix isn't decoded as a separate word.
                 activeTaps.append(.zero)
@@ -621,7 +624,7 @@ final class WatchKeyboardEngine {
     }
 
     private func preferredAutocorrectCandidate() -> String? {
-        guard !Self.shorthandAllowlist.contains(activeTyped) else { return nil }
+        guard !suppressActiveAutocorrect, !Self.shorthandAllowlist.contains(activeTyped) else { return nil }
         if let fix = Self.unambiguousFixes[activeTyped] {
             return applyCasing(fix, forceExactCase: true)
         }
@@ -638,7 +641,9 @@ final class WatchKeyboardEngine {
     }
 
     private func decodeActiveWord() -> TypingDecoder.Decision? {
-        guard let decoder, let keys, !activeTyped.isEmpty, activeTaps.count == activeTyped.count else {
+        guard !suppressActiveAutocorrect,
+              let decoder, let keys, !activeTyped.isEmpty, activeTaps.count == activeTyped.count
+        else {
             return nil
         }
         let previous = previousCommittedWord()
@@ -759,6 +764,39 @@ final class WatchKeyboardEngine {
         }
     }
 
+    private func resumeTrailingWordIfNeeded() {
+        var tokenStart = text.endIndex
+        while tokenStart > text.startIndex {
+            let prevIdx = text.index(before: tokenStart)
+            let ch = text[prevIdx]
+            guard (ch.isASCII && ch.isLetter) || ch == "'" else { break }
+            tokenStart = prevIdx
+        }
+
+        let token = String(text[tokenStart..<text.endIndex])
+        let hasLetters = token.contains { $0.isASCII && $0.isLetter }
+
+        if hasLetters, Self.isWordBoundaryBefore(text[..<tokenStart]) {
+            let lowerToken = token.lowercased()
+            activeStartIndex = tokenStart
+            activeStartsAtSentenceStart = isAtSentenceStart(String(text[..<tokenStart]))
+            activeTyped = lowerToken
+            activeUppercaseMask = token.map(\.isUppercase)
+            activeTaps = lowerToken.map { $0 == "'" ? .zero : (keys?.centres[$0] ?? .zero) }
+            suppressActiveAutocorrect = false
+        } else {
+            activeStartIndex = text.endIndex
+            activeStartsAtSentenceStart = isAtSentenceStart(text)
+            suppressActiveAutocorrect = !Self.isWordBoundaryBefore(text[..<text.endIndex])
+        }
+    }
+
+    private static func isWordBoundaryBefore(_ prefix: Substring) -> Bool {
+        guard let prev = prefix.last else { return true }
+        if prev.isWhitespace { return true }
+        return "([{\"'“‘-–—".contains(prev)
+    }
+
     private func clearActiveWord() {
         activeTaps.removeAll()
         activeTyped = ""
@@ -766,6 +804,7 @@ final class WatchKeyboardEngine {
         activeStartIndex = nil
         activeWordText = ""
         hasExplicitCandidateSelection = false
+        suppressActiveAutocorrect = false
         candidates = []
         selectedCandidateIndex = 0
     }

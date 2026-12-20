@@ -293,4 +293,36 @@ final class WatchHexKeyboardTests: XCTestCase {
         engine.commitSpace()
         XCTAssertEqual(engine.text, "You'll I'll you ")
     }
+
+    func testResumingExistingDraftOrEditedWordPreservesWordBoundaries() throws {
+        // Reopening a draft ending in an unfinished word ("set a t") + "im" decodes the whole
+        // resumed token ("tim" -> "tin") instead of splitting "t" + "I'm".
+        let (draftEngine, geometry) = try makeEngine(initialText: "set a t")
+        typeWord("im", into: draftEngine, geometry: geometry)
+        draftEngine.commitSpace()
+        XCTAssertEqual(draftEngine.text, "set a tin ")
+        XCTAssertFalse(draftEngine.text.contains("I'm"))
+
+        let (timeEngine, _) = try makeEngine(initialText: "set a t")
+        typeWord("ime", into: timeEngine, geometry: geometry)
+        timeEngine.commitSpace()
+        XCTAssertEqual(timeEngine.text, "set a time ")
+
+        // Backspacing a committed space ("go " -> "go") and typing "ing" restores "going".
+        let (editEngine, _) = try makeEngine()
+        typeWord("go", into: editEngine, geometry: geometry)
+        editEngine.commitSpace()
+        XCTAssertEqual(editEngine.text, "Go ")
+        editEngine.backspace()
+        XCTAssertEqual(editEngine.text, "Go")
+        typeWord("ing", into: editEngine, geometry: geometry)
+        editEngine.commitSpace()
+        XCTAssertEqual(editEngine.text, "Going ")
+
+        // Suffix after a non-boundary digit ("1" + "st") should not independently autocorrect.
+        let (numEngine, _) = try makeEngine(initialText: "1")
+        typeWord("st", into: numEngine, geometry: geometry)
+        numEngine.commitSpace()
+        XCTAssertEqual(numEngine.text, "1st ")
+    }
 }
