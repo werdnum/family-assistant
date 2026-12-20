@@ -6,6 +6,7 @@ struct WatchChatView: View {
     var onOpenVoice: () -> Void
 
     @State private var showConversations = false
+    @State private var showKeyboard = false
 
     private let bottomAnchorID = "watch-chat-bottom"
 
@@ -92,6 +93,13 @@ struct WatchChatView: View {
         }
         .sheet(isPresented: $showConversations) {
             WatchConversationsView(viewModel: viewModel, speaker: speaker)
+        }
+        .fullScreenCover(isPresented: $showKeyboard) {
+            WatchKeyboardView(
+                text: $viewModel.draft,
+                vocabulary: viewModel.threads.map(\.displayTitle),
+                onSend: { Task { await viewModel.sendDraft() } }
+            )
         }
         .task {
             viewModel.onCompletedReply = { [weak speaker] reply in
@@ -290,12 +298,24 @@ struct WatchChatView: View {
     }
 
     private var composerBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             TextField("Message…", text: $viewModel.draft)
                 .submitLabel(.send)
                 .onSubmit {
                     Task { await viewModel.sendDraft() }
                 }
+
+            Button {
+                showKeyboard = true
+            } label: {
+                Image(systemName: "keyboard")
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Color.gray.opacity(0.32), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Type with watch keyboard")
 
             if viewModel.isStreaming {
                 Button {
