@@ -14,10 +14,10 @@ Examples:
     # Inspect the 50-case attachment export
     python scripts/browser_eval.py inspect .review-eval-local/browser/eval_set_raw.json
 
-    # Run a mini-eval across Hydrogen, Neon, GPT-6.2 Sol, and Sonnet 5.5
+    # Run a mini-eval across Hydrogen, Neon, GPT-6.2 Sol, and Sonnet 5.6
     python scripts/browser_eval.py run \\
         .review-eval-local/browser/eval_set_raw.json \\
-        --candidates flash-3.8,hydrogen,neon,gpt-6.2-sol,sonnet-5.5 \\
+        --candidates flash-3.8,hydrogen,neon,gpt-6.2-sol,sonnet-5.6 \\
         --out-dir .review-eval-local/browser/runs/mini-eval \\
         --max-spend-usd 45.0 --concurrency 3 --resume
 
@@ -25,7 +25,7 @@ Examples:
     python scripts/browser_eval.py judge \\
         .review-eval-local/browser/eval_set_raw.json \\
         --run-dir .review-eval-local/browser/runs/mini-eval \\
-        --judge-tier claude_sonnet_5_5
+        --judge-tier claude_sonnet_5_6
 """
 
 from __future__ import annotations
@@ -434,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Run directory inside .review-eval-local/ containing trials.jsonl",
     )
-    p_judge.add_argument("--judge-tier", default="claude_sonnet_5_5")
+    p_judge.add_argument("--judge-tier", default="claude_sonnet_5_6")
     p_judge.add_argument("--judge-entry", type=int, default=0)
     p_judge.add_argument("--concurrency", type=int, default=4)
     p_judge.add_argument("--baseline", default="hydrogen")

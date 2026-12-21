@@ -186,11 +186,16 @@ async def test_anthropic_generate_structured_uses_native_json_schema() -> None:
 
 @pytest.mark.no_db
 @pytest.mark.asyncio
-async def test_anthropic_generate_structured_retries_a_refusal() -> None:
-    """A refusal is not the object asked for, so it is retried, then raised."""
+@pytest.mark.parametrize("stop_reason", ["refusal", "schema_enforcement_failed"])
+async def test_anthropic_generate_structured_retries_a_stopped_reply(
+    stop_reason: str,
+) -> None:
+    """A reply stopped short of the schema is retried, then raised."""
     client = AnthropicClient(api_key="test", model="claude-sonnet-4-5")
-    refusal = anthropic_message([], stop_reason="refusal")
-    create = RecordingAsyncCall(refusal, refusal)
+    # model_copy skips validation: the pinned SDK's StopReason predates
+    # schema_enforcement_failed, and a live response is not validated either.
+    stopped = anthropic_message([]).model_copy(update={"stop_reason": stop_reason})
+    create = RecordingAsyncCall(stopped, stopped)
 
     with (
         patch.object(client.client.messages, "create", new=create),

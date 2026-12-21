@@ -855,8 +855,8 @@ ______________________________________________________________________
 
 Claude subscription token for model tiers whose `runtime` is `claude_code`. A turn on such a tier
 runs in a Claude Code session, on the tier's primary model, billed to the subscription instead of
-per token on the API. The shipped `deep` (Opus 5.5) and `frontier` (Fable 5.2) tiers are both
-`claude_code`, as are the Claude presets (`claude_opus_5_5`, `claude_sonnet_5_5`,
+per token on the API. The shipped `deep` (Opus 5.6) and `frontier` (Fable 5.2) tiers are both
+`claude_code`, as are the Claude presets (`claude_opus_5_6`, `claude_sonnet_5_6`,
 `claude_fable_5_2`), so on a deployment with a token every turn on Deep, Max or a Claude preset runs
 on the subscription, whichever profile it is on.
 
@@ -1007,9 +1007,9 @@ llm_parameters:
   profile that cannot use a tier (such as the native computer-use visual profiles),
   `processing_config.llm_parameters` applies the same per-profile overlay under that profile's model
   id and cannot be combined with `model_tier` or `retry_config`.
-- The shipped `standard` tier's Sonnet fallback and the `claude_sonnet_5_5` preset carry a
+- The shipped `standard` tier's Sonnet fallback and the `claude_sonnet_5_6` preset carry a
   completion policy this way (run the read-only checks that could change the answer before
-  replying). An operator entry keyed by the exact model id `claude-sonnet-5-5` is overridden by it
+  replying). An operator entry keyed by the exact model id `claude-sonnet-5-6` is overridden by it
   on those entries, because the chain entry's overlay wins key by key; a broader key such as
   `"claude-"` still adds to it.
 
@@ -1249,8 +1249,8 @@ request *is* the authorization. A model choosing it is not, which is why the shi
 `default_assistant` allows `standard`, `deep` and `frontier` but admits only `standard` and `deep`
 automatically.
 
-The shipped presets — `gpt_6_3_astra`, `gpt_6_2_sol`, `gpt_6_1_terra`, `claude_opus_5_5`,
-`claude_sonnet_5_5`, `claude_haiku_5_5`, `claude_fable_5_2`, `kimi_k3`, `gemini_4_carbon`,
+The shipped presets — `gpt_6_3_astra`, `gpt_6_2_sol`, `gpt_6_1_terra`, `claude_opus_5_6`,
+`claude_sonnet_5_6`, `claude_haiku_5_5`, `claude_fable_5_2`, `kimi_k3`, `gemini_4_carbon`,
 `gemini_4_hydrogen`, `gemini_helium` and `gemini_4_neon` — are listed once, in
 `default_profile_settings.delegation_model_tiers`, so a delegating model may pin any profile that
 has a tier to any of them without a confirmation ("run complex_tasks on Gemini 4 Neon"). A profile
@@ -1267,7 +1267,7 @@ exact-model preset per seat (see [the user guide](../user/council.md) and
 
 - **The roster** is in the `council` profile's system prompt: which preset sits in seats A, B, C and
   D, and which preset is the alternative Anthropic seat. The shipped roster is `gpt_6_3_astra`,
-  `claude_fable_5_2`, `kimi_k3` and `gemini_4_carbon`, with `claude_opus_5_5` as the alternative.
+  `claude_fable_5_2`, `kimi_k3` and `gemini_4_carbon`, with `claude_opus_5_6` as the alternative.
   `council_member` also admits `gemini_4_neon`, so the Gemini seat can be moved to it by editing the
   roster alone.
 - **The admissions** are `council_member`'s `delegation_model_tiers`. It declares its own list
@@ -1386,7 +1386,7 @@ experiments:
   - id: argon-vs-opus-2026-10
     profiles: [default_assistant]
     arms:              # tier id -> relative weight
-      claude_opus_5_5: 1
+      claude_opus_5_6: 1
       gemini_4_argon: 1
     enabled: true
   - id: frontier-fable-vs-astra-2026-10
@@ -4604,7 +4604,7 @@ checks, excluding the GitHub MCP servers. Apply deployment-specific grants and r
 to the worker's `tools_policy` or through `global_tools_policy`.
 
 It uses the `deep` tier. With [CLAUDE_CODE_OAUTH_TOKEN](#claude_code_oauth_token) configured, the
-shipped tier runs Claude Opus 5.5 on the subscription. Without a token or if the session fails
+shipped tier runs Claude Opus 5.6 on the subscription. Without a token or if the session fails
 before producing output, the tier can incur API charges for Opus and its GPT Sol fallback.
 
 | Property  | Value               |
@@ -4867,7 +4867,7 @@ Settings currently shipped in `defaults.yaml`:
 | Key               | Setting                                                       | Why                                                                                                                                                                                                            |
 | ----------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `claude-opus-5`   | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The recipe Opus 5 gets wherever a deployment names it; no shipped tier runs Opus 5 itself. Thinking on for the long tool loops it suits. See the comment in `defaults.yaml`.                                   |
-| `claude-opus-5-5` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` and `engineer` run on and the assistant reaches by request. Restated rather than inherited from `claude-opus-5` because Opus 5.5 defaults to `medium` effort. |
+| `claude-opus-5-6` | `thinking: {type: adaptive}`, `output_config: {effort: high}` | The `deep` tier's primary, which `complex_tasks` and `engineer` run on and the assistant reaches by request. Restated rather than inherited from `claude-opus-5` because Opus 5.6 defaults to `medium` effort. |
 | `gpt-6.2-sol`     | `reasoning_effort: high`                                      | The `deep` tier's fallback, so it can afford to think longer. The `browser` tier sets `medium` on its own entry.                                                                                               |
 
 `reasoning_effort` accepts `none`, `low`, `medium`, `high`, `xhigh` or `max` on GPT-6 and GPT-5.6
