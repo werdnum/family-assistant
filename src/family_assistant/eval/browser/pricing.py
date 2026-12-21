@@ -116,7 +116,21 @@ MODEL_PRICING_USD_PER_M: dict[str, ModelPrice] = {
         cache_write_per_m=2.50,
         cache_write_1h_per_m=4.00,
     ),
+    "claude-sonnet-5-6": ModelPrice(
+        input_per_m=2.00,
+        cached_input_per_m=0.10,
+        output_per_m=10.00,
+        cache_write_per_m=2.50,
+        cache_write_1h_per_m=4.00,
+    ),
     "claude-opus-5-5": ModelPrice(
+        input_per_m=4.00,
+        cached_input_per_m=0.20,
+        output_per_m=20.00,
+        cache_write_per_m=5.00,
+        cache_write_1h_per_m=8.00,
+    ),
+    "claude-opus-5-6": ModelPrice(
         input_per_m=4.00,
         cached_input_per_m=0.20,
         output_per_m=20.00,

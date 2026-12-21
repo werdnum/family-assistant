@@ -2,7 +2,7 @@
 
 ## Context
 
-Most of what Family Assistant spends on inference goes to Anthropic's API: Opus 5.5 on the `deep`
+Most of what Family Assistant spends on inference goes to Anthropic's API: Opus 5.6 on the `deep`
 tier and Fable 5.2 on `frontier`, which `complex_tasks` runs long tool loops on. A Fable turn on
 `complex_tasks` measured $3.81 in November. The same models are available on the household's Claude
 subscription, which is a flat fee, through Claude Code. The
@@ -23,8 +23,8 @@ replacement for anything.
 
 A model tier may name **`runtime: "claude_code"`**: a turn on that tier runs in a Claude Agent SDK
 session on the tier's primary model, with Family Assistant's own tools made available to Claude Code
-as an in-process MCP server. The shipped `deep` (Opus 5.5) and `frontier` (Fable 5.2) tiers do, and
-so do the Claude presets (`claude_opus_5_5`, `claude_sonnet_5_5`, `claude_fable_5_2`), so a Claude
+as an in-process MCP server. The shipped `deep` (Opus 5.6) and `frontier` (Fable 5.2) tiers do, and
+so do the Claude presets (`claude_opus_5_6`, `claude_sonnet_5_6`, `claude_fable_5_2`), so a Claude
 model a person, an experiment or a delegating model picks runs on the subscription too. The removed
 `claude_agent` profile's conversations still name those presets, and stay in Claude Code because of
 it. The runtime changes who runs the loop and who pays for it, not what the turn may reach, so the

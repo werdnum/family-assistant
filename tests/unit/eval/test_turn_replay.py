@@ -97,7 +97,7 @@ def test_the_control_variant_drops_the_entry_custom_instructions(
     provider_api_keys: None,
 ) -> None:
     client = build_tier_entry_client(
-        shipped_config, "claude_sonnet_5_5", 0, with_custom_instructions=False
+        shipped_config, "claude_sonnet_5_6", 0, with_custom_instructions=False
     )
 
     assert isinstance(client, AnthropicClient)
@@ -108,7 +108,7 @@ def test_the_shipped_variant_keeps_them(
     provider_api_keys: None,
 ) -> None:
     client = build_tier_entry_client(
-        shipped_config, "claude_sonnet_5_5", 0, with_custom_instructions=True
+        shipped_config, "claude_sonnet_5_6", 0, with_custom_instructions=True
     )
 
     assert isinstance(client, CustomInstructionsClient)

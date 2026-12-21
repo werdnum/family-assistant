@@ -119,7 +119,7 @@ def test_every_seat_is_a_single_model_preset_the_member_admits(
         "claude_fable_5_2",
         "kimi_k3",
         "gemini_4_carbon",
-        "claude_opus_5_5",
+        "claude_opus_5_6",
     ]
     admitted = member.delegation_model_tiers or []
     for preset in roster:

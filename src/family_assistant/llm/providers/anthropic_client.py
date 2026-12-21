@@ -166,6 +166,7 @@ _DEFAULT_THINKING_BINDING_MODELS = (
     "claude-mythos-5",
     "claude-opus-5",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
 )
 
@@ -183,6 +184,7 @@ _MID_CONVERSATION_TOOL_CHANGE_MODELS = (
     "claude-fable-5",
     "claude-mythos-5",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
 )
 
@@ -877,8 +879,11 @@ class AnthropicClient(BaseLLMClient):
             output_label="json_schema",
             response_schema=schema,
         )
-        if response.stop_reason == "refusal":
-            raise ValueError("Anthropic declined to produce the structured output")
+        if response.stop_reason in {"refusal", "schema_enforcement_failed"}:
+            raise ValueError(
+                "Anthropic did not produce the structured output "
+                f"({response.stop_reason})"
+            )
         text = "".join(block.text for block in response.content if block.type == "text")
         output = json.loads(text)
         if not isinstance(output, dict):
@@ -1610,7 +1615,7 @@ class AnthropicClient(BaseLLMClient):
     ) -> list[dict[str, Any]]:
         """Ask for a tool call in the final user turn instead of forcing one.
 
-        Current Anthropic models (Opus 5.5, Fable 5.2) reject a forced ``any``
+        Current Anthropic models (Opus 5.6, Fable 5.2) reject a forced ``any``
         or ``tool`` choice with a 400, and every generation rejects one combined
         with thinking. Requesting the call in words works on all of them and
         keeps thinking on, so a forced choice is never sent: the request goes
@@ -1648,10 +1653,11 @@ class AnthropicClient(BaseLLMClient):
     ) -> None:
         """Drop, rather than reject, replayed thinking the history no longer matches.
 
-        Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5 bind each thinking block
-        to the exact system prompt, tools and messages that preceded it. Where
-        that prefix has changed -- the history window slid, a note in the system
-        prompt was edited -- an enforced account (every account, on Fable 5.2)
+        Fable 5.2 and the Opus, Sonnet and Haiku 5.5 and later models bind each
+        thinking block to the exact system prompt, tools and messages that
+        preceded it. Where that prefix has changed -- the history window slid, a
+        note in the system prompt was edited -- an enforced account (every
+        account, on Fable 5.2, Opus 5.6 and Sonnet 5.6)
         gets a 400 for the whole request, which the retry layer would turn into
         a silent fallback to another model, or a failed turn where the chain
         has none. Dropping the stale blocks loses only the reasoning they

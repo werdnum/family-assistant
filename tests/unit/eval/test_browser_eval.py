@@ -211,7 +211,7 @@ def test_provider_aware_pricing_and_usage_accounting() -> None:
     assert anthropic_totals.uncached_input_tokens == 200_000
     assert anthropic_totals.total_input_tokens == 1_000_000
     anthropic_cost = estimate_call_cost_usd(
-        "anthropic", "claude-sonnet-5-5", anthropic_usage
+        "anthropic", "claude-sonnet-5-6", anthropic_usage
     )
     expected_anthropic = 0.2 * 2.00 + 0.7 * 0.10 + 0.1 * 2.50 + 0.1 * 10.00
     assert anthropic_cost == pytest.approx(expected_anthropic, rel=1e-6)
@@ -245,10 +245,10 @@ def test_shipped_candidates_and_system_prompt(monkeypatch: pytest.MonkeyPatch) -
     assert sol_params.get("reasoning_effort") == "medium"
 
     _, sonnet_provider, sonnet_model, sonnet_params = build_candidate_client(
-        config, BUILTIN_CANDIDATES["sonnet-5.5"]
+        config, BUILTIN_CANDIDATES["sonnet-5.6"]
     )
     assert sonnet_provider == "anthropic"
-    assert sonnet_model == "claude-sonnet-5-5"
+    assert sonnet_model == "claude-sonnet-5-6"
     assert sonnet_params.get("output_config", {}).get("effort") == "medium"
     assert "custom_instructions" not in sonnet_params
 
@@ -445,7 +445,7 @@ async def test_blind_judge_and_sanitized_report() -> None:
     )
     judgement = await judge_case_trials(
         judge_llm,  # type: ignore[arg-type]
-        judge_model="claude-sonnet-5-5",
+        judge_model="claude-sonnet-5-6",
         case=case,
         trials=trials,
     )
@@ -760,7 +760,7 @@ async def test_visual_allows_production_safe_decisions_and_captures_output_previ
     )
     judgement = await judge_case_trials(
         judge_llm,  # type: ignore[arg-type]
-        judge_model="claude-opus-5-5",
+        judge_model="claude-opus-5-6",
         case=case,
         trials=[trial_with_preview],
     )

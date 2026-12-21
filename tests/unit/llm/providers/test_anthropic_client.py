@@ -741,7 +741,14 @@ class TestDeferredTools:
     """On-demand tools are declared once and surfaced by appended messages."""
 
     @pytest.mark.parametrize(
-        "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        "model",
+        [
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+        ],
     )
     def test_deferred_tools_stay_declared_and_activation_is_appended(
         self, model: str

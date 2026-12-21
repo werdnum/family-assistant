@@ -53,7 +53,7 @@ def test_deep_runs_opus_in_claude_code_at_high_effort(shipped: AppConfig) -> Non
 
     assert (tier.runtime, model.model, model.effort) == (
         "claude_code",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "high",
     )
 
@@ -72,8 +72,8 @@ def test_frontier_runs_fable_in_claude_code_at_high_effort(shipped: AppConfig) -
 @pytest.mark.parametrize(
     ("tier_name", "model_id"),
     [
-        ("claude_opus_5_5", "claude-opus-5-5"),
-        ("claude_sonnet_5_5", "claude-sonnet-5-5"),
+        ("claude_opus_5_6", "claude-opus-5-6"),
+        ("claude_sonnet_5_6", "claude-sonnet-5-6"),
         ("claude_fable_5_2", "claude-fable-5-2"),
     ],
 )
@@ -105,7 +105,7 @@ def test_claude_code_tier_with_flex_is_refused() -> None:
             runtime="claude_code",
             chain=[
                 RetryModelConfig(
-                    provider="anthropic", model="claude-opus-5-5", flex=True
+                    provider="anthropic", model="claude-opus-5-6", flex=True
                 )
             ],
         )
@@ -117,7 +117,7 @@ def test_parameter_a_session_cannot_apply_is_refused() -> None:
         chain=[
             RetryModelConfig(
                 provider="anthropic",
-                model="claude-opus-5-5",
+                model="claude-opus-5-6",
                 llm_parameters={"max_tokens": 1000},
             )
         ],
@@ -210,8 +210,8 @@ async def test_startup_runs_the_claude_code_tiers_in_sessions(
     assert loop is not None and set(loop.models) == {
         "deep",
         "frontier",
-        "claude_opus_5_5",
-        "claude_sonnet_5_5",
+        "claude_opus_5_6",
+        "claude_sonnet_5_6",
         "claude_fable_5_2",
     }
 

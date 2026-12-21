@@ -103,12 +103,12 @@ BUILTIN_CANDIDATES: dict[str, BrowserEvalCandidate] = {
         entry_index=0,
         description="GPT-6.2 Sol (medium reasoning effort; current shipped browser tier primary)",
     ),
-    "sonnet-5.5": BrowserEvalCandidate(
-        name="sonnet-5.5",
-        tier_id="claude_sonnet_5_5",
+    "sonnet-5.6": BrowserEvalCandidate(
+        name="sonnet-5.6",
+        tier_id="claude_sonnet_5_6",
         entry_index=0,
         strip_custom_instructions=True,
-        description="Claude Sonnet 5.5 (adaptive thinking medium, without chat completion instructions; former browser tier fallback)",
+        description="Claude Sonnet 5.6 (adaptive thinking medium, without chat completion instructions)",
     ),
     "visual-flash-3.8": BrowserEvalCandidate(
         name="visual-flash-3.8",

@@ -18,7 +18,7 @@ Usage:
     python scripts/turn_replay_eval.py \
         .review-eval-local/turn-replay/crows-nest-earlier-t1.json \
         .review-eval-local/turn-replay/control-already-answered.json \
-        --tier claude_sonnet_5_5 --trials 5 \
+        --tier claude_sonnet_5_6 --trials 5 \
         --out .review-eval-local/turn-replay/runs/sonnet-completion.json
 
 Needs the provider's API key in the environment (ANTHROPIC_API_KEY for the
@@ -43,7 +43,7 @@ from family_assistant.eval.turn_replay import (
     run_trial,
 )
 
-# USD per million tokens, Claude Sonnet 5.5 list prices (input, cache read,
+# USD per million tokens, Claude Sonnet 5.6 list prices (input, cache read,
 # 5-minute cache write, output). An estimate for comparing variants, not a bill.
 SONNET_5_5_PRICES = (2.00, 0.10, 2.50, 10.00)
 
@@ -123,7 +123,7 @@ def main() -> int:
         description="Replay recorded turns with and without custom instructions."
     )
     parser.add_argument("cases", nargs="+", help="Case JSON files")
-    parser.add_argument("--tier", default="claude_sonnet_5_5")
+    parser.add_argument("--tier", default="claude_sonnet_5_6")
     parser.add_argument(
         "--entry", type=int, default=0, help="Index of the chain entry to run"
     )
