@@ -41,14 +41,24 @@ describe('attachmentPreviewKind helpers', () => {
     expect(videoThumbnailUrl('https://cdn.example.com/video.mp4')).toBeUndefined();
   });
 
-  it('parses quoted CSV fields and respects maxRows', () => {
+  it('parses quoted CSV fields and reports row and column truncation separately', () => {
     const csv = 'Name,Note\n"Alice, A.","Says ""hi"""\nBob,Plain\nCharlie,Third\n';
     const parsed = parseDelimitedText(csv, ',', 3);
     expect(parsed.truncated).toBe(true);
+    expect(parsed.truncatedColumns).toBe(false);
     expect(parsed.rows).toEqual([
       ['Name', 'Note'],
       ['Alice, A.', 'Says "hi"'],
       ['Bob', 'Plain'],
+    ]);
+
+    const wide = 'c1,c2,c3\nv1,v2,v3\n';
+    const wideParsed = parseDelimitedText(wide, ',', 200, 2);
+    expect(wideParsed.truncated).toBe(false);
+    expect(wideParsed.truncatedColumns).toBe(true);
+    expect(wideParsed.rows).toEqual([
+      ['c1', 'c2'],
+      ['v1', 'v2'],
     ]);
   });
 });

@@ -214,6 +214,7 @@ export function isTsvAttachment(mimeType: string | undefined, name: string | und
 export interface ParsedDelimitedTable {
   rows: string[][];
   truncated: boolean;
+  truncatedColumns: boolean;
 }
 
 /**
@@ -231,10 +232,13 @@ export function parseDelimitedText(
   let field = '';
   let inQuotes = false;
   let truncated = false;
+  let truncatedColumns = false;
 
   const pushRow = () => {
     if (row.length < maxCols) {
       row.push(field);
+    } else {
+      truncatedColumns = true;
     }
     field = '';
     // Skip trailing empty line at EOF
@@ -267,6 +271,8 @@ export function parseDelimitedText(
     } else if (ch === delimiter) {
       if (row.length < maxCols) {
         row.push(field);
+      } else {
+        truncatedColumns = true;
       }
       field = '';
     } else if (ch === '\r' || ch === '\n') {
@@ -291,5 +297,5 @@ export function parseDelimitedText(
     }
   }
 
-  return { rows, truncated };
+  return { rows, truncated, truncatedColumns };
 }

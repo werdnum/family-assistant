@@ -306,10 +306,16 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
 
             {!loading && !error && attachment.kind === 'csv' && parsedCsv && (
               <div className="p-4" data-testid="attachment-preview-csv">
-                {(wasTruncated || parsedCsv.truncated) && (
-                  <div className="mb-3 rounded-md border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-                    Showing a preview of the first {parsedCsv.rows.length} rows. Download the file
-                    for the full table.
+                {(wasTruncated || parsedCsv.truncated || parsedCsv.truncatedColumns) && (
+                  <div
+                    className="mb-3 rounded-md border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground"
+                    data-testid="attachment-preview-csv-truncated"
+                  >
+                    {parsedCsv.truncatedColumns && !(wasTruncated || parsedCsv.truncated)
+                      ? `Showing the first ${parsedCsv.rows[0]?.length ?? 50} columns. Download the file for the full table.`
+                      : parsedCsv.truncatedColumns
+                        ? `Showing a preview of the first ${parsedCsv.rows.length} rows and ${parsedCsv.rows[0]?.length ?? 50} columns. Download the file for the full table.`
+                        : `Showing a preview of the first ${parsedCsv.rows.length} rows. Download the file for the full table.`}
                   </div>
                 )}
                 {parsedCsv.rows.length === 0 ? (

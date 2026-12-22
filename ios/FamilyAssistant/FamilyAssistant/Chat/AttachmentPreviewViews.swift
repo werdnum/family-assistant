@@ -928,23 +928,27 @@ private struct DelimitedTablePreviewView: View {
 
     var body: some View {
         let parsed = ChatDelimitedTableParser.parse(text, delimiter: delimiter)
+        let colCount = parsed.rows.map(\.count).max() ?? 0
         ScrollView([.vertical, .horizontal]) {
             VStack(alignment: .leading, spacing: 10) {
-                if wasBytesTruncated || parsed.truncated {
-                    Label(
-                        "Showing a preview of the first \(parsed.rows.count) rows. Share or save to open the full file.",
-                        systemImage: "info.circle"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(10)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                if wasBytesTruncated || parsed.truncated || parsed.truncatedColumns {
+                    let message: String = if parsed.truncatedColumns, !(wasBytesTruncated || parsed.truncated) {
+                        "Showing the first \(colCount) columns. Share or save to open the full file."
+                    } else if parsed.truncatedColumns {
+                        "Showing a preview of the first \(parsed.rows.count) rows and \(colCount) columns. Share or save to open the full file."
+                    } else {
+                        "Showing a preview of the first \(parsed.rows.count) rows. Share or save to open the full file."
+                    }
+                    Label(message, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(10)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
                 }
                 if parsed.rows.isEmpty {
                     Text("Empty file.")
                         .foregroundStyle(.secondary)
                 } else {
-                    let colCount = parsed.rows.map(\.count).max() ?? 0
                     Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                         ForEach(Array(parsed.rows.enumerated()), id: \.offset) { rowIndex, row in
                             GridRow {

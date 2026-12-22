@@ -383,6 +383,7 @@ enum ChatDelimitedTableParser {
     struct Result: Equatable {
         let rows: [[String]]
         let truncated: Bool
+        let truncatedColumns: Bool
     }
 
     /// Lightweight RFC 4180 CSV/TSV parser bounded so large spreadsheets stay
@@ -398,10 +399,13 @@ enum ChatDelimitedTableParser {
         var field = ""
         var inQuotes = false
         var truncated = false
+        var truncatedColumns = false
 
         func pushRow() {
             if row.count < maxCols {
                 row.append(field)
+            } else {
+                truncatedColumns = true
             }
             field = ""
             if row.count == 1, row[0].isEmpty, !rows.isEmpty {
@@ -436,6 +440,8 @@ enum ChatDelimitedTableParser {
             } else if ch == delimiter {
                 if row.count < maxCols {
                     row.append(field)
+                } else {
+                    truncatedColumns = true
                 }
                 field = ""
             } else if ch == "\r\n" || ch == "\r" || ch == "\n" {
@@ -461,7 +467,7 @@ enum ChatDelimitedTableParser {
             }
         }
 
-        return Result(rows: rows, truncated: truncated)
+        return Result(rows: rows, truncated: truncated, truncatedColumns: truncatedColumns)
     }
 }
 

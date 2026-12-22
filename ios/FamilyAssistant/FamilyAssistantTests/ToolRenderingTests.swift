@@ -1279,12 +1279,25 @@ final class ToolRenderingTests: XCTestCase {
         let csv = "Name,Notes\r\n\"Alice, A.\",\"Said \"\"hello\"\"\"\r\nBob,Plain\r\nCharlie,Third\r\n"
         let parsed = ChatDelimitedTableParser.parse(csv, delimiter: ",", maxRows: 3)
         XCTAssertTrue(parsed.truncated)
+        XCTAssertFalse(parsed.truncatedColumns)
         XCTAssertEqual(
             parsed.rows,
             [
                 ["Name", "Notes"],
                 ["Alice, A.", "Said \"hello\""],
                 ["Bob", "Plain"],
+            ]
+        )
+
+        let wide = "c1,c2,c3\nv1,v2,v3\n"
+        let wideParsed = ChatDelimitedTableParser.parse(wide, delimiter: ",", maxRows: 200, maxCols: 2)
+        XCTAssertFalse(wideParsed.truncated)
+        XCTAssertTrue(wideParsed.truncatedColumns)
+        XCTAssertEqual(
+            wideParsed.rows,
+            [
+                ["c1", "c2"],
+                ["v1", "v2"],
             ]
         )
     }
