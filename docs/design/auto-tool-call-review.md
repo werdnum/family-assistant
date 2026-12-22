@@ -260,6 +260,30 @@ The reviewer's context is a typed structure assembled deterministically:
   before the request was recorded, or by a path that does not record one — reads the delegating
   turn's rows at trigger-build time, as before.
 
+- **The originating definition, for runs that descend from a stored definition's firing.** An
+  automation's own turn is judged against its definition. When that turn delegates, no human request
+  exists to pass on, so the definition itself travels: `build_delegation_review_trigger` carries it
+  as `originating_definition`, with the provenance, disposition, artifacts and creator it fired
+  with, and a queued run records it in `delegation_runs.originating_definition_json`. The worker's
+  run, its completion wake, whatever that wake delegates, and a resume all read it, exactly as they
+  do the originating request. It is never placed in the originating request, because no person sent
+  it.
+
+  **Its authority in a delegated run is what it was in the firing, no more and no less.** A
+  `judge_allowed` definition was admitted as the intent its firings are judged against; delegating
+  is one step of carrying that out, so the run it starts is judged against the same text, labelled
+  with the same status. The status buys nothing further: every action is still reviewed on its own,
+  the delegated brief stays a separate, non-authoritative field that cannot add to the definition,
+  and only a definition a human typed or attested in full feeds the destination echo. A definition
+  whose record did not resolve travels as a stub without its text.
+
+  The definition is a snapshot from the firing, not re-resolved later: a run answers to the version
+  that started it, as it answers to the request that started it. A resumed run answers to the
+  resuming turn's own definition if it has one, and otherwise to the earlier run's, on the same
+  condition that lends the earlier run's request: the resuming turn's own request must qualify. When
+  both a definition and a human request are shown, the request is the later instruction and governs
+  where they differ.
+
   Missing authoring provenance also affects the runtime taint state, not just what the reviewer can
   render. At present **every unattended callback** enters as `unknown_external`, including event
   listeners, script wakes and failures, schedule automations, `schedule_future_callback`, and
@@ -826,15 +850,15 @@ When this design is working:
   instead, and a queued run records that when it is created, so asynchronous chains and runs
   enqueued from a completion wake keep the human request. (They lost it until the run recorded it:
   the shape was thought rare, and three production days in October 2026 found it behind 8 of 41
-  review confirmations, all in one long project.) A turn that inherited nothing — an event or
-  scheduled firing — still propagates nothing, which is correct: no human asked.
-- **No remote (A2A) delegation propagates an originating request**, pollable or synchronous, and by
-  design rather than by omission: `RemoteA2AService` states that review-trigger metadata is local
-  authorization context and sends only the delegated request and taint metadata. A remote profile
-  assembles its own reviewer input, so one judging a tainted delegation sees what it saw before this
-  change. Closing it means putting the household's own words into an A2A payload, which is a
-  disclosure decision about what leaves this deployment rather than a plumbing gap — it belongs to
-  whoever owns that contract, not to this change.
+  review confirmations, all in one long project.) An event or scheduled firing still propagates no
+  request, which is correct: no human asked. It propagates its definition instead, separately.
+- **No remote (A2A) delegation propagates an originating request or definition**, pollable or
+  synchronous, and by design rather than by omission: `RemoteA2AService` states that review-trigger
+  metadata is local authorization context and sends only the delegated request and taint metadata. A
+  remote profile assembles its own reviewer input, so one judging a tainted delegation sees what it
+  saw before this change. Closing it means putting the household's own words into an A2A payload,
+  which is a disclosure decision about what leaves this deployment rather than a plumbing gap — it
+  belongs to whoever owns that contract, not to this change.
 - **Shadow-then-enforce means a window where verdicts are recorded but nothing blocks.** Identical
   to today's posture; the window ends at M5.
 

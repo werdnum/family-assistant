@@ -207,6 +207,7 @@ from family_assistant.services.tool_call_review import (
     TriggerReviewInput,
     build_delegation_review_trigger,
     earlier_requests_from_json,
+    stored_definition_from_json,
 )
 from family_assistant.services.turn_resumption import (
     MAX_RESUME_ATTEMPTS,
@@ -290,6 +291,8 @@ async def _delegation_run_review_trigger(
     reviewer may read it: a run delegated off an email-intake turn propagates
     nothing, because that turn's user row is not trusted. A run with no
     recorded request falls back to reading the delegating turn's stored rows.
+    A run that descends from a stored definition's firing recorded that
+    definition too, with the standing it fired with.
     """
     return await build_delegation_review_trigger(
         exec_context.db_context,
@@ -304,6 +307,9 @@ async def _delegation_run_review_trigger(
         # none, rather than re-reading a conversation that has moved on.
         earlier_requests=earlier_requests_from_json(run["earlier_requests_json"]),
         answered_reply=run["answered_reply"],
+        recorded_definition=stored_definition_from_json(
+            run["originating_definition_json"]
+        ),
         # A subconversation turn holds a composed goal rather than a human
         # message. The delegating turn's other unattended shapes are excluded by
         # the visible-rows read: a completion wake's result data is an internal

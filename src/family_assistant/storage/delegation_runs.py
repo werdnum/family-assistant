@@ -230,6 +230,15 @@ delegation_runs_table = Table(
     # short answer ("please make that change") needs it to mean anything.
     # Context for the run's review, never authority; null when there was none.
     Column("answered_reply", Text, nullable=True),
+    # The stored definition whose firing started this run's chain, with the
+    # provenance and review status it fired with (a serialized
+    # ``StoredDefinitionRecord``). Null when no stored definition did, and for
+    # runs created before it was recorded.
+    Column(
+        "originating_definition_json",
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=True,
+    ),
     Column("handed_off_at", DateTime(timezone=True), nullable=True),
     Column("started_at", DateTime(timezone=True), nullable=True),
     Column("completed_at", DateTime(timezone=True), nullable=True),

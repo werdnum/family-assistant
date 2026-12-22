@@ -50,6 +50,7 @@ from family_assistant.services.tool_call_review import (
     ToolCallReviewVerdict,
     TriggerReviewInput,
     assemble_tool_call_review_messages,
+    originating_definition_of,
 )
 from family_assistant.storage.database import Database
 from family_assistant.storage.message_history import message_history_table
@@ -439,6 +440,34 @@ async def test_a_tainted_turn_reminder_still_enters_tainted(
     assert [source.tier for source in entry_sources] == [
         SourceTrustTier.UNKNOWN_EXTERNAL
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_firing_hands_its_resolved_definition_to_what_it_delegates(
+    db_engine: AsyncEngine,
+) -> None:
+    clean, _ = await _fire_callback(
+        db_engine, _reminder_payload(tracker=_clean_tracker())
+    )
+
+    handed_on = originating_definition_of(clean)
+
+    assert handed_on is not None
+    assert handed_on.trusted_text == "Take the bins out"
+
+
+@pytest.mark.asyncio
+async def test_a_firing_hands_on_no_text_of_an_unresolved_definition(
+    db_engine: AsyncEngine,
+) -> None:
+    tainted, _ = await _fire_callback(
+        db_engine, _reminder_payload(tracker=_tainted_tracker())
+    )
+
+    handed_on = originating_definition_of(tainted)
+
+    assert handed_on is not None
+    assert handed_on.text is None
 
 
 @pytest.mark.asyncio

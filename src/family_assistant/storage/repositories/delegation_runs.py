@@ -72,6 +72,7 @@ class DelegationRunCreate(TypedDict, total=False):
     originating_request_taint_json: TaintMetadata | None
     earlier_requests_json: list[EarlierRequestRecord] | None
     answered_reply: str | None
+    originating_definition_json: dict[str, object] | None
     user_id: str | None
     user_name: str | None
     source_turn_id: str | None
@@ -111,6 +112,8 @@ class DelegationRunDict(TypedDict):
     # reads it validates each entry and raises on one it cannot read.
     earlier_requests_json: object | None
     answered_reply: str | None
+    # Uninterpreted, for the same reason.
+    originating_definition_json: object | None
     handed_off_at: datetime | None
     started_at: datetime | None
     completed_at: datetime | None
@@ -1320,6 +1323,9 @@ class DelegationRunsRepository(BaseRepository):
             ),
             earlier_requests_json=self._json_value(row.get("earlier_requests_json")),
             answered_reply=row.get("answered_reply"),
+            originating_definition_json=self._json_value(
+                row.get("originating_definition_json")
+            ),
             handed_off_at=row.get("handed_off_at"),
             started_at=row.get("started_at"),
             completed_at=row.get("completed_at"),
