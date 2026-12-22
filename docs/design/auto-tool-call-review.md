@@ -312,9 +312,13 @@ It is an upgrade, not a prerequisite.
     don't, plus "yes, for all of these" when the same action will repeat). No Approve/Reject prompt
     is raised.
   - **Delegated runs** (`subconversation_id` set, `allow` in the verdict space): returns a
-    structured deny telling the inner agent not to retry and to stop and report the decision needed
-    back to the calling conversation. The outer agent answers from trusted context if already
+    structured deny telling the inner agent not to retry yet and to stop and report the decision
+    needed back to the calling conversation. The outer agent answers from trusted context if already
     authorized, or asks the user via `ask_user_question` and resumes with `resume_delegation_id`.
+    The deny stays in the resumed run's history, so it also says what to do then: once resumed with
+    the user's approval, retry the action once, which is reviewed again like any other call. It
+    states that no separate approval screen or queue exists, because this block creates no
+    confirmation request for the user to act on.
   - **Cases that keep hard Approve/Reject**:
     1. **Static policy confirm floors and taint confirm floors** (`allow` excluded from
        `available_verdicts`, e.g., static `confirm` rules, `operator_minimum: confirm`, or floored
