@@ -3499,6 +3499,10 @@ async def test_delegated_confirm_steers_to_report_even_with_live_callback(
         "Stop and report what decision or approval is needed back to the calling"
         in text
     )
+    assert "Do not retry this action now." in text
+    assert "resumed with a message saying the user approved the action" in text
+    assert "retry the action once, and it will be reviewed again" in text
+    assert "There is no separate approval screen or queue" in text
     assert "ask_user_question" not in text
 
 

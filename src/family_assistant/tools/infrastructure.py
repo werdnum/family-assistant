@@ -4589,11 +4589,17 @@ class TaintTrackingToolsProvider(ToolsProvider):
     ) -> str:
         if context.subconversation_id is not None:
             return (
-                f"{reason} Do not retry this action in this delegated run. Stop and "
+                f"{reason} Do not retry this action now. Stop and "
                 "report what decision or approval is needed back to the calling "
                 "conversation (including the concrete action, targets/recipients, "
                 "parameters, and risks) so the calling agent can decide or ask "
-                "the user and resume this delegation."
+                "the user and resume this delegation. If this delegation is later "
+                "resumed with a message saying the user approved the action, this "
+                "block no longer applies: retry the action once, and it will be "
+                "reviewed again with the user's approval in view. There is no "
+                "separate approval screen or queue, and nothing is pending there: "
+                "the user approves by answering the calling agent, so do not say "
+                "that the action must be approved anywhere else."
             )
         if await self._has_ask_user_question(context):
             return (
