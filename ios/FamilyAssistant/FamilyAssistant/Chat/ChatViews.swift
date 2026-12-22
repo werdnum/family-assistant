@@ -727,6 +727,7 @@ protocol ChatAttachmentLoading: AnyObject {
     var attachmentCacheScope: String { get }
 
     func authenticatedImageData(for attachment: ChatAttachment) async throws -> Data
+    func authenticatedAttachmentFileURL(for attachment: ChatAttachment) async throws -> URL
     func downloadAttachmentForSharing(_ attachment: ChatAttachment) async -> URL?
 }
 
@@ -829,8 +830,18 @@ struct MessageBubble: View {
         message.inlineImageAttachments
     }
 
-    /// Non-image files hoisted out of collapsed tool groups so they remain
-    /// directly visible and downloadable on the bubble.
+    /// Videos hoisted into the reply itself as playable poster cards.
+    private var inlineVideos: [ChatAttachment] {
+        message.inlineVideoAttachments
+    }
+
+    /// Audio attachments hoisted into the reply itself as inline players.
+    private var inlineAudios: [ChatAttachment] {
+        message.inlineAudioAttachments
+    }
+
+    /// Non-media files hoisted out of collapsed tool groups so they remain
+    /// directly visible, previewable, and downloadable on the bubble.
     private var hoistedFiles: [ChatAttachment] {
         message.hoistedFileAttachments
     }
@@ -839,7 +850,10 @@ struct MessageBubble: View {
     /// nor the tool group renders a second copy of what is already shown on the
     /// bubble.
     private var hoistedKeys: Set<String> {
-        Set(inlineImages.map(\.dedupeKey)).union(hoistedFiles.map(\.dedupeKey))
+        Set(inlineImages.map(\.dedupeKey))
+            .union(inlineVideos.map(\.dedupeKey))
+            .union(inlineAudios.map(\.dedupeKey))
+            .union(hoistedFiles.map(\.dedupeKey))
     }
 
     var body: some View {
@@ -1003,15 +1017,24 @@ struct MessageBubble: View {
                 }
             }
             // Attachments belong with the answer, not behind a disclosure arrow:
-            // a tool group stays collapsed, so an image or downloadable file
+            // a tool group stays collapsed, so an image, video, audio, or document
             // left inside it would be invisible even though the reply produced it.
             if !inlineImages.isEmpty {
                 ResponseImageGallery(images: inlineImages, attachmentLoader: attachmentLoader)
             }
+            if !inlineVideos.isEmpty {
+                ResponseVideoGallery(videos: inlineVideos, attachmentLoader: attachmentLoader)
+            }
+            if !inlineAudios.isEmpty {
+                ResponseAudioGallery(audios: inlineAudios, attachmentLoader: attachmentLoader)
+            }
+            if !isUser, !hoistedFiles.isEmpty {
+                ResponseDocumentList(files: hoistedFiles, attachmentLoader: attachmentLoader)
+            }
             let stripAttachments: [ChatAttachment] = if isUser {
                 message.attachments
             } else {
-                hoistedFiles + message.attachments.filter { !hoistedKeys.contains($0.dedupeKey) }
+                message.attachments.filter { !hoistedKeys.contains($0.dedupeKey) }
             }
             if !stripAttachments.isEmpty {
                 AttachmentStrip(attachments: stripAttachments, attachmentLoader: attachmentLoader)
@@ -3121,7 +3144,7 @@ private func boundedMarkdownItems(
     return (result, cost, outcome)
 }
 
-private struct NativeMarkdownView: View {
+struct NativeMarkdownView: View {
     let markdown: String
 
     @State private var pages = 1
@@ -3526,26 +3549,97 @@ private struct AttachmentStrip: View {
 private struct AttachmentPreview: View {
     let attachment: ChatAttachment
     let attachmentLoader: any ChatAttachmentLoading
-    @State private var shareURL: URL?
+    @State private var sheet: Sheet?
+
+    private enum Sheet: Identifiable {
+        case image(ChatAttachment)
+        case video(ChatAttachment)
+        case document(ChatAttachment)
+        case share(URL)
+
+        var id: String {
+            switch self {
+            case let .image(att): "image-\(att.id)"
+            case let .video(att): "video-\(att.id)"
+            case let .document(att): "document-\(att.id)"
+            case let .share(url): "share-\(url.absoluteString)"
+            }
+        }
+    }
+
+    private func triggerPreview() {
+        switch attachment.previewKind {
+        case .image:
+            sheet = .image(attachment.withResolvedContentURL)
+        case .video:
+            sheet = .video(attachment.withResolvedContentURL)
+        case .pdf, .markdown, .csv, .json, .text, .quickLook, .audio:
+            sheet = .document(attachment.withResolvedContentURL)
+        case .file:
+            triggerDownload()
+        }
+    }
 
     private func triggerDownload() {
         Task {
-            shareURL = await attachmentLoader.downloadAttachmentForSharing(attachment)
+            if let url = await attachmentLoader.downloadAttachmentForSharing(attachment) {
+                sheet = .share(url)
+            }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if attachment.type == .image {
-                AuthenticatedAttachmentImage(attachment: attachment, attachmentLoader: attachmentLoader)
-                    .frame(width: 160, height: 110)
+            if attachment.previewKind == .image {
+                Button(action: triggerPreview) {
+                    AuthenticatedAttachmentImage(attachment: attachment, attachmentLoader: attachmentLoader)
+                        .frame(width: 160, height: 110)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            } else if attachment.previewKind == .video {
+                Button(action: triggerPreview) {
+                    ZStack {
+                        Color.black.opacity(0.85)
+                        if let thumb = attachment.videoThumbnailAttachment {
+                            AuthenticatedAttachmentImage(
+                                attachment: thumb,
+                                attachmentLoader: attachmentLoader,
+                                contentMode: .fill,
+                                fallbackSystemImage: "film"
+                            )
+                        } else {
+                            Image(systemName: "film")
+                                .font(.title2)
+                                .foregroundStyle(.white.opacity(0.6))
+                        }
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .frame(width: 40, height: 40)
+                            .overlay {
+                                Image(systemName: "play.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white)
+                                    .offset(x: 1)
+                            }
+                    }
+                    .frame(width: 160, height: 100)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
             } else {
-                Button(action: triggerDownload) {
-                    Image(systemName: attachment.type == .document ? "doc.text" : "paperclip")
-                        .font(.largeTitle)
-                        .frame(width: 160, height: 80)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                Button(action: triggerPreview) {
+                    VStack(spacing: 4) {
+                        AttachmentKindBadge(
+                            kind: attachment.previewKind,
+                            systemImage: attachment.previewSystemImageName
+                        )
+                        Text(attachment.previewKindLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 160, height: 80)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
             }
@@ -3561,11 +3655,17 @@ private struct AttachmentPreview: View {
             }
         }
         .frame(width: 170)
-        .sheet(item: Binding(
-            get: { shareURL.map(ShareURL.init(url:)) },
-            set: { if $0 == nil { shareURL = nil } }
-        )) { item in
-            ShareSheet(activityItems: [item.url])
+        .sheet(item: $sheet) { sheet in
+            switch sheet {
+            case let .image(image):
+                ResponseImageViewer(attachment: image, attachmentLoader: attachmentLoader)
+            case let .video(video):
+                AttachmentVideoPlayerSheet(attachment: video, attachmentLoader: attachmentLoader)
+            case let .document(doc):
+                AttachmentDocumentPreviewSheet(attachment: doc, attachmentLoader: attachmentLoader)
+            case let .share(url):
+                ShareSheet(activityItems: [url])
+            }
         }
         .accessibilityIdentifier("attachment-preview-\(attachment.id)")
     }
@@ -3695,10 +3795,11 @@ private struct ResponseImageViewer: View {
     }
 }
 
-private struct AuthenticatedAttachmentImage: View {
+struct AuthenticatedAttachmentImage: View {
     let attachment: ChatAttachment
     let attachmentLoader: any ChatAttachmentLoading
     var contentMode: ContentMode = .fill
+    var fallbackSystemImage: String = "photo"
     @State private var image: UIImage?
     @State private var failed = false
 
@@ -3709,7 +3810,7 @@ private struct AuthenticatedAttachmentImage: View {
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
             } else if failed {
-                Image(systemName: "photo")
+                Image(systemName: fallbackSystemImage)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(.secondarySystemBackground))
             } else {

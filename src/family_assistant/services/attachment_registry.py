@@ -23,6 +23,7 @@ from sqlalchemy import and_, delete, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 
 from family_assistant.security.taint import TurnTaintState, merge_taint_states
+from family_assistant.services.video_thumbnails import delete_thumbnail_for
 from family_assistant.storage.base import attachment_metadata_table
 from family_assistant.storage.database import (
     Database,
@@ -1656,6 +1657,7 @@ class AttachmentRegistry:
         Returns:
             True if a registry-managed file was deleted, False otherwise.
         """
+        delete_thumbnail_for(self.storage_path, attachment_id)
         if source_type == "email":
             logger.info(
                 f"Skipping file unlink for email attachment {attachment_id} "

@@ -1147,4 +1147,171 @@ final class ToolRenderingTests: XCTestCase {
         XCTAssertNil(ChatToolStatus.succeeded.displayLabel)
         XCTAssertEqual(ChatToolStatus.failed.displayLabel, "Failed")
     }
+
+    // MARK: - Rich attachment previews
+
+    private func makeAttachment(
+        id: String = "att-1",
+        name: String,
+        mimeType: String?,
+        contentURL: String? = "/api/attachments/att-1",
+        type: ChatAttachmentType = .document
+    ) -> ChatAttachment {
+        ChatAttachment(
+            id: id,
+            attachmentID: id,
+            type: type,
+            name: name,
+            contentURL: contentURL,
+            mimeType: mimeType,
+            size: 1024,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+    }
+
+    func testAttachmentPreviewKindClassification() {
+        XCTAssertEqual(makeAttachment(name: "Generated video: elf...", mimeType: "video/mp4").previewKind, .video)
+        XCTAssertEqual(makeAttachment(name: "memo.mp3", mimeType: "audio/mpeg").previewKind, .audio)
+        XCTAssertEqual(makeAttachment(name: "statement", mimeType: "application/pdf").previewKind, .pdf)
+        XCTAssertEqual(makeAttachment(name: "plan.md", mimeType: "text/markdown; charset=utf-8").previewKind, .markdown)
+        XCTAssertEqual(makeAttachment(name: "table.csv", mimeType: "text/csv").previewKind, .csv)
+        XCTAssertEqual(makeAttachment(name: "payload.json", mimeType: "application/json").previewKind, .json)
+        XCTAssertEqual(makeAttachment(name: "notes.md", mimeType: "text/plain").previewKind, .markdown)
+        XCTAssertEqual(makeAttachment(name: "page.html", mimeType: "text/html").previewKind, .text)
+        XCTAssertEqual(makeAttachment(name: "slides.pptx", mimeType: "application/octet-stream").previewKind, .quickLook)
+        XCTAssertEqual(makeAttachment(name: "script.py", mimeType: "application/octet-stream").previewKind, .text)
+        XCTAssertEqual(makeAttachment(name: "archive.zip", mimeType: "application/zip").previewKind, .file)
+    }
+
+    func testVideoThumbnailURLDerivation() {
+        let regular = makeAttachment(name: "clip.mp4", mimeType: "video/mp4", contentURL: "/api/attachments/abc-123")
+        XCTAssertEqual(regular.videoThumbnailURL, "/api/attachments/abc-123/thumbnail")
+
+        let shared = makeAttachment(
+            name: "clip.mp4",
+            mimeType: "video/mp4",
+            contentURL: "/api/v1/shared-conversations/tok123/attachments/abc-123"
+        )
+        XCTAssertEqual(shared.videoThumbnailURL, "/api/v1/shared-conversations/tok123/attachments/abc-123/thumbnail")
+
+        let pdf = makeAttachment(name: "doc.pdf", mimeType: "application/pdf", contentURL: "/api/attachments/abc-123")
+        XCTAssertNil(pdf.videoThumbnailURL)
+
+        let external = makeAttachment(name: "clip.mp4", mimeType: "video/mp4", contentURL: "https://example.com/v.mp4")
+        XCTAssertNil(external.videoThumbnailURL)
+    }
+
+    func testResolvedDownloadFilenameSanitizesAndAppendsMediaExtension() {
+        let generated = ChatAttachment.resolvedDownloadFilename(
+            name: "Generated video: A single elf/hat...",
+            mimeType: "video/mp4"
+        )
+        XCTAssertTrue(generated.hasSuffix(".mp4"), "Expected .mp4 suffix, got \(generated)")
+        XCTAssertFalse(generated.contains("/"))
+        XCTAssertFalse(generated.contains(":"))
+
+        let existing = ChatAttachment.resolvedDownloadFilename(
+            name: "quarterly_report.pdf",
+            mimeType: "application/pdf"
+        )
+        XCTAssertEqual(existing, "quarterly_report.pdf")
+
+        let fromHeader = ChatAttachment.resolvedDownloadFilename(
+            name: "The elf jumps into the suitcase",
+            mimeType: nil,
+            contentTypeHeader: "video/mp4; charset=binary"
+        )
+        XCTAssertEqual(fromHeader, "The elf jumps into the suitcase.mp4")
+    }
+
+    func testVideoAndAudioHoistIntoInlineGalleriesWithoutDuplicatingInHoistedFiles() throws {
+        let messages = try renderMessages("""
+        [
+          {
+            "internal_id": 90,
+            "role": "assistant",
+            "content": "Here are the finished assets.",
+            "timestamp": "2026-12-22T12:00:00Z",
+            "tool_calls": [
+              {"id": "call-vid", "type": "function",
+               "function": {"name": "generate_video", "arguments": "{}"}}
+            ]
+          },
+          {
+            "internal_id": 91,
+            "role": "tool",
+            "content": "ok",
+            "timestamp": "2026-12-22T12:00:01Z",
+            "tool_call_id": "call-vid",
+            "attachments": [
+              {
+                "attachment_id": "vid-1",
+                "description": "Generated video: elf jump",
+                "mime_type": "video/mp4",
+                "content_url": "/api/attachments/vid-1"
+              },
+              {
+                "attachment_id": "aud-1",
+                "description": "voice-memo.mp3",
+                "mime_type": "audio/mpeg",
+                "content_url": "/api/attachments/aud-1"
+              },
+              {
+                "attachment_id": "pdf-1",
+                "description": "report.pdf",
+                "mime_type": "application/pdf",
+                "content_url": "/api/attachments/pdf-1"
+              }
+            ]
+          }
+        ]
+        """)
+
+        let message = try XCTUnwrap(messages.first)
+        XCTAssertEqual(message.inlineVideoAttachments.map(\.attachmentID), ["vid-1"])
+        XCTAssertEqual(message.inlineAudioAttachments.map(\.attachmentID), ["aud-1"])
+        XCTAssertEqual(message.hoistedFileAttachments.map(\.attachmentID), ["pdf-1"])
+    }
+
+    func testDelimitedTableParserHandlesQuotesAndMaxRows() {
+        let csv = "Name,Notes\r\n\"Alice, A.\",\"Said \"\"hello\"\"\"\r\nBob,Plain\r\nCharlie,Third\r\n"
+        let parsed = ChatDelimitedTableParser.parse(csv, delimiter: ",", maxRows: 3)
+        XCTAssertTrue(parsed.truncated)
+        XCTAssertEqual(
+            parsed.rows,
+            [
+                ["Name", "Notes"],
+                ["Alice, A.", "Said \"hello\""],
+                ["Bob", "Plain"],
+            ]
+        )
+    }
+
+    func testAttachmentFileCacheIsolatesScopesAndClearsOnAuthTransition() throws {
+        AttachmentFileCache.clear()
+        defer { AttachmentFileCache.clear() }
+
+        let urlA = try AttachmentFileCache.store(
+            data: Data("video-bytes-a".utf8),
+            filename: "elf.mp4",
+            for: "/api/attachments/vid-1",
+            scope: "https://server.test#1"
+        )
+        XCTAssertEqual(urlA.pathExtension, "mp4")
+        XCTAssertEqual(
+            AttachmentFileCache.cachedURL(for: "/api/attachments/vid-1", scope: "https://server.test#1"),
+            urlA
+        )
+        XCTAssertNil(
+            AttachmentFileCache.cachedURL(for: "/api/attachments/vid-1", scope: "https://server.test#2")
+        )
+
+        AttachmentFileCache.clear()
+        XCTAssertNil(
+            AttachmentFileCache.cachedURL(for: "/api/attachments/vid-1", scope: "https://server.test#1")
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: urlA.path))
+    }
 }

@@ -75,6 +75,7 @@ from family_assistant.services.user_question_service import (
     UserQuestionService,
     serialize_user_question,
 )
+from family_assistant.services.video_thumbnails import ensure_video_thumbnail
 from family_assistant.storage.artifact_review_status import ArtifactKind, review_path
 from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.confirmation_requests import (
@@ -165,6 +166,8 @@ from family_assistant.web.user_names import user_display_name
 from family_assistant.web.web_mid_turn_controller import WebMidTurnController
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from family_assistant.services.attachment_registry import (
         AttachmentMetadata,
         AttachmentRegistry,
@@ -4682,22 +4685,14 @@ async def get_shared_conversation_messages(
     )
 
 
-@chat_api_router.get(
-    "/v1/shared-conversations/{token}/attachments/{attachment_id}",
-    response_class=FileResponse,
-)
-async def serve_shared_conversation_attachment(
+async def _resolve_shared_attachment(
     token: str,
     attachment_id: str,
     request: Request,
-    background_tasks: BackgroundTasks,
-    _reader: Annotated[dict, Depends(get_diagnostics_reader)],
-    db_context: Annotated[Database, Depends(get_db)],
-    attachment_registry: Annotated[
-        "AttachmentRegistry", Depends(get_attachment_registry)
-    ],
-) -> FileResponse:
-    """Serve one attachment scoped to an active authenticated share link."""
+    db_context: Database,
+    attachment_registry: "AttachmentRegistry",
+) -> tuple[ConversationShare, "AttachmentMetadata", "Path"]:
+    """Validate a shared-conversation attachment request and return (share, attachment, file_path)."""
     try:
         uuid.UUID(attachment_id)
     except ValueError as exc:
@@ -4728,6 +4723,29 @@ async def serve_shared_conversation_attachment(
     if file_path is None or not file_path.exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
+    return share, attachment, file_path
+
+
+@chat_api_router.get(
+    "/v1/shared-conversations/{token}/attachments/{attachment_id}",
+    response_class=FileResponse,
+)
+async def serve_shared_conversation_attachment(
+    token: str,
+    attachment_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    _reader: Annotated[dict, Depends(get_diagnostics_reader)],
+    db_context: Annotated[Database, Depends(get_db)],
+    attachment_registry: Annotated[
+        "AttachmentRegistry", Depends(get_attachment_registry)
+    ],
+) -> FileResponse:
+    """Serve one attachment scoped to an active authenticated share link."""
+    share, attachment, file_path = await _resolve_shared_attachment(
+        token, attachment_id, request, db_context, attachment_registry
+    )
+
     background_tasks.add_task(
         attachment_registry.update_access_time_background,
         attachment_id,
@@ -4749,6 +4767,49 @@ async def serve_shared_conversation_attachment(
             # See `_NOSNIFF` in attachments_api: an attachment is stored
             # whatever its type, and the browser must not decide that type
             # for itself on this origin.
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@chat_api_router.get(
+    "/v1/shared-conversations/{token}/attachments/{attachment_id}/thumbnail",
+    response_class=FileResponse,
+)
+async def serve_shared_conversation_attachment_thumbnail(
+    token: str,
+    attachment_id: str,
+    request: Request,
+    _reader: Annotated[dict, Depends(get_diagnostics_reader)],
+    db_context: Annotated[Database, Depends(get_db)],
+    attachment_registry: Annotated[
+        "AttachmentRegistry", Depends(get_attachment_registry)
+    ],
+) -> FileResponse:
+    """Serve a video attachment poster thumbnail scoped to an active share link."""
+    _, attachment, file_path = await _resolve_shared_attachment(
+        token, attachment_id, request, db_context, attachment_registry
+    )
+    content_type = attachment.mime_type or attachment_registry.get_content_type(
+        file_path
+    )
+    if not content_type.lower().startswith("video/"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    thumb_path = await ensure_video_thumbnail(
+        source_path=file_path,
+        storage_path=attachment_registry.storage_path,
+        attachment_id=attachment_id,
+    )
+    if thumb_path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    return FileResponse(
+        path=str(thumb_path),
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "private, no-store",
+            "ETag": f'"{attachment_id}-thumb"',
             "X-Content-Type-Options": "nosniff",
         },
     )

@@ -16,6 +16,7 @@ from family_assistant.services.attachment_registry import (
     AttachmentRegistry,
     AttachmentTooLargeError,
 )
+from family_assistant.services.video_thumbnails import ensure_video_thumbnail
 from family_assistant.storage.database import Database
 from family_assistant.web.dependencies import (
     get_attachment_registry,
@@ -217,6 +218,79 @@ async def serve_attachment(
         path=str(file_path),
         media_type=content_type,
         filename=display_filename,
+        headers=cache_headers,
+    )
+
+
+@attachments_api_router.get(
+    "/{attachment_id}/thumbnail",
+    response_class=FileResponse,
+    summary="Serve video attachment poster thumbnail",
+    description="Serve a JPEG poster frame extracted from a video attachment.",
+)
+async def serve_attachment_thumbnail(
+    attachment_id: str,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    attachment_registry: Annotated[
+        AttachmentRegistry, Depends(get_attachment_registry)
+    ],
+    db_context: Annotated[Database, Depends(get_db)],
+) -> FileResponse:
+    """Serve a lazily-generated JPEG poster thumbnail for a video attachment."""
+    try:
+        uuid.UUID(attachment_id)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400, detail="Invalid attachment ID format"
+        ) from e
+
+    acting_user_id = current_user["user_identifier"]
+    attachment_metadata = await attachment_registry.get_attachment(
+        db_context, attachment_id, acting_user_id=acting_user_id
+    )
+    if not attachment_metadata:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    file_path = attachment_registry.get_attachment_path(
+        attachment_id,
+        stored_path=attachment_metadata.storage_path,
+        source_type=attachment_metadata.source_type,
+    )
+    if not file_path or not file_path.exists():
+        raise HTTPException(status_code=404, detail="Attachment file not found")
+
+    content_type = (
+        attachment_metadata.mime_type or attachment_registry.get_content_type(file_path)
+    )
+    if not content_type.lower().startswith("video/"):
+        raise HTTPException(
+            status_code=404, detail="Thumbnail is only available for video attachments"
+        )
+
+    thumb_path = await ensure_video_thumbnail(
+        source_path=file_path,
+        storage_path=attachment_registry.storage_path,
+        attachment_id=attachment_id,
+    )
+    if thumb_path is None:
+        raise HTTPException(status_code=404, detail="Thumbnail unavailable")
+
+    if attachment_metadata.owner_user_id is not None:
+        cache_headers = {
+            "Cache-Control": "private, no-store",
+            "ETag": f'"{attachment_id}-thumb"',
+            **_NOSNIFF,
+        }
+    else:
+        cache_headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "ETag": f'"{attachment_id}-thumb"',
+            **_NOSNIFF,
+        }
+
+    return FileResponse(
+        path=str(thumb_path),
+        media_type="image/jpeg",
         headers=cache_headers,
     )
 

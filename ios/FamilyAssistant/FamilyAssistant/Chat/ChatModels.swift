@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// The processing profile the user last chose in the chat composer, which a new
 /// chat starts from. Voice does not follow it; see ``VoiceProfile``.
@@ -365,7 +366,255 @@ enum ChatAttachmentUploadState: String, Codable, Equatable {
     case failed
 }
 
+enum ChatAttachmentPreviewKind: String, Equatable {
+    case image
+    case video
+    case audio
+    case pdf
+    case markdown
+    case csv
+    case json
+    case text
+    case quickLook
+    case file
+}
+
+enum ChatDelimitedTableParser {
+    struct Result: Equatable {
+        let rows: [[String]]
+        let truncated: Bool
+    }
+
+    /// Lightweight RFC 4180 CSV/TSV parser bounded so large spreadsheets stay
+    /// responsive on device.
+    static func parse(
+        _ text: String,
+        delimiter: Character = ",",
+        maxRows: Int = 200,
+        maxCols: Int = 50
+    ) -> Result {
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var inQuotes = false
+        var truncated = false
+
+        func pushRow() {
+            if row.count < maxCols {
+                row.append(field)
+            }
+            field = ""
+            if row.count == 1, row[0].isEmpty, !rows.isEmpty {
+                row = []
+                return
+            }
+            rows.append(row)
+            row = []
+        }
+
+        let chars = Array(text)
+        var index = 0
+        while index < chars.count {
+            let ch = chars[index]
+            if inQuotes {
+                if ch == "\"" {
+                    if index + 1 < chars.count, chars[index + 1] == "\"" {
+                        field.append("\"")
+                        index += 2
+                        continue
+                    }
+                    inQuotes = false
+                } else {
+                    field.append(ch)
+                }
+                index += 1
+                continue
+            }
+
+            if ch == "\"" {
+                inQuotes = true
+            } else if ch == delimiter {
+                if row.count < maxCols {
+                    row.append(field)
+                }
+                field = ""
+            } else if ch == "\r\n" || ch == "\r" || ch == "\n" {
+                if ch == "\r", index + 1 < chars.count, chars[index + 1] == "\n" {
+                    index += 1
+                }
+                if rows.count >= maxRows {
+                    truncated = true
+                    break
+                }
+                pushRow()
+            } else {
+                field.append(ch)
+            }
+            index += 1
+        }
+
+        if !truncated, !field.isEmpty || !row.isEmpty {
+            if rows.count >= maxRows {
+                truncated = true
+            } else {
+                pushRow()
+            }
+        }
+
+        return Result(rows: rows, truncated: truncated)
+    }
+}
+
 extension ChatAttachment {
+    private static let markdownExtensions: Set<String> = ["md", "markdown", "mdx"]
+    private static let csvExtensions: Set<String> = ["csv", "tsv"]
+    private static let jsonExtensions: Set<String> = ["json", "jsonl", "ndjson"]
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm"]
+    private static let audioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac", "ogg", "flac"]
+    private static let quickLookExtensions: Set<String> = [
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "pages", "numbers", "key",
+    ]
+    private static let quickLookMIMETypes: Set<String> = [
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/rtf",
+        "text/rtf",
+    ]
+    private static let textExtensions: Set<String> = [
+        "txt", "log", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "swift",
+        "rs", "go", "java", "kt", "c", "cc", "cpp", "h", "hpp", "sh", "bash",
+        "zsh", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml", "html",
+        "htm", "css", "scss", "sql", "diff", "patch", "env", "ics",
+    ]
+    private static let textMIMETypes: Set<String> = [
+        "application/xml",
+        "application/xhtml+xml",
+        "application/javascript",
+        "application/x-javascript",
+        "application/typescript",
+        "application/x-yaml",
+        "application/yaml",
+        "application/toml",
+        "application/sql",
+        "application/x-sh",
+        "application/x-python-code",
+    ]
+
+    /// Normalized MIME type (lowercased, stripped of parameters like `; charset=utf-8`).
+    var normalizedMIMEType: String {
+        guard let mimeType else { return "" }
+        return mimeType.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+    }
+
+    private var nameExtension: String {
+        let base = name.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? name
+        let ext = (base as NSString).pathExtension.lowercased()
+        return ext
+    }
+
+    var previewKind: ChatAttachmentPreviewKind {
+        let mime = normalizedMIMEType
+        let ext = nameExtension
+
+        if type == .image || mime.hasPrefix("image/") {
+            return .image
+        }
+        if mime.hasPrefix("video/") {
+            return .video
+        }
+        if mime.hasPrefix("audio/") {
+            return .audio
+        }
+        if mime == "application/pdf" {
+            return .pdf
+        }
+        if mime == "text/markdown" || mime == "text/x-markdown" {
+            return .markdown
+        }
+        if mime == "text/csv" || mime == "text/tab-separated-values" {
+            return .csv
+        }
+        if mime == "application/json" || mime.hasSuffix("+json") {
+            return .json
+        }
+        if Self.quickLookMIMETypes.contains(mime) {
+            return .quickLook
+        }
+        if mime.hasPrefix("text/") || mime.hasSuffix("+xml") || Self.textMIMETypes.contains(mime) {
+            if Self.markdownExtensions.contains(ext) {
+                return .markdown
+            }
+            if Self.csvExtensions.contains(ext) {
+                return .csv
+            }
+            if Self.jsonExtensions.contains(ext) {
+                return .json
+            }
+            return .text
+        }
+
+        // Fallback to filename extension when MIME type is generic or absent.
+        if ext == "pdf" { return .pdf }
+        if Self.markdownExtensions.contains(ext) { return .markdown }
+        if Self.csvExtensions.contains(ext) { return .csv }
+        if Self.jsonExtensions.contains(ext) { return .json }
+        if Self.quickLookExtensions.contains(ext) { return .quickLook }
+        if Self.textExtensions.contains(ext) { return .text }
+        if Self.videoExtensions.contains(ext) { return .video }
+        if Self.audioExtensions.contains(ext) { return .audio }
+        return .file
+    }
+
+    var isVideo: Bool { previewKind == .video }
+    var isAudio: Bool { previewKind == .audio }
+    var isTSV: Bool { normalizedMIMEType == "text/tab-separated-values" || nameExtension == "tsv" }
+
+    var previewKindLabel: String {
+        switch previewKind {
+        case .image: "Image"
+        case .video: "Video"
+        case .audio: "Audio"
+        case .pdf: "PDF"
+        case .markdown: "Markdown"
+        case .csv: isTSV ? "TSV" : "CSV"
+        case .json: "JSON"
+        case .text: "Text"
+        case .quickLook: "Document"
+        case .file: "File"
+        }
+    }
+
+    var previewSystemImageName: String {
+        switch previewKind {
+        case .image: "photo"
+        case .video: "play.rectangle.fill"
+        case .audio: "waveform"
+        case .pdf: "doc.richtext"
+        case .markdown: "doc.text"
+        case .csv: "tablecells"
+        case .json, .text: "doc.plaintext"
+        case .quickLook: "doc.text"
+        case .file: type == .document ? "doc.text" : "paperclip"
+        }
+    }
+
+    var formattedFileSize: String? {
+        guard let size, size > 0 else { return nil }
+        if size < 1024 {
+            return "\(size) B"
+        }
+        if size < 1024 * 1024 {
+            return String(format: "%.1f KB", Double(size) / 1024.0)
+        }
+        return String(format: "%.1f MB", Double(size) / (1024.0 * 1024.0))
+    }
+
     /// Identity for de-duplicating the same attachment reported through more
     /// than one channel. The server-side id is authoritative; the fallbacks only
     /// matter for locally-built attachments that never had one.
@@ -397,6 +646,154 @@ extension ChatAttachment {
         var image = self
         image.contentURL = url
         return image
+    }
+
+    /// A copy that is renderable as an inline video card, or nil otherwise.
+    var displayableVideo: ChatAttachment? {
+        guard previewKind == .video else {
+            return nil
+        }
+        guard let url = contentURL ?? Self.canonicalContentURL(forAttachmentID: attachmentID) else {
+            return nil
+        }
+        var video = self
+        video.contentURL = url
+        return video
+    }
+
+    /// A copy that is renderable as an inline audio player card, or nil otherwise.
+    var displayableAudio: ChatAttachment? {
+        guard previewKind == .audio else {
+            return nil
+        }
+        guard let url = contentURL ?? Self.canonicalContentURL(forAttachmentID: attachmentID) else {
+            return nil
+        }
+        var audio = self
+        audio.contentURL = url
+        return audio
+    }
+
+    /// Server-side JPEG poster-frame URL for a backend-hosted video attachment.
+    var videoThumbnailURL: String? {
+        guard previewKind == .video else {
+            return nil
+        }
+        let resolvedURL = contentURL ?? Self.canonicalContentURL(forAttachmentID: attachmentID)
+        guard let resolvedURL else {
+            return nil
+        }
+        let pathOnly = resolvedURL.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? resolvedURL
+        let trimmed = pathOnly.hasSuffix("/") ? String(pathOnly.dropLast()) : pathOnly
+        let parts = trimmed.split(separator: "/")
+        let isRegularAttachment = parts.count == 3 && parts[0] == "api" && parts[1] == "attachments"
+        let isSharedAttachment = parts.count == 6
+            && parts[0] == "api"
+            && parts[1] == "v1"
+            && parts[2] == "shared-conversations"
+            && parts[4] == "attachments"
+        guard isRegularAttachment || isSharedAttachment else {
+            return nil
+        }
+        return "\(trimmed)/thumbnail"
+    }
+
+    /// Synthetic image attachment referencing the video's JPEG poster frame so
+    /// the existing authenticated image cache/view pipeline can load it directly.
+    var videoThumbnailAttachment: ChatAttachment? {
+        guard let thumbnailURL = videoThumbnailURL else {
+            return nil
+        }
+        return ChatAttachment(
+            id: "\(id)-thumbnail",
+            attachmentID: attachmentID,
+            type: .image,
+            name: name,
+            contentURL: thumbnailURL,
+            mimeType: "image/jpeg",
+            size: nil,
+            localFileURL: nil,
+            uploadState: uploadState,
+            errorMessage: nil
+        )
+    }
+
+    /// Safe local filename with a proper media/document extension derived from
+    /// MIME type so `AVPlayer`, `PDFKit`, `QLPreviewController`, and `ShareSheet`
+    /// ("Save Video" to Photos) recognize the file format even when `name` is a
+    /// prose description like `"Generated video: ..."`.
+    func resolvedDownloadFilename(contentTypeHeader: String? = nil) -> String {
+        Self.resolvedDownloadFilename(
+            name: name,
+            mimeType: mimeType,
+            contentTypeHeader: contentTypeHeader
+        )
+    }
+
+    static func resolvedDownloadFilename(
+        name: String,
+        mimeType: String?,
+        contentTypeHeader: String? = nil
+    ) -> String {
+        let cleaned = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutLeadingDots = String(cleaned.drop(while: { $0 == "." }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = withoutLeadingDots.isEmpty ? "Attachment" : withoutLeadingDots
+
+        let rawMIME = [mimeType, contentTypeHeader]
+            .compactMap { $0?.split(separator: ";", maxSplits: 1).first }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .first { !$0.isEmpty && $0 != "application/octet-stream" }
+
+        let preferredExt: String? = rawMIME.flatMap { mime in
+            if mime == "video/mp4" { return "mp4" }
+            if mime == "video/quicktime" { return "mov" }
+            if mime == "video/webm" { return "webm" }
+            if mime == "audio/mpeg" { return "mp3" }
+            if mime == "audio/mp4" || mime == "audio/x-m4a" { return "m4a" }
+            if mime == "audio/wav" || mime == "audio/x-wav" { return "wav" }
+            if mime == "text/markdown" || mime == "text/x-markdown" { return "md" }
+            if mime == "text/csv" { return "csv" }
+            if mime == "text/tab-separated-values" { return "tsv" }
+            return UTType(mimeType: mime)?.preferredFilenameExtension
+        }
+
+        let existingExt = (baseName as NSString).pathExtension.lowercased()
+        let hasUsableExtension: Bool = {
+            guard !existingExt.isEmpty, existingExt.count <= 8,
+                  existingExt.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+            else {
+                return false
+            }
+            // If we know the MIME type, make sure an arbitrary word after a dot
+            // in a prose description (e.g. "video... ") doesn't suppress `.mp4`.
+            if let rawMIME, let expectedType = UTType(mimeType: rawMIME),
+               let extType = UTType(filenameExtension: existingExt)
+            {
+                return extType.conforms(to: expectedType) || expectedType.conforms(to: extType)
+            }
+            return UTType(filenameExtension: existingExt)?.isDeclared == true
+        }()
+
+        let stemMaxLength = 80
+        if hasUsableExtension {
+            let extSuffix = ".\(existingExt)"
+            let rawStem = (baseName as NSString).deletingPathExtension
+            let stem = String(rawStem.prefix(stemMaxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(stem.isEmpty ? "Attachment" : stem)\(extSuffix)"
+        }
+
+        let trimmedStem = String(baseName.prefix(stemMaxLength))
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        let safeStem = trimmedStem.isEmpty ? "Attachment" : trimmedStem
+        if let preferredExt, !preferredExt.isEmpty {
+            return "\(safeStem).\(preferredExt)"
+        }
+        return safeStem
     }
 
     /// A copy with a resolved download URL when one is present or can be
@@ -432,6 +829,7 @@ extension ChatMessage {
     /// the watchdog work exists to prevent. Images past the cap are not lost:
     /// they stay on the attachment strip they came from, as thumbnails.
     static let maxInlineImages = 6
+    static let maxInlineVideos = 4
 
     /// The reply's image attachments, to be shown inline in the bubble rather
     /// than inside the tool group.
@@ -470,20 +868,69 @@ extension ChatMessage {
         return images
     }
 
-    /// Non-image file attachments to show visibly on the assistant bubble (with
-    /// their name and download button) rather than leaving them hidden inside a
-    /// collapsed tool group.
+    /// The reply's video attachments, shown inline as full-width playable poster
+    /// cards instead of generic document icons on a horizontal strip.
+    var inlineVideoAttachments: [ChatAttachment] {
+        guard role != .user else {
+            return []
+        }
+        var seen: Set<String> = []
+        var videos: [ChatAttachment] = []
+        let candidates = attachments
+            + toolCalls.flatMap(\.attachments).filter {
+                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
+            }
+        for attachment in candidates {
+            guard videos.count < Self.maxInlineVideos else {
+                break
+            }
+            guard let video = attachment.displayableVideo,
+                  seen.insert(video.dedupeKey).inserted
+            else {
+                continue
+            }
+            videos.append(video)
+        }
+        return videos
+    }
+
+    /// The reply's audio attachments, shown inline as compact playable cards.
+    var inlineAudioAttachments: [ChatAttachment] {
+        guard role != .user else {
+            return []
+        }
+        var seen: Set<String> = []
+        var audios: [ChatAttachment] = []
+        let candidates = attachments
+            + toolCalls.flatMap(\.attachments).filter {
+                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
+            }
+        for attachment in candidates {
+            guard let audio = attachment.displayableAudio,
+                  seen.insert(audio.dedupeKey).inserted
+            else {
+                continue
+            }
+            audios.append(audio)
+        }
+        return audios
+    }
+
+    /// Non-media file attachments to show visibly on the assistant bubble (with
+    /// native preview and share/download) rather than leaving them hidden inside
+    /// a collapsed tool group.
     ///
     /// Mirrors `inlineImageAttachments`: collects from both the bubble's own
     /// attachments and its tool calls (skipping tool-call attachments already
     /// carried by a later bubble of the same turn), de-duplicated by attachment
-    /// id. User uploads and images are excluded (images are handled by
-    /// `inlineImageAttachments`, with overflow past `maxInlineImages` staying
-    /// on its original strip).
+    /// id. User uploads and inline media (images, hoisted videos, audio) are
+    /// excluded.
     var hoistedFileAttachments: [ChatAttachment] {
         guard role != .user else {
             return []
         }
+        let inlineMediaKeys = Set(inlineVideoAttachments.map(\.dedupeKey))
+            .union(inlineAudioAttachments.map(\.dedupeKey))
         var seen: Set<String> = []
         var files: [ChatAttachment] = []
         let candidates = attachments
@@ -491,7 +938,9 @@ extension ChatMessage {
                 !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
             }
         for attachment in candidates {
-            guard attachment.type != .image else {
+            guard attachment.type != .image,
+                  !inlineMediaKeys.contains(attachment.dedupeKey)
+            else {
                 continue
             }
             let resolved = attachment.withResolvedContentURL

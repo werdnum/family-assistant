@@ -1,5 +1,10 @@
 import { AlertCircleIcon, CheckCircleIcon, ClockIcon, FileIcon } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
+import {
+  classifyAttachmentPreview,
+  previewKindLabel,
+  videoThumbnailUrl,
+} from './attachmentPreviewKind';
 
 interface AttachToResponseToolProps {
   toolName: string;
@@ -248,7 +253,10 @@ export const AttachToResponseTool: React.FC<AttachToResponseToolProps> = ({
       {/* Render attachments with enhanced preview and download functionality */}
       <div className="flex w-full flex-col gap-3 mt-3" data-testid="assistant-attachments">
         {attachments.map((attachment, index) => {
-          const isImage = attachment.mime_type.startsWith('image/');
+          const kind = classifyAttachmentPreview(attachment.mime_type, attachment.name);
+          const isImage = kind === 'image';
+          const isVideo = kind === 'video';
+          const isAudio = kind === 'audio';
           return (
             <div
               key={attachment.id || `attachment-${index}`}
@@ -263,7 +271,7 @@ export const AttachToResponseTool: React.FC<AttachToResponseToolProps> = ({
                     {attachment.name}
                   </span>
                   <span className="text-xs text-muted-foreground shrink-0">
-                    ({isImage ? 'Image' : 'File'})
+                    ({previewKindLabel(kind)})
                   </span>
                 </div>
                 <a
@@ -300,8 +308,33 @@ export const AttachToResponseTool: React.FC<AttachToResponseToolProps> = ({
                 </div>
               )}
 
-              {/* File info for non-image attachments */}
-              {!isImage && (
+              {/* Inline video player for video attachments */}
+              {isVideo && (
+                <div className="bg-black">
+                  <video
+                    controls
+                    playsInline
+                    preload="metadata"
+                    poster={videoThumbnailUrl(attachment.url)}
+                    src={attachment.url}
+                    className="max-h-72 w-full object-contain"
+                  >
+                    <track kind="captions" />
+                  </video>
+                </div>
+              )}
+
+              {/* Inline audio player for audio attachments */}
+              {isAudio && (
+                <div className="p-3">
+                  <audio controls preload="metadata" src={attachment.url} className="w-full">
+                    <track kind="captions" />
+                  </audio>
+                </div>
+              )}
+
+              {/* File info for other attachments */}
+              {!isImage && !isVideo && !isAudio && (
                 <div className="p-3 text-center">
                   <div className="inline-flex items-center justify-center w-16 h-16 bg-muted rounded-lg mb-2">
                     <FileIcon size={24} className="text-muted-foreground" />

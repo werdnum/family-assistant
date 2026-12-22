@@ -5231,14 +5231,18 @@ final class ChatViewModel {
         }
     }
 
+    func authenticatedAttachmentFileURL(for attachment: ChatAttachment) async throws -> URL {
+        try await AttachmentFileCache.loadOrDownload(
+            attachment: attachment,
+            scope: attachmentCacheScope,
+            download: { [apiClient] path in
+                try await apiClient.downloadAttachment(path: path)
+            }
+        )
+    }
+
     func downloadAttachment(_ attachment: ChatAttachment) async throws -> URL {
-        guard let contentURL = attachment.contentURL else {
-            throw ChatAPIError.validation("Attachment does not have a download URL.")
-        }
-        let (data, _) = try await apiClient.downloadAttachment(path: contentURL)
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(attachment.name)
-        try data.write(to: destination, options: .atomic)
-        return destination
+        try await authenticatedAttachmentFileURL(for: attachment)
     }
 
     func downloadAttachmentForSharing(_ attachment: ChatAttachment) async -> URL? {
