@@ -402,6 +402,7 @@ final class AuthManager {
         // than keep showing what they already decoded.
         #if os(iOS)
         AttachmentImageCache.clear()
+        AttachmentFileCache.clear()
         #endif
     }
 

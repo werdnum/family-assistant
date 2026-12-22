@@ -48,6 +48,9 @@ from family_assistant.web.route_auth import (
         # Shared-conversation reads defer to the diagnostics-reader dependency.
         ("GET", "/api/v1/shared-conversations/tok/messages", True),
         ("GET", "/api/v1/shared-conversations/tok/attachments/att", True),
+        ("GET", "/api/v1/shared-conversations/tok/attachments/att/thumbnail", True),
+        ("POST", "/api/v1/shared-conversations/tok/attachments/att/thumbnail", False),
+        ("GET", "/api/v1/shared-conversations/tok/attachments/att/other", False),
         ("POST", "/api/v1/shared-conversations/tok/messages", False),
         ("GET", "/api/v1/shared-conversations/tok", False),
         ("GET", "/api/v1/shared-conversations/tok/messages/extra", False),

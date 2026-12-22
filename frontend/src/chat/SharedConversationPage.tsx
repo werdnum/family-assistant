@@ -3,6 +3,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import {
+  FileAttachmentCard,
+  ResponseAudioCard,
+  ResponseVideoCard,
+} from './AssistantResponseImages';
+import { AttachmentPreviewModal, type PreviewableAttachment } from './AttachmentPreviewModal';
+import { classifyAttachmentPreview } from './attachmentPreviewKind';
 import { MarkdownText } from './MarkdownText';
 import { isToolCallDisplay } from './orderedParts';
 import { responseAttachmentKey } from './responseImages';
@@ -207,43 +214,67 @@ function isConversationResponse(
 }
 
 const SharedAttachments: React.FC<{ attachments?: BackendAttachment[] }> = ({ attachments }) => {
+  const [previewFile, setPreviewFile] = useState<PreviewableAttachment | null>(null);
+
   if (!attachments?.length) {
     return null;
   }
   return (
-    <div className="mt-3 flex min-w-0 flex-wrap gap-3">
-      {attachments.map((attachment) => {
-        const url = attachment.content_url;
-        if (!url || !attachment.attachment_id) {
-          return null;
-        }
-        const name = attachment.name || String(attachment.description || 'Attachment');
-        const mimeType = String(attachment.mime_type || '');
-        return mimeType.startsWith('image/') ? (
-          <a
-            key={attachment.attachment_id}
-            href={url}
-            target="_blank"
-            rel="noreferrer"
-            className="min-w-0 max-w-full"
-          >
-            <img
-              src={url}
-              alt={name}
-              className="max-h-80 max-w-full rounded-lg border object-contain"
+    <>
+      <div className="mt-3 flex min-w-0 flex-wrap gap-3">
+        {attachments.map((attachment) => {
+          const url = attachment.content_url;
+          if (!url || !attachment.attachment_id) {
+            return null;
+          }
+          const name = attachment.name || String(attachment.description || 'Attachment');
+          const mimeType = String(attachment.mime_type || '');
+          const size =
+            typeof attachment.size === 'number' && attachment.size > 0
+              ? attachment.size
+              : undefined;
+          const kind = classifyAttachmentPreview(mimeType, name);
+          if (kind === 'image') {
+            return (
+              <a
+                key={attachment.attachment_id}
+                href={url}
+                target="_blank"
+                rel="noreferrer"
+                className="min-w-0 max-w-full"
+              >
+                <img
+                  src={url}
+                  alt={name}
+                  className="max-h-80 max-w-full rounded-lg border object-contain"
+                />
+              </a>
+            );
+          }
+          const file = {
+            key: attachment.attachment_id,
+            url,
+            name,
+            mimeType,
+            size,
+          };
+          if (kind === 'video') {
+            return <ResponseVideoCard key={attachment.attachment_id} video={file} />;
+          }
+          if (kind === 'audio') {
+            return <ResponseAudioCard key={attachment.attachment_id} audio={file} />;
+          }
+          return (
+            <FileAttachmentCard
+              key={attachment.attachment_id}
+              file={file}
+              onPreview={setPreviewFile}
             />
-          </a>
-        ) : (
-          <a
-            key={attachment.attachment_id}
-            href={url}
-            className="min-w-0 break-all text-sm text-primary underline underline-offset-4"
-          >
-            {name}
-          </a>
-        );
-      })}
-    </div>
+          );
+        })}
+      </div>
+      <AttachmentPreviewModal attachment={previewFile} onClose={() => setPreviewFile(null)} />
+    </>
   );
 };
 

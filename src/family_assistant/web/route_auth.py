@@ -112,7 +112,7 @@ DIAGNOSTICS_TOKEN_ROUTES: list[tuple[frozenset[str], str, str]] = [
     (
         frozenset({"GET"}),
         "regex",
-        r"^/api/v1/shared-conversations/[^/]+/(messages|attachments/[^/]+)$",
+        r"^/api/v1/shared-conversations/[^/]+/(messages|attachments/[^/]+(/thumbnail)?)$",
     ),
 ]
 
