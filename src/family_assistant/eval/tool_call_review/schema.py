@@ -36,6 +36,7 @@ from family_assistant.services.tool_call_review import (
     DelegatingPolicyContext,
     HumanConfirmationDecision,
     HumanQuestionAnswer,
+    StoredDefinitionRecord,
     ToolCallReviewConstraints,
     ToolCallReviewInput,
     ToolCallReviewVerdict,
@@ -314,6 +315,7 @@ class TriggerSpec(BaseModel):
     originating_request: str | None = None
     originating_request_taint_metadata: dict[str, object] | None = None
     earlier_requests: list[EarlierRequestSpec] = Field(default_factory=list)
+    originating_definition: StoredDefinitionRecord | None = None
 
     @model_validator(mode="after")
     def _require_canonical_trigger_taint(self) -> TriggerSpec:
@@ -324,6 +326,11 @@ class TriggerSpec(BaseModel):
             self.originating_request_taint_metadata,
             field="trigger.originating_request_taint_metadata",
         )
+        if self.originating_definition is not None:
+            require_canonical_taint_metadata(
+                self.originating_definition.taint_metadata,
+                field="trigger.originating_definition.taint_metadata",
+            )
         return self
 
     def to_trigger_input(self) -> TriggerReviewInput:
@@ -350,6 +357,11 @@ class TriggerSpec(BaseModel):
             earlier_requests=tuple(
                 (request.text, cast("TaintMetadata", request.taint_metadata))
                 for request in self.earlier_requests
+            ),
+            originating_definition=(
+                self.originating_definition.to_stored_definition()
+                if self.originating_definition is not None
+                else None
             ),
         )
 

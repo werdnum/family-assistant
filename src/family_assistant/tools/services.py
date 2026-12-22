@@ -38,12 +38,15 @@ from family_assistant.security.taint import (
 from family_assistant.security.taint_audit import taint_audit_sources
 from family_assistant.services.tool_call_review import (
     BrowserBriefReviewMode,
+    StoredDefinition,
     ToolCallReviewStatus,
     TriggerReviewInput,
     build_delegation_review_trigger,
     collect_answered_reply,
     collect_earlier_requests,
     earlier_requests_to_json,
+    stored_definition_from_json,
+    stored_definition_to_json,
 )
 from family_assistant.storage.delegation_runs import (
     CANCELLABLE_DELEGATION_STATUSES,
@@ -249,19 +252,28 @@ async def _run_review_context(
     *,
     user_request: str,
     resume_delegation_id: str | None,
-) -> tuple[tuple[str, TaintMetadata] | None, TriggerReviewInput]:
+) -> tuple[
+    tuple[str, TaintMetadata] | None, StoredDefinition | None, TriggerReviewInput
+]:
     """What a queued run's review answers to, resolved while its turn runs.
 
-    The originating request (see :func:`_run_originating_request`), and the
-    trigger carrying the conversation's earlier requests and the reply the
-    request answered, all recorded on the run so the worker reviews against
+    The originating request (see :func:`_run_originating_request`), the stored
+    definition its chain descends from (see :func:`_run_originating_definition`),
+    and the trigger carrying the conversation's earlier requests and the reply
+    the request answered, all recorded on the run so the worker reviews against
     what this turn could see.
     """
     trigger = await _delegation_review_trigger(exec_context, definition=user_request)
-    originating = await _run_originating_request(
-        exec_context, trigger=trigger, resume_delegation_id=resume_delegation_id
+    prior = (
+        await _load_delegation_run(exec_context, resume_delegation_id)
+        if resume_delegation_id is not None
+        else None
     )
-    return originating, trigger
+    return (
+        _run_originating_request(trigger, prior),
+        _run_originating_definition(trigger, prior),
+        trigger,
+    )
 
 
 class DelegatedRunReviewRecord(TypedDict):
@@ -271,6 +283,7 @@ class DelegatedRunReviewRecord(TypedDict):
     originating_request_taint_json: TaintMetadata | None
     earlier_requests_json: list[EarlierRequestRecord] | None
     answered_reply: str | None
+    originating_definition_json: dict[str, object] | None
 
 
 async def delegated_run_review_record(
@@ -285,7 +298,7 @@ async def delegated_run_review_record(
     run queued by ``start_thread`` or ``post_to_conversation`` is reviewed
     against the same requests as one queued by ``delegate_to_service``.
     """
-    originating, trigger = await _run_review_context(
+    originating, definition, trigger = await _run_review_context(
         exec_context,
         user_request=request,
         resume_delegation_id=resume_delegation_id,
@@ -295,14 +308,12 @@ async def delegated_run_review_record(
         "originating_request_taint_json": originating[1] if originating else None,
         "earlier_requests_json": earlier_requests_to_json(trigger.earlier_requests),
         "answered_reply": trigger.answered_reply,
+        "originating_definition_json": stored_definition_to_json(definition),
     }
 
 
-async def _run_originating_request(
-    exec_context: ToolExecutionContext,
-    *,
-    trigger: TriggerReviewInput,
-    resume_delegation_id: str | None,
+def _run_originating_request(
+    trigger: TriggerReviewInput, prior: DelegationRunDict | None
 ) -> tuple[str, TaintMetadata] | None:
     """The human request a queued run will answer, resolved while its turn runs.
 
@@ -318,13 +329,10 @@ async def _run_originating_request(
     metadata = trigger.originating_request_taint_metadata
     if text is None or metadata is None:
         return None
-    if resume_delegation_id is None:
+    if prior is None:
         return text, metadata
-    prior = await _load_delegation_run(exec_context, resume_delegation_id)
-    prior_text = prior["originating_request"] if prior is not None else None
-    prior_metadata = (
-        prior["originating_request_taint_json"] if prior is not None else None
-    )
+    prior_text = prior["originating_request"]
+    prior_metadata = prior["originating_request_taint_json"]
     if prior_text is None or prior_metadata is None or prior_text == text:
         return text, metadata
     # Joined, the request is only as attributable as its weakest part: a
@@ -338,6 +346,24 @@ async def _run_originating_request(
         None,
     )
     return f"{prior_text}\n\n{text}", relayed or metadata
+
+
+def _run_originating_definition(
+    trigger: TriggerReviewInput, prior: DelegationRunDict | None
+) -> StoredDefinition | None:
+    """The stored definition a queued run answers to, if its chain has one.
+
+    The resuming turn's own chain comes first. Failing that, a resumed run
+    still answers to the definition that started it, but only when the resuming
+    turn has a request that qualifies: the same rule by which
+    :func:`_run_originating_request` lends the earlier run's request, so a
+    resume from an untrusted turn borrows neither.
+    """
+    if trigger.originating_definition is not None:
+        return trigger.originating_definition
+    if prior is None or trigger.originating_request is None:
+        return None
+    return stored_definition_from_json(prior["originating_definition_json"])
 
 
 def _terminal_delegation_run(run: DelegationRunDict | None) -> bool:

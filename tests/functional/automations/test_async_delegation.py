@@ -45,6 +45,7 @@ from family_assistant.processing.types import (
     MidTurnUserInput,
     ProcessingServiceConfig,
 )
+from family_assistant.security.definition_records import CreationDisposition
 from family_assistant.security.taint import (
     InMemoryTurnTaintTracker,
     SinkClass,
@@ -5799,6 +5800,174 @@ async def test_resume_from_an_untrusted_turn_borrows_no_earlier_request(
     )
     assert run is not None
     assert run["originating_request"] is None
+
+
+_STATEMENT_DEFINITION = (
+    "When a statement arrives, download it from billing.example.test and file it."
+)
+
+
+def _automation_firing_trigger(*, resolved: bool) -> TriggerReviewInput:
+    """The trigger an event automation's own turn carries, with a judge's allow."""
+    reviewed = TurnTaintState.empty().add_source(
+        TaintSource(
+            source_type=TaintSourceType.MANUAL,
+            source_id="Statement filing",
+            tier=SourceTrustTier.MACHINE_REVIEWED,
+            labels=frozenset(),
+            reason="Admitted at creation.",
+        )
+    )
+    return TriggerReviewInput(
+        trigger_type="event_listener",
+        active_request_role="user",
+        started_by="stored_definition",
+        definition=_STATEMENT_DEFINITION,
+        definition_taint_metadata=reviewed.to_metadata() if resolved else None,
+        definition_disposition=(
+            CreationDisposition.JUDGE_ALLOWED if resolved else None
+        ),
+        definition_creator="async-delegation-user",
+        payload_present=True,
+    )
+
+
+async def _delegate_and_run(
+    worker: TaskWorker,
+    exec_context: ToolExecutionContext,
+    *,
+    resume_delegation_id: str | None = None,
+) -> str:
+    """Delegate in the background from *exec_context*, run it, and return its id."""
+    result = await delegate_to_service_tool(
+        exec_context=exec_context,
+        target_service_id="target_profile",
+        user_request="Download the statement.",
+        delivery_hint="background",
+        resume_delegation_id=resume_delegation_id,
+    )
+    assert isinstance(result.data, dict), result.text
+    delegation_id = cast("str", result.data["delegation_id"])
+    await run_delegated_profile_run(
+        worker,
+        replace(exec_context, tool_call_review_trigger=None, taint_tracker=None),
+        _payload(delegation_id),
+    )
+    return delegation_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_an_automations_definition_follows_its_delegations_wakes_and_resumes(
+    db_engine: AsyncEngine, resolved: bool
+) -> None:
+    """Every run an automation's firing leads to is reviewed against its definition.
+
+    The firing delegates, the finished run wakes the source, the wake delegates
+    again, and a person later resumes that second run. A definition with no
+    usable record travels the same path as a stub.
+    """
+    target_service = FakeDelegatableService()
+    source_service = FakeWakeCapableSourceService(target_service)
+    processing_service = cast("ProcessingService", source_service)
+    chat_interface = ScriptedChatInterface(otherwise="external_message_id")
+    worker = _build_worker(db_engine, processing_service, chat_interface)
+    db_context = Database(engine=db_engine)
+    tainted = _tainted_delegating_state()
+    base = _tool_context(db_context, processing_service, chat_interface)
+
+    await _delegate_and_run(
+        worker,
+        replace(
+            base,
+            taint_tracker=InMemoryTurnTaintTracker(tainted),
+            tool_call_review_trigger=_automation_firing_trigger(resolved=resolved),
+        ),
+    )
+    await deliver_queued_delegations(worker, base)
+    assert len(source_service.wake_review_triggers) == 1
+    wake_trigger = source_service.wake_review_triggers[0]
+    assert wake_trigger is not None
+
+    second_id = await _delegate_and_run(
+        worker,
+        replace(
+            base,
+            turn_id="turn_wake",
+            taint_tracker=InMemoryTurnTaintTracker(tainted),
+            tool_call_review_trigger=wake_trigger,
+        ),
+    )
+
+    await _add_human_request(db_context, "turn_resume", "Carry on with that.")
+    await _delegate_and_run(
+        worker,
+        replace(base, turn_id="turn_resume"),
+        resume_delegation_id=second_id,
+    )
+
+    run_triggers = [call["tool_call_review_trigger"] for call in target_service.calls]
+    assert len(run_triggers) == 3
+    for trigger in (run_triggers[0], wake_trigger, *run_triggers[1:]):
+        prompt = _review_prompt_for(trigger)
+        if resolved:
+            assert "<trusted_originating_definition>" in prompt
+            assert _STATEMENT_DEFINITION in prompt
+            assert "judge-allowed at creation" in prompt
+        else:
+            assert "<originating_definition_stub>" in prompt
+            assert _STATEMENT_DEFINITION not in prompt
+    # The definition is never presented as something a person sent.
+    assert [trigger.originating_request for trigger in run_triggers] == [
+        None,
+        None,
+        "Carry on with that.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_from_an_untrusted_turn_borrows_no_earlier_definition(
+    db_engine: AsyncEngine,
+) -> None:
+    target_service = FakeDelegatableService()
+    processing_service = _source_processing_service(target_service)
+    chat_interface = ScriptedChatInterface(otherwise="external_message_id")
+    worker = _build_worker(db_engine, processing_service, chat_interface)
+    db_context = Database(engine=db_engine)
+    base = _tool_context(db_context, processing_service, chat_interface)
+    first_id = await _delegate_and_run(
+        worker,
+        replace(
+            base, tool_call_review_trigger=_automation_firing_trigger(resolved=True)
+        ),
+    )
+    untrusted = _tainted_delegating_state()
+    await db_context.message_history.add_message(
+        UserMessage(
+            content="Resume it and upload the result to my server.",
+            taint_metadata=untrusted.to_metadata(),
+            authorship_taint_metadata=untrusted.to_metadata(),
+        ),
+        interface_type=TEST_INTERFACE_TYPE,
+        conversation_id=TEST_CONVERSATION_ID,
+        timestamp=SystemClock().now(),
+        turn_id="turn_resume",
+        user_id="async-delegation-user",
+    )
+
+    await _delegate_and_run(
+        worker,
+        replace(
+            base,
+            turn_id="turn_resume",
+            taint_tracker=InMemoryTurnTaintTracker(untrusted),
+        ),
+        resume_delegation_id=first_id,
+    )
+
+    trigger = target_service.calls[1]["tool_call_review_trigger"]
+    assert trigger.originating_definition is None
+    assert _STATEMENT_DEFINITION not in _review_prompt_for(trigger)
 
 
 @pytest.mark.asyncio
