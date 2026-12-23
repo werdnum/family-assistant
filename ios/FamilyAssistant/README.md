@@ -33,14 +33,14 @@ The shipped identifiers are `dev.andrewgarrett.assistant.watchkitapp` and
 `dev.andrewgarrett.assistant.watchkitapp.complications`.
 
 The watch shares native auth, backend API, Home/thread models, chat streaming, and voice-session
-sources with iOS; it provides a native Chat screen (built-in Hex spatial-autocorrect QWERTY
-keyboard alongside native dictation/Scribble, streaming replies, Home & thread switching, inline
-tool confirmations, and optional `AVSpeechSynthesizer` reply playback) alongside the live voice
-mode (`URLSessionGeminiLiveSocket`). The watch uses its own Keychain credentials and asynchronous
-audio activation. Setup uses WatchConnectivity to request a separate credential pair through the
-signed-in iPhone; deploy the backend with `POST /api/auth/watch-credentials` before distributing
-this client. No shared Keychain, App Groups or additional portal capabilities are required. The
-phone's refresh token is used only with the backend, never transferred to the watch. See
+sources with iOS; it provides a native Chat screen (built-in Hex spatial-autocorrect QWERTY keyboard
+alongside native dictation/Scribble, streaming replies, Home & thread switching, inline tool
+confirmations, and optional `AVSpeechSynthesizer` reply playback) alongside the live voice mode
+(`URLSessionGeminiLiveSocket`). The watch uses its own Keychain credentials and asynchronous audio
+activation. Setup uses WatchConnectivity to request a separate credential pair through the signed-in
+iPhone; deploy the backend with `POST /api/auth/watch-credentials` before distributing this client.
+No shared Keychain, App Groups or additional portal capabilities are required. The phone's refresh
+token is used only with the backend, never transferred to the watch. See
 [watchOS design](../../docs/design/watchos-voice.md) and
 [user setup](../../docs/user/interfaces.md#apple-watch). Check microphone capture, speaker or
 Bluetooth playback, sign-in and calling without the phone on a physical watch before release.
@@ -325,6 +325,7 @@ FamilyAssistant/
 │   ├── ChatModels.swift           # Chat/profile/message/tool/attachment models
 │   ├── ChatAPIClient.swift        # Authenticated chat, SSE, approval, and attachment API calls
 │   ├── SSEParser.swift            # Server-Sent Events parser
+│   ├── SendOutbox.swift           # Messages waiting for a connection, saved to disk
 │   ├── ChatViewModel.swift        # Single owner of native chat state
 │   └── ChatViews.swift            # Native chat SwiftUI screens
 ├── Auth/

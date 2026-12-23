@@ -523,7 +523,10 @@ production telemetry for a foregrounded app; background-push sync observed on de
 
 **M4. Outbox.** Persisted commands, idempotent flush, pending-send rendering, offline affordances.
 *Verified by:* scenario tests (send during blackhole, app killed with a queued send, duplicate
-flush) and the benchmark's send scenarios.
+flush) and the benchmark's send scenarios. *Partly shipped, ahead of M1–M3:* `SendOutbox` on iOS
+persists turns and Home thread starts that could not reach the server and flushes them while the app
+is open. Tool confirmations, read markers, steer and stop are not queued, and a send that has a
+working connection still goes out directly.
 
 **M5. Web client on the protocol.** TypeScript engine on shared scenarios; delete the three hooks
 and the marker machinery; Playwright netem tests. *Verified by:* benchmark table for the web client

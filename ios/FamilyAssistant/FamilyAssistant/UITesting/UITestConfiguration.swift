@@ -62,6 +62,10 @@ enum UITestConfiguration {
         UserDefaults.standard.removeObject(forKey: "fa_apns_device_token")
         // Each launch decides Home from this launch's mock, not a prior test's.
         HomeAvailability.clear()
+        // Nor does it send what a prior test left waiting.
+        MainActor.assumeIsolated {
+            SendOutbox.shared.clear()
+        }
 
         injectSharedFileIfRequested()
     }

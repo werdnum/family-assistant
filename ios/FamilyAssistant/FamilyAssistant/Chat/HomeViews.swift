@@ -206,7 +206,8 @@ private struct WorkingThreadsBar: View {
 }
 
 /// Shown when the load that describes Home or a conversation over it failed:
-/// sending stays closed until it loads, so the user needs a way to try again.
+/// a conversation can't be sent to until it loads, so the user needs a way to
+/// try again. Home still can, since a send there starts a thread.
 private struct ConversationLoadRetryBanner: View {
     var viewModel: ChatViewModel
 
@@ -215,7 +216,9 @@ private struct ConversationLoadRetryBanner: View {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-                Text("Couldn’t load this conversation. Sending is paused until it loads.")
+                Text(viewModel.role == .home
+                    ? "Couldn’t load Home. You can still send a message."
+                    : "Couldn’t load this conversation. Sending is paused until it loads.")
                     .font(.footnote)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Retry") {
@@ -288,7 +291,8 @@ struct HomeRootView: View {
         let model = ChatViewModel(
             authManager: authManager,
             conversationID: homeConversationID,
-            role: .home
+            role: .home,
+            outbox: .shared
         )
         if let inheritedDraft {
             model.inheritDraft(inheritedDraft)
@@ -302,7 +306,8 @@ struct HomeRootView: View {
         }
         let initialStore = HomeThreadsStore(
             homeConversationID: homeConversationID,
-            apiClient: ChatAPIClient(authManager: authManager)
+            apiClient: ChatAPIClient(authManager: authManager),
+            outbox: .shared
         )
         if !initialPath.isEmpty {
             model.setCoveredByPushedConversation(true)
@@ -692,7 +697,8 @@ private struct PushedConversationView: View {
                     authManager: authManager,
                     conversationID: conversationID,
                     role: .pushed,
-                    seededProfiles: store.homeModel?.seededProfiles
+                    seededProfiles: store.homeModel?.seededProfiles,
+                    outbox: .shared
                 )
                 viewModel = model
             }

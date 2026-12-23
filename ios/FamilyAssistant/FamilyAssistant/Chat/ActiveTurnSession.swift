@@ -89,4 +89,16 @@ final class ActiveTurnSession {
         self.isRouted = isRouted
         self.conflictSteerHopsUsed = conflictSteerHopsUsed
     }
+
+    /// This turn as the outbox sends it.
+    var queuedTurn: HomeThreadReply {
+        HomeThreadReply(
+            turnID: turnID,
+            conversationID: conversationID,
+            profileID: profileID,
+            prompt: prompt,
+            modelTier: modelTier,
+            attachments: attachments
+        )
+    }
 }

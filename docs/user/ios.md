@@ -61,6 +61,20 @@ Chat shares the same conversation history as the web app:
 - **Push notifications:** Off until enabled under **More → Settings → Enable Notifications**. See
   [Push notifications](interfaces.md#push-notifications).
 
+### Sending while offline
+
+A message sent without a connection waits above the composer and goes out by itself when the
+connection returns. This works from Home and in any chat that was already loaded, and in Home even
+if the app was opened offline. Messages to the same chat go in the order they were written.
+
+- Waiting messages are kept if the app is closed, but are only sent **while the app is open**. Open
+  it again once back online to send them.
+- Tap the **×** beside a waiting message to delete it. If one shows **Not sent**, read the reason
+  and tap **Send** to try again.
+- Attachments need a connection to upload. Add them while online; a message whose attachments have
+  finished uploading can then wait like any other.
+- Signing out deletes waiting messages.
+
 ### Connection indicator and troubleshooting
 
 A small indicator in the Chat toolbar shows the live-update state and offers a one-tap fix:
