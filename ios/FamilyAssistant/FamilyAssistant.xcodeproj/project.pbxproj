@@ -108,6 +108,7 @@
 		A10047 /* PathMonitoring.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10047 /* PathMonitoring.swift */; };
 		A10048 /* SyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10048 /* SyncCoordinator.swift */; };
 		A10049 /* ActiveTurnSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10049 /* ActiveTurnSession.swift */; };
+		A1OB01 /* SendOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1OB01 /* SendOutbox.swift */; };
 		A10050 /* ErrorReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10050 /* ErrorReporter.swift */; };
 		A10051 /* ResyncOrchestrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10051 /* ResyncOrchestrator.swift */; };
 		A10052 /* ChatErrorClassifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10052 /* ChatErrorClassifier.swift */; };
@@ -129,6 +130,7 @@
 		A20012 /* AppIntentsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20013 /* AppIntentsTests.swift */; };
 		A20020 /* ErrorReporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20020 /* ErrorReporterTests.swift */; };
 		A20021 /* StubPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20021 /* StubPathMonitor.swift */; };
+		A2OB01 /* SendOutboxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2OB01 /* SendOutboxTests.swift */; };
 		A20022 /* SyncCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20022 /* SyncCoordinatorTests.swift */; };
 		A20023 /* ResyncOrchestratorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20023 /* ResyncOrchestratorTests.swift */; };
 		A20024 /* ChatErrorClassifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20024 /* ChatErrorClassifierTests.swift */; };
@@ -393,6 +395,7 @@
 		B10047 /* PathMonitoring.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PathMonitoring.swift; sourceTree = "<group>"; };
 		B10048 /* SyncCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCoordinator.swift; sourceTree = "<group>"; };
 		B10049 /* ActiveTurnSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActiveTurnSession.swift; sourceTree = "<group>"; };
+		B1OB01 /* SendOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendOutbox.swift; sourceTree = "<group>"; };
 		B10050 /* ErrorReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ErrorReporter.swift; sourceTree = "<group>"; };
 		B10051 /* ResyncOrchestrator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResyncOrchestrator.swift; sourceTree = "<group>"; };
 		B10052 /* ChatErrorClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatErrorClassifier.swift; sourceTree = "<group>"; };
@@ -416,6 +419,7 @@
 		B20013 /* AppIntentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIntentsTests.swift; sourceTree = "<group>"; };
 		B20020 /* ErrorReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ErrorReporterTests.swift; sourceTree = "<group>"; };
 		B20021 /* StubPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StubPathMonitor.swift; sourceTree = "<group>"; };
+		B2OB01 /* SendOutboxTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendOutboxTests.swift; sourceTree = "<group>"; };
 		B20022 /* SyncCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCoordinatorTests.swift; sourceTree = "<group>"; };
 		B20023 /* ResyncOrchestratorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResyncOrchestratorTests.swift; sourceTree = "<group>"; };
 		B20024 /* ChatErrorClassifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatErrorClassifierTests.swift; sourceTree = "<group>"; };
@@ -759,6 +763,7 @@
 				B10047 /* PathMonitoring.swift */,
 				B10048 /* SyncCoordinator.swift */,
 				B10049 /* ActiveTurnSession.swift */,
+				B1OB01 /* SendOutbox.swift */,
 				B10051 /* ResyncOrchestrator.swift */,
 				B10052 /* ChatErrorClassifier.swift */,
 				B10053 /* SharedConversationView.swift */,
@@ -828,6 +833,7 @@
 				CP01A0000000000000000007 /* CarPlayVoiceCoordinatorTests.swift */,
 				6A272834699FEDEC1F4899A5 /* ChatLayoutBudgetTests.swift */,
 				B20021 /* StubPathMonitor.swift */,
+				B2OB01 /* SendOutboxTests.swift */,
 				B20022 /* SyncCoordinatorTests.swift */,
 				B20023 /* ResyncOrchestratorTests.swift */,
 				B20024 /* ChatErrorClassifierTests.swift */,
@@ -1213,6 +1219,7 @@
 				A10047 /* PathMonitoring.swift in Sources */,
 				A10048 /* SyncCoordinator.swift in Sources */,
 				A10049 /* ActiveTurnSession.swift in Sources */,
+				A1OB01 /* SendOutbox.swift in Sources */,
 				A10022 /* ChatViewModel.swift in Sources */,
 				A10023 /* ChatViews.swift in Sources */,
 				A10999 /* NativeMarkdownRenderer.swift in Sources */,
@@ -1280,6 +1287,7 @@
 				A20006 /* ChatAPIClientTests.swift in Sources */,
 				A20007 /* SSEParserTests.swift in Sources */,
 				A20021 /* StubPathMonitor.swift in Sources */,
+				A2OB01 /* SendOutboxTests.swift in Sources */,
 				A20022 /* SyncCoordinatorTests.swift in Sources */,
 				A20023 /* ResyncOrchestratorTests.swift in Sources */,
 				A20024 /* ChatErrorClassifierTests.swift in Sources */,

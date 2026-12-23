@@ -30,7 +30,8 @@ struct ChatRootView: View {
             authManager: authManager,
             conversationID: route.conversationID,
             initialPrompt: route.initialPrompt,
-            startsNewConversation: route.newConversationRequestID != nil
+            startsNewConversation: route.newConversationRequestID != nil,
+            outbox: .shared
         )
         _viewModel = State(initialValue: model)
         _preferredColumn = State(initialValue: model.conversationSelection == nil ? .sidebar : .detail)
@@ -1439,6 +1440,9 @@ struct ChatComposerView: View {
             }
             if !viewModel.pendingSteers.isEmpty {
                 PendingSteersStrip(steers: viewModel.pendingSteers)
+            }
+            if let outbox = viewModel.outbox, !viewModel.queuedSends.isEmpty {
+                QueuedSendsStrip(outbox: outbox, sends: viewModel.queuedSends)
             }
             if let replyTarget = viewModel.homeReplyTarget, !viewModel.isStreaming {
                 HomeReplyTargetBar(thread: replyTarget) {
@@ -4038,6 +4042,82 @@ private struct PendingSteersStrip: View {
             }
         }
         .accessibilityIdentifier("chat-pending-steers")
+    }
+}
+
+/// Messages waiting for a connection, above the composer until they are sent.
+private struct QueuedSendsStrip: View {
+    /// Enough to see what is waiting without pushing the transcript away. The
+    /// rest move up as these are sent.
+    private static let maxShown = 3
+
+    let outbox: SendOutbox
+    let sends: [QueuedSend]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(sends.prefix(Self.maxShown)) { send in
+                row(send)
+            }
+            if sends.count > Self.maxShown {
+                Text("and \(sends.count - Self.maxShown) more waiting")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func row(_ send: QueuedSend) -> some View {
+        let tint = send.failure == nil ? Color.accentColor : Color.red
+        return HStack(spacing: 8) {
+            Image(systemName: send.failure == nil ? "clock" : "exclamationmark.circle")
+                .font(.caption)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: send.preview)
+                    .font(.caption)
+                    .lineLimit(2)
+                Text(verbatim: status(of: send))
+                    .font(.caption2)
+                    .foregroundStyle(send.failure == nil ? Color.secondary : Color.red)
+                    .accessibilityIdentifier("chat-queued-send-status")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if send.failure != nil {
+                Button("Send") {
+                    outbox.retry(send.id)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderless)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("chat-queued-send-retry")
+            }
+            Button {
+                outbox.remove(send.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(outbox.sendingID == send.id)
+            .accessibilityLabel("Delete Waiting Message")
+            .accessibilityIdentifier("chat-queued-send-delete")
+        }
+        .padding(.leading, 10)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func status(of send: QueuedSend) -> String {
+        if let failure = send.failure {
+            return "Not sent. \(failure)"
+        }
+        if outbox.sendingID == send.id {
+            return "Sending…"
+        }
+        return outbox.isOffline ? "Sends when you’re back online" : "Waiting to send"
     }
 }
 

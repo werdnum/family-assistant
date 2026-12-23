@@ -30,6 +30,8 @@ final class HomeThreadsStore {
 
     @ObservationIgnored private let apiClient: ChatAPIClient
     @ObservationIgnored private let errorReporter: ErrorReporter
+    /// Where a send from Home without a working connection waits.
+    @ObservationIgnored private let outbox: SendOutbox?
     @ObservationIgnored private let maxConcurrentTurnWatches: Int
     @ObservationIgnored private var threadsRefreshGeneration = 0
     @ObservationIgnored private nonisolated(unsafe) var inFlightThreadsRefreshTask: Task<Bool, Never>?
@@ -44,12 +46,17 @@ final class HomeThreadsStore {
         homeConversationID: String,
         apiClient: ChatAPIClient,
         errorReporter: ErrorReporter = .shared,
+        outbox: SendOutbox? = nil,
         maxConcurrentTurnWatches: Int = HomeThreadsStore.defaultMaxConcurrentTurnWatches
     ) {
         self.homeConversationID = homeConversationID
         self.apiClient = apiClient
         self.errorReporter = errorReporter
+        self.outbox = outbox
         self.maxConcurrentTurnWatches = max(0, maxConcurrentTurnWatches)
+        outbox?.observeDeliveries(owner: self) { [weak self] delivery in
+            self?.queuedSendDelivered(delivery)
+        }
     }
 
     deinit {
@@ -207,9 +214,14 @@ final class HomeThreadsStore {
 
     /// A Home send's start: the user stays in Home, where the thread's card
     /// shows the question and then its answer. The opening turn is watched to
-    /// its end, so the card is read again then. A failure goes to Home's
-    /// alert, since no sheet is showing by then.
+    /// its end, so the card is read again then. Without a connection the start
+    /// waits in the outbox, which counts as sent. Any other failure goes to
+    /// Home's alert, since no sheet is showing by then.
     func startThreadInHome(_ start: HomeThreadStart) async -> Bool {
+        if let outbox, outbox.shouldQueue(conversationID: nil) {
+            outbox.enqueue(.homeThread(start))
+            return true
+        }
         let started: ChatStartThreadResult
         do {
             started = try await apiClient.startHomeThread(start)
@@ -217,23 +229,50 @@ final class HomeThreadsStore {
             guard !Self.isCancellation(error) else {
                 return false
             }
+            if let outbox, SendOutbox.isConnectivityFailure(error) {
+                outbox.enqueue(.homeThread(start))
+                return true
+            }
             errorReporter.report(error, component: "Chat.startThread")
             actionFailure = ThreadActionFailure(title: "Couldn’t Start Thread", message: error.localizedDescription)
             return false
         }
+        await showStartedThread(started)
+        return true
+    }
+
+    private func showStartedThread(_ started: ChatStartThreadResult) async {
         insertOrReplace(started.thread)
         if let turn = started.turn, !turn.alreadyComplete {
             watchTurnEnd(conversationID: started.thread.conversationID, turnID: turn.turnID, firstSeq: turn.firstSeq)
         }
         await homeModel?.mergeNewHistory()
         await refreshThreads()
-        return true
+    }
+
+    private func queuedSendDelivered(_ delivery: SendOutbox.Delivery) {
+        switch delivery {
+        case let .homeThread(started):
+            Task { [weak self] in await self?.showStartedThread(started) }
+        case let .turn(sent, turn):
+            // A conversation open over Home follows its own turn.
+            if !turn.alreadyComplete, thread(conversationID: sent.conversationID) != nil,
+               pushedModel?.conversationID != sent.conversationID
+            {
+                watchTurnEnd(conversationID: sent.conversationID, turnID: sent.turnID, firstSeq: turn.firstSeq)
+            }
+            Task { [weak self] in await self?.refreshThreads() }
+        }
     }
 
     /// Home's Reply on an answered quick question: the message goes to its
-    /// thread as the thread's next turn, and the user stays in Home. A failure
-    /// goes to Home's alert.
+    /// thread as the thread's next turn, and the user stays in Home. Without a
+    /// connection it waits in the outbox; any other failure goes to Home's alert.
     func reply(_ reply: HomeThreadReply) async -> Bool {
+        if let outbox, outbox.shouldQueue(conversationID: reply.conversationID) {
+            outbox.enqueue(.turn(reply))
+            return true
+        }
         let turn: ChatTurnStart
         do {
             turn = try await apiClient.startTurn(
@@ -253,6 +292,10 @@ final class HomeThreadsStore {
         } catch {
             guard !Self.isCancellation(error) else {
                 return false
+            }
+            if let outbox, SendOutbox.isConnectivityFailure(error) {
+                outbox.enqueue(.turn(reply))
+                return true
             }
             errorReporter.report(error, component: "Chat.replyInThread")
             actionFailure = ThreadActionFailure(title: "Couldn’t Send Reply", message: error.localizedDescription)

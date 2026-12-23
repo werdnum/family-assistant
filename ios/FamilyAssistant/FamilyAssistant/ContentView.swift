@@ -91,6 +91,7 @@ struct ContentView: View {
     }
 
     private func logout() {
+        SendOutbox.shared.clear()
         Task {
             await notificationManager.disableNotifications(authManager: authManager)
             await authManager.logout()

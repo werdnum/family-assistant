@@ -639,13 +639,11 @@ struct ThreadStartOptions: Equatable {
     }
 }
 
-/// What a thread is started with. Whoever offers the start keeps one for the
-/// attempt, so a retry sends the same `turnID`: the server then returns the
-/// thread a timed-out attempt already started instead of starting a second.
 /// A reply sent from Home to an answered quick question, as the next turn of
 /// its thread. Retried under the same turn id, so the server finds the turn
-/// an earlier attempt already started.
-struct HomeThreadReply: Equatable {
+/// an earlier attempt already started. The outbox holds any conversation's
+/// waiting turn as one of these.
+struct HomeThreadReply: Codable, Equatable {
     let turnID: String
     let conversationID: String
     let profileID: String
@@ -654,7 +652,10 @@ struct HomeThreadReply: Equatable {
     var attachments: [ChatAttachment] = []
 }
 
-struct HomeThreadStart: Equatable {
+/// What a thread is started with. Whoever offers the start keeps one for the
+/// attempt, so a retry sends the same `turnID`: the server then returns the
+/// thread a timed-out attempt already started instead of starting a second.
+struct HomeThreadStart: Codable, Equatable {
     let turnID: String
     var profileID: String
     var prompt: String?

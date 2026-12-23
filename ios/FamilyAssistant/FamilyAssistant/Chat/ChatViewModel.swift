@@ -361,8 +361,48 @@ final class ChatViewModel {
         // completes, `selectConversation` hasn't adopted the thread's profile yet,
         // so a send would post under the previous profile and the backend would
         // filter this thread's history out of the turn's context.
-        return hasContent && attachmentsReady && !isLoadingMessages && !awaitsConversationMetadata
-            && !isSubmittingDraft
+        let conversationReady = sendsWithoutHomeLoaded || (!isLoadingMessages && !awaitsConversationMetadata)
+        return hasContent && attachmentsReady && conversationReady && !isSubmittingDraft
+    }
+
+    /// Home could not be loaded, as when the app is opened offline. A send from
+    /// Home starts a thread on a profile of its own, so it needs nothing the
+    /// load would have told us.
+    private var sendsWithoutHomeLoaded: Bool {
+        role == .home && startHomeThread != nil && conversationMetadataLoadFailed
+    }
+
+    /// Messages waiting for a connection, for the strip above the composer: a
+    /// pushed conversation shows its own, and the chat root shows them all, so
+    /// none waits out of sight.
+    var queuedSends: [QueuedSend] {
+        guard let outbox else {
+            return []
+        }
+        return role == .pushed
+            ? outbox.entries.filter { $0.conversationID == conversationID }
+            : outbox.entries
+    }
+
+    /// A queued message got through. Its turn runs on the server like one
+    /// started on another device, so show it the same way.
+    private func queuedSendDelivered(_ delivery: SendOutbox.Delivery) {
+        guard case let .turn(sent, _) = delivery, isScreenVisible else {
+            return
+        }
+        if sent.conversationID == conversationID {
+            if opensGeneratedLaunchDraft {
+                // The conversation exists on the server from here.
+                opensGeneratedLaunchDraft = false
+                persistConversationID()
+                startLiveEvents(reason: .newConversation)
+            }
+        } else if role != .standalone {
+            return
+        }
+        Task { [weak self] in
+            await self?.targetedRefresh(conversationID: sent.conversationID)
+        }
     }
 
     /// Owner-side share controls mirror the web app and appear only after this
@@ -393,6 +433,9 @@ final class ChatViewModel {
     @ObservationIgnored private var confirmedFeedbackByTurnID: [String: ChatTurnRating?] = [:]
     // Injectable so tests can observe the diagnostic breadcrumbs emitted on a
     // stream drop without going through the shared singleton.
+    /// Where a send without a working connection waits. Nil leaves such a send
+    /// failed in place with Retry.
+    @ObservationIgnored let outbox: SendOutbox?
     @ObservationIgnored private let errorReporter: ErrorReporter
     @ObservationIgnored private let syncBreadcrumb: ChatSyncBreadcrumb
     // Diagnostic logger for the SSE streaming paths. Pairs with the
@@ -741,8 +784,10 @@ final class ChatViewModel {
         errorReporter: ErrorReporter = .shared,
         pathMonitor: PathMonitoring? = nil,
         pushGapTracker: PushGapTracker = .shared,
-        lostStartRetries: Int = 2
+        lostStartRetries: Int = 2,
+        outbox: SendOutbox? = nil
     ) {
+        self.outbox = outbox
         self.pushGapTracker = pushGapTracker
         self.lostStartRetries = lostStartRetries
         self.role = role
@@ -877,6 +922,9 @@ final class ChatViewModel {
     private func activateSync() {
         guard authObserverToken == nil else { return }
         syncCoordinator.start()
+        outbox?.observeDeliveries(owner: self) { [weak self] delivery in
+            self?.queuedSendDelivered(delivery)
+        }
         // Bridge auth transitions into the coordinator so a token refresh surfaces
         // as `.syncing`-adjacent degraded state and a rejection surfaces as the
         // dedicated `.authRequired` presentation — never the generic error modal.
@@ -3249,6 +3297,23 @@ final class ChatViewModel {
             reportSteerDegradedToSend(reason: "no_local_running_turn")
         }
 
+        if let outbox, outbox.shouldQueue(conversationID: id) {
+            outbox.enqueue(.turn(HomeThreadReply(
+                turnID: UUID().uuidString,
+                conversationID: id,
+                profileID: selectedProfileID,
+                prompt: prompt,
+                modelTier: isRouted ? nil : modelTierForSend(),
+                attachments: submittedDraftAttachments.filter { $0.uploadState == .uploaded }
+            )))
+            if !isRouted {
+                draftText = ""
+                cleanupTemporaryImports(for: draftAttachments)
+                draftAttachments = []
+            }
+            return true
+        }
+
         cancelStream()
 
         let turnID = UUID().uuidString
@@ -3997,6 +4062,7 @@ final class ChatViewModel {
             // suspend-aware `finishStreaming` below — the `ActiveTurnSession`
             // survives. Bail before any user-cancel side effect.
             if isSuspendCancelled(streamToken) {
+                queueIfUnconfirmed(session, startSucceeded: startSucceeded)
                 finishStreaming(streamToken)
                 return
             }
@@ -4019,10 +4085,12 @@ final class ChatViewModel {
             // (preserve the turn for foreground reattach) with no user-cancel side
             // effects — no rollback, no error modal, no "failed" bubble.
             if isSuspendCancelled(streamToken) {
+                queueIfUnconfirmed(session, startSucceeded: startSucceeded)
                 finishStreaming(streamToken)
                 return
             }
-            if !(await cancelStopQueuedBeforeRegistration(for: turnID)) {
+            let stopRequested = await cancelStopQueuedBeforeRegistration(for: turnID)
+            if !stopRequested {
                 recoverPendingSteersAsDraft(for: turnID)
             }
             // Reaching here means starting the turn failed even after asking again.
@@ -4037,6 +4105,17 @@ final class ChatViewModel {
                 rollbackOptimisticSummaryIfUnowned(
                     conversationID: id, turnID: turnID, to: previousSummary
                 )
+            }
+            // Without a connection the message waits in the outbox under the same
+            // turn id instead of failing, unless the user has since stopped it.
+            if !startSucceeded, !stopRequested, !Task.isCancelled, currentStreamToken == streamToken,
+               let outbox, SendOutbox.isConnectivityFailure(error)
+            {
+                removeLocalAssistantPlaceholder(assistantMessageID)
+                messages.removeAll { $0.id.hasPrefix("local_user_") && $0.turnID == turnID }
+                outbox.enqueue(.turn(session.queuedTurn))
+                finishStreaming(streamToken)
+                return
             }
             // A terminal auth failure on turn-start has already latched
             // `authRequired`; `presentInlineSendFailure` suppresses its inline retry,
@@ -4054,6 +4133,16 @@ final class ChatViewModel {
             )
         }
         finishStreaming(streamToken)
+    }
+
+    /// The app left the screen before the server confirmed the turn, so it may
+    /// never have arrived. Leave it with the outbox: a repeat under the same id
+    /// is harmless if it did.
+    private func queueIfUnconfirmed(_ session: ActiveTurnSession, startSucceeded: Bool) {
+        guard !startSucceeded, stopAfterRegistrationByTurnID[session.turnID] == nil else {
+            return
+        }
+        outbox?.enqueue(.turn(session.queuedTurn))
     }
 
     /// The HTTP status of a subscription-`.failed` outcome that must route to the

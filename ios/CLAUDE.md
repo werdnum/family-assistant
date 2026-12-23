@@ -51,6 +51,7 @@ wrote them; two models following one thread show up as two `model_id` values.
 
 - `Chat.modelLifecycle`: a model was created or released, or its screen was shown or hidden.
 - `Chat.sendStep`: each stage of a send, from the preflight to the server accepting the turn.
+- `Chat.sendOutbox`: a message was queued for lack of a connection, or a queued one was delivered.
 - `Chat.requestTiming`: where a request's time went, including how long it waited for a connection.
 - `Chat.stateAnomaly`: the client saw a state that should not happen.
 

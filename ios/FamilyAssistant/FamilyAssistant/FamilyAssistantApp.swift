@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct FamilyAssistantApp: App {
@@ -31,6 +32,13 @@ struct FamilyAssistantApp: App {
             }
         )
         ErrorReporter.shared.installGlobalHandlers()
+        #if DEBUG
+        if !UITestConfiguration.isHostingUnitTests {
+            SendOutbox.shared.start(authManager: authManager)
+        }
+        #else
+        SendOutbox.shared.start(authManager: authManager)
+        #endif
 
         // Siri's start-call intent is delivered before any scene connects, and
         // on a background launch from a locked phone no scene connects at all,
@@ -89,6 +97,9 @@ struct FamilyAssistantApp: App {
                 appDelegate.notificationManager = notificationManager
                 notificationManager.bind(authManager: authManager)
                 donateAssistantCallHandle()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                SendOutbox.shared.flushNow()
             }
             .onChange(of: authManager.watchPairingIdentity) {
                 watchAuthentication.publishPhoneState()
