@@ -2271,6 +2271,105 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertEqual(model.draftText, "")
     }
 
+    func testSendAsThreadClearsComposerImmediatelyBeforeRequestSettles() async throws {
+        let model = try await makeHomeModelWithProfiles()
+        model.draftText = "Is the bin out?"
+        model.draftAttachments = [uploadedAttachment()]
+        var textWhileInFlight: String?
+        var attachmentsWhileInFlight: [ChatAttachment]?
+
+        await model.sendDraftAsThread(profileID: "research") { _ in
+            textWhileInFlight = model.draftText
+            attachmentsWhileInFlight = model.draftAttachments
+            return true
+        }
+
+        XCTAssertEqual(textWhileInFlight, "")
+        XCTAssertEqual(attachmentsWhileInFlight, [])
+        XCTAssertEqual(model.draftText, "")
+        XCTAssertTrue(model.draftAttachments.isEmpty)
+    }
+
+    func testSendAsReplyClearsComposerImmediatelyBeforeRequestSettles() async throws {
+        let model = try await makeHomeModelWithProfiles()
+        var target = thread("t-q", .waiting)
+        target.isOneShot = true
+        model.startHomeReply(to: target)
+        model.draftText = "And the recycling?"
+        model.draftAttachments = [uploadedAttachment()]
+        var textWhileInFlight: String?
+        var attachmentsWhileInFlight: [ChatAttachment]?
+        var replyTargetWhileInFlight: ChatThreadSummary?
+
+        await model.sendDraftAsReply(to: target) { _ in
+            textWhileInFlight = model.draftText
+            attachmentsWhileInFlight = model.draftAttachments
+            replyTargetWhileInFlight = model.homeReplyTarget
+            return true
+        }
+
+        XCTAssertEqual(textWhileInFlight, "")
+        XCTAssertEqual(attachmentsWhileInFlight, [])
+        XCTAssertNil(replyTargetWhileInFlight)
+        XCTAssertEqual(model.draftText, "")
+        XCTAssertNil(model.homeReplyTarget)
+    }
+
+    func testSendAsThreadPreservesTextTypedWhileSendIsInFlight() async throws {
+        let model = try await makeHomeModelWithProfiles()
+        model.draftText = "First message"
+
+        await model.sendDraftAsThread(profileID: "research") { _ in
+            XCTAssertEqual(model.draftText, "")
+            model.draftText = "Next message"
+            return true
+        }
+
+        XCTAssertEqual(model.draftText, "Next message")
+
+        model.draftText = "Failed message"
+        await model.sendDraftAsThread(profileID: "research") { _ in
+            model.draftText = "Keep typing"
+            return false
+        }
+
+        XCTAssertTrue(model.draftText.contains("Keep typing"))
+        XCTAssertTrue(model.draftText.contains("Failed message"))
+    }
+
+    func testStartThreadInHomeReturnsBeforeTrailingHistoryAndThreadRefreshComplete() async throws {
+        let refreshEntered = expectation(description: "GET /home/threads entered")
+        let releaseRefresh = DispatchSemaphore(value: 0)
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "POST", path == "/api/v1/chat/home/threads" {
+                return .json("""
+                {"thread":\(self.threadJSON(id: "t-fast", state: "working")),
+                 "turn":{"turn_id":"turn-fast","conversation_id":"t-fast","first_seq":1,"already_complete":true}}
+                """)
+            }
+            if path == "/api/v1/chat/home/threads" {
+                refreshEntered.fulfill()
+                _ = releaseRefresh.wait(timeout: .now() + 5)
+                return .json("""
+                {"home_conversation_id":"home","threads":[\(self.threadJSON(id: "t-fast", state: "working"))]}
+                """)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+        let store = makeStore()
+
+        let started = await store.startThreadInHome(
+            HomeThreadStart(turnID: "turn-fast", profileID: "research", prompt: "Fast clear")
+        )
+
+        XCTAssertTrue(started)
+        XCTAssertNotNil(store.thread(conversationID: "t-fast"))
+        await fulfillment(of: [refreshEntered], timeout: 5)
+        releaseRefresh.signal()
+        try await waitUntil { !store.threads.isEmpty }
+    }
+
     func testAnAttachmentSentAloneInHomeAsksForAMessageAndStaysInTheComposer() async throws {
         let model = try await makeHomeModelWithProfiles()
         var starts: [HomeThreadStart] = []

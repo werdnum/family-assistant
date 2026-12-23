@@ -10662,6 +10662,49 @@ final class ChatViewModelTests: XCTestCase {
         )
     }
 
+    func testComposerTextViewClearsImmediatelyEvenWithActiveMarkedText() throws {
+        let model = makeViewModel(conversationID: "web_conv_composer_marked")
+        let host = UIHostingController(rootView: ChatComposerView(viewModel: model))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 240))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func flushLayout() {
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+
+        func findComposerTextView(in view: UIView) -> ComposerTextView? {
+            if let tv = view as? ComposerTextView { return tv }
+            for subview in view.subviews {
+                if let found = findComposerTextView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        flushLayout()
+        let textView = try XCTUnwrap(findComposerTextView(in: host.view))
+        textView.setMarkedText("hello", selectedRange: NSRange(location: 5, length: 0))
+        model.draftText = "hello"
+        flushLayout()
+        XCTAssertNotNil(textView.markedTextRange)
+        XCTAssertEqual(textView.text, "hello")
+
+        model.draftText = ""
+        flushLayout()
+
+        XCTAssertEqual(textView.text, "")
+        XCTAssertNil(textView.markedTextRange)
+    }
+
     func testCapturedImageEncodesAsSupportedJPEG() throws {
         let captured = try CapturedChatImage(image: solidImage(size: CGSize(width: 4, height: 4)))
 

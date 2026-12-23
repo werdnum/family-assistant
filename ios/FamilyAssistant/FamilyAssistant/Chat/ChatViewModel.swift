@@ -3047,10 +3047,9 @@ final class ChatViewModel {
         homeReplyTarget = nil
     }
 
-    /// Send the composer's message to `target`'s thread as its next turn. On
-    /// success the composer is cleared, unless it was edited meanwhile, and
-    /// the next send asks something new; on failure it is kept, and
-    /// `sendReply` reports why.
+    /// Send the composer's message to `target`'s thread as its next turn. The
+    /// composer is cleared immediately on send; on failure it is restored
+    /// (unless the user already edited it) and `sendReply` reports why.
     func sendDraftAsReply(
         to target: ChatThreadSummary,
         using sendReply: @MainActor (HomeThreadReply) async -> Bool
@@ -3068,23 +3067,24 @@ final class ChatViewModel {
                 submittingDraftConversationID = nil
             }
         }
-        guard await sendReply(reply) else {
-            return
-        }
-        pendingReply = nil
+        draftText = ""
+        draftAttachments = []
         if homeReplyTarget?.conversationID == target.conversationID {
             homeReplyTarget = nil
         }
+        guard await sendReply(reply) else {
+            restoreDraftAfterFailedHomeSend(draft)
+            if homeReplyTarget == nil {
+                homeReplyTarget = target
+            }
+            return
+        }
+        pendingReply = nil
+        cleanupTemporaryImports(for: draft.attachments)
         // Home's choice was for the message just sent.
         if modelTierChoice == submittedTierChoice {
             modelTierChoice = nil
         }
-        guard currentDraft == draft else {
-            return
-        }
-        draftText = ""
-        cleanupTemporaryImports(for: draftAttachments)
-        draftAttachments = []
     }
 
     private func homeReply(for draft: ChatDraft, to target: ChatThreadSummary) -> HomeThreadReply {
@@ -3135,7 +3135,8 @@ final class ChatViewModel {
     }
 
     /// As above, at `modelTier` (nil for the profile's default), which the
-    /// user chose beside the profile.
+    /// user chose beside the profile. The composer is cleared immediately on
+    /// send; on failure it is restored so the user can retry.
     func sendDraftAsThread(
         profileID: String,
         modelTier: String?,
@@ -3154,21 +3155,41 @@ final class ChatViewModel {
                 submittingDraftConversationID = nil
             }
         }
+        // Clear the composer immediately on send; keep temporary attachment
+        // imports until the server accepts the thread so a failure can restore them.
+        draftText = ""
+        draftAttachments = []
         guard await startThread(start) else {
+            restoreDraftAfterFailedHomeSend(draft)
             return
         }
         pendingThreadSend = nil
+        cleanupTemporaryImports(for: draft.attachments)
         // Home's choice was for the message just sent. One made since is for
         // the next message, and stays.
         if modelTierChoice == submittedTierChoice {
             modelTierChoice = nil
         }
-        guard currentDraft == draft else {
+    }
+
+    private func restoreDraftAfterFailedHomeSend(_ draft: ChatDraft) {
+        if draftText.isEmpty && draftAttachments.isEmpty {
+            draftText = draft.text
+            draftAttachments = draft.attachments
             return
         }
-        draftText = ""
-        cleanupTemporaryImports(for: draftAttachments)
-        draftAttachments = []
+        if !draft.text.isEmpty {
+            if draftText.isEmpty {
+                draftText = draft.text
+            } else {
+                appendPromptToDraft(draft.text)
+            }
+        }
+        if !draft.attachments.isEmpty {
+            let existingIDs = Set(draftAttachments.map(\.id))
+            let missing = draft.attachments.filter { !existingIDs.contains($0.id) }
+            draftAttachments = missing + draftAttachments
+        }
     }
 
     /// The tier a send-as-thread of the composer's contents to `profileID`
