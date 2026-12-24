@@ -19,12 +19,13 @@ This file provides guidance for working with GitHub Actions workflows.
   instead of only the PR's merge with its stack parent.
 - **`alembic-heads.yml`**: reports the required `alembic-heads` commit status, which says whether
   each open PR merged with `main` leaves exactly one alembic head
-  (`scripts/check_alembic_heads.py`). Fresh same-repo and Dependabot PRs are reported immediately by
-  the `report-alembic-heads` job in `ci-with-devcontainer.yml` (which checks out `main` and narrows
-  `statuses: write` to that job so PR code never runs with it); `alembic-heads.yml` runs on every
-  push to `main` (failing open migration PRs when a competing migration lands), on a 15-minute
-  `schedule` (`--missing`) to backfill fork PRs without duplicating statuses, and on manual dispatch
-  (`--all`). Every run checks out `main` and parses migrations with `ast`.
+  (`scripts/check_alembic_heads.py`). It triggers on `pull_request_target` (covering same-repo,
+  Dependabot, and fork PRs immediately under repository Actions event policy `20432`, which allows
+  `pull_request_target`, `push`, and `workflow_dispatch` on this file), on every push to `main`
+  (failing open migration PRs when a competing migration lands), and on manual dispatch (`--all`).
+  Every run checks out `main` and never executes PR code: the script reads migrations as git objects
+  and parses them with `ast`. (`ci-with-devcontainer.yml` still carries the transitional
+  `report-alembic-heads` job until this `pull_request_target` workflow is active on `main`.)
 - **`build-containers.yml`**: builds and pushes the application and devcontainer images.
 - **`ios-tests.yml`**: iOS app tests (`workflow_call` / `workflow_dispatch`).
 - **`auto-request-review.yml`**: requests reviewers when a PR is opened or marked ready.
