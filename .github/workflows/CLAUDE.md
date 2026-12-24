@@ -24,8 +24,7 @@ This file provides guidance for working with GitHub Actions workflows.
   `pull_request_target`, `push`, and `workflow_dispatch` on this file), on every push to `main`
   (failing open migration PRs when a competing migration lands), and on manual dispatch (`--all`).
   Every run checks out `main` and never executes PR code: the script reads migrations as git objects
-  and parses them with `ast`. (`ci-with-devcontainer.yml` still carries the transitional
-  `report-alembic-heads` job until this `pull_request_target` workflow is active on `main`.)
+  and parses them with `ast`.
 - **`build-containers.yml`**: builds and pushes the application and devcontainer images.
 - **`ios-tests.yml`**: iOS app tests (`workflow_call` / `workflow_dispatch`).
 - **`auto-request-review.yml`**: requests reviewers when a PR is opened or marked ready.
