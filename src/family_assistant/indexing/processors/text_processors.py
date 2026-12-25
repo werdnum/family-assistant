@@ -37,9 +37,11 @@ class TextChunker(ContentProcessor):
         separators: Sequence[str] | None = None,
         embedding_type_prefix_map: dict[str, str] | None = None,  # Added
     ) -> None:
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
-        if 0 < chunk_size <= chunk_overlap:  # Ensure overlap is less than chunk size
+        if chunk_size <= chunk_overlap:  # Ensure overlap is less than chunk size
             logger.warning(
                 f"Chunk overlap ({chunk_overlap}) is >= chunk size ({chunk_size}). Setting overlap to {chunk_size // 2}."
             )
@@ -157,19 +159,20 @@ class TextChunker(ContentProcessor):
                     k: v for k, v in item.metadata.items() if k != "chunk_index_offset"
                 }
                 for i, chunk_text in enumerate(chunks):
-                    new_metadata: ChunkMetadata = {
+                    computed_metadata: ChunkMetadata = {
                         "chunk_index": chunk_index_offset + i,
                         "original_embedding_type": item.embedding_type,
                         "original_content_length": len(item.content),
                         "chunk_content_length": len(chunk_text),
                     }
-                    new_metadata.update(inherited_metadata)  # type: ignore
                     chunk_item = IndexableContent(
                         embedding_type=output_embedding_type,
                         source_processor=self.name,
                         content=chunk_text,
                         mime_type=item.mime_type,
-                        metadata=new_metadata,
+                        # An inherited chunk_index describes the parent item, so
+                        # the values computed for this chunk win.
+                        metadata={**inherited_metadata, **computed_metadata},
                     )
                     output_items.append(chunk_item)
                 logger.debug(
