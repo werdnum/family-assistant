@@ -288,4 +288,105 @@ final class SSEParserTests: XCTestCase {
         XCTAssertEqual(decoded.toolResult, largePayload)
         XCTAssertLessThan(elapsed, 1.0, "64 KiB incremental SSE framing should be O(N) and sub-second")
     }
+
+    func testOutOfRangeAndFractionalSeqDoNotTrapOrTruncate() {
+        let parser = SSEParser()
+        let raw = """
+        event: text
+        data: {"turn_id":"turn-1","content":"too-big","seq":1e30}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"too-small","seq":-1e30}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"above-int-max","seq":9223372036854775808}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"fractional","seq":7.5}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"negative-fractional","seq":-1.5}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"string-seq","seq":"7"}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"zero","seq":0}
+
+        event: turn_ended
+        data: {"turn_id":"turn-1","status":"complete","seq":12}
+
+        event: text
+        data: {"turn_id":"turn-1","content":"no-seq"}
+
+        """
+
+        let events = (parser.append(raw) + parser.flush()).map(parser.decode)
+
+        XCTAssertEqual(events.map(\.type), [.text, .text, .text, .text, .text, .text, .text, .turnEnded, .text])
+        XCTAssertEqual(
+            events.map(\.text),
+            ["too-big", "too-small", "above-int-max", "fractional", "negative-fractional", "string-seq", "zero", nil, "no-seq"]
+        )
+        XCTAssertEqual(events.map(\.seq), [nil, nil, nil, nil, nil, nil, 0, 12, nil])
+        XCTAssertEqual(events[7].status, "complete")
+    }
+
+    func testIgnoresCommentOnlyAndEmptyHeartbeatsWhilePreservingNamedFramesAndMultilineData() {
+        let chunks = [
+            "\r\n\r",
+            "\n: keep",
+            "alive\r\n\r",
+            "\n   \n\n",
+            "data:\n\n",
+            "id: 42\nretry: 5000\n\n",
+            "event:\n\n",
+            "event: heart",
+            "beat\n\n",
+            "event: connected\r\n\r\n",
+            ": comment before\nevent: stream_",
+            "dropped\ndata:\n\n",
+            "data: first line\ndata:",
+            "\ndata: third line\r\n\r\n",
+            ": inline comment\nevent: text\ndata: {\"turn_id\":\"t1\",\n",
+            "data: \"content\":\"ok\",\"seq\":3}\n\n",
+            ": trailing comment\n",
+        ]
+
+        let stringParser = SSEParser()
+        var stringRawEvents: [ServerSentEvent] = []
+        for chunk in chunks {
+            stringRawEvents.append(contentsOf: stringParser.append(chunk))
+        }
+        stringRawEvents.append(contentsOf: stringParser.flush())
+
+        let dataParser = SSEParser()
+        var dataRawEvents: [ServerSentEvent] = []
+        for chunk in chunks {
+            dataRawEvents.append(contentsOf: dataParser.append(Data(chunk.utf8)))
+        }
+        dataRawEvents.append(contentsOf: dataParser.flush())
+
+        let expectedRaw = [
+            ServerSentEvent(event: "heartbeat", data: ""),
+            ServerSentEvent(event: "connected", data: ""),
+            ServerSentEvent(event: "stream_dropped", data: ""),
+            ServerSentEvent(event: "message", data: "first line\n\nthird line"),
+            ServerSentEvent(event: "text", data: "{\"turn_id\":\"t1\",\n\"content\":\"ok\",\"seq\":3}"),
+        ]
+
+        XCTAssertEqual(stringRawEvents, expectedRaw)
+        XCTAssertEqual(dataRawEvents, expectedRaw)
+
+        let decodedNamedAndMultilineJSON = [
+            dataRawEvents[0],
+            dataRawEvents[1],
+            dataRawEvents[2],
+            dataRawEvents[4],
+        ].map(dataParser.decode)
+        XCTAssertEqual(decodedNamedAndMultilineJSON.map(\.type), [.heartbeat, .connected, .streamDropped, .text])
+        XCTAssertEqual(decodedNamedAndMultilineJSON[3].turnID, "t1")
+        XCTAssertEqual(decodedNamedAndMultilineJSON[3].text, "ok")
+        XCTAssertEqual(decodedNamedAndMultilineJSON[3].seq, 3)
+    }
 }

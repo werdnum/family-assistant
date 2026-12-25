@@ -220,7 +220,7 @@ final class SSEParser {
         }
 
         currentTurnID = payload["turn_id"]?.stringValue
-        currentSeq = payload["seq"]?.doubleValue.map { Int($0) }
+        currentSeq = payload["seq"]?.doubleValue.flatMap { Int(exactly: $0) }
 
         // Dispatch on the SSE event-name first. A named lifecycle/control frame
         // (e.g. `turn_ended`) is authoritative even when its payload carries a
@@ -343,7 +343,7 @@ final class SSEParser {
     }
 
     private func parse(_ rawEvent: String) -> ServerSentEvent? {
-        var event = "message"
+        var explicitEvent: String?
         var dataLines: [String] = []
 
         for rawLine in rawEvent.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -352,16 +352,18 @@ final class SSEParser {
                 continue
             }
             if line.hasPrefix("event:") {
-                event = String(line.dropFirst("event:".count)).trimmingCharacters(in: .whitespaces)
+                explicitEvent = String(line.dropFirst("event:".count)).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("data:") {
                 dataLines.append(String(line.dropFirst("data:".count)).trimmingCharacters(in: .whitespaces))
             }
         }
 
-        guard !event.isEmpty || !dataLines.isEmpty else {
+        let eventName = explicitEvent.flatMap { $0.isEmpty ? nil : $0 }
+        let data = dataLines.joined(separator: "\n")
+        guard eventName != nil || !data.isEmpty else {
             return nil
         }
-        return ServerSentEvent(event: event, data: dataLines.joined(separator: "\n"))
+        return ServerSentEvent(event: eventName ?? "message", data: data)
     }
 
     private func decodeToolCall(from value: JSONValue?) -> ChatBackendToolCall? {
