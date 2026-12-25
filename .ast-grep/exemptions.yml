@@ -35,7 +35,6 @@ exemptions:
   - rule: no-asyncio-sleep-in-tests
     files:
       - tests/mocks/mock_llm.py
-      - tests/integration/llm/streaming_mocks.py
     reason: |
       Mock implementations intentionally simulate realistic delays and streaming
       behavior. The rule targets flaky test waits, not deliberate timing simulation.
