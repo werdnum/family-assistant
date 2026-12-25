@@ -25,32 +25,53 @@ final class VoiceDiagnosticRecorder: @unchecked Sendable {
 /// `finish()`, `fail(_:)`, and `close()` on `@MainActor`. All state, buffered
 /// frames, and waiter handoffs are synchronized under `lock`.
 final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
-    private struct State {
-        var sentFrames: [String] = []
-        var didClose = false
-        var buffered: [Result<Data?, Error>] = []
-        var receiveWaiters: [(id: UInt64, continuation: CheckedContinuation<Data?, Error>)] = []
-        var cancelledReceiveIDs: Set<UInt64> = []
-        var suspendSend = false
-        var onSendSuspended: (@Sendable () -> Void)?
-        var onBeforeRegisterSendWaiter: (@Sendable () -> Void)?
-        var onBeforeRegisterReceiveWaiter: (@Sendable () -> Void)?
-        var onReceiveWaiterRegistered: (@Sendable () -> Void)?
-        var sendWaiters: [(id: UInt64, continuation: CheckedContinuation<Void, Error>)] = []
-        var cancelledSendIDs: Set<UInt64> = []
-        var nextWaiterID: UInt64 = 0
+    private struct WaiterQueue<Output> {
+        private var waiters: [(id: UInt64, continuation: CheckedContinuation<Output, Error>)] = []
+        private var cancelledIDs: Set<UInt64> = []
 
-        static func cancelWaiter<T>(
-            id: UInt64,
-            in waiters: inout [(id: UInt64, continuation: CheckedContinuation<T, Error>)],
-            cancelledIDs: inout Set<UInt64>
-        ) -> CheckedContinuation<T, Error>? {
+        mutating func register(id: UInt64, continuation: CheckedContinuation<Output, Error>) {
+            waiters.append((id: id, continuation: continuation))
+        }
+
+        mutating func popFirst() -> CheckedContinuation<Output, Error>? {
+            waiters.isEmpty ? nil : waiters.removeFirst().continuation
+        }
+
+        mutating func consumeCancellation(id: UInt64) -> Bool {
+            cancelledIDs.remove(id) != nil
+        }
+
+        mutating func cancel(id: UInt64) -> CheckedContinuation<Output, Error>? {
             if let index = waiters.firstIndex(where: { $0.id == id }) {
                 return waiters.remove(at: index).continuation
             }
             cancelledIDs.insert(id)
             return nil
         }
+
+        mutating func clearCancellation(id: UInt64) {
+            cancelledIDs.remove(id)
+        }
+
+        mutating func drainAll() -> [CheckedContinuation<Output, Error>] {
+            let continuations = waiters.map(\.continuation)
+            waiters.removeAll()
+            return continuations
+        }
+    }
+
+    private struct State {
+        var sentFrames: [String] = []
+        var didClose = false
+        var buffered: [Result<Data?, Error>] = []
+        var receives = WaiterQueue<Data?>()
+        var sends = WaiterQueue<Void>()
+        var suspendSend = false
+        var onSendSuspended: (@Sendable () -> Void)?
+        var onBeforeRegisterSendWaiter: (@Sendable () -> Void)?
+        var onBeforeRegisterReceiveWaiter: (@Sendable () -> Void)?
+        var onReceiveWaiterRegistered: (@Sendable () -> Void)?
+        var nextWaiterID: UInt64 = 0
     }
 
     private let lock = NSLock()
@@ -115,7 +136,7 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
             return
         case let .suspend(id, beforeRegister):
             defer {
-                lock.withLock { _ = state.cancelledSendIDs.remove(id) }
+                lock.withLock { state.sends.clearCancellation(id: id) }
             }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -125,10 +146,10 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
                         case suspended((@Sendable () -> Void)?)
                     }
                     let outcome: RegistrationOutcome = lock.withLock {
-                        if state.didClose || state.cancelledSendIDs.remove(id) != nil || Task.isCancelled {
+                        if state.didClose || state.sends.consumeCancellation(id: id) || Task.isCancelled {
                             return .cancelImmediately
                         }
-                        state.sendWaiters.append((id: id, continuation: continuation))
+                        state.sends.register(id: id, continuation: continuation)
                         return .suspended(state.onSendSuspended)
                     }
                     switch outcome {
@@ -139,9 +160,7 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
                     }
                 }
             } onCancel: {
-                let continuation = lock.withLock {
-                    State.cancelWaiter(id: id, in: &state.sendWaiters, cancelledIDs: &state.cancelledSendIDs)
-                }
+                let continuation = lock.withLock { state.sends.cancel(id: id) }
                 continuation?.resume(throwing: CancellationError())
             }
         }
@@ -153,7 +172,7 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
             return (state.nextWaiterID, state.onBeforeRegisterReceiveWaiter)
         }
         defer {
-            lock.withLock { _ = state.cancelledReceiveIDs.remove(id) }
+            lock.withLock { state.receives.clearCancellation(id: id) }
         }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
@@ -163,13 +182,13 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
                     case parked((@Sendable () -> Void)?)
                 }
                 let outcome: RegistrationOutcome = lock.withLock {
-                    if state.didClose || state.cancelledReceiveIDs.remove(id) != nil || Task.isCancelled {
+                    if state.didClose || state.receives.consumeCancellation(id: id) || Task.isCancelled {
                         return .resume(.failure(CancellationError()))
                     }
                     if !state.buffered.isEmpty {
                         return .resume(state.buffered.removeFirst())
                     }
-                    state.receiveWaiters.append((id: id, continuation: continuation))
+                    state.receives.register(id: id, continuation: continuation)
                     return .parked(state.onReceiveWaiterRegistered)
                 }
                 switch outcome {
@@ -180,9 +199,7 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
                 }
             }
         } onCancel: {
-            let continuation = lock.withLock {
-                State.cancelWaiter(id: id, in: &state.receiveWaiters, cancelledIDs: &state.cancelledReceiveIDs)
-            }
+            let continuation = lock.withLock { state.receives.cancel(id: id) }
             continuation?.resume(throwing: CancellationError())
         }
     }
@@ -191,11 +208,7 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
         let (receiveContinuations, sendContinuations) = lock.withLock {
             state.didClose = true
             state.buffered.removeAll()
-            let receives = state.receiveWaiters.map(\.continuation)
-            state.receiveWaiters.removeAll()
-            let sends = state.sendWaiters.map(\.continuation)
-            state.sendWaiters.removeAll()
-            return (receives, sends)
+            return (state.receives.drainAll(), state.sends.drainAll())
         }
         for continuation in receiveContinuations {
             continuation.resume(throwing: CancellationError())
@@ -224,8 +237,8 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
             if state.didClose {
                 return nil
             }
-            if !state.receiveWaiters.isEmpty {
-                return state.receiveWaiters.removeFirst().continuation
+            if let waiter = state.receives.popFirst() {
+                return waiter
             }
             state.buffered.append(result)
             return nil
