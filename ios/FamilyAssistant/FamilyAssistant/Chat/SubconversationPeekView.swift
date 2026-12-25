@@ -9,6 +9,27 @@ enum SubconversationPeekLoadState: Equatable {
 }
 
 @MainActor
+protocol SubconversationPeekClient {
+    func getSubconversationMessages(
+        conversationID: String,
+        subconversationID: String,
+        beforeID: Int?,
+        limit: Int
+    ) async throws -> ChatSubconversationMessagesResponse
+
+    func streamSubconversation(
+        conversationID: String,
+        subconversationID: String,
+        fromSeq: Int,
+        follow: Bool
+    ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error>
+
+    func downloadAttachment(path: String) async throws -> (Data, String?)
+}
+
+extension ChatAPIClient: SubconversationPeekClient {}
+
+@MainActor
 @Observable
 final class SubconversationPeekViewModel {
     private static let terminalStatuses: Set<String> = ["completed", "failed"]
@@ -36,7 +57,7 @@ final class SubconversationPeekViewModel {
     let browserLiveView: BrowserLiveViewController
 
     @ObservationIgnored private let authManager: AuthManager
-    @ObservationIgnored private let apiClient: ChatAPIClient
+    @ObservationIgnored private let apiClient: any SubconversationPeekClient
     @ObservationIgnored private let errorReporter: ErrorReporter
     @ObservationIgnored private let reconnectBaseDelaySeconds: Double
     @ObservationIgnored private var persistedRows: [ChatBackendMessage] = []
@@ -55,7 +76,7 @@ final class SubconversationPeekViewModel {
         subconversationID: String,
         seedDelegation: ChatPendingDelegation?,
         authManager: AuthManager,
-        apiClient: ChatAPIClient,
+        apiClient: any SubconversationPeekClient,
         modelTierLabels: [String: String] = [:],
         errorReporter: ErrorReporter = .shared,
         reconnectBaseDelaySeconds: Double = 1.0
@@ -131,6 +152,13 @@ final class SubconversationPeekViewModel {
         pollTask?.cancel()
         pollTask = nil
         isListening = false
+        needsSnapshotReconcile = false
+        let hadLiveBubble = liveMessage != nil || replayingTurnID != nil || isStreaming
+        clearLiveBubble()
+        replayingTurnID = nil
+        if hadLiveBubble {
+            rebuildMessages()
+        }
     }
 
     func refresh() async {
@@ -138,8 +166,12 @@ final class SubconversationPeekViewModel {
             let snapshot = try await apiClient.getSubconversationMessages(
                 conversationID: conversationID,
                 subconversationID: subconversationID,
+                beforeID: nil,
                 limit: Self.pageLimit
             )
+            if !shouldStayConnected(snapshot: snapshot) {
+                stop()
+            }
             apply(snapshot: snapshot)
             if !isListening && shouldStayConnected(snapshot: snapshot) {
                 start()
@@ -191,10 +223,11 @@ final class SubconversationPeekViewModel {
             snapshot = try await apiClient.getSubconversationMessages(
                 conversationID: conversationID,
                 subconversationID: subconversationID,
+                beforeID: nil,
                 limit: Self.pageLimit
             )
         } catch let ChatAPIError.server(statusCode, _, _) where statusCode == 404 {
-            guard generation == runGeneration else { return }
+            guard generation == runGeneration, !Task.isCancelled else { return }
             loadState = .unavailable
             return
         } catch {
@@ -205,9 +238,13 @@ final class SubconversationPeekViewModel {
         }
 
         guard generation == runGeneration, !Task.isCancelled else { return }
+        let runningTurn = snapshot.activeTurns.first { $0.status == "running" }
+        if runningTurn == nil {
+            clearLiveBubble()
+            replayingTurnID = nil
+        }
         apply(snapshot: snapshot)
 
-        let runningTurn = snapshot.activeTurns.first { $0.status == "running" }
         if !shouldStayConnected(snapshot: snapshot) {
             isListening = false
             return
@@ -236,6 +273,7 @@ final class SubconversationPeekViewModel {
                     let reconciled = try await apiClient.getSubconversationMessages(
                         conversationID: conversationID,
                         subconversationID: subconversationID,
+                        beforeID: nil,
                         limit: Self.pageLimit
                     )
                     guard generation == runGeneration, !Task.isCancelled else { return }
@@ -302,6 +340,7 @@ final class SubconversationPeekViewModel {
                     let refreshed = try await apiClient.getSubconversationMessages(
                         conversationID: conversationID,
                         subconversationID: subconversationID,
+                        beforeID: nil,
                         limit: Self.pageLimit
                     )
                     guard generation == runGeneration, !Task.isCancelled else { return }
@@ -313,6 +352,7 @@ final class SubconversationPeekViewModel {
                         break
                     }
                 } catch {
+                    guard generation == runGeneration, !Task.isCancelled else { return }
                     needsSnapshotReconcile = true
                 }
 
@@ -330,6 +370,7 @@ final class SubconversationPeekViewModel {
                 if let refreshed = try? await apiClient.getSubconversationMessages(
                     conversationID: conversationID,
                     subconversationID: subconversationID,
+                    beforeID: nil,
                     limit: Self.pageLimit
                 ) {
                     guard generation == runGeneration, !Task.isCancelled else { return }
@@ -340,6 +381,7 @@ final class SubconversationPeekViewModel {
                         break
                     }
                 } else {
+                    guard generation == runGeneration, !Task.isCancelled else { return }
                     needsSnapshotReconcile = true
                 }
                 nextFromSeq = -1
@@ -357,17 +399,21 @@ final class SubconversationPeekViewModel {
                             ownerEpoch: loopEpoch,
                             rejectedAccessToken: rejectedToken
                         )
+                        guard generation == runGeneration, !Task.isCancelled else { return }
                         continue
                     } catch AuthError.authRejected, AuthError.noCredentials {
+                        guard generation == runGeneration, !Task.isCancelled else { return }
                         authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
                         break
                     } catch {
+                        guard generation == runGeneration, !Task.isCancelled else { return }
                         // Transient refresh failure falls through to bounded backoff below.
                     }
                 } else if await authManager.sessionEndedAfterRejection(
                     ownerEpoch: loopEpoch,
                     rejectedAccessToken: rejectedToken
                 ) {
+                    guard generation == runGeneration, !Task.isCancelled else { return }
                     authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
                     break
                 }
@@ -506,15 +552,17 @@ final class SubconversationPeekViewModel {
                 let refreshed = try await apiClient.getSubconversationMessages(
                     conversationID: conversationID,
                     subconversationID: subconversationID,
+                    beforeID: nil,
                     limit: Self.pageLimit
                 )
-                guard generation == runGeneration else { return false }
+                guard generation == runGeneration, !Task.isCancelled else { return false }
                 clearLiveBubble()
                 replayingTurnID = nil
                 apply(snapshot: refreshed)
                 updateIdlePollTask(generation: generation)
                 return shouldStayConnected(snapshot: refreshed)
             } catch {
+                guard generation == runGeneration, !Task.isCancelled else { return false }
                 // Force bounded snapshot reconciliation instead of staying idle
                 // on a healthy follow stream with stale running state.
                 if var live = liveMessage {
@@ -532,13 +580,19 @@ final class SubconversationPeekViewModel {
                 let refreshed = try await apiClient.getSubconversationMessages(
                     conversationID: conversationID,
                     subconversationID: subconversationID,
+                    beforeID: nil,
                     limit: Self.pageLimit
                 )
-                guard generation == runGeneration else { return false }
+                guard generation == runGeneration, !Task.isCancelled else { return false }
+                if !shouldStayConnected(snapshot: refreshed) {
+                    clearLiveBubble()
+                    replayingTurnID = nil
+                }
                 apply(snapshot: refreshed)
                 updateIdlePollTask(generation: generation)
                 return shouldStayConnected(snapshot: refreshed)
             } catch {
+                guard generation == runGeneration, !Task.isCancelled else { return false }
                 needsSnapshotReconcile = true
                 return false
             }
@@ -635,9 +689,10 @@ final class SubconversationPeekViewModel {
                 if let refreshed = try? await self.apiClient.getSubconversationMessages(
                     conversationID: self.conversationID,
                     subconversationID: self.subconversationID,
+                    beforeID: nil,
                     limit: Self.pageLimit
                 ) {
-                    guard generation == self.runGeneration else { return }
+                    guard generation == self.runGeneration, !Task.isCancelled else { return }
                     self.apply(snapshot: refreshed)
                     if !self.shouldStayConnected(snapshot: refreshed) {
                         self.pollTask = nil
@@ -856,7 +911,7 @@ private struct SubconversationPeekScreen: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 viewModel.stop()
-            } else if newPhase == .active && !viewModel.isTerminal {
+            } else if newPhase == .active && (!viewModel.isTerminal || viewModel.loadState == .loading) {
                 viewModel.start()
             }
         }

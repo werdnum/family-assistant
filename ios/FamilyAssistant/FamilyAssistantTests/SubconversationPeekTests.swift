@@ -611,4 +611,441 @@ final class SubconversationPeekTests: XCTestCase {
         XCTAssertEqual(lock.withLock { streamAttempts }, 1)
         XCTAssertEqual(lock.withLock { refreshRequests }, 1)
     }
+
+    func testPeekBackgroundStopClearsLiveBubbleAndTerminalReturnShowsFinalMessageOnce() async throws {
+        let fake = FakeSubconversationPeekClient()
+        let stream1 = fake.enqueueStream()
+        let userRow = #"{"internal_id":10,"role":"user","content":"Diagnose schedule","timestamp":"2026-11-20T09:00:02Z","turn_id":"sub-turn-bg"}"#
+        let finalRow = #"{"internal_id":11,"role":"assistant","content":"The cron job is fixed.","timestamp":"2026-11-20T09:00:20Z","turn_id":"sub-turn-bg","processing_profile_id":"engineer"}"#
+
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-bg",
+            subconversationID: "sub-bg",
+            delegationStatus: "running",
+            activeTurnsJSON: #"[{"turn_id":"sub-turn-bg","started_at":"2026-11-20T09:00:02Z","first_seq":0,"latest_seq":0,"status":"running"}]"#,
+            messagesJSON: "[\(userRow)]"
+        )))
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-bg",
+            subconversationID: "sub-bg",
+            delegationStatus: "completed",
+            activeTurnsJSON: "[]",
+            messagesJSON: "[\(userRow),\(finalRow)]"
+        )))
+
+        let vm = makePeekViewModel(conversationID: "conv-bg", subconversationID: "sub-bg", client: fake)
+        vm.start()
+        defer {
+            vm.stop()
+            stream1.finish()
+        }
+
+        try await waitUntil { vm.isListening && vm.isStreaming }
+        stream1.yield(makeFakeEvent(type: .heartbeat))
+        try await waitUntil { vm.messages.count == 2 && vm.messages.last?.isLoading == true }
+
+        // Backgrounding stops listening and must clear the stale live/loading bubble.
+        vm.stop()
+        XCTAssertFalse(vm.isListening)
+        XCTAssertFalse(vm.isStreaming)
+        XCTAssertEqual(vm.messages.map(\.text), ["Diagnose schedule"])
+        XCTAssertTrue(vm.messages.allSatisfy { !$0.isLoading })
+
+        // Returning to foreground receives a terminal snapshot completed in the background.
+        vm.start()
+        try await waitUntil { vm.isTerminal && !vm.isListening }
+        XCTAssertEqual(vm.statusLabel, "Completed")
+        XCTAssertFalse(vm.isStreaming)
+        XCTAssertEqual(vm.messages.filter { $0.role == .assistant }.map(\.text), ["The cron job is fixed."])
+        XCTAssertTrue(vm.messages.allSatisfy { !$0.isLoading && $0.status == .complete })
+        XCTAssertEqual(fake.snapshotFetchCount, 2)
+    }
+
+    func testPeekBackgroundStopAndForegroundResumeContinuesRunningTurn() async throws {
+        let fake = FakeSubconversationPeekClient()
+        let stream1 = fake.enqueueStream()
+        let stream2 = fake.enqueueStream()
+        let userRow = #"{"internal_id":10,"role":"user","content":"Resume check","timestamp":"2026-11-20T09:00:02Z","turn_id":"sub-turn-resume"}"#
+        let finalRow = #"{"internal_id":11,"role":"assistant","content":"Final resumed text.","timestamp":"2026-11-20T09:00:20Z","turn_id":"sub-turn-resume","processing_profile_id":"engineer"}"#
+        let runningSnapshot = try makeSnapshot(
+            conversationID: "conv-resume",
+            subconversationID: "sub-resume",
+            delegationStatus: "running",
+            activeTurnsJSON: #"[{"turn_id":"sub-turn-resume","started_at":"2026-11-20T09:00:02Z","first_seq":0,"latest_seq":1,"status":"running"}]"#,
+            messagesJSON: "[\(userRow)]"
+        )
+
+        fake.enqueueSnapshotResult(.success(runningSnapshot))
+        fake.enqueueSnapshotResult(.success(runningSnapshot))
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-resume",
+            subconversationID: "sub-resume",
+            delegationStatus: "completed",
+            activeTurnsJSON: "[]",
+            messagesJSON: "[\(userRow),\(finalRow)]"
+        )))
+
+        let vm = makePeekViewModel(conversationID: "conv-resume", subconversationID: "sub-resume", client: fake)
+        vm.start()
+        defer {
+            vm.stop()
+            stream1.finish()
+            stream2.finish()
+        }
+
+        try await waitUntil { vm.isListening && vm.isStreaming }
+        stream1.yield(makeFakeEvent(type: .text, turnID: "sub-turn-resume", seq: 1, text: "Partial "))
+        try await waitUntil { vm.messages.last?.text == "Partial " }
+
+        vm.stop()
+        XCTAssertFalse(vm.isListening)
+        XCTAssertFalse(vm.isStreaming)
+        XCTAssertEqual(vm.messages.map(\.text), ["Resume check"])
+
+        vm.start()
+        try await waitUntil { vm.isListening && vm.isStreaming }
+        stream2.yield(makeFakeEvent(type: .text, turnID: "sub-turn-resume", seq: 1, text: "Final resumed text."))
+        try await waitUntil { vm.messages.last?.text == "Final resumed text." }
+        stream2.yield(makeFakeEvent(type: .turnEnded, turnID: "sub-turn-resume", seq: 2, status: "complete"))
+
+        try await waitUntil { vm.isTerminal && !vm.isListening }
+        XCTAssertEqual(vm.messages.filter { $0.role == .assistant }.map(\.text), ["Final resumed text."])
+        XCTAssertTrue(vm.messages.allSatisfy { !$0.isLoading && $0.status == .complete })
+        XCTAssertEqual(fake.snapshotFetchCount, 3)
+    }
+
+    func testPeekLateFailedTurnEndRefreshCannotMutateNextGenerationLiveTurn() async throws {
+        try await assertLateTurnEndRefreshFailureDoesNotMutateNextGeneration(
+            errorToRelease: ChatAPIError.server(statusCode: 503, detail: "late turn_ended failure", retryAfter: nil)
+        )
+    }
+
+    func testPeekLateCancelledTurnEndRefreshCannotMutateNextGenerationLiveTurn() async throws {
+        try await assertLateTurnEndRefreshFailureDoesNotMutateNextGeneration(
+            errorToRelease: CancellationError()
+        )
+    }
+
+    func testPeekLateFailedMessageRefreshCannotTriggerReconcileOnNextGeneration() async throws {
+        let fake = FakeSubconversationPeekClient()
+        let stream1 = fake.enqueueStream()
+        let stream2 = fake.enqueueStream()
+        let parkedRefresh = fake.enqueueParkedSnapshot()
+        let userRow = #"{"internal_id":10,"role":"user","content":"Check message catch","timestamp":"2026-11-20T09:00:02Z","turn_id":"sub-turn-1"}"#
+        let finalRow = #"{"internal_id":11,"role":"assistant","content":"Gen 2 active.","timestamp":"2026-11-20T09:00:20Z","turn_id":"sub-turn-2","processing_profile_id":"engineer"}"#
+
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-msg-race",
+            subconversationID: "sub-msg-race",
+            delegationStatus: "running",
+            activeTurnsJSON: #"[{"turn_id":"sub-turn-1","started_at":"2026-11-20T09:00:02Z","first_seq":0,"latest_seq":1,"status":"running"}]"#,
+            messagesJSON: "[\(userRow)]"
+        )))
+        fake.enqueueSnapshotHandler {
+            try await parkedRefresh.wait()
+        }
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-msg-race",
+            subconversationID: "sub-msg-race",
+            delegationStatus: "running",
+            activeTurnsJSON: #"[{"turn_id":"sub-turn-2","started_at":"2026-11-20T09:00:10Z","first_seq":0,"latest_seq":1,"status":"running"}]"#,
+            messagesJSON: "[\(userRow)]"
+        )))
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-msg-race",
+            subconversationID: "sub-msg-race",
+            delegationStatus: "completed",
+            activeTurnsJSON: "[]",
+            messagesJSON: "[\(userRow),\(finalRow)]"
+        )))
+
+        let vm = makePeekViewModel(conversationID: "conv-msg-race", subconversationID: "sub-msg-race", client: fake)
+        vm.start()
+        defer {
+            vm.stop()
+            stream1.finish()
+            stream2.finish()
+            parkedRefresh.resume(throwing: CancellationError())
+        }
+
+        try await waitUntil { vm.isListening && vm.isStreaming }
+        stream1.yield(makeFakeEvent(type: .message, turnID: "sub-turn-1", seq: 1))
+        try await waitUntil { parkedRefresh.isWaiting }
+
+        // Restart into generation 2 while gen 1's .message refresh is still suspended.
+        vm.stop()
+        vm.start()
+        try await waitUntil { vm.isListening && vm.isStreaming && vm.messages.last?.turnID == "sub-turn-2" }
+        stream2.yield(makeFakeEvent(type: .text, turnID: "sub-turn-2", seq: 1, text: "Gen 2 active."))
+        try await waitUntil { vm.messages.last?.text == "Gen 2 active." }
+
+        // Release gen 1's failed .message refresh while gen 2 streams.
+        parkedRefresh.resume(throwing: ChatAPIError.server(statusCode: 503, detail: "late message failure", retryAfter: nil))
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(vm.isStreaming)
+        XCTAssertTrue(vm.isListening)
+        XCTAssertEqual(vm.messages.last?.status, .running)
+
+        stream2.yield(makeFakeEvent(type: .turnEnded, turnID: "sub-turn-2", seq: 2, status: "complete"))
+        try await waitUntil { vm.isTerminal && !vm.isListening }
+        // If gen 1's .message catch had set needsSnapshotReconcile = true, gen 2 would have made a 5th fetch.
+        XCTAssertEqual(fake.snapshotFetchCount, 4)
+        XCTAssertEqual(vm.messages.filter { $0.role == .assistant }.map(\.text), ["Gen 2 active."])
+    }
+
+    private func assertLateTurnEndRefreshFailureDoesNotMutateNextGeneration(
+        errorToRelease: Error
+    ) async throws {
+        let fake = FakeSubconversationPeekClient()
+        let stream1 = fake.enqueueStream()
+        let stream2 = fake.enqueueStream()
+        let parkedRefresh = fake.enqueueParkedSnapshot()
+        let userRow = #"{"internal_id":10,"role":"user","content":"Check turn_ended catch","timestamp":"2026-11-20T09:00:02Z","turn_id":"sub-turn-1"}"#
+        let finalRow = #"{"internal_id":11,"role":"assistant","content":"New turn completed.","timestamp":"2026-11-20T09:00:25Z","turn_id":"sub-turn-2","processing_profile_id":"engineer"}"#
+
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-turn-race",
+            subconversationID: "sub-turn-race",
+            delegationStatus: "running",
+            activeTurnsJSON: #"[{"turn_id":"sub-turn-1","started_at":"2026-11-20T09:00:02Z","first_seq":0,"latest_seq":1,"status":"running"}]"#,
+            messagesJSON: "[\(userRow)]"
+        )))
+        fake.enqueueSnapshotHandler {
+            try await parkedRefresh.wait()
+        }
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-turn-race",
+            subconversationID: "sub-turn-race",
+            delegationStatus: "running",
+            activeTurnsJSON: #"[{"turn_id":"sub-turn-2","started_at":"2026-11-20T09:00:10Z","first_seq":0,"latest_seq":1,"status":"running"}]"#,
+            messagesJSON: "[\(userRow)]"
+        )))
+        fake.enqueueSnapshotResult(.success(try makeSnapshot(
+            conversationID: "conv-turn-race",
+            subconversationID: "sub-turn-race",
+            delegationStatus: "completed",
+            activeTurnsJSON: "[]",
+            messagesJSON: "[\(userRow),\(finalRow)]"
+        )))
+
+        let vm = makePeekViewModel(conversationID: "conv-turn-race", subconversationID: "sub-turn-race", client: fake)
+        vm.start()
+        defer {
+            vm.stop()
+            stream1.finish()
+            stream2.finish()
+            parkedRefresh.resume(throwing: CancellationError())
+        }
+
+        try await waitUntil { vm.isListening && vm.isStreaming }
+        stream1.yield(makeFakeEvent(type: .text, turnID: "sub-turn-1", seq: 1, text: "Old turn"))
+        try await waitUntil { vm.messages.last?.text == "Old turn" }
+        stream1.yield(makeFakeEvent(type: .turnEnded, turnID: "sub-turn-1", seq: 2, status: "complete"))
+        try await waitUntil { parkedRefresh.isWaiting }
+
+        // Background and foreground while gen 1's turn_ended refresh is still suspended.
+        vm.stop()
+        vm.start()
+        try await waitUntil { vm.isListening && vm.isStreaming && vm.messages.last?.turnID == "sub-turn-2" }
+        stream2.yield(makeFakeEvent(type: .heartbeat))
+        try await waitUntil { vm.messages.last?.isLoading == true && vm.messages.last?.turnID == "sub-turn-2" }
+
+        // Release gen 1's failed turn_ended refresh while gen 2 is actively streaming.
+        parkedRefresh.resume(throwing: errorToRelease)
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(vm.isStreaming)
+        XCTAssertTrue(vm.isListening)
+        XCTAssertEqual(vm.messages.last?.turnID, "sub-turn-2")
+        XCTAssertEqual(vm.messages.last?.isLoading, true)
+        XCTAssertEqual(vm.messages.last?.status, .running)
+
+        stream2.yield(makeFakeEvent(type: .text, turnID: "sub-turn-2", seq: 1, text: "New turn completed."))
+        try await waitUntil { vm.messages.last?.text == "New turn completed." }
+        stream2.yield(makeFakeEvent(type: .turnEnded, turnID: "sub-turn-2", seq: 2, status: "complete"))
+
+        try await waitUntil { vm.isTerminal && !vm.isListening }
+        XCTAssertEqual(fake.snapshotFetchCount, 4)
+        XCTAssertEqual(vm.messages.filter { $0.role == .assistant }.map(\.text), ["New turn completed."])
+        XCTAssertTrue(vm.messages.allSatisfy { !$0.isLoading && $0.status == .complete })
+    }
+
+    private func makePeekViewModel(
+        conversationID: String,
+        subconversationID: String,
+        client: any SubconversationPeekClient
+    ) -> SubconversationPeekViewModel {
+        let auth = makeAuthManager()
+        let seed = ChatPendingDelegation(
+            delegationID: "deleg-\(subconversationID)",
+            targetProfileID: "engineer",
+            status: "running",
+            requestPreview: "Diagnose",
+            createdAt: Date(),
+            subconversationID: subconversationID
+        )
+        return SubconversationPeekViewModel(
+            conversationID: conversationID,
+            subconversationID: subconversationID,
+            seedDelegation: seed,
+            authManager: auth,
+            apiClient: client,
+            reconnectBaseDelaySeconds: 0.01
+        )
+    }
+
+    private func makeSnapshot(
+        conversationID: String,
+        subconversationID: String,
+        delegationStatus: String,
+        activeTurnsJSON: String,
+        messagesJSON: String
+    ) throws -> ChatSubconversationMessagesResponse {
+        let completedAt = delegationStatus == "completed" || delegationStatus == "failed"
+            ? #""2026-11-20T09:00:20Z""#
+            : "null"
+        let json = """
+        {
+          "conversation_id": "\(conversationID)",
+          "subconversation_id": "\(subconversationID)",
+          "delegation": {
+            "delegation_id": "deleg-\(subconversationID)",
+            "target_profile_id": "engineer",
+            "status": "\(delegationStatus)",
+            "request_preview": "Diagnose",
+            "created_at": "2026-11-20T09:00:00Z",
+            "started_at": "2026-11-20T09:00:02Z",
+            "completed_at": \(completedAt),
+            "cancel_requested": false,
+            "children_total": 0,
+            "children_finished": 0,
+            "subconversation_id": "\(subconversationID)"
+          },
+          "delegation_error": null,
+          "request_text": "Diagnose",
+          "child_delegations": [],
+          "messages": \(messagesJSON),
+          "count": 1,
+          "total_messages": 1,
+          "has_more_before": false,
+          "has_more_after": false,
+          "active_turns": \(activeTurnsJSON)
+        }
+        """
+        return try JSONDecoder.chatDecoder.decode(
+            ChatSubconversationMessagesResponse.self,
+            from: Data(json.utf8)
+        )
+    }
+
+    private func makeFakeEvent(
+        type: ChatStreamEventType,
+        turnID: String? = nil,
+        seq: Int? = nil,
+        text: String? = nil,
+        status: String? = nil
+    ) -> ChatStreamEvent {
+        ChatStreamEvent(
+            type: type,
+            turnID: turnID,
+            seq: seq,
+            text: text,
+            toolCall: nil,
+            toolCallID: nil,
+            toolResult: nil,
+            attachments: [],
+            attachmentSource: .response,
+            confirmation: nil,
+            confirmationResult: nil,
+            errorMessage: nil,
+            status: status
+        )
+    }
+}
+
+@MainActor
+private final class ParkedSnapshotRequest {
+    private var continuation: CheckedContinuation<ChatSubconversationMessagesResponse, Error>?
+    private var pendingResult: Result<ChatSubconversationMessagesResponse, Error>?
+
+    var isWaiting: Bool {
+        continuation != nil
+    }
+
+    func wait() async throws -> ChatSubconversationMessagesResponse {
+        if let pendingResult {
+            self.pendingResult = nil
+            return try pendingResult.get()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func resume(throwing error: Error) {
+        if let continuation {
+            self.continuation = nil
+            continuation.resume(throwing: error)
+        } else if pendingResult == nil {
+            pendingResult = .failure(error)
+        }
+    }
+}
+
+@MainActor
+private final class FakeSubconversationPeekClient: SubconversationPeekClient {
+    private var snapshotHandlers: [() async throws -> ChatSubconversationMessagesResponse] = []
+    private var streamQueue: [AsyncThrowingStream<ChatStreamEvent, Error>] = []
+    private(set) var snapshotFetchCount = 0
+
+    func enqueueSnapshotResult(_ result: Result<ChatSubconversationMessagesResponse, Error>) {
+        snapshotHandlers.append {
+            try result.get()
+        }
+    }
+
+    func enqueueSnapshotHandler(_ handler: @escaping () async throws -> ChatSubconversationMessagesResponse) {
+        snapshotHandlers.append(handler)
+    }
+
+    func enqueueParkedSnapshot() -> ParkedSnapshotRequest {
+        ParkedSnapshotRequest()
+    }
+
+    func enqueueStream() -> AsyncThrowingStream<ChatStreamEvent, Error>.Continuation {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: ChatStreamEvent.self)
+        streamQueue.append(stream)
+        return continuation
+    }
+
+    func getSubconversationMessages(
+        conversationID: String,
+        subconversationID: String,
+        beforeID: Int?,
+        limit: Int
+    ) async throws -> ChatSubconversationMessagesResponse {
+        snapshotFetchCount += 1
+        guard !snapshotHandlers.isEmpty else {
+            throw ChatAPIError.server(statusCode: 500, detail: "No queued fake snapshot", retryAfter: nil)
+        }
+        let handler = snapshotHandlers.removeFirst()
+        return try await handler()
+    }
+
+    func streamSubconversation(
+        conversationID: String,
+        subconversationID: String,
+        fromSeq: Int,
+        follow: Bool
+    ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        guard !streamQueue.isEmpty else {
+            throw ChatAPIError.server(statusCode: 500, detail: "No queued fake stream", retryAfter: nil)
+        }
+        return streamQueue.removeFirst()
+    }
+
+    func downloadAttachment(path: String) async throws -> (Data, String?) {
+        (Data(), nil)
+    }
 }
