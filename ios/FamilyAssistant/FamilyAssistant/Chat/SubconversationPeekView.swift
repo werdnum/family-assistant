@@ -9,27 +9,6 @@ enum SubconversationPeekLoadState: Equatable {
 }
 
 @MainActor
-protocol SubconversationPeekClient {
-    func getSubconversationMessages(
-        conversationID: String,
-        subconversationID: String,
-        beforeID: Int?,
-        limit: Int
-    ) async throws -> ChatSubconversationMessagesResponse
-
-    func streamSubconversation(
-        conversationID: String,
-        subconversationID: String,
-        fromSeq: Int,
-        follow: Bool
-    ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error>
-
-    func downloadAttachment(path: String) async throws -> (Data, String?)
-}
-
-extension ChatAPIClient: SubconversationPeekClient {}
-
-@MainActor
 @Observable
 final class SubconversationPeekViewModel {
     private static let terminalStatuses: Set<String> = ["completed", "failed"]
@@ -56,10 +35,13 @@ final class SubconversationPeekViewModel {
     var attachmentErrorMessage: String?
     let browserLiveView: BrowserLiveViewController
 
+    typealias SnapshotFetcher = @MainActor () async throws -> ChatSubconversationMessagesResponse
+
     @ObservationIgnored private let authManager: AuthManager
-    @ObservationIgnored private let apiClient: any SubconversationPeekClient
+    @ObservationIgnored private let apiClient: ChatAPIClient
     @ObservationIgnored private let errorReporter: ErrorReporter
     @ObservationIgnored private let reconnectBaseDelaySeconds: Double
+    @ObservationIgnored private let snapshotFetcher: SnapshotFetcher?
     @ObservationIgnored private var persistedRows: [ChatBackendMessage] = []
     @ObservationIgnored private var activeTurns: [ChatActiveTurnInfo] = []
     @ObservationIgnored private var replayingTurnID: String?
@@ -76,10 +58,11 @@ final class SubconversationPeekViewModel {
         subconversationID: String,
         seedDelegation: ChatPendingDelegation?,
         authManager: AuthManager,
-        apiClient: any SubconversationPeekClient,
+        apiClient: ChatAPIClient,
         modelTierLabels: [String: String] = [:],
         errorReporter: ErrorReporter = .shared,
-        reconnectBaseDelaySeconds: Double = 1.0
+        reconnectBaseDelaySeconds: Double = 1.0,
+        snapshotFetcher: SnapshotFetcher? = nil
     ) {
         self.conversationID = conversationID
         self.subconversationID = subconversationID
@@ -90,6 +73,7 @@ final class SubconversationPeekViewModel {
         self.modelTierLabels = modelTierLabels
         self.errorReporter = errorReporter
         self.reconnectBaseDelaySeconds = reconnectBaseDelaySeconds
+        self.snapshotFetcher = snapshotFetcher
         self.browserLiveView = BrowserLiveViewController { path in
             try await apiClient.downloadAttachment(path: path).0
         }
@@ -153,10 +137,10 @@ final class SubconversationPeekViewModel {
         pollTask = nil
         isListening = false
         needsSnapshotReconcile = false
-        let hadLiveBubble = liveMessage != nil || replayingTurnID != nil || isStreaming
+        let hadLiveState = liveMessage != nil || replayingTurnID != nil || isStreaming
         clearLiveBubble()
         replayingTurnID = nil
-        if hadLiveBubble {
+        if hadLiveState {
             rebuildMessages()
         }
     }
@@ -166,12 +150,8 @@ final class SubconversationPeekViewModel {
             let snapshot = try await apiClient.getSubconversationMessages(
                 conversationID: conversationID,
                 subconversationID: subconversationID,
-                beforeID: nil,
                 limit: Self.pageLimit
             )
-            if !shouldStayConnected(snapshot: snapshot) {
-                stop()
-            }
             apply(snapshot: snapshot)
             if !isListening && shouldStayConnected(snapshot: snapshot) {
                 start()
@@ -217,15 +197,21 @@ final class SubconversationPeekViewModel {
         return hasRunning || !terminal
     }
 
+    private func fetchSnapshot() async throws -> ChatSubconversationMessagesResponse {
+        if let snapshotFetcher {
+            return try await snapshotFetcher()
+        }
+        return try await apiClient.getSubconversationMessages(
+            conversationID: conversationID,
+            subconversationID: subconversationID,
+            limit: Self.pageLimit
+        )
+    }
+
     private func runLifecycle(generation: Int) async {
         let snapshot: ChatSubconversationMessagesResponse
         do {
-            snapshot = try await apiClient.getSubconversationMessages(
-                conversationID: conversationID,
-                subconversationID: subconversationID,
-                beforeID: nil,
-                limit: Self.pageLimit
-            )
+            snapshot = try await fetchSnapshot()
         } catch let ChatAPIError.server(statusCode, _, _) where statusCode == 404 {
             guard generation == runGeneration, !Task.isCancelled else { return }
             loadState = .unavailable
@@ -270,12 +256,7 @@ final class SubconversationPeekViewModel {
             let loopEpoch = authManager.authEpoch
             do {
                 if needsSnapshotReconcile {
-                    let reconciled = try await apiClient.getSubconversationMessages(
-                        conversationID: conversationID,
-                        subconversationID: subconversationID,
-                        beforeID: nil,
-                        limit: Self.pageLimit
-                    )
+                    let reconciled = try await fetchSnapshot()
                     guard generation == runGeneration, !Task.isCancelled else { return }
                     needsSnapshotReconcile = false
                     clearLiveBubble()
@@ -337,12 +318,7 @@ final class SubconversationPeekViewModel {
 
                 // Reconcile state after stream EOF or stream_dropped before deciding to reconnect.
                 do {
-                    let refreshed = try await apiClient.getSubconversationMessages(
-                        conversationID: conversationID,
-                        subconversationID: subconversationID,
-                        beforeID: nil,
-                        limit: Self.pageLimit
-                    )
+                    let refreshed = try await fetchSnapshot()
                     guard generation == runGeneration, !Task.isCancelled else { return }
                     apply(snapshot: refreshed)
                     if !shouldStayConnected(snapshot: refreshed) {
@@ -367,12 +343,7 @@ final class SubconversationPeekViewModel {
                 // Ring buffer rotated past requested seq: reload full persisted
                 // history (keeping all persisted rows) and switch to live tailing.
                 replayingTurnID = nil
-                if let refreshed = try? await apiClient.getSubconversationMessages(
-                    conversationID: conversationID,
-                    subconversationID: subconversationID,
-                    beforeID: nil,
-                    limit: Self.pageLimit
-                ) {
+                if let refreshed = try? await fetchSnapshot() {
                     guard generation == runGeneration, !Task.isCancelled else { return }
                     apply(snapshot: refreshed)
                     if !shouldStayConnected(snapshot: refreshed) {
@@ -399,21 +370,17 @@ final class SubconversationPeekViewModel {
                             ownerEpoch: loopEpoch,
                             rejectedAccessToken: rejectedToken
                         )
-                        guard generation == runGeneration, !Task.isCancelled else { return }
                         continue
                     } catch AuthError.authRejected, AuthError.noCredentials {
-                        guard generation == runGeneration, !Task.isCancelled else { return }
                         authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
                         break
                     } catch {
-                        guard generation == runGeneration, !Task.isCancelled else { return }
                         // Transient refresh failure falls through to bounded backoff below.
                     }
                 } else if await authManager.sessionEndedAfterRejection(
                     ownerEpoch: loopEpoch,
                     rejectedAccessToken: rejectedToken
                 ) {
-                    guard generation == runGeneration, !Task.isCancelled else { return }
                     authManager.markAuthRequiredIfCurrent(capturedEpoch: loopEpoch)
                     break
                 }
@@ -549,12 +516,7 @@ final class SubconversationPeekViewModel {
         case .turnEnded:
             flushPendingTextNow()
             do {
-                let refreshed = try await apiClient.getSubconversationMessages(
-                    conversationID: conversationID,
-                    subconversationID: subconversationID,
-                    beforeID: nil,
-                    limit: Self.pageLimit
-                )
+                let refreshed = try await fetchSnapshot()
                 guard generation == runGeneration, !Task.isCancelled else { return false }
                 clearLiveBubble()
                 replayingTurnID = nil
@@ -577,17 +539,8 @@ final class SubconversationPeekViewModel {
             }
         case .message:
             do {
-                let refreshed = try await apiClient.getSubconversationMessages(
-                    conversationID: conversationID,
-                    subconversationID: subconversationID,
-                    beforeID: nil,
-                    limit: Self.pageLimit
-                )
+                let refreshed = try await fetchSnapshot()
                 guard generation == runGeneration, !Task.isCancelled else { return false }
-                if !shouldStayConnected(snapshot: refreshed) {
-                    clearLiveBubble()
-                    replayingTurnID = nil
-                }
                 apply(snapshot: refreshed)
                 updateIdlePollTask(generation: generation)
                 return shouldStayConnected(snapshot: refreshed)
@@ -689,10 +642,9 @@ final class SubconversationPeekViewModel {
                 if let refreshed = try? await self.apiClient.getSubconversationMessages(
                     conversationID: self.conversationID,
                     subconversationID: self.subconversationID,
-                    beforeID: nil,
                     limit: Self.pageLimit
                 ) {
-                    guard generation == self.runGeneration, !Task.isCancelled else { return }
+                    guard generation == self.runGeneration else { return }
                     self.apply(snapshot: refreshed)
                     if !self.shouldStayConnected(snapshot: refreshed) {
                         self.pollTask = nil
@@ -911,7 +863,7 @@ private struct SubconversationPeekScreen: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 viewModel.stop()
-            } else if newPhase == .active && (!viewModel.isTerminal || viewModel.loadState == .loading) {
+            } else if newPhase == .active && !viewModel.isTerminal {
                 viewModel.start()
             }
         }
