@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -196,6 +197,103 @@ class TestDockerBackendSpawnTask:
                 model="claude",
                 timeout_minutes=30,
             )
+
+
+CALLBACK_SENTINEL = "sentinel-callback-token"
+PROVIDER_SENTINEL = "sentinel-provider-key"
+WEBHOOK_SENTINEL = "sentinel-webhook-secret"
+WEBHOOK_URL = f"http://user:{WEBHOOK_SENTINEL}@localhost:8000/webhook/event"
+
+
+@pytest.mark.parametrize(
+    ("model", "host_env_var", "container_env_var"),
+    [
+        ("claude", "HOST_CLAUDE_KEY", "ANTHROPIC_API_KEY"),
+        ("gemini", "HOST_GEMINI_KEY", "GOOGLE_API_KEY"),
+    ],
+)
+class TestDockerBackendCredentialRedaction:
+    """Credentials reach the container but never logs or exceptions."""
+
+    @staticmethod
+    async def _spawn(
+        tmp_path: Path, model: str, host_env_var: str, docker: FakeDockerCli
+    ) -> str:
+        backend = DockerBackend(
+            config=DockerBackendConfig(
+                image="test-image:latest",
+                anthropic_api_key_env="HOST_CLAUDE_KEY",
+                gemini_api_key_env="HOST_GEMINI_KEY",
+            ),
+            workspace_root=str(tmp_path),
+        )
+        with (
+            patch.dict("os.environ", {host_env_var: PROVIDER_SENTINEL}),
+            patch.object(asyncio, "create_subprocess_exec", new=docker),
+        ):
+            return await backend.spawn_task(
+                task_id="task-123",
+                prompt_path="tasks/task-123/prompt.md",
+                output_dir="tasks/task-123/output",
+                webhook_url=WEBHOOK_URL,
+                model=model,
+                timeout_minutes=30,
+                callback_token=CALLBACK_SENTINEL,
+            )
+
+    @staticmethod
+    def _assert_credentials_passed(
+        docker: FakeDockerCli, container_env_var: str
+    ) -> None:
+        (argv,) = docker.commands
+        assert f"TASK_CALLBACK_TOKEN={CALLBACK_SENTINEL}" in argv
+        assert f"TASK_WEBHOOK_URL={WEBHOOK_URL}" in argv
+        assert f"{container_env_var}={PROVIDER_SENTINEL}" in argv
+
+    @pytest.mark.asyncio
+    async def test_launch_log_keeps_diagnostics_only(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        model: str,
+        host_env_var: str,
+        container_env_var: str,
+    ) -> None:
+        docker = FakeDockerCli(b"container-123\n", b"", 0)
+        with caplog.at_level(logging.DEBUG):
+            await self._spawn(tmp_path, model, host_env_var, docker)
+
+        self._assert_credentials_passed(docker, container_env_var)
+        assert "sentinel" not in caplog.text
+        assert "test-image:latest" in caplog.text
+        assert "TASK_ID=task-123" in caplog.text
+        assert f"{container_env_var}=[redacted]" in caplog.text
+        assert "TASK_CALLBACK_TOKEN=[redacted]" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_launch_failure_redacts_echoed_credentials(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        model: str,
+        host_env_var: str,
+        container_env_var: str,
+    ) -> None:
+        stderr = (
+            f"docker: bad argument {container_env_var}={PROVIDER_SENTINEL} "
+            f"{CALLBACK_SENTINEL} {WEBHOOK_URL}: image not found\n"
+        )
+        docker = FakeDockerCli(b"", stderr.encode(), 125)
+        with (
+            caplog.at_level(logging.DEBUG),
+            pytest.raises(RuntimeError, match="image not found") as exc_info,
+        ):
+            await self._spawn(tmp_path, model, host_env_var, docker)
+
+        self._assert_credentials_passed(docker, container_env_var)
+        assert "sentinel" not in str(exc_info.value)
+        assert "sentinel" not in caplog.text
+        assert "image not found" in caplog.text
 
 
 class TestDockerBackendBuildCommand:
