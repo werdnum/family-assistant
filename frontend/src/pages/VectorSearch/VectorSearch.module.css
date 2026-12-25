@@ -15,13 +15,6 @@
   min-width: 0;
 }
 
-.formGrid {
-  display: grid;
-  grid-template-columns: 200px 1fr;
-  gap: 1rem;
-  align-items: start;
-}
-
 /* Mobile responsive design */
 @media (max-width: 768px) {
   .container {
@@ -30,81 +23,6 @@
     box-sizing: border-box;
     overflow-x: hidden;
   }
-  
-  .formGrid {
-    grid-template-columns: 1fr;
-    gap: 0.5rem;
-  }
-  
-  .formGrid label {
-    padding-top: 0;
-    margin-bottom: 0.25rem;
-  }
-  
-  .fullWidth {
-    grid-column: 1;
-  }
-  
-  .filterRow {
-    grid-template-columns: 1fr;
-    gap: 0.5rem;
-  }
-  
-  .snippetDetailsContent span {
-    min-width: unset;
-    display: block;
-  }
-}
-
-.formGrid label {
-  font-weight: 600;
-  padding-top: 0.5rem;
-}
-
-.fullWidth {
-  grid-column: 1 / -1;
-}
-
-.searchInput {
-  width: 100%;
-  min-height: 80px;
-  padding: 0.5rem;
-  border: 1px solid hsl(var(--border));
-  border-radius: 4px;
-  font-family: inherit;
-  font-size: 1rem;
-  resize: vertical;
-}
-
-.modelSelect,
-.limitInput,
-.dateInput,
-.textInput {
-  width: 100%;
-  padding: 0.5rem;
-  border: 1px solid hsl(var(--border));
-  border-radius: 4px;
-  font-size: 1rem;
-}
-
-.checkboxGroup,
-.radioGroup {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1rem;
-}
-
-.checkboxGroup label,
-.radioGroup label {
-  display: flex;
-  align-items: center;
-  font-weight: normal;
-  cursor: pointer;
-}
-
-.checkboxGroup input,
-.radioGroup input {
-  margin-right: 0.5rem;
 }
 
 .advancedOptions {
@@ -120,91 +38,10 @@
   padding: 0.5rem;
 }
 
-.advancedContent {
-  margin-top: 1rem;
-}
-
-.metadataFilters {
-  margin-top: 1rem;
-}
-
-.filterRow {
-  display: grid;
-  grid-template-columns: 1fr 1fr auto;
-  gap: 0.5rem;
-  margin-bottom: 0.5rem;
-}
-
-.filterSelect,
-.filterInput {
-  padding: 0.5rem;
-  border: 1px solid hsl(var(--border));
-  border-radius: 4px;
-}
-
-.removeFilterBtn {
-  background-color: #ffcccc;
-  border: 1px solid #ff0000;
-  color: #ff0000;
-  padding: 0.5rem 1rem;
-  border-radius: 4px;
-  cursor: pointer;
-  font-weight: 600;
-}
-
-.removeFilterBtn:hover {
-  background-color: #ff9999;
-}
-
-.addFilterBtn {
-  width: 100%;
-  padding: 0.5rem;
-  background-color: hsl(var(--background));
-  border: 1px solid hsl(var(--border));
-  border-radius: 4px;
-  cursor: pointer;
-  margin-top: 0.5rem;
-}
-
-.addFilterBtn:hover {
-  background-color: hsl(var(--muted));
-}
-
-.searchButton {
-  width: 100%;
-  padding: 0.75rem;
-  background-color: hsl(var(--primary));
-  color: white;
-  border: none;
-  border-radius: 4px;
-  font-size: 1rem;
-  font-weight: 600;
-  cursor: pointer;
-  margin-top: 1rem;
-}
-
-.searchButton:hover:not(:disabled) {
-  background-color: var(--primary-dark, #0056b3);
-}
-
-.searchButton:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.loading,
-.error,
 .noResults {
   text-align: center;
   padding: 2rem;
   margin: 2rem 0;
-}
-
-.error {
-  color: #ff0000;
-  background-color: #ffeeee;
-  border: 1px solid #ff0000;
-  border-radius: 4px;
 }
 
 .results {
@@ -252,15 +89,6 @@
   text-decoration: underline;
 }
 
-.documentLink {
-  color: hsl(var(--primary));
-  text-decoration: none;
-}
-
-.documentLink:hover {
-  text-decoration: underline;
-}
-
 .score {
   display: inline-block;
   background: hsl(var(--background));
@@ -292,58 +120,6 @@
   max-height: 200px;
   overflow-y: auto;
 }
-
-.snippets {
-  margin-top: 1rem;
-}
-
-.snippetsHeader {
-  font-weight: 600;
-  margin-bottom: 0.5rem;
-}
-
-.snippetCard {
-  border: 1px dashed hsl(var(--border));
-  padding: 1rem;
-  margin-bottom: 0.5rem;
-  background: hsl(var(--background));
-  border-radius: 4px;
-}
-
-.snippetContent {
-  background: white;
-  padding: 0.8rem;
-  border-radius: 4px;
-  margin: 0.5rem 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: monospace;
-  font-size: 0.9rem;
-}
-
-.snippetDetails {
-  font-size: 0.85rem;
-  color: hsl(var(--muted-foreground));
-  margin-top: 0.5rem;
-}
-
-.snippetDetails summary {
-  cursor: pointer;
-}
-
-.snippetDetailsContent {
-  background: hsl(var(--muted));
-  padding: 0.5rem;
-  border-radius: 4px;
-  margin-top: 0.5rem;
-}
-
-.snippetDetailsContent span {
-  display: inline-block;
-  min-width: 120px;
-  font-weight: 600;
-}
-
 
 .header h1 { font-size: 1.875rem; font-weight: 700; letter-spacing: -0.025em; }
 .resultsHeader { font-size: 1.5rem; font-weight: 600; }
