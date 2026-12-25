@@ -38,6 +38,10 @@ def _count_matches_from_output(output: str) -> int:
 
 def run_ast_grep_scan(paths: list[Path], dry_run: bool = False) -> tuple[bool, int]:
     """Run ast-grep scan with the migration rules on specified paths."""
+    if not paths:
+        # Without path operands ast-grep scans, and rewrites, the current directory.
+        raise ValueError("Refusing to run ast-grep without explicit paths")
+
     cmd = [
         "ast-grep",
         "scan",
@@ -118,6 +122,10 @@ def main() -> None:
 
     # Find all test files
     target_path = Path(args.path)
+    if not args.path or not target_path.exists():
+        print(f"Path not found: {args.path!r}")
+        sys.exit(1)
+
     if target_path.is_file():
         test_files = [target_path]
     else:
@@ -125,6 +133,9 @@ def main() -> None:
 
     # Filter out conftest.py
     test_files = [f for f in test_files if f.name != "conftest.py"]
+    if not test_files:
+        print(f"No test files to migrate under: {target_path}")
+        sys.exit(1)
 
     print(f"\nFound {len(test_files)} test files")
 
