@@ -8,16 +8,25 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any, TypedDict, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from zoneinfo import ZoneInfo
 
 import aiohttp
+import homeassistant_api
 import niquests
 import pytest
+import pytest_asyncio
 import requests
+from sqlalchemy.ext.asyncio import AsyncEngine
 
+from family_assistant.plugins.home_assistant.client import HomeAssistantClientWrapper
+from family_assistant.plugins.home_assistant.instance import HomeAssistantInstance
+from family_assistant.plugins.runtime import ProfilePlugins
+from family_assistant.storage.database import Database
+from family_assistant.tools.types import ToolExecutionContext
 from tests.integration.home_assistant.bulk_entities import BULK_ENTITY_ID_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -586,3 +595,46 @@ def home_assistant_service(
                 logger.info(f"Removed temporary directory: {temp_dir}")
         except Exception as e:
             logger.error(f"Error removing temporary directory: {e}")
+
+
+@pytest_asyncio.fixture
+async def ha_wrapper(
+    home_assistant_service: tuple[str, str | None],
+) -> AsyncGenerator[HomeAssistantClientWrapper]:
+    """Provide a client wrapper for the test's Home Assistant, closed on teardown."""
+    base_url, token = home_assistant_service
+    wrapper = HomeAssistantClientWrapper(
+        api_url=base_url,
+        token=token or "test",
+        client=homeassistant_api.AsyncClient(
+            api_url=f"{base_url}/api",
+            token=token or "test",
+        ),
+    )
+    try:
+        yield wrapper
+    finally:
+        await wrapper.aclose()
+
+
+@pytest.fixture
+def ha_exec_context(
+    ha_wrapper: HomeAssistantClientWrapper,
+    db_engine: AsyncEngine,
+) -> ToolExecutionContext:
+    """Provide a minimal tool execution context backed by ``ha_wrapper``."""
+    return ToolExecutionContext(
+        interface_type="test",
+        conversation_id="test_conversation",
+        user_name="test_user",
+        turn_id=None,
+        db_context=Database(engine=db_engine),
+        processing_service=None,
+        clock=None,
+        plugins=ProfilePlugins((HomeAssistantInstance(ha_wrapper),)),
+        event_sources=None,
+        attachment_registry=None,
+        timezone=ZoneInfo("UTC"),
+        credential_resolvers=None,
+        api_backend=None,
+    )
