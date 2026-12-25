@@ -114,6 +114,10 @@ final class AuthManager {
     /// replacement so a superseded login callback cannot persist tokens or flip
     /// `isAuthenticated` after logout or replacement.
     @ObservationIgnored @MainActor private var loginGeneration = 0
+    /// Monotonic counter bumped only when a replacement session commits new credentials
+    /// (`handleCallback` or `installWatchCredentials`), so `logout()` can distinguish an
+    /// actual replacement session from its own missing-credentials transition.
+    @ObservationIgnored @MainActor private var sessionReplacementGeneration = 0
 
     @ObservationIgnored private let websiteDataCleaner: @MainActor () async -> Void
 
@@ -268,6 +272,7 @@ final class AuthManager {
             let tokens = try await exchangeCode(code: code, codeVerifier: verifier)
             guard loginGeneration == generation, !isLoggingOut else { return }
             saveTokens(tokens)
+            sessionReplacementGeneration += 1
             // Supersede any abandoned bootstrap bridge so it cannot clobber this
             // fresh login's cookie; this login's own bridge captures the new epoch.
             bumpAuthEpoch()
@@ -473,6 +478,7 @@ final class AuthManager {
     /// in-place sign-in affordance can recover the session.
     @MainActor
     func markAuthRequired() {
+        guard !isLoggingOut else { return }
         if !authRequired {
             bumpAuthEpoch()
         }
@@ -898,7 +904,7 @@ final class AuthManager {
         // credentials and WebKit data, so late completions cannot resurrect state.
         invalidatePendingLogin()
         bumpAuthEpoch()
-        let logoutEpoch = authEpoch
+        let replacementGeneration = sessionReplacementGeneration
 
         // Revoke token server-side (best effort), clearing local credentials first.
         let apiTokenToRevoke = KeychainHelper.readString(key: Keys.apiToken)
@@ -919,7 +925,7 @@ final class AuthManager {
         // re-login's fresh session cookie cannot be wiped by this cleanup.
         await websiteDataCleaner()
 
-        guard isCurrentAuthEpoch(logoutEpoch) else { return }
+        guard sessionReplacementGeneration == replacementGeneration else { return }
         isAuthenticated = false
         authRequired = false
     }
@@ -976,6 +982,7 @@ final class AuthManager {
             clearLocalAuthState()
             throw AuthError.noCredentials
         }
+        sessionReplacementGeneration += 1
         serverURL = credentials.serverURL
         saveServerURL()
         UserDefaults.standard.set(ISO8601DateFormatter().string(from: Date().addingTimeInterval(Double(ttl))), forKey: Keys.tokenExpiry)
@@ -994,6 +1001,9 @@ final class AuthManager {
     /// so launch-time work cannot race bootstrap and attach an expired token.
     @MainActor
     func validAccessToken() async throws -> String {
+        guard !isLoggingOut else {
+            throw AuthError.noCredentials
+        }
         let capturedEpoch = authEpoch
         do {
             try await refreshIfNeeded()

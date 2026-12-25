@@ -1141,6 +1141,48 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertFalse(AuthBackendURLProtocol.requests.contains { $0.url?.path == "/api/auth/token-session" })
     }
 
+    func testLogoutCompletesWhenValidAccessTokenRunsMidLogout() async {
+        seedStoredAuth(apiToken: "active-token", refreshToken: "active-refresh", expiresIn: 7200)
+        AuthBackendURLProtocol.respond { _ in .json("{}") }
+        weak var weakAuth: AuthManager?
+        let authManager = makeAuthManager(websiteDataCleaner: {
+            // Simulate a background activity-stream ping calling validAccessToken() (or
+            // markAuthRequired()) after logout deleted credentials, while logout is still
+            // awaiting WebKit cleanup.
+            _ = try? await weakAuth?.validAccessToken()
+            weakAuth?.markAuthRequired()
+        })
+        weakAuth = authManager
+        XCTAssertTrue(authManager.isAuthenticated)
+
+        await authManager.logout()
+
+        XCTAssertFalse(authManager.isAuthenticated, "missing-credentials check mid-logout must not keep shell authenticated")
+        XCTAssertFalse(authManager.authRequired, "logout must finish without leaving user at re-auth cover")
+        XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
+        XCTAssertNil(KeychainHelper.readString(key: "fa_refresh_token"))
+    }
+
+    func testInstallWatchCredentialsMidLogoutIsNotClearedWhenLogoutFinishes() async throws {
+        seedStoredAuth(apiToken: "old-token", refreshToken: "old-refresh", expiresIn: 7200)
+        AuthBackendURLProtocol.respond { _ in .json("{}") }
+        weak var weakAuth: AuthManager?
+        let authManager = makeAuthManager(websiteDataCleaner: {
+            try? weakAuth?.installWatchCredentials(WatchCredentials(
+                serverURL: "https://assistant.example.test",
+                phoneSessionID: "replacement-phone",
+                tokens: TokenResponse(apiToken: "replacement-token", refreshToken: "replacement-refresh", expiresIn: 3600)
+            ))
+        })
+        weakAuth = authManager
+
+        await authManager.logout()
+
+        XCTAssertTrue(authManager.isAuthenticated)
+        XCTAssertFalse(authManager.authRequired)
+        XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "replacement-token")
+    }
+
     private func waitUntil(
         timeout: TimeInterval = 2,
         predicate: @escaping () -> Bool
