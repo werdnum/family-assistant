@@ -697,6 +697,10 @@ final class SyncCoordinatorTests: XCTestCase {
         )
         let delegate = WedgingSyncStreamDelegate()
         coordinator.delegate = delegate
+        defer {
+            coordinator.cancelStreams()
+            delegate.release()
+        }
         coordinator.startFollowStream(conversationID: "conv-1")
         try await waitUntil { delegate.followOpenCount >= 1 }
 
@@ -1684,23 +1688,31 @@ private final class AtomicCounter: @unchecked Sendable {
     }
 }
 
-/// A `SyncStreamDelegate` whose follow open wedges: it awaits a continuation that
-/// is never resumed and does not observe cancellation, modeling a socket read that
-/// neither delivers nor closes. Used to prove `awaitStreamTermination` is bounded.
+/// A `SyncStreamDelegate` whose follow open blocks until `release()` is called
+/// and does not observe cancellation, modeling a socket read that neither delivers
+/// nor closes. Used to prove `awaitStreamTermination` is bounded without leaking
+/// a continuation.
 @MainActor
 private final class WedgingSyncStreamDelegate: SyncStreamDelegate {
     private(set) var followOpenCount = 0
+    private var parkedOpen: CheckedContinuation<Void, Never>?
+    private var released = false
 
     func openFollowStream(
         conversationID: String,
         generation: Int
     ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
         followOpenCount += 1
-        await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in
-            // Never resumed and no cancellation handler: the owning task stays
-            // parked here until the bounded termination await gives up on it.
+        if !released {
+            await withCheckedContinuation { parkedOpen = $0 }
         }
         return AsyncThrowingStream { $0.finish() }
+    }
+
+    func release() {
+        released = true
+        parkedOpen?.resume()
+        parkedOpen = nil
     }
 
     func followStreamDidConnect(conversationID: String, generation: Int) async {}
