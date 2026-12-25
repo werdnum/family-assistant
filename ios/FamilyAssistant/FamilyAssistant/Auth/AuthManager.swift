@@ -102,11 +102,11 @@ final class AuthManager {
     /// in-flight refresh so a resume that fans out several requests cannot race
     /// token rotation. The task clears this on completion; every caller awaits the
     /// same task rather than blocking the main actor.
-    @ObservationIgnored @MainActor private var inFlightRefresh: Task<Void, Error>?
+    @ObservationIgnored @MainActor private var inFlightRefresh: (epoch: Int, task: Task<Void, Error>)?
 
     @ObservationIgnored private let websiteDataCleaner: @MainActor () async -> Void
 
-    private var codeVerifier: String?
+    var codeVerifier: String?
     private var authSession: ASWebAuthenticationSession?
     #if os(iOS)
     private var contextProvider: PresentationContextProvider?
@@ -160,6 +160,7 @@ final class AuthManager {
         let verifier = generateCodeVerifier()
         codeVerifier = verifier
         let challenge = codeChallenge(for: verifier)
+        let entryEpoch = authEpoch
 
         var components = URLComponents(url: baseURL.appendingPathComponent("app-auth"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
@@ -181,7 +182,11 @@ final class AuthManager {
 
         authSession = ASWebAuthenticationSession(url: authURL, callbackURLScheme: callbackScheme) { [weak self] callbackURL, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      self.codeVerifier == verifier,
+                      self.isCurrentAuthEpoch(entryEpoch),
+                      !self.isLoggingOut
+                else { return }
                 if let error {
                     if (error as NSError).code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
                         self.isLoading = false
@@ -216,6 +221,10 @@ final class AuthManager {
 
     @MainActor
     func handleCallback(url: URL) async {
+        guard !isLoggingOut else {
+            isLoading = false
+            return
+        }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let code = components.queryItems?.first(where: { $0.name == "code" })?.value,
               let verifier = codeVerifier
@@ -226,22 +235,33 @@ final class AuthManager {
         }
 
         codeVerifier = nil
+        let entryEpoch = authEpoch
+        var loginEpoch: Int?
+
+        defer {
+            if isCurrentAuthEpoch(loginEpoch ?? entryEpoch) {
+                isLoading = false
+            }
+        }
 
         do {
             let tokens = try await exchangeCode(code: code, codeVerifier: verifier)
+            guard isCurrentAuthEpoch(entryEpoch), !isLoggingOut else { return }
             saveTokens(tokens)
             // Supersede any abandoned bootstrap bridge so it cannot clobber this
             // fresh login's cookie; this login's own bridge captures the new epoch.
             bumpAuthEpoch()
+            let currentLoginEpoch = authEpoch
+            loginEpoch = currentLoginEpoch
             try await establishSession(apiToken: tokens.apiToken)
+            guard isCurrentAuthEpoch(currentLoginEpoch), !isLoggingOut else { return }
             isAuthenticated = true
             setAuthRequired(false)
         } catch {
+            guard isCurrentAuthEpoch(loginEpoch ?? entryEpoch), !isLoggingOut else { return }
             errorMessage = "Authentication failed: \(error.localizedDescription)"
             ErrorReporter.shared.report(error, component: "Auth.callback")
         }
-
-        isLoading = false
     }
 
     // MARK: - Token Exchange
@@ -280,7 +300,7 @@ final class AuthManager {
         defer { isBootstrapping = false }
 
         guard KeychainHelper.readString(key: Keys.apiToken) != nil else {
-            clearLocalAuthState()
+            if !isLoggingOut { clearLocalAuthState() }
             return
         }
 
@@ -392,6 +412,7 @@ final class AuthManager {
     @MainActor
     private func bumpAuthEpoch() {
         authEpoch += 1
+        inFlightRefresh = nil
         companionSessionID = UUID().uuidString
         UserDefaults.standard.set(companionSessionID, forKey: "fa_companion_session_id")
         // Every auth transition passes through here — logout, a terminal 401's
@@ -422,6 +443,7 @@ final class AuthManager {
     /// in-place sign-in affordance can recover the session.
     @MainActor
     func markAuthRequired() {
+        guard !isLoggingOut else { return }
         if !authRequired {
             bumpAuthEpoch()
         }
@@ -504,7 +526,7 @@ final class AuthManager {
         // must NOT refresh or clear the *new* session's credentials, and its caller
         // must not retry under the new session. Abort here so the stale operation
         // stops without touching auth state.
-        if force, let ownerEpoch, ownerEpoch != authEpoch {
+        if let ownerEpoch, ownerEpoch != authEpoch {
             throw AuthError.noCredentials
         }
         // The ordinary near-expiry refresh (from `authorizedRequest`) has no
@@ -547,13 +569,18 @@ final class AuthManager {
         // a stale refresh result.
         let currentEpoch = authEpoch
 
+        if let ownerEpoch, ownerEpoch != currentEpoch {
+            throw AuthError.noCredentials
+        }
+
         // Await any in-flight refresh BEFORE the freshness short-circuit. A forced
         // refresh (response-time 401 path) can be running while the stored expiry
         // still looks fresh; a non-forced caller that returned at the freshness
         // check here would send the token the server just rejected. Awaiting the
         // in-flight refresh first ensures such callers observe the rotated token.
-        if let inFlightRefresh {
-            try await inFlightRefresh.value
+        // Only coalesce onto an in-flight refresh belonging to the same auth epoch.
+        if let inFlight = inFlightRefresh, inFlight.epoch == currentEpoch {
+            try await inFlight.task.value
             // If the epoch changed while we were awaiting the in-flight refresh,
             // the refresh's result is stale and we must not return success. Either
             // the previous owner was superseded or we were, and either way adopting
@@ -593,10 +620,14 @@ final class AuthManager {
         }
 
         let refresh = Task { @MainActor [weak self] in
-            defer { self?.inFlightRefresh = nil }
+            defer {
+                if self?.inFlightRefresh?.epoch == currentEpoch {
+                    self?.inFlightRefresh = nil
+                }
+            }
             try await self?.performRefresh(ownerEpoch: ownerEpoch)
         }
-        inFlightRefresh = refresh
+        inFlightRefresh = (epoch: currentEpoch, task: refresh)
         try await refresh.value
         // If the session advanced while our refresh was in flight, `performRefresh`
         // dropped the (now stale) rotation and returned normally. Do not report
@@ -612,6 +643,9 @@ final class AuthManager {
     /// and clears it on success.
     @MainActor
     private func performRefresh(ownerEpoch: Int?) async throws {
+        if let ownerEpoch, !isCurrentAuthEpoch(ownerEpoch) {
+            throw AuthError.noCredentials
+        }
         guard let refreshToken = KeychainHelper.readString(key: Keys.refreshToken),
               let baseURL = validatedServerURL()
         else {
@@ -619,9 +653,6 @@ final class AuthManager {
             // Latch it here so EVERY no-credential refresh attempt is terminal,
             // including the forced response-time-401 retry path that reaches
             // `performRefresh` directly rather than through `authorizedRequest`.
-            if let ownerEpoch, !isCurrentAuthEpoch(ownerEpoch) {
-                throw AuthError.noCredentials
-            }
             markAuthRequired()
             throw AuthError.noCredentials
         }
@@ -815,15 +846,28 @@ final class AuthManager {
     // MARK: - Logout
 
     @MainActor
+    private func invalidatePendingLogin() {
+        authSession?.cancel()
+        authSession = nil
+        codeVerifier = nil
+        isLoading = false
+    }
+
+    @MainActor
     func logout() async {
         isLoggingOut = true
         defer { isLoggingOut = false }
-        // Supersede any in-flight session bridge before clearing WebKit data, so a
-        // watchdog-abandoned bootstrap cannot re-add the cookie after this cleanup.
+        // Supersede any in-flight login, refresh, or session bridge before clearing
+        // credentials and WebKit data, so late completions cannot resurrect state.
+        invalidatePendingLogin()
         bumpAuthEpoch()
+        let logoutEpoch = authEpoch
 
-        // Revoke token server-side (best effort)
-        if let apiToken = KeychainHelper.readString(key: Keys.apiToken),
+        // Revoke token server-side (best effort), clearing local credentials first.
+        let apiTokenToRevoke = KeychainHelper.readString(key: Keys.apiToken)
+        clearAuthCredentialsOnly()
+
+        if let apiToken = apiTokenToRevoke,
            let baseURL = validatedServerURL()
         {
             let url = baseURL.appendingPathComponent("api/auth/logout")
@@ -834,16 +878,11 @@ final class AuthManager {
             _ = try? await URLSession.shared.data(for: request)
         }
 
-        // Clear local state
-        KeychainHelper.delete(key: Keys.apiToken)
-        KeychainHelper.delete(key: Keys.refreshToken)
-        UserDefaults.standard.removeObject(forKey: Keys.tokenExpiry)
-        UserDefaults.standard.removeObject(forKey: Keys.tokenLifetime)
-
         // Clear WKWebView data before flipping the auth state, so a fast
         // re-login's fresh session cookie cannot be wiped by this cleanup.
         await websiteDataCleaner()
 
+        guard isCurrentAuthEpoch(logoutEpoch) else { return }
         isAuthenticated = false
         authRequired = false
     }
@@ -892,6 +931,7 @@ final class AuthManager {
               let refresh = credentials.tokens.refreshToken, !refresh.isEmpty,
               let ttl = credentials.tokens.expiresIn, ttl > 0
         else { throw AuthError.noCredentials }
+        invalidatePendingLogin()
         clearLocalAuthState()
         guard KeychainHelper.save(key: Keys.apiToken, string: credentials.tokens.apiToken),
               KeychainHelper.save(key: Keys.refreshToken, string: refresh)
@@ -913,6 +953,9 @@ final class AuthManager {
     /// so launch-time work cannot race bootstrap and attach an expired token.
     @MainActor
     func validAccessToken() async throws -> String {
+        guard !isLoggingOut else {
+            throw AuthError.noCredentials
+        }
         let capturedEpoch = authEpoch
         do {
             try await refreshIfNeeded()
@@ -920,6 +963,10 @@ final class AuthManager {
             if isCurrentAuthEpoch(capturedEpoch) {
                 markAuthRequired()
             }
+            throw AuthError.noCredentials
+        }
+
+        guard isCurrentAuthEpoch(capturedEpoch) else {
             throw AuthError.noCredentials
         }
 
