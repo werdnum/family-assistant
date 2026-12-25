@@ -9,9 +9,11 @@
 #   - git has not touched it for --min-idle-hours (default 12);
 #   - its branch's pull request is merged or closed, or, with no pull request,
 #     HEAD is already contained in origin/main.
+# A worktree whose status or last activity cannot be read is kept.
 # Before removal HEAD is saved as refs/worktree-backups/<name> whenever it is
 # not in origin/main, so committed work stays recoverable after the branch is
-# deleted. Dry run by default; pass --apply to act.
+# deleted. Dry run by default; pass --apply to act. A dry run still fetches
+# origin/main, so that it judges worktrees against the same main --apply would.
 set -euo pipefail
 
 apply=false
@@ -30,17 +32,42 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+case "$min_idle_hours" in
+"" | *[!0-9]*)
+    echo "$0: --min-idle-hours must be a whole number, not '$min_idle_hours'" >&2
+    exit 2
+    ;;
+esac
 
 main_root="$(dirname "$(cd "$(git rev-parse --git-common-dir)" && pwd)")"
 repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 git -C "$main_root" fetch -q origin main
 now="$(date +%s)"
 
-# git's recursive delete sometimes fails on the macOS VM's virtiofs share with
-# "Directory not empty"; finish the job with rm and drop git's record of it.
+# Without --force git makes its own last check, and refuses a worktree that was
+# locked or changed since it was listed. If git fails, whatever is left stays: on
+# the macOS VM's virtiofs share its recursive delete sometimes stops partway with
+# "Directory not empty", which looks the same from here as a refusal.
 remove_worktree() {
-    git -C "$main_root" worktree remove --force "$1" && return 0
-    rm -rf "$1" && git -C "$main_root" worktree prune
+    git -C "$main_root" worktree remove "$1"
+}
+
+# When git last moved this worktree's HEAD (checkout, commit or reset), in epoch
+# seconds; fails if that is not recorded. The index is no signal, since any
+# `git status` rewrites it. The entry's own time is %gd: %ct is the commit's,
+# which is old for a fresh checkout of an old commit. The file is checked first
+# because git silently reads the branch's reflog when HEAD's is empty or missing.
+last_activity() {
+    local git_dir entry
+    git_dir="$(git -C "$1" rev-parse --absolute-git-dir)" || return 1
+    [ -s "$git_dir/logs/HEAD" ] || return 1
+    entry="$(git -C "$1" log -g -1 --date=unix --format=%gd HEAD)" || return 1
+    entry="${entry#HEAD@\{}"
+    entry="${entry%\}}"
+    case "$entry" in
+    "" | *[!0-9]*) return 1 ;;
+    esac
+    echo "$entry"
 }
 
 run() {
@@ -65,13 +92,22 @@ BEGIN{branch = "-"; locked = "no"}
             echo "keep:  $name (locked)"
             continue
         fi
-        if [ -n "$(git -C "$path" --no-optional-locks status --porcelain)" ]; then
+        # Without its .git file, git run here would answer for whatever
+        # repository encloses the directory.
+        if [ ! -f "$path/.git" ] ||
+            ! changes="$(git -C "$path" --no-optional-locks status --porcelain --untracked-files=normal)"; then
+            echo "keep:  $name (cannot read its status)"
+            continue
+        fi
+        if [ -n "$changes" ]; then
             echo "keep:  $name (uncommitted changes)"
             continue
         fi
-        # The HEAD reflog records this worktree's last checkout, commit or
-        # reset; the index is no signal, since any `git status` rewrites it.
-        idle_hours=$(((now - $(git -C "$path" log -g -1 --format=%ct HEAD)) / 3600))
+        if ! active_at="$(last_activity "$path")"; then
+            echo "keep:  $name (cannot tell when it was last active)"
+            continue
+        fi
+        idle_hours=$(((now - active_at) / 3600))
         if [ "$idle_hours" -lt "$min_idle_hours" ]; then
             echo "keep:  $name (active ${idle_hours}h ago)"
             continue
@@ -100,7 +136,7 @@ BEGIN{branch = "-"; locked = "no"}
             run git -C "$main_root" update-ref "refs/worktree-backups/$name" "$head"
         fi
         if ! run remove_worktree "$path"; then
-            echo "    failed to remove $path; leaving its branch" >&2
+            echo "    git did not remove $path; leaving its branch and anything still there" >&2
             continue
         fi
         if [ -n "$branch" ]; then
