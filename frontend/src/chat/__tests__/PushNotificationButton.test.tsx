@@ -107,6 +107,20 @@ describe('PushNotificationButton', () => {
     vi.restoreAllMocks();
   });
 
+  async function openPushSettings() {
+    const user = userEvent.setup();
+    render(<PushNotificationButton />);
+
+    await waitFor(() => {
+      expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
+    });
+
+    await user.click(screen.getByRole('button', { name: /push notification settings/i }));
+    const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+
+    return { user, toggle };
+  }
+
   describe('rendering', () => {
     // The unsupported cases assert that no request was made synchronously after
     // mount; this control proves a supported mount does make it by then.
@@ -193,23 +207,9 @@ describe('PushNotificationButton', () => {
 
   describe('subscription flow', () => {
     it('should toggle subscription on and request permission when not already granted', async () => {
-      const user = userEvent.setup();
       const backend = recordPushBackendRequests();
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      // Wait for component to initialize
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      // Click the button to open dropdown
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      // Find and click the toggle switch
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       await waitFor(() => {
@@ -226,20 +226,9 @@ describe('PushNotificationButton', () => {
     });
 
     it('should skip permission request if already granted', async () => {
-      const user = userEvent.setup();
       (globalThis.Notification as unknown as Record<string, unknown>).permission = 'granted';
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       await waitFor(() => {
@@ -249,22 +238,11 @@ describe('PushNotificationButton', () => {
     });
 
     it('should show error when permission is denied', async () => {
-      const user = userEvent.setup();
       requestPermissionMock = vi.fn(() => Promise.resolve('denied'));
       (globalThis.Notification as unknown as Record<string, unknown>).requestPermission =
         requestPermissionMock;
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       // Verify error message is shown
@@ -277,23 +255,12 @@ describe('PushNotificationButton', () => {
     });
 
     it('should handle subscription API errors gracefully', async () => {
-      const user = userEvent.setup();
       (globalThis.Notification as unknown as Record<string, unknown>).permission = 'granted';
 
       const subscribeError = new Error('Failed to subscribe');
       mockRegistration.pushManager.subscribe = vi.fn(() => Promise.reject(subscribeError));
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       // Verify error message is shown
@@ -303,23 +270,13 @@ describe('PushNotificationButton', () => {
     });
 
     it('should update status badge to Active after successful subscription', async () => {
-      const user = userEvent.setup();
       (globalThis.Notification as unknown as Record<string, unknown>).permission = 'granted';
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
+      const { user, toggle } = await openPushSettings();
 
       // Status should initially be Inactive
       expect(screen.getByText('Inactive')).toBeInTheDocument();
 
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
       await user.click(toggle);
 
       // Status should change to Active after successful subscription
@@ -331,23 +288,14 @@ describe('PushNotificationButton', () => {
 
   describe('unsubscription flow', () => {
     it('should unsubscribe when toggle is turned off', async () => {
-      const user = userEvent.setup();
       const backend = recordPushBackendRequests();
       mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(mockSubscription));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
+      const { user, toggle } = await openPushSettings();
 
       // Status should be Active when subscribed
       expect(screen.getByText('Active')).toBeInTheDocument();
 
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
       await user.click(toggle);
 
       await waitFor(() => {
@@ -357,21 +305,12 @@ describe('PushNotificationButton', () => {
     });
 
     it('should update status badge to Inactive after unsubscription', async () => {
-      const user = userEvent.setup();
       mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(mockSubscription));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
+      const { user, toggle } = await openPushSettings();
 
       expect(screen.getByText('Active')).toBeInTheDocument();
 
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
       await user.click(toggle);
 
       // Status should change back to Inactive
@@ -381,21 +320,11 @@ describe('PushNotificationButton', () => {
     });
 
     it('should handle unsubscription errors gracefully', async () => {
-      const user = userEvent.setup();
       const unsubscribeError = new Error('Unsubscribe failed');
       mockSubscription.unsubscribe = vi.fn(() => Promise.reject(unsubscribeError));
       mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(mockSubscription));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       // Verify error message is shown
@@ -407,7 +336,6 @@ describe('PushNotificationButton', () => {
 
   describe('loading and error states', () => {
     it('should show loading state while subscribing', async () => {
-      const user = userEvent.setup();
       (globalThis.Notification as unknown as Record<string, unknown>).permission = 'granted';
 
       // Make subscribe take a while
@@ -416,18 +344,8 @@ describe('PushNotificationButton', () => {
         resolveSubscribe = () => resolve(mockSubscription);
       });
       mockRegistration.pushManager.subscribe = vi.fn(() => subscribePromise);
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       // Toggle should be disabled while loading
@@ -445,7 +363,6 @@ describe('PushNotificationButton', () => {
     });
 
     it('should show error when backend subscription fails', async () => {
-      const user = userEvent.setup();
       (globalThis.Notification as unknown as Record<string, unknown>).permission = 'granted';
 
       // Mock backend error
@@ -458,18 +375,7 @@ describe('PushNotificationButton', () => {
         })
       );
 
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
-
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { user, toggle } = await openPushSettings();
       await user.click(toggle);
 
       // Verify error message is shown
@@ -479,20 +385,9 @@ describe('PushNotificationButton', () => {
     });
 
     it('should disable toggle when permission is denied', async () => {
-      const user = userEvent.setup();
       (globalThis.Notification as unknown as Record<string, unknown>).permission = 'denied';
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
-
-      const toggle = screen.getByRole('switch', { name: /enable push notifications/i });
+      const { toggle } = await openPushSettings();
 
       // Toggle should be disabled when permission is denied
       expect(toggle).toBeDisabled();
@@ -519,17 +414,7 @@ describe('PushNotificationButton', () => {
 
   describe('dropdown menu', () => {
     it('should display help text and explanations', async () => {
-      const user = userEvent.setup();
-      mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(null));
-
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
+      await openPushSettings();
 
       // Check for help text - text may be split across elements
       expect(screen.getByText(/allow you to receive messages/i)).toBeInTheDocument();
@@ -537,17 +422,9 @@ describe('PushNotificationButton', () => {
     });
 
     it('should show status label and badge', async () => {
-      const user = userEvent.setup();
       mockRegistration.pushManager.getSubscription = vi.fn(() => Promise.resolve(mockSubscription));
 
-      render(<PushNotificationButton />);
-
-      await waitFor(() => {
-        expect(mockRegistration.pushManager.getSubscription).toHaveBeenCalled();
-      });
-
-      const button = screen.getByRole('button', { name: /push notification settings/i });
-      await user.click(button);
+      await openPushSettings();
 
       // Check for status elements
       expect(screen.getByText('Status')).toBeInTheDocument();
