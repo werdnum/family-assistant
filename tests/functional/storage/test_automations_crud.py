@@ -8,16 +8,17 @@ from zoneinfo import ZoneInfo
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.storage.database import Database, DatabaseExecutor
+from family_assistant.storage.database import Database, DatabaseTransaction
 from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.repositories.schedule_automations import (
     ScheduleAutomationsRepository,
 )
 from family_assistant.storage.schedule_automations import schedule_automations_table
 from family_assistant.storage.tasks import TaskPriority, tasks_table
+from family_assistant.storage.types import ActionConfig
 from family_assistant.task_worker import (
     SCHEDULE_AUTOMATION_ADVANCE_OUTBOX_KEY,
     SCHEDULE_AUTOMATION_ADVANCE_TASK_TYPE,
@@ -681,7 +682,7 @@ class TestScheduleAutomationsRepository:
         async def cancel_then_fail(
             self: ScheduleAutomationsRepository,
             automation_id: int,
-            db: DatabaseExecutor | None = None,
+            db: DatabaseTransaction,
         ) -> int:
             await real_cancel(self, automation_id, db)
             raise RuntimeError("delete interrupted")
@@ -1957,3 +1958,208 @@ class TestTaskQueueSync:
         pending = await _get_pending_tasks_for_automation(db_context, automation_id)
         assert len(pending) == 1
         assert pending[0]["task_id"] == original_task_id
+
+
+async def _queue_snapshot(db_context: Database) -> list[dict]:
+    """Every queued row, payloads included, for before/after comparison."""
+    return await db_context.fetch_all(select(tasks_table).order_by(tasks_table.c.id))
+
+
+async def _create_with_advance_bookkeeping(
+    db_context: Database,
+    *,
+    conversation_id: str,
+    action_type: str,
+    action_config: ActionConfig,
+) -> int:
+    """An enabled automation with all three kinds of queue state a disable touches.
+
+    A pending run, a pending advancement task, and a finished run whose payload
+    still carries an advancement outbox.
+    """
+    automation_id = await db_context.schedule_automations.create(
+        name="Daily Task",
+        recurrence_rule="FREQ=DAILY;BYHOUR=9",
+        action_type=action_type,
+        action_config=action_config,
+        conversation_id=conversation_id,
+        timezone=ZoneInfo("UTC"),
+    )
+    source_task_id = f"source_{automation_id}"
+    advance = {
+        "automation_id": str(automation_id),
+        "source_task_id": source_task_id,
+        "execution_time": datetime(2026, 6, 22, 4, 29, tzinfo=UTC).isoformat(),
+        "schedule_next": True,
+    }
+    source_payload = {
+        "automation_id": str(automation_id),
+        "automation_type": "schedule",
+        SCHEDULE_AUTOMATION_ADVANCE_OUTBOX_KEY: advance,
+    }
+    await db_context.tasks.enqueue(
+        task_id=f"advance_{automation_id}",
+        task_type=SCHEDULE_AUTOMATION_ADVANCE_TASK_TYPE,
+        payload=advance,
+        priority=TaskPriority.INTERACTIVE,
+    )
+    await db_context.tasks.enqueue(
+        task_id=source_task_id,
+        task_type="llm_callback" if action_type == "wake_llm" else "script_execution",
+        payload=source_payload,
+        priority=TaskPriority.INTERACTIVE,
+    )
+    await db_context.tasks.update_status(source_task_id, "done", payload=source_payload)
+    return automation_id
+
+
+@pytest.mark.parametrize(
+    ("action_type", "action_config"),
+    [
+        pytest.param("wake_llm", {"context": "daily check"}, id="wake"),
+        pytest.param("script", {"script_code": "print('daily')"}, id="script"),
+    ],
+)
+class TestStateAndQueueStayConsistent:
+    """The automation row and its queued jobs change together or not at all."""
+
+    @pytest.mark.asyncio
+    async def test_disable_from_another_conversation_changes_nothing(
+        self,
+        db_context: Database,
+        action_type: str,
+        action_config: ActionConfig,
+    ) -> None:
+        """A disable scoped to the wrong conversation leaves both queues alone."""
+        owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+        automation_ids = [
+            await _create_with_advance_bookkeeping(
+                db_context,
+                conversation_id=conversation_id,
+                action_type=action_type,
+                action_config=action_config,
+            )
+            for conversation_id in (owner, other)
+        ]
+        repo = db_context.schedule_automations
+        queue_before = await _queue_snapshot(db_context)
+        rows_before = [await repo.get_by_id(id_) for id_ in automation_ids]
+
+        assert not await repo.update_enabled(
+            automation_ids[0], other, enabled=False, timezone=ZoneInfo("UTC")
+        )
+
+        assert await _queue_snapshot(db_context) == queue_before
+        assert [await repo.get_by_id(id_) for id_ in automation_ids] == rows_before
+
+        assert await repo.update_enabled(
+            automation_ids[0], owner, enabled=False, timezone=ZoneInfo("UTC")
+        )
+
+        def belongs_to_other(task: dict) -> bool:
+            return task["payload"]["automation_id"] == str(automation_ids[1])
+
+        queue_after = await _queue_snapshot(db_context)
+        assert not await _get_pending_tasks_for_automation(
+            db_context, automation_ids[0]
+        )
+        assert list(filter(belongs_to_other, queue_after)) == list(
+            filter(belongs_to_other, queue_before)
+        )
+
+    @pytest.mark.asyncio
+    async def test_disabled_creation_queues_nothing_until_enabled(
+        self,
+        db_context: Database,
+        action_type: str,
+        action_config: ActionConfig,
+    ) -> None:
+        """An automation created disabled gets its one job when it is enabled."""
+        conversation_id = str(uuid.uuid4())
+        repo = db_context.schedule_automations
+        automation_id = await repo.create(
+            name="Created disabled",
+            recurrence_rule="FREQ=DAILY;BYHOUR=9",
+            action_type=action_type,
+            action_config=action_config,
+            conversation_id=conversation_id,
+            enabled=False,
+            timezone=ZoneInfo("UTC"),
+        )
+        automation = await repo.get_by_id(automation_id)
+        assert automation is not None
+        assert automation["enabled"] is False
+        assert await _queue_snapshot(db_context) == []
+
+        assert await repo.update_enabled(
+            automation_id, conversation_id, enabled=True, timezone=ZoneInfo("UTC")
+        )
+
+        tasks = await _queue_snapshot(db_context)
+        assert [task["status"] for task in tasks] == ["pending"]
+        automation = await repo.get_by_id(automation_id)
+        assert automation is not None
+        assert automation["enabled"] is True
+        assert (
+            normalize_datetime(tasks[0]["scheduled_at"])
+            == automation["next_scheduled_at"]
+        )
+
+    @pytest.mark.parametrize("operation", ["disable", "enable", "update", "delete"])
+    @pytest.mark.asyncio
+    async def test_cancellation_failure_rolls_everything_back(
+        self,
+        db_context: Database,
+        monkeypatch: pytest.MonkeyPatch,
+        action_type: str,
+        action_config: ActionConfig,
+        operation: str,
+    ) -> None:
+        """A database error while cancelling surfaces and undoes the whole change.
+
+        The error is raised at the last cancellation step, after the
+        advancement bookkeeping has already been rewritten in the transaction.
+        """
+        conversation_id = str(uuid.uuid4())
+        utc = ZoneInfo("UTC")
+        automation_id = await _create_with_advance_bookkeeping(
+            db_context,
+            conversation_id=conversation_id,
+            action_type=action_type,
+            action_config=action_config,
+        )
+        repo = db_context.schedule_automations
+        queue_before = await _queue_snapshot(db_context)
+        row_before = await repo.get_by_id(automation_id)
+
+        async def fail(
+            self: ScheduleAutomationsRepository,
+            automation_id: int,
+            db: DatabaseTransaction,
+        ) -> int:
+            raise OperationalError("UPDATE tasks", {}, Exception("injected"))
+
+        monkeypatch.setattr(
+            ScheduleAutomationsRepository, "_cancel_non_advance_tasks", fail
+        )
+
+        with pytest.raises(OperationalError, match="injected"):
+            if operation == "delete":
+                await repo.delete(automation_id, conversation_id)
+            elif operation == "update":
+                await repo.update(
+                    automation_id,
+                    conversation_id,
+                    recurrence_rule="FREQ=DAILY;BYHOUR=17",
+                    timezone=utc,
+                )
+            else:
+                await repo.update_enabled(
+                    automation_id,
+                    conversation_id,
+                    enabled=operation == "enable",
+                    timezone=utc,
+                )
+
+        assert await _queue_snapshot(db_context) == queue_before
+        assert await repo.get_by_id(automation_id) == row_before

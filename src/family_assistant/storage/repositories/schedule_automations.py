@@ -31,7 +31,7 @@ from family_assistant.security.definition_records import (
     stamp_definition,
 )
 from family_assistant.security.taint import TurnTaintState
-from family_assistant.storage.database import DatabaseExecutor, DatabaseTransaction
+from family_assistant.storage.database import DatabaseTransaction
 from family_assistant.storage.datetime_utils import normalize_datetime
 from family_assistant.storage.repositories.base import BaseRepository
 from family_assistant.storage.repositories.tasks import TERMINAL_TASK_STATUSES
@@ -479,7 +479,9 @@ class ScheduleAutomationsRepository(BaseRepository):
         definition_human_direct: bool = False,
     ) -> int:
         """
-        Create a schedule automation and schedule first task instance.
+        Create a schedule automation and, if it is enabled, queue its first run.
+
+        A disabled automation queues nothing; enabling it later queues the run.
 
         Args:
             name: Automation name
@@ -489,6 +491,7 @@ class ScheduleAutomationsRepository(BaseRepository):
             conversation_id: Conversation ID
             interface_type: Interface type
             description: Optional description
+            enabled: Whether the automation starts enabled
 
         Returns:
             ID of the created automation
@@ -557,6 +560,9 @@ class ScheduleAutomationsRepository(BaseRepository):
                 f"Created schedule automation '{name}' (ID: {automation_id}) "
                 f"for conversation {conversation_id}"
             )
+
+            if not enabled:
+                return automation_id
 
             task_type = (
                 "llm_callback" if action_type == "wake_llm" else "script_execution"
@@ -956,9 +962,9 @@ class ScheduleAutomationsRepository(BaseRepository):
                 )
                 return True
 
-            # Disabling — cancel pending tasks and update
-            await self._cancel_pending_tasks(automation_id, db=txn)
-
+            # The scoped update comes first because the cancellation matches on
+            # automation id alone: its row count is what establishes that the
+            # automation belongs to this conversation.
             stmt = (
                 update(schedule_automations_table)
                 .where(
@@ -969,16 +975,15 @@ class ScheduleAutomationsRepository(BaseRepository):
             )
 
             result = await txn.execute(stmt)
-            updated_count = result.rowcount
-
-            if updated_count > 0:
-                self._logger.info(f"Disabled schedule automation {automation_id}")
-                return True
-            else:
+            if result.rowcount == 0:
                 self._logger.warning(
                     f"Schedule automation {automation_id} not found for conversation {conversation_id}"
                 )
                 return False
+
+            await self._cancel_pending_tasks(automation_id, db=txn)
+            self._logger.info(f"Disabled schedule automation {automation_id}")
+            return True
 
         return await self._db.atomic(_apply)
 
@@ -1293,34 +1298,28 @@ class ScheduleAutomationsRepository(BaseRepository):
         return await self._db.atomic(_remove)
 
     async def _cancel_pending_tasks(
-        self, automation_id: int, db: DatabaseExecutor | None = None
+        self, automation_id: int, db: DatabaseTransaction
     ) -> int:
         """
         Cancel all pending task instances for an automation.
 
+        Matches on automation id alone, so the caller must already have
+        established that the automation is in scope. A database error
+        propagates, which rolls back the caller's transaction.
+
         Args:
             automation_id: Automation ID
-            db: Optional DatabaseTransaction to use instead of self._db. When
-                provided, marks and updates tasks within the caller's transaction.
+            db: The caller's transaction
 
         Returns:
             Number of cancelled tasks
         """
-        executor = db if db is not None else self._db
-        try:
-            await self._mark_pending_advance_tasks_stats_only(automation_id, executor)
-            await self._mark_persisted_advance_outboxes_stats_only(
-                automation_id, executor
-            )
-            return await self._cancel_non_advance_tasks(automation_id, executor)
-        except SQLAlchemyError as e:
-            self._logger.exception(
-                f"Error cancelling tasks for automation {automation_id}: {e}"
-            )
-            return 0
+        await self._mark_pending_advance_tasks_stats_only(automation_id, db)
+        await self._mark_persisted_advance_outboxes_stats_only(automation_id, db)
+        return await self._cancel_non_advance_tasks(automation_id, db)
 
     async def _cancel_non_advance_tasks(
-        self, automation_id: int, executor: DatabaseExecutor
+        self, automation_id: int, db: DatabaseTransaction
     ) -> int:
         stmt = (
             update(tasks_table)
@@ -1331,7 +1330,7 @@ class ScheduleAutomationsRepository(BaseRepository):
             .where(tasks_table.c.task_type != SCHEDULE_AUTOMATION_ADVANCE_TASK_TYPE)
             .values(status="cancelled")
         )
-        result = await executor.execute(stmt)
+        result = await db.execute(stmt)
         cancelled_count = result.rowcount
         if cancelled_count > 0:
             self._logger.info(
@@ -1340,10 +1339,9 @@ class ScheduleAutomationsRepository(BaseRepository):
         return cancelled_count
 
     async def _mark_pending_advance_tasks_stats_only(
-        self, automation_id: int, db: DatabaseExecutor | None = None
+        self, automation_id: int, db: DatabaseTransaction
     ) -> int:
         """Prevent preserved terminal-stat tasks from scheduling a future run."""
-        executor = db if db is not None else self._db
         stmt = (
             select(tasks_table.c.task_id, tasks_table.c.payload)
             .where(tasks_table.c.status == "pending")
@@ -1352,7 +1350,7 @@ class ScheduleAutomationsRepository(BaseRepository):
                 tasks_table.c.payload["automation_id"].as_string() == str(automation_id)
             )
         )
-        rows = await executor.fetch_all(stmt)
+        rows = await db.fetch_all(stmt)
         marked_count = 0
         for row in rows:
             payload = dict(row["payload"] or {})
@@ -1364,7 +1362,7 @@ class ScheduleAutomationsRepository(BaseRepository):
                 .where(tasks_table.c.task_id == row["task_id"])
                 .values(payload=payload)
             )
-            await executor.execute(update_stmt)
+            await db.execute(update_stmt)
             marked_count += 1
 
         if marked_count > 0:
@@ -1375,10 +1373,9 @@ class ScheduleAutomationsRepository(BaseRepository):
         return marked_count
 
     async def _mark_persisted_advance_outboxes_stats_only(
-        self, automation_id: int, db: DatabaseExecutor | None = None
+        self, automation_id: int, db: DatabaseTransaction
     ) -> int:
         """Prevent persisted source-task outboxes from scheduling a future run."""
-        executor = db if db is not None else self._db
         stmt = (
             select(tasks_table.c.task_id, tasks_table.c.payload)
             .where(tasks_table.c.status.in_(["done", "failed"]))
@@ -1387,7 +1384,7 @@ class ScheduleAutomationsRepository(BaseRepository):
                 tasks_table.c.payload["automation_id"].as_string() == str(automation_id)
             )
         )
-        rows = await executor.fetch_all(stmt)
+        rows = await db.fetch_all(stmt)
         marked_count = 0
         for row in rows:
             payload = dict(row["payload"] or {})
@@ -1402,7 +1399,7 @@ class ScheduleAutomationsRepository(BaseRepository):
                 .where(tasks_table.c.task_id == row["task_id"])
                 .values(payload=payload)
             )
-            await executor.execute(update_stmt)
+            await db.execute(update_stmt)
             marked_count += 1
 
         if marked_count > 0:
@@ -1424,7 +1421,7 @@ class ScheduleAutomationsRepository(BaseRepository):
         timezone: ZoneInfo,
         next_at_override: datetime | None = None,
         action_type_override: str | None = None,
-        db: DatabaseExecutor | None = None,
+        db: DatabaseTransaction,
     ) -> datetime | None:
         """
         Synchronize pending task queue items with automation state.
@@ -1443,14 +1440,13 @@ class ScheduleAutomationsRepository(BaseRepository):
             next_at_override: Pre-calculated next execution time. When provided,
                 skips recalculation to avoid race conditions from clock drift
                 between validation and scheduling.
-            db: Optional DatabaseTransaction to use instead of self._db, so the
-                cancel and the re-enqueue land with the caller's own write.
+            db: The caller's transaction, so the cancel and the re-enqueue land
+                with the caller's own write.
 
         Returns:
             The next_scheduled_at datetime if a task was scheduled, None otherwise
         """
-        executor = db if db is not None else self._db
-        await self._cancel_pending_tasks(automation_id, db=executor)
+        await self._cancel_pending_tasks(automation_id, db=db)
 
         if not enabled:
             return None
@@ -1508,7 +1504,7 @@ class ScheduleAutomationsRepository(BaseRepository):
                 created_by_user_id=automation.get("created_by_user_id"),
             )
 
-        await executor.tasks.enqueue(
+        await db.tasks.enqueue(
             task_id=task_id,
             task_type=task_type,
             payload=payload,
