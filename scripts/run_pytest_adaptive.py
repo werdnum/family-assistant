@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Generator
 from pathlib import Path
@@ -20,17 +21,9 @@ from typing import cast
 PYTEST_EXIT_NO_TESTS_COLLECTED = 5
 DEFAULT_COLLECTION_SELECTOR = "tests"
 WORK_DIR_NAME = ".pytest-adaptive"
-# Everything a run writes to its work directory, and so all the next run deletes.
-WORK_DIR_ARTIFACTS = (
-    "joblog.tsv",
-    "json-reports",
-    "memory-gate-state.json",
-    "nodeids.json",
-    "nodeids.txt",
-    "results",
-    "shards",
-    "shards.txt",
-)
+JOBLOG_NAME = "joblog.tsv"
+# How GNU Parallel starts every job log, which is how a run knows one from a user's file.
+JOBLOG_HEADER = b"Seq\tHost\tStarttime\t"
 JsonObject = dict[str, object]
 
 OPTION_TAKES_VALUE = {
@@ -383,13 +376,29 @@ def _default_jobs(cpu_count: int | None = None) -> str:
     return str(cpus + 2)
 
 
-@contextlib.contextmanager
-def _claimed_work_dir() -> Generator[Path]:
-    """Hold the work directory for one run, cleared of the previous run's output.
+def _remove_previous_joblog(joblog: Path) -> None:
+    """Delete the last run's job log, or refuse if something else has its name."""
+    if not joblog.is_symlink() and not joblog.exists():
+        return
+    if joblog.is_file() and not joblog.is_symlink():
+        with joblog.open("rb") as existing:
+            start = existing.read(len(JOBLOG_HEADER))
+        if start in {b"", JOBLOG_HEADER}:
+            joblog.unlink()
+            return
+    raise SystemExit(
+        f"Refusing to replace {joblog}: it is not a GNU Parallel job log. "
+        "Move it elsewhere and run again."
+    )
 
-    The location is fixed and only the runner's own artifacts are removed, so no
-    setting can point the cleanup at someone else's files. The lock keeps a second
-    run in this checkout from deleting the output of one still in progress.
+
+@contextlib.contextmanager
+def _claimed_joblog() -> Generator[Path]:
+    """Hold the checkout's job log path for one run.
+
+    The job log is the only thing a run leaves in the work directory, and the only
+    thing the next run deletes there. The lock keeps a second run in this checkout
+    from deleting the log of one still in progress.
     """
     work_dir = _repo_root() / WORK_DIR_NAME
     if work_dir.is_symlink():
@@ -405,16 +414,12 @@ def _claimed_work_dir() -> Generator[Path]:
                 "Wait for it to finish, or run from a separate worktree."
             ) from None
 
-        for name in WORK_DIR_ARTIFACTS:
-            artifact = work_dir / name
-            if artifact.is_dir() and not artifact.is_symlink():
-                shutil.rmtree(artifact)
-            else:
-                artifact.unlink(missing_ok=True)
-        yield work_dir
+        joblog = work_dir / JOBLOG_NAME
+        _remove_previous_joblog(joblog)
+        yield joblog
 
 
-def _run(work_dir: Path) -> int:
+def _run(joblog: Path, scratch_dir: Path) -> int:
     pytest_bin = _pytest_bin()
     parallel_bin = _parallel_bin()
     json_report_file = _json_report_file(sys.argv[1:])
@@ -422,7 +427,7 @@ def _run(work_dir: Path) -> int:
     collection_pytest_args = _with_default_collection_selector(pytest_args)
     shard_pytest_args = _strip_collection_selectors(pytest_args)
 
-    nodeids_file = work_dir / "nodeids.txt"
+    nodeids_file = scratch_dir / "nodeids.txt"
     collect_exit = _collect_nodeids(pytest_bin, collection_pytest_args, nodeids_file)
     if collect_exit != 0:
         return collect_exit
@@ -444,15 +449,13 @@ def _run(work_dir: Path) -> int:
         nodeids_file.with_suffix(".json").read_text(encoding="utf-8")
     )
     shards_file = _write_shard_manifests(
-        nodeids_file, batch_size, work_dir, set(collection["playwright_nodeids"])
+        nodeids_file, batch_size, scratch_dir, set(collection["playwright_nodeids"])
     )
     load_limit = os.environ.get("PYTEST_ADAPTIVE_LOAD", "100%")
     # Unset leaves the default to memory_gate.py, which picks one per platform.
     mem_threshold = os.environ.get("PYTEST_ADAPTIVE_MEM_THRESHOLD")
     delay = os.environ.get("PYTEST_ADAPTIVE_DELAY", "0.2")
-    joblog = work_dir / "joblog.tsv"
-    results_dir = work_dir / "results" / "{#}"
-    shard_reports_dir = work_dir / "json-reports"
+    shard_reports_dir = scratch_dir / "json-reports"
 
     base_command = [
         pytest_bin,
@@ -465,7 +468,7 @@ def _run(work_dir: Path) -> int:
     env = os.environ.copy()
     env["PYTEST_ADAPTIVE_BASE_COMMAND"] = json.dumps(base_command)
     env.setdefault(
-        "PYTEST_ADAPTIVE_GATE_STATE", str(work_dir / "memory-gate-state.json")
+        "PYTEST_ADAPTIVE_GATE_STATE", str(scratch_dir / "memory-gate-state.json")
     )
     if json_report_file is not None:
         shard_reports_dir.mkdir()
@@ -494,8 +497,6 @@ def _run(work_dir: Path) -> int:
         delay,
         "--joblog",
         str(joblog),
-        "--results",
-        str(results_dir),
         "--line-buffer",
         shlex.quote(sys.executable),
         shlex.quote(str(shard_runner)),
@@ -520,14 +521,17 @@ def _run(work_dir: Path) -> int:
             result.returncode,
             wall_duration=wall_duration,
         )
-        # The merged report holds everything the shard reports did.
-        shutil.rmtree(shard_reports_dir)
     return result.returncode
 
 
 def main() -> int:
-    with _claimed_work_dir() as work_dir:
-        return _run(work_dir)
+    # Everything but the job log goes in a directory created for this run alone, so
+    # removing it afterwards cannot take anything that was there before.
+    with (
+        _claimed_joblog() as joblog,
+        tempfile.TemporaryDirectory(prefix="pytest-adaptive-") as scratch_dir,
+    ):
+        return _run(joblog, Path(scratch_dir))
 
 
 if __name__ == "__main__":

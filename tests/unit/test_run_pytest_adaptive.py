@@ -213,6 +213,8 @@ def test_merge_summary_records_wall_duration_separately_from_shard_sum() -> None
 
 NODEID = "tests/test_sample.py::test_ok"
 
+JOBLOG = "Seq\tHost\tStarttime\tJobRuntime\n"
+
 FAKE_PYTEST = f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
@@ -229,8 +231,8 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv
-Path(args[args.index("--joblog") + 1]).write_text("joblog")
-Path(args[args.index("--results") + 1]).parent.mkdir()
+with Path(args[args.index("--joblog") + 1]).open("x") as joblog:
+    joblog.write("Seq\\tHost\\tStarttime\\tJobRuntime\\n")
 manifests = Path(args[-1]).read_text().splitlines()
 nodeids = [nodeid for path in manifests for nodeid in json.loads(Path(path).read_text())]
 reports = Path(os.environ["PYTEST_ADAPTIVE_SHARD_REPORT_DIR"])
@@ -265,7 +267,7 @@ def _runner_for(repo: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 @pytest.mark.parametrize("configured", [None, "", ".", "src", "../unrelated"])
-def test_repeated_runs_only_replace_the_runners_own_output(
+def test_repeated_runs_only_replace_the_job_log(
     fake_repo: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None
 ) -> None:
     """No environment setting may aim the cleanup outside the work directory."""
@@ -286,14 +288,16 @@ def test_repeated_runs_only_replace_the_runners_own_output(
         sentinel.parent.mkdir(exist_ok=True)
         sentinel.write_text("keep")
 
-    for _ in range(2):
+    for _ in range(3):
         assert runner.main() == 0
-        (work_dir / "results" / "stale").write_text("from this run")
-    assert runner.main() == 0
 
     assert [sentinel.read_text() for sentinel in sentinels] == ["keep"] * 5
-    assert not (work_dir / "results" / "stale").exists()
-    assert (work_dir / "joblog.tsv").read_text() == "joblog"
+    assert (work_dir / "joblog.tsv").read_text() == JOBLOG
+    assert {entry.name for entry in work_dir.iterdir()} == {
+        "joblog.tsv",
+        "lock",
+        "sentinel.txt",
+    }
     report = json.loads((fake_repo / ".report.json").read_text())
     assert report["summary"] == {"passed": 1}
     assert report["tests"] == [NODEID]
@@ -314,22 +318,58 @@ def test_a_symlinked_work_directory_is_refused(
     assert (target / "results" / "sentinel.txt").read_text() == "keep"
 
 
-def test_a_symlinked_artifact_is_unlinked_without_touching_its_target(
+@pytest.mark.parametrize("kind", ["directory", "file", "symlink"])
+def test_a_job_log_path_holding_something_else_is_refused(
+    fake_repo: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The name alone does not make an entry the runner's to delete."""
+    runner = _runner_for(fake_repo, monkeypatch)
+    joblog = fake_repo / ".pytest-adaptive" / "joblog.tsv"
+    joblog.parent.mkdir()
+    sentinel = joblog
+    if kind == "directory":
+        joblog.mkdir()
+        sentinel = joblog / "keep.txt"
+    elif kind == "symlink":
+        sentinel = fake_repo.parent / "target.tsv"
+        joblog.symlink_to(sentinel)
+    content = JOBLOG if kind == "symlink" else "keep"
+    sentinel.write_text(content)
+
+    for _ in range(2):
+        with pytest.raises(SystemExit, match="not a GNU Parallel job log"):
+            runner.main()
+
+    assert sentinel.read_text() == content
+    assert joblog.is_symlink() == (kind == "symlink")
+
+
+def test_user_files_under_the_runners_scratch_names_survive_repeated_runs(
     fake_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = _runner_for(fake_repo, monkeypatch)
-    target = fake_repo.parent / "target"
-    target.mkdir()
-    (target / "sentinel.txt").write_text("keep")
     work_dir = fake_repo / ".pytest-adaptive"
-    work_dir.mkdir()
-    (work_dir / "results").symlink_to(target)
-    (work_dir / "nodeids.txt").symlink_to(target / "sentinel.txt")
+    sentinels = [
+        work_dir / name
+        for name in (
+            "json-reports/shard-0.json",
+            "lock",
+            "memory-gate-state.json",
+            "nodeids.json",
+            "nodeids.txt/keep.txt",
+            "results/keep.txt",
+            "shards/shard-0.json",
+            "shards.txt",
+        )
+    ]
+    for sentinel in sentinels:
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text("keep")
 
-    assert runner.main() == 0
+    for _ in range(2):
+        assert runner.main() == 0
 
-    assert (target / "sentinel.txt").read_text() == "keep"
-    assert not (work_dir / "results").is_symlink()
+    assert [sentinel.read_text() for sentinel in sentinels] == ["keep"] * 8
 
 
 def test_a_concurrent_run_is_refused_and_leaves_the_first_runs_output(
@@ -337,10 +377,10 @@ def test_a_concurrent_run_is_refused_and_leaves_the_first_runs_output(
 ) -> None:
     runner = _runner_for(fake_repo, monkeypatch)
 
-    with runner._claimed_work_dir() as work_dir:
-        (work_dir / "nodeids.txt").write_text("in progress")
+    with runner._claimed_joblog() as joblog:
+        joblog.write_text(JOBLOG)
         with pytest.raises(SystemExit, match="Another adaptive pytest run"):
             runner.main()
-        assert (work_dir / "nodeids.txt").read_text() == "in progress"
+        assert joblog.read_text() == JOBLOG
 
     assert runner.main() == 0
