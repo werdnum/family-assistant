@@ -291,6 +291,7 @@ async def test_non_durable_telegram_confirmation_uses_local_future_with_service(
     approve_request_id = str(uuid.uuid4())
     approve_future = asyncio.get_running_loop().create_future()
     manager.pending_confirmations[approve_request_id] = PendingTelegramConfirmation(
+        target_user_id=str(USER_ID),
         decision_future=approve_future,
         execution_future=None,
     )
@@ -307,6 +308,7 @@ async def test_non_durable_telegram_confirmation_uses_local_future_with_service(
     reject_request_id = str(uuid.uuid4())
     reject_future = asyncio.get_running_loop().create_future()
     manager.pending_confirmations[reject_request_id] = PendingTelegramConfirmation(
+        target_user_id=str(USER_ID),
         decision_future=reject_future,
         execution_future=None,
     )
@@ -319,6 +321,192 @@ async def test_non_durable_telegram_confirmation_uses_local_future_with_service(
     reject_outcome = await reject_future
     assert reject_outcome.kind == "rejected"
     assert confirmation_service.reject_calls == []
+
+
+OTHER_USER_ID = 67890
+UNMAPPED_USER_ID = 55555
+GROUP_CHAT_ID = -1001
+
+
+def _two_user_resolver() -> UserIdentityResolver:
+    return UserIdentityResolver(
+        AppConfig.model_validate({
+            "users": [
+                {"id": "intended", "telegram": {"user_ids": [USER_ID]}},
+                {"id": "other", "telegram": {"user_ids": [OTHER_USER_ID]}},
+            ]
+        })
+    )
+
+
+def _request_local_confirmation(
+    manager: TelegramConfirmationUIManager,
+    *,
+    chat_id: int,
+    target_user_id: str | None,
+) -> asyncio.Task[ConfirmationOutcome]:
+    return asyncio.create_task(
+        manager.request_confirmation(
+            conversation_id=str(chat_id),
+            interface_type="telegram",
+            turn_id="turn-id",
+            prompt_text="Confirm test action",
+            tool_name="record_tool",
+            tool_args={"value": "test"},
+            timeout=30.0,
+            target_user_id=target_user_id,
+        )
+    )
+
+
+async def _press(
+    manager: TelegramConfirmationUIManager,
+    bot: RecordingTelegramBot,
+    *,
+    request_id: str,
+    action: str,
+    user_id: int | None,
+    chat_id: int = GROUP_CHAT_ID,
+    accessible_message: bool = True,
+) -> None:
+    update = _build_confirmation_callback_update(
+        action=action,
+        request_id=request_id,
+        bot=bot,
+        chat_id=chat_id,
+        user_id=user_id if user_id is not None else USER_ID,
+    )
+    query = update.callback_query
+    assert query is not None
+    with query._unfrozen():
+        if user_id is None:
+            query.from_user = cast("Any", None)
+        if not accessible_message:
+            query.message = None
+    await manager.confirmation_callback_handler(update, cast("Any", None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "expected_kind", "status_text"),
+    [("yes", "approved", "Confirmed"), ("no", "rejected", "Cancelled")],
+)
+async def test_local_confirmation_only_resolves_for_its_target_user(
+    action: str, expected_kind: str, status_text: str
+) -> None:
+    """In a group, only the addressed user's press resolves a local prompt, once."""
+    bot = RecordingTelegramBot()
+    manager = TelegramConfirmationUIManager(
+        application=cast("Any", SimpleNamespace(bot=bot)),
+        user_identity_resolver=_two_user_resolver(),
+    )
+    task = _request_local_confirmation(
+        manager, chat_id=GROUP_CHAT_ID, target_user_id="intended"
+    )
+    await wait_for_condition(
+        lambda: bool(bot.sent_messages), description="prompt to be sent"
+    )
+    request_id, pending = next(iter(manager.pending_confirmations.items()))
+
+    for user_id in (OTHER_USER_ID, UNMAPPED_USER_ID, None):
+        for attempted_action in (action, "unknown"):
+            await _press(
+                manager,
+                bot,
+                request_id=request_id,
+                action=attempted_action,
+                user_id=user_id,
+            )
+        await _press(
+            manager,
+            bot,
+            request_id=request_id,
+            action=action,
+            user_id=user_id,
+            accessible_message=False,
+        )
+        assert not pending.decision_future.done()
+        assert bot.edited_texts == []
+
+    await _press(manager, bot, request_id=request_id, action=action, user_id=USER_ID)
+    assert status_text in cast("str", bot.edited_texts[-1]["text"])
+
+    # The waiter has not run yet, so the request is resolved but still registered.
+    opposite = "no" if action == "yes" else "yes"
+    await _press(manager, bot, request_id=request_id, action=opposite, user_id=USER_ID)
+    assert "already resolved" in cast("str", bot.edited_texts[-1]["text"])
+
+    outcome = await asyncio.wait_for(task, timeout=5.0)
+    assert outcome.kind == expected_kind
+    assert manager.pending_confirmations == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["yes", "no"])
+async def test_stale_local_confirmation_button_does_not_report_success(
+    action: str,
+) -> None:
+    """A button outliving its request, e.g. across a restart, says so."""
+    bot = RecordingTelegramBot()
+    manager = TelegramConfirmationUIManager(
+        application=cast("Any", SimpleNamespace(bot=bot)),
+        user_identity_resolver=_two_user_resolver(),
+    )
+
+    await _press(
+        manager, bot, request_id=str(uuid.uuid4()), action=action, user_id=USER_ID
+    )
+
+    assert len(bot.edited_texts) == 1
+    text = cast("str", bot.edited_texts[0]["text"])
+    assert "no longer active" in text
+    assert "Confirmed" not in text
+    assert "Cancelled" not in text
+
+
+@pytest.mark.asyncio
+async def test_local_confirmation_without_target_uses_the_private_chat_user() -> None:
+    bot = RecordingTelegramBot()
+    manager = TelegramConfirmationUIManager(
+        application=cast("Any", SimpleNamespace(bot=bot)),
+        user_identity_resolver=_two_user_resolver(),
+    )
+    task = _request_local_confirmation(manager, chat_id=USER_ID, target_user_id=None)
+    await wait_for_condition(
+        lambda: bool(bot.sent_messages), description="prompt to be sent"
+    )
+    request_id = next(iter(manager.pending_confirmations))
+
+    await _press(
+        manager,
+        bot,
+        request_id=request_id,
+        action="yes",
+        user_id=USER_ID,
+        chat_id=USER_ID,
+    )
+
+    assert (await asyncio.wait_for(task, timeout=5.0)).kind == "approved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_id", [GROUP_CHAT_ID, UNMAPPED_USER_ID])
+async def test_local_confirmation_is_refused_when_no_user_can_be_established(
+    chat_id: int,
+) -> None:
+    bot = RecordingTelegramBot()
+    manager = TelegramConfirmationUIManager(
+        application=cast("Any", SimpleNamespace(bot=bot)),
+        user_identity_resolver=_two_user_resolver(),
+    )
+
+    outcome = await _request_local_confirmation(
+        manager, chat_id=chat_id, target_user_id=None
+    )
+
+    assert outcome.kind == "failed"
+    assert bot.sent_messages == []
+    assert manager.pending_confirmations == {}
 
 
 @pytest.mark.asyncio

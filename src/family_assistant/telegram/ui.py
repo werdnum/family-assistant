@@ -63,8 +63,13 @@ def _is_durable_confirmation_request_id(request_id: str) -> bool:
 
 @dataclass(frozen=True)
 class PendingTelegramConfirmation:
-    """Process-local confirmation futures for a Telegram confirmation message."""
+    """Process-local confirmation state for a Telegram confirmation message.
 
+    ``target_user_id`` is the canonical id of the only user whose button press
+    may resolve the futures.
+    """
+
+    target_user_id: str
     decision_future: asyncio.Future[ConfirmationOutcome]
     execution_future: asyncio.Future[ConfirmationOutcome] | None
 
@@ -170,6 +175,29 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
             ).user_id
         except UserIdentityResolutionError as exc:
             raise ConfirmationAuthorizationError(str(exc)) from exc
+
+    def _is_local_request(self, request_id: str) -> bool:
+        """Return whether only this process, not durable storage, holds a request."""
+        return (
+            self.confirmation_service is None
+            or not _is_durable_confirmation_request_id(request_id)
+        )
+
+    def _local_confirmation_target(
+        self, target_user_id: str | None, chat_id: int
+    ) -> str:
+        """Return the user who must answer a prompt that has no durable record.
+
+        A private chat's id is its user's Telegram id, so a caller that names no
+        user still has one there. Group chat ids are negative and identify nobody.
+        """
+        if target_user_id is not None:
+            return target_user_id
+        if chat_id <= 0:
+            raise ConfirmationAuthorizationError(
+                "Confirmation has no target user and was not sent to a private chat"
+            )
+        return self._resolve_callback_user_id(chat_id)
 
     async def _send_web_handoff_notice(
         self,
@@ -412,12 +440,25 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
                 tool_call_review_authorization=tool_call_review_authorization,
             )
             confirm_uuid = request["id"]
+            pending_target_user_id = target_user_id
             if wait_for_durable_execution:
                 execution_future = confirmation_result_waiters.register(confirm_uuid)
             else:
                 execution_future = None
                 confirmation_result_waiters.mark_decision_only(confirm_uuid)
         else:
+            try:
+                pending_target_user_id = self._local_confirmation_target(
+                    target_user_id, chat_id_int
+                )
+            except ConfirmationAuthorizationError as exc:
+                logger.warning(
+                    "Refusing Telegram confirmation for tool '%s': %s", tool_name, exc
+                )
+                return ConfirmationOutcome(
+                    kind="failed",
+                    result="Could not establish which user must confirm this request.",
+                )
             confirm_uuid = str(uuid.uuid4())
             execution_future = None
         decision_future: asyncio.Future[ConfirmationOutcome] = (
@@ -495,6 +536,13 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
                 f"Requesting confirmation (UUID: {confirm_uuid}) for tool '{tool_name}' in chat {chat_id_int}"
             )
 
+            # Registered before sending: a press can arrive before the send call
+            # returns, and an unregistered local request reads as a stale one.
+            self.pending_confirmations[confirm_uuid] = PendingTelegramConfirmation(
+                target_user_id=pending_target_user_id,
+                decision_future=decision_future,
+                execution_future=execution_future,
+            )
             sent_confirmation = await self._send_confirmation_message(
                 chat_id=chat_id_int,
                 request_id=confirm_uuid,
@@ -516,11 +564,6 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
             logger.debug(
                 "Confirmation message sent (Message ID: %s)",
                 sent_message.message_id,
-            )
-
-            self.pending_confirmations[confirm_uuid] = PendingTelegramConfirmation(
-                decision_future=decision_future,
-                execution_future=execution_future,
             )
 
             async def edit_confirmation_status(status_text: str) -> None:
@@ -677,7 +720,25 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
                     logger.error(f"Error editing message on invalid callback data: {e}")
             return
 
+        try:
+            actor_user_id = self._resolve_callback_user_id(
+                query.from_user.id if query.from_user else None
+            )
+        except ConfirmationAuthorizationError as exc:
+            logger.warning("Ignoring Telegram confirmation callback: %s", exc)
+            return
+
         pending_confirmation = self.pending_confirmations.get(confirm_uuid)
+        if (
+            pending_confirmation is not None
+            and pending_confirmation.target_user_id != actor_user_id
+        ):
+            logger.warning(
+                "Ignoring callback for confirmation %s from a user it was not "
+                "addressed to",
+                confirm_uuid,
+            )
+            return
 
         if not query.message or not isinstance(query.message, Message):
             logger.error(
@@ -697,11 +758,17 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
         plain_status_text = ""
 
         async def resolve_action() -> tuple[str, str]:
+            if pending_confirmation is None and self._is_local_request(confirm_uuid):
+                logger.info("Ignoring stale confirmation callback %s", confirm_uuid)
+                return (
+                    "\n\n*Notice: this request is no longer active*",
+                    "\n\nNotice: this request is no longer active",
+                )
             if action == "yes":
                 logger.debug(f"Approving confirmation result for {confirm_uuid}")
                 await self._approve_confirmation(
                     confirm_uuid,
-                    query.from_user.id if query.from_user else None,
+                    actor_user_id,
                     pending_confirmation,
                 )
                 return "\n\n*Confirmed* ✅", "\n\nConfirmed ✅"
@@ -709,7 +776,7 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
                 logger.debug(f"Rejecting confirmation result for {confirm_uuid}")
                 await self._reject_confirmation(
                     confirm_uuid,
-                    query.from_user.id if query.from_user else None,
+                    actor_user_id,
                     pending_confirmation,
                 )
                 return "\n\n*Cancelled* ❌", "\n\nCancelled ❌"
@@ -794,30 +861,30 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
     async def _approve_confirmation(
         self,
         request_id: str,
-        telegram_user_id: int | None,
+        actor_user_id: str,
         pending: PendingTelegramConfirmation | None,
     ) -> None:
         decision_future = pending.decision_future if pending else None
-        if self.confirmation_service is None or not _is_durable_confirmation_request_id(
-            request_id
-        ):
-            if decision_future and not decision_future.done():
-                decision_future.set_result(ConfirmationOutcome(kind="approved"))
+        if self.confirmation_service is None or self._is_local_request(request_id):
+            if decision_future is None or decision_future.done():
+                raise ConfirmationAlreadyResolvedError(
+                    f"Confirmation {request_id} is no longer pending"
+                )
+            decision_future.set_result(ConfirmationOutcome(kind="approved"))
             return
-        approving_user_id = self._resolve_callback_user_id(telegram_user_id)
         if (
             self.confirmation_result_waiters is not None
             and self.confirmation_result_waiters.is_decision_only(request_id)
         ):
             await self.confirmation_service.approve_without_enqueueing_execution(
                 request_id=request_id,
-                approving_user_id=approving_user_id,
+                approving_user_id=actor_user_id,
                 approving_interface="telegram",
             )
         else:
             await self.confirmation_service.approve_and_enqueue_execution(
                 request_id=request_id,
-                approving_user_id=approving_user_id,
+                approving_user_id=actor_user_id,
                 approving_interface="telegram",
             )
         if decision_future and not decision_future.done():
@@ -826,19 +893,20 @@ class TelegramConfirmationUIManager(ConfirmationUIManager):
     async def _reject_confirmation(
         self,
         request_id: str,
-        telegram_user_id: int | None,
+        actor_user_id: str,
         pending: PendingTelegramConfirmation | None,
     ) -> None:
         decision_future = pending.decision_future if pending else None
-        if self.confirmation_service is None or not _is_durable_confirmation_request_id(
-            request_id
-        ):
-            if decision_future and not decision_future.done():
-                decision_future.set_result(ConfirmationOutcome(kind="rejected"))
+        if self.confirmation_service is None or self._is_local_request(request_id):
+            if decision_future is None or decision_future.done():
+                raise ConfirmationAlreadyResolvedError(
+                    f"Confirmation {request_id} is no longer pending"
+                )
+            decision_future.set_result(ConfirmationOutcome(kind="rejected"))
             return
         await self.confirmation_service.reject(
             request_id=request_id,
-            rejecting_user_id=self._resolve_callback_user_id(telegram_user_id),
+            rejecting_user_id=actor_user_id,
             rejecting_interface="telegram",
         )
         if decision_future and not decision_future.done():
