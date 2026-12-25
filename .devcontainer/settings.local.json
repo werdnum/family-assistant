@@ -97,7 +97,6 @@
     ],
     "deny": []
   },
-  "cleanupPeriodDays": 185,
   "enableAllProjectMcpServers": true,
   "enabledMcpjsonServers": [],
   "hooks": {

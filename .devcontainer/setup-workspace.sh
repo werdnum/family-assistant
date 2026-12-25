@@ -448,9 +448,17 @@ try:
             general["sessionRetention"] = retention
         if retention.get("enabled") is not False:
             cur = duration_days(retention.get("maxAge"))
+            changed = False
+            if "maxCount" in retention:
+                del retention["maxCount"]
+                changed = True
             if cur is None or cur < MIN_DAYS:
                 retention["enabled"] = True
                 retention["maxAge"] = f"{MIN_DAYS}d"
+                changed = True
+            elif changed and retention.get("enabled") is not True:
+                retention["enabled"] = True
+            if changed:
                 write_atomic(gemini_settings, json.dumps(gdata, indent=2) + "\n")
 except OSError:
     pass
@@ -459,22 +467,53 @@ try:
     codex_cfg = HOME / ".codex/config.toml"
     if codex_cfg.exists():
         raw = codex_cfg.read_text()
-        parsed = tomllib.loads(raw)
-        hist = parsed.get("history") if isinstance(parsed.get("history"), dict) else None
-        if hist is None:
-            sep = "" if (not raw or raw.endswith("\n")) else "\n"
-            write_atomic(codex_cfg, f'{raw}{sep}\n[history]\npersistence = "save-all"\n')
-        elif hist.get("persistence") == "none":
-            updated = re.sub(
-                r'(?m)^(\s*persistence\s*=\s*)["\']none["\']',
-                r'\1"save-all"',
-                raw,
+        tomllib.loads(raw)  # Validate before editing
+        in_history = False
+        saw_history = False
+        out_lines = []
+        for line in raw.splitlines():
+            if re.match(r"^\s*\[history\]\s*(#.*)?$", line):
+                in_history = True
+                saw_history = True
+                out_lines.append(line)
+            elif re.match(r"^\s*\[", line):
+                in_history = False
+                out_lines.append(line)
+            elif in_history and re.match(r"^\s*max_bytes\s*=", line):
+                continue
+            elif (not in_history) and re.match(r"^\s*history\.max_bytes\s*=", line):
+                saw_history = True
+                continue
+            elif in_history and re.match(r"^\s*persistence\s*=\s*[\"']none[\"']", line):
+                out_lines.append(
+                    re.sub(r'^(\s*persistence\s*=\s*)["\']none["\']', r'\1"save-all"', line)
+                )
+            elif (not in_history) and re.match(r"^\s*history\.persistence\s*=", line):
+                saw_history = True
+                out_lines.append(
+                    re.sub(
+                        r'^(\s*history\.persistence\s*=\s*)["\']none["\']',
+                        r'\1"save-all"',
+                        line,
+                    )
+                )
+            else:
+                out_lines.append(line)
+        body = "\n".join(out_lines)
+        if not saw_history:
+            updated = (
+                f'{body.rstrip(chr(10))}\n\n[history]\npersistence = "save-all"\n'
+                if body.strip()
+                else '[history]\npersistence = "save-all"\n'
             )
-            if updated != raw:
-                write_atomic(codex_cfg, updated)
+        else:
+            updated = f"{body}\n" if body else ""
+        if updated != raw:
+            tomllib.loads(updated)
+            write_atomic(codex_cfg, updated)
     else:
         write_atomic(codex_cfg, '[history]\npersistence = "save-all"\n')
-except OSError:
+except (OSError, tomllib.TOMLDecodeError):
     pass
 PY
 }
