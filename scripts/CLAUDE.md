@@ -47,8 +47,11 @@ does nothing off macOS, on a checkout already on the local disk, or for deps tha
 `prune-worktrees.sh` (dry run unless `--apply`) removes worktrees that are unlocked, clean, idle for
 `--min-idle-hours` (default 12) and whose PR is merged or closed (or, without a PR, whose HEAD is in
 `origin/main`). HEAD is kept as `refs/worktree-backups/<name>` when it is not in main, so deleting
-the branch loses no commits. It then deletes the local-disk deps of checkouts that no longer exist
-and npm templates no checkout uses.
+the branch loses no commits. Idle time is the age of the worktree's last HEAD reflog entry, not of
+its commit, and a worktree whose status or reflog cannot be read is kept. If `git worktree remove`
+fails, the script leaves the directory and branch alone; on the virtiofs share git can stop partway
+with "Directory not empty", and the leftover directory then has to be deleted by hand. It then
+deletes the local-disk deps of checkouts that no longer exist and npm templates no checkout uses.
 
 ### `check_suppression_budget.py`
 
@@ -107,9 +110,9 @@ pytest-xdist instead.
 
 The job log goes to `.pytest-adaptive/joblog.tsv` in the checkout. Each run replaces the previous
 run's log and touches nothing else there; if something other than a GNU Parallel job log has that
-name, the run exits with an error. Manifests and per-shard reports live in a temporary directory that
-is removed when the run ends. A second run in the same checkout exits with an error while the first
-is still going; use a separate worktree to run two at once.
+name, the run exits with an error. Manifests and per-shard reports live in a temporary directory
+that is removed when the run ends. A second run in the same checkout exits with an error while the
+first is still going; use a separate worktree to run two at once.
 
 Useful environment variables:
 
