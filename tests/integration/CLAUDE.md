@@ -91,10 +91,9 @@ query parameters, and neither records on exception.
 
 VCR.py 8.5.0 replays aiohttp responses with aiohttp's own `StreamReader` as `content`, which can be
 assigned (as `homeassistant_api`'s aiohttp-client-cache session does) and supports `readany()`.
-Older releases needed workarounds: `tests/integration/llm/streaming_mocks.py` was written because
-their `MockStream` lacked `readany()`, so streaming tests use a custom stream reader. Tests that
-can't be made to work under VCR at all can be marked `@pytest.mark.no_vcr`, which the
-`vcr_bypass_for_streaming` autouse fixture honours.
+Streaming tests therefore replay ordinary cassettes. Tests that can't be made to work under VCR at
+all can be marked `@pytest.mark.no_vcr`, which the `vcr_bypass_for_streaming` autouse fixture
+honours.
 
 ## Home Assistant Fixture
 
