@@ -152,11 +152,11 @@ describe('ToolUI Component', () => {
     });
   });
 
-  describe('Real Production Data Tests', () => {
+  describe('Synthetic Tool Data Tests', () => {
     Object.entries(toolTestCases).forEach(([toolName, testCases]) => {
       describe(`${toolName} tool`, () => {
         testCases.forEach((testCase, index) => {
-          it(`renders with real data case ${index + 1}`, () => {
+          it(`renders synthetic case ${index + 1}`, () => {
             const { tool_call, tool_response } = testCase;
 
             render(<ToolUI toolCall={tool_call} toolResponse={tool_response} />);
