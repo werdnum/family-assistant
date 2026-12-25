@@ -957,13 +957,17 @@ final class AuthManagerTests: XCTestCase {
         }
         try await waitUntil(timeout: 2) { staleGate.hasEntered }
 
-        // Start session B with an already-due token (1s remaining), then request B's token
+        // Start session B and mark its token already due, then request B's token
         // before releasing A. Because the gate is one-shot, B's refresh proceeds immediately.
         try authManager.installWatchCredentials(WatchCredentials(
             serverURL: serverURL,
             phoneSessionID: "phone-session-b",
-            tokens: TokenResponse(apiToken: "session-b-due", refreshToken: "session-b-refresh", expiresIn: 1)
+            tokens: TokenResponse(apiToken: "session-b-due", refreshToken: "session-b-refresh", expiresIn: 3600)
         ))
+        UserDefaults.standard.set(
+            ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60)),
+            forKey: "fa_token_expiry"
+        )
 
         let tokenB = try await authManager.validAccessToken()
         XCTAssertEqual(tokenB, "session-b-rotated")
