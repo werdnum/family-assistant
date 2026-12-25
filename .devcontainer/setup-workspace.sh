@@ -377,6 +377,116 @@ if [ -f "/opt/claude-settings/CLAUDE.devcontainer.md" ]; then
     fi
 fi
 
+# Preserve at least 6 calendar months (185 days) of local coding-agent history
+# in /home/claude without shortening any longer user setting. Skips read-only
+# bind mounts (e.g., docker-compose.multi.yml) gracefully.
+_ensure_agent_history_retention() {
+    python3 - <<'PY'
+import json, os, re, tempfile, tomllib
+from pathlib import Path
+
+MIN_DAYS = 185
+DURATION_RE = re.compile(r"^\s*(\d+)\s*([hdw])\s*$", re.IGNORECASE)
+HOME = Path("/home/claude")
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def duration_days(val):
+    if not isinstance(val, str):
+        return None
+    m = DURATION_RE.match(val)
+    if not m:
+        return None
+    n, u = int(m.group(1)), m.group(2).lower()
+    return n / 24.0 if u == "h" else (float(n) if u == "d" else float(n * 7))
+
+
+try:
+    claude_settings = HOME / ".claude/settings.json"
+    data = json.loads(claude_settings.read_text()) if claude_settings.exists() else {}
+    days = data.get("cleanupPeriodDays")
+    if isinstance(days, bool) or not isinstance(days, int) or days < MIN_DAYS:
+        data["cleanupPeriodDays"] = MIN_DAYS
+        write_atomic(claude_settings, json.dumps(data, indent=2) + "\n")
+except OSError:
+    pass
+
+try:
+    agy_settings = HOME / ".gemini/antigravity-cli/settings.json"
+    agy_data = json.loads(agy_settings.read_text()) if agy_settings.exists() else {}
+    if agy_data.get("historySize") != -1:
+        agy_data["historySize"] = -1
+        write_atomic(agy_settings, json.dumps(agy_data, indent=2) + "\n")
+except OSError:
+    pass
+
+try:
+    gemini_settings = HOME / ".gemini/settings.json"
+    if gemini_settings.exists():
+        gdata = json.loads(gemini_settings.read_text())
+        general = gdata.get("general")
+        if not isinstance(general, dict):
+            general = {}
+            gdata["general"] = general
+        retention = general.get("sessionRetention")
+        if not isinstance(retention, dict):
+            retention = {}
+            general["sessionRetention"] = retention
+        if retention.get("enabled") is not False:
+            cur = duration_days(retention.get("maxAge"))
+            if cur is None or cur < MIN_DAYS:
+                retention["enabled"] = True
+                retention["maxAge"] = f"{MIN_DAYS}d"
+                write_atomic(gemini_settings, json.dumps(gdata, indent=2) + "\n")
+except OSError:
+    pass
+
+try:
+    codex_cfg = HOME / ".codex/config.toml"
+    if codex_cfg.exists():
+        raw = codex_cfg.read_text()
+        parsed = tomllib.loads(raw)
+        hist = parsed.get("history") if isinstance(parsed.get("history"), dict) else None
+        if hist is None:
+            sep = "" if (not raw or raw.endswith("\n")) else "\n"
+            write_atomic(codex_cfg, f'{raw}{sep}\n[history]\npersistence = "save-all"\n')
+        elif hist.get("persistence") == "none":
+            updated = re.sub(
+                r'(?m)^(\s*persistence\s*=\s*)["\']none["\']',
+                r'\1"save-all"',
+                raw,
+            )
+            if updated != raw:
+                write_atomic(codex_cfg, updated)
+    else:
+        write_atomic(codex_cfg, '[history]\npersistence = "save-all"\n')
+except OSError:
+    pass
+PY
+}
+
+if command -v python3 >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ] && id -u claude >/dev/null 2>&1; then
+        runuser -u claude -- bash -c "$(declare -f _ensure_agent_history_retention); _ensure_agent_history_retention" || true
+    else
+        _ensure_agent_history_retention || true
+    fi
+fi
+
 # One Shot Mode Configuration
 if [ "$ONESHOT_MODE" = "true" ]; then
     echo "🎯 ONE SHOT MODE ACTIVE"
