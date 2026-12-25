@@ -29,6 +29,10 @@ function createSseStream() {
     start(ctrl) {
       controller = ctrl;
     },
+    // Garbage collecting the fetched response cancels its body and closes the controller.
+    cancel() {
+      controller = null;
+    },
   });
   return {
     stream,
