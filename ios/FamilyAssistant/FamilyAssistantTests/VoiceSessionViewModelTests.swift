@@ -20,6 +20,7 @@ private final class FakeVoiceLiveSession: BidiVoiceSession {
     var beforeSendToolResponses: (() -> Void)?
     /// Runs while the send is suspended, as a real socket send can be.
     var duringSendToolResponses: (() async -> Void)?
+    private(set) var sendToolResponsesAttemptCount = 0
 
     init() {
         (events, continuation) = AsyncStream.makeStream(of: GeminiLiveServerEvent.self)
@@ -38,14 +39,22 @@ private final class FakeVoiceLiveSession: BidiVoiceSession {
 
     func endAudioStream() async throws {}
     func sendToolResponses(_ responses: [GeminiFunctionResponse]) async throws {
+        defer { sendToolResponsesAttemptCount += 1 }
         beforeSendToolResponses?()
         await duringSendToolResponses?()
         if let sendToolResponsesError { throw sendToolResponsesError }
         sentToolResponses.append(responses)
     }
 
+    func clearCallbacks() {
+        onConnect = nil
+        beforeSendToolResponses = nil
+        duringSendToolResponses = nil
+    }
+
     func close() {
         closed = true
+        clearCallbacks()
         continuation.finish()
     }
 
@@ -55,6 +64,7 @@ private final class FakeVoiceLiveSession: BidiVoiceSession {
 
     func finish(withError error: Error?) {
         lastError = error
+        clearCallbacks()
         continuation.finish()
     }
 }
@@ -87,6 +97,16 @@ private final class FakeAudioIO: VoiceAudioIO {
 
     func stop() {
         stopped = true
+        clearCallbacks()
+    }
+
+    func clearCallbacks() {
+        onCapturedAudio = nil
+        onInputLevel = nil
+        onEngineFailure = nil
+        onPlaybackFinished = nil
+        onDiagnostic = nil
+        beforeStart = nil
     }
 
     func enqueue(_ pcm24k: Data) {
@@ -124,20 +144,51 @@ private struct FakePermission: VoiceMicrophonePermission {
 /// A permission whose `requestAccess()` suspends until the test resumes it,
 /// modeling the system prompt being on screen while the user dismisses.
 private final class ControllablePermission: VoiceMicrophonePermission, @unchecked Sendable {
-    private(set) var isWaiting = false
-    private var continuation: CheckedContinuation<Bool, Never>?
+    private enum State {
+        case idle
+        case waiting(CheckedContinuation<Bool, Never>)
+        case resumed(Bool)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .idle
+
+    var isWaiting: Bool {
+        lock.withLock {
+            if case .waiting = state { return true }
+            return false
+        }
+    }
 
     func requestAccess() async -> Bool {
         await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            self.isWaiting = true
+            let immediateResult: Bool? = lock.withLock {
+                if case .resumed(let granted) = state {
+                    return granted
+                }
+                state = .waiting(continuation)
+                return nil
+            }
+            if let immediateResult {
+                continuation.resume(returning: immediateResult)
+            }
         }
     }
 
     func resume(granted: Bool) {
-        isWaiting = false
+        let continuation: CheckedContinuation<Bool, Never>? = lock.withLock {
+            switch state {
+            case .idle:
+                state = .resumed(granted)
+                return nil
+            case .waiting(let continuation):
+                state = .resumed(granted)
+                return continuation
+            case .resumed:
+                return nil
+            }
+        }
         continuation?.resume(returning: granted)
-        continuation = nil
     }
 }
 
@@ -269,6 +320,20 @@ final class VoiceSessionViewModelTests: XCTestCase {
         reportedErrors = []
     }
 
+    override func tearDown() {
+        session?.clearCallbacks()
+        audio?.clearCallbacks()
+        tokenProvider?.beforeFetch = nil
+        toolExecutor?.handler = { _, _ in .null }
+        session = nil
+        audio = nil
+        tokenProvider = nil
+        toolExecutor = nil
+        store = nil
+        reportedErrors = []
+        super.tearDown()
+    }
+
     private func makeModel(
         permissionGranted: Bool = true,
         timeout: Duration? = nil,
@@ -309,6 +374,32 @@ final class VoiceSessionViewModelTests: XCTestCase {
         }
     }
 
+    private func drainPendingTasks() async {
+        for _ in 0 ..< 5 {
+            await Task.yield()
+        }
+    }
+
+    private func assertSingleNonemptyAttemptID(
+        in recorder: VoiceDiagnosticRecorder,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let records = recorder.records
+        XCTAssertFalse(records.isEmpty, "Expected at least one diagnostic record.", file: file, line: line)
+        let attemptIDs = try records.map { record in
+            let attemptID = try XCTUnwrap(
+                record.1["attempt_id"],
+                "Diagnostic \(record.0) is missing attempt_id.",
+                file: file,
+                line: line
+            )
+            XCTAssertFalse(attemptID.isEmpty, "Diagnostic \(record.0) has empty attempt_id.", file: file, line: line)
+            return attemptID
+        }
+        XCTAssertEqual(Set(attemptIDs).count, 1, "Diagnostics carried multiple attempt IDs: \(attemptIDs)", file: file, line: line)
+    }
+
     func testInteractions404FallsBackToBidi() async throws {
         tokenProvider.config = try interactionFixture(.webrtc).config
         let model = makeModel(profileID: "profile")
@@ -323,13 +414,14 @@ final class VoiceSessionViewModelTests: XCTestCase {
     func testCarPlayWebRTCUsesActivationAndSharedToolsWithoutPCMPump() async throws {
         let peer = FakeInteractionPeer()
         let interaction = try interactionFixture(.webrtc, duplex: true)
+        let recorder = VoiceDiagnosticRecorder()
         tokenProvider.config = interaction.config
         tokenProvider.interaction = interaction
         let model = VoiceSessionViewModel(
             tokenProvider: tokenProvider, toolExecutor: toolExecutor, transcriptStore: store,
             audio: audio, permission: FakePermission(granted: true), preferCarAudioVAD: true,
             interactionFactory: { LiveInteractionsWebRTCClient(session: $0, peer: peer) },
-            diagnostics: VoiceDiagnosticRecorder().diagnostics
+            diagnostics: recorder.diagnostics
         )
         await model.start()
         try await waitUntil { model.phase == .active }
@@ -353,6 +445,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(store.saved.first?.map(\.speaker), [.assistant, .toolCall, .tool])
         XCTAssertEqual(store.savedVoiceSessionIDs, ["session"])
         XCTAssertEqual(peer.sent, ["function_result", "interaction.complete"])
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testPermissionDeniedStopsBeforeConnecting() async {
@@ -369,7 +462,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         let model = makeModel(diagnostics: recorder.diagnostics)
         await model.start()
         XCTAssertEqual(recorder.records.map { $0.0 }, ["permission_start", "token_start", "token_received", "audio_start", "audio_ready", "vad_selected", "failed"])
-        XCTAssertEqual(Set(recorder.records.compactMap { $0.1["attempt_id"] }).count, 1)
+        try assertSingleNonemptyAttemptID(in: recorder)
         let failure = try XCTUnwrap(recorder.records.last)
         XCTAssertTrue(failure.2)
         XCTAssertEqual(failure.1["stage"], "setup")
@@ -386,6 +479,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertTrue(audio.stopped)
         XCTAssertEqual(recorder.records.last?.1["stage"], "setup")
         XCTAssertEqual(reportedErrors.count, 1)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testSetupCompleteCancelsConnectionDeadline() async throws {
@@ -414,6 +508,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         await start.value
         XCTAssertFalse(audio.started)
         XCTAssertFalse(session.connected)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testLateAudioActivationDoesNotReportReadyAfterTimeout() async throws {
@@ -431,6 +526,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertFalse(recorder.records.contains { $0.0 == "audio_ready" })
         XCTAssertTrue(audio.stopped)
         XCTAssertFalse(session.connected)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testTokenFetchFailureReportsAndFails() async {
@@ -466,7 +562,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
 
     func testAudioIsRunningBeforeOpeningStreamingConnection() async {
         var wasRunningAtConnect = false
-        session.onConnect = { wasRunningAtConnect = self.audio.started }
+        session.onConnect = { [weak audio] in wasRunningAtConnect = audio?.started ?? false }
         let model = makeModel()
 
         await model.start()
@@ -615,6 +711,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(selected.1["vad_startOfSpeechSensitivity"], "START_SENSITIVITY_LOW")
         XCTAssertEqual(selected.1["vad_prefixPaddingMs"], "300")
         XCTAssertFalse(selected.2)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testOtherRoutesConnectWithDefaultActivityDetection() async throws {
@@ -638,6 +735,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(session.connectedActivityDetection, tokenProvider.carAudioActivityDetection)
         let selected = try XCTUnwrap(recorder.records.first { $0.0 == "vad_selected" })
         XCTAssertEqual(selected.1["vad_profile"], "car_audio")
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testSetupCompletePlaysConnectChimeOnceWithoutMarkingAssistantSpeaking() async throws {
@@ -653,7 +751,8 @@ final class VoiceSessionViewModelTests: XCTestCase {
 
         // Duplicate setupComplete events must not replay the chime.
         session.emit(.setupComplete)
-        try await Task.sleep(nanoseconds: 20_000_000)
+        session.emit(.inputTranscription("after-duplicate-setup"))
+        try await waitUntil { model.transcript.entries.contains { $0.text == "after-duplicate-setup" } }
         XCTAssertEqual(audio.playedCues.count, 1)
     }
 
@@ -722,6 +821,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(invalid.map { $0.1["issue"] }, ["manual_detection_unsupported", "unknown_start_sensitivity"])
         XCTAssertTrue(invalid.allSatisfy { $0.2 })
         XCTAssertTrue(session.connected)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testInterruptionsAreRecordedAndSummarised() async throws {
@@ -742,6 +842,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         model.end()
         XCTAssertEqual(recorder.records.last?.0, "ended")
         XCTAssertEqual(recorder.records.last?.1["interruption_count"], "1")
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testAudioDiagnosticsReachTheConnectionLane() async throws {
@@ -753,6 +854,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(record.0, "voice_processing_failed")
         XCTAssertEqual(record.1["route_inputs"], "CarAudio")
         XCTAssertTrue(record.2)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testTranscriptionAccumulates() async throws {
@@ -803,6 +905,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { recorder.records.filter { $0.0 == "turn_complete" }.count == 2 }
         let next = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
         XCTAssertNil(next.1["silent_after_tool_results"], "the results belonged to the earlier turn")
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testSpokenAnswerAfterToolResultsIsNotSilent() async throws {
@@ -820,6 +923,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(turn.1["produced_audio"], "true")
         XCTAssertNil(turn.1["silent_after_tool_results"])
         XCTAssertNil(turn.1["turn_complete_reason"])
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testInteractionStatusInProgressKeepsWorkingAcrossFillerTurnComplete() async throws {
@@ -847,6 +951,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(finalTurn.1["interaction_status"], "IDLE")
         XCTAssertEqual(finalTurn.1["produced_audio"], "true")
         XCTAssertNil(finalTurn.1["silent_after_tool_results"])
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testWaitingForInputEndsWorking() async throws {
@@ -875,6 +980,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(waiting.1["silent_after_tool_results"], "true")
         let next = try XCTUnwrap(recorder.records.last { $0.0 == "turn_complete" })
         XCTAssertNil(next.1["silent_after_tool_results"], "the results belonged to the earlier turn")
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testTurnEndingWhileToolResultsAreStillSendingIsNotUndone() async throws {
@@ -882,14 +988,15 @@ final class VoiceSessionViewModelTests: XCTestCase {
         toolExecutor.handler = { _, _ in .object(["result": .string("ok")]) }
         let model = makeModel(diagnostics: recorder.diagnostics)
         await model.start()
-        session.duringSendToolResponses = { [session] in
+        session.duringSendToolResponses = { [weak self, weak session] in
             session?.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
-            try? await self.waitUntil { recorder.records.contains { $0.0 == "turn_complete" } }
+            try? await self?.waitUntil { recorder.records.contains { $0.0 == "turn_complete" } }
         }
 
         session.emit(.toolCall([GeminiFunctionCall(id: "c1", name: "noop", args: .object([:]))]))
         try await waitUntil { self.session.sentToolResponses.isEmpty == false && model.pendingToolCallIDs.isEmpty }
         XCTAssertFalse(model.isWorking)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testLongSilenceIsReportedOnTheNextToolResult() async throws {
@@ -968,6 +1075,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(sent.1["error_count"], "0")
         XCTAssertNotNil(sent.1["execution_ms"])
         XCTAssertNotNil(recorder.records.last { $0.0 == "audio_after_tool_results" }?.1["silence_ms"])
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testFailedToolResponseSendFailsTheSessionVisibly() async throws {
@@ -986,6 +1094,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(failure.1["error_code"], "57")
         XCTAssertEqual(reportedErrors.count, 1)
         guard case .failed = model.phase else { return XCTFail("expected failed, got \(model.phase)") }
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testFailedToolExecutionIsRecordedWithoutErrorText() async throws {
@@ -1000,24 +1109,26 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(failure.1["call_id"], "failed-call")
         XCTAssertEqual(failure.1["tool_name"], "noop")
         XCTAssertFalse(String(describing: failure.1).contains("boom"))
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testHangingUpDuringToolResponseSendIsNotAFailure() async throws {
         let recorder = VoiceDiagnosticRecorder()
         session.sendToolResponsesError = CancellationError()
         let model = makeModel(diagnostics: recorder.diagnostics)
-        session.beforeSendToolResponses = { model.end() }
+        session.beforeSendToolResponses = { [weak model] in model?.end() }
         await model.start()
         session.emit(.setupComplete)
         try await waitUntil { model.phase == .active }
 
         session.emit(.toolCall([GeminiFunctionCall(id: "c1", name: "noop", args: .object([:]))]))
-        try await waitUntil { model.isTerminal }
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitUntil { model.isTerminal && self.session.sendToolResponsesAttemptCount == 1 }
+        await drainPendingTasks()
 
         XCTAssertEqual(model.phase, .finished)
         XCTAssertFalse(recorder.records.contains { $0.0 == "tool_results_send_failed" })
         XCTAssertTrue(reportedErrors.isEmpty)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testCapturedAudioIsForwardedInOrder() async throws {
@@ -1071,14 +1182,19 @@ final class VoiceSessionViewModelTests: XCTestCase {
     }
 
     func testGoAwayDoesNotEndUntilSocketCloses() async throws {
-        let model = makeModel()
+        let recorder = VoiceDiagnosticRecorder()
+        let model = makeModel(diagnostics: recorder.diagnostics)
         await model.start()
         session.emit(.setupComplete)
         try await waitUntil { model.phase == .active }
 
         // goAway is a warning, not the close: the in-flight turn keeps going.
         session.emit(.goAway(timeLeft: "1s"))
-        await Task.yield()
+        session.emit(.inputTranscription("after-go-away"))
+        try await waitUntil {
+            recorder.records.contains { $0.0 == "go_away" && $0.1["time_left"] == "1s" }
+                && model.transcript.entries.contains { $0.text == "after-go-away" }
+        }
         XCTAssertEqual(model.phase, .active)
         XCTAssertFalse(session.closed)
 
@@ -1086,6 +1202,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         session.finish(withError: nil)
         try await waitUntil { model.phase == .finished }
         XCTAssertTrue(session.closed)
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testSessionTimeoutEndsSession() async throws {
@@ -1111,7 +1228,11 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { self.session.sentToolResponses.isEmpty == false }
 
         model.end()
+        model.end()
+        session.finish(withError: SampleError())
         try await waitUntil { self.store.saved.isEmpty == false }
+        await drainPendingTasks()
+        XCTAssertEqual(model.phase, .finished)
         XCTAssertEqual(store.saved.count, 1)
         XCTAssertEqual(store.saved.first?.map(\.speaker), [.user, .assistant, .toolCall, .tool])
         XCTAssertEqual(store.saved.first?[2].toolCallID, "handoff")
@@ -1250,6 +1371,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertEqual(store.savedVoiceSessionIDs, ["voice-session-1"])
         let setup = try XCTUnwrap(recorder.records.first { $0.0 == "setup_complete" })
         XCTAssertEqual(setup.1["voice_session_id"], "voice-session-1")
+        try assertSingleNonemptyAttemptID(in: recorder)
     }
 
     func testInterruptedAssistantLineIsMarkedAndANewLineFollows() async throws {
@@ -1315,6 +1437,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         let model = makeModel()
         await model.start()
         model.end()
+        await drainPendingTasks()
         XCTAssertTrue(store.saved.isEmpty)
     }
 
@@ -1365,9 +1488,34 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { model.pendingToolCallIDs.contains("c1") == false }
         gate?.resume()
         try await waitUntil { toolReturned }
-        await Task.yield()
+        session.emit(.inputTranscription("after-cancellation"))
+        try await waitUntil { model.transcript.entries.contains { $0.text == "after-cancellation" } }
+        await drainPendingTasks()
 
         XCTAssertTrue(session.sentToolResponses.isEmpty)
+    }
+
+    func testShutdownBreaksStoredSessionCallbackCycles() async throws {
+        weak var weakModel: VoiceSessionViewModel?
+        weak var weakSession: FakeVoiceLiveSession?
+        do {
+            let localSession = FakeVoiceLiveSession()
+            weakSession = localSession
+            let model = VoiceSessionViewModel(
+                tokenProvider: tokenProvider,
+                toolExecutor: toolExecutor,
+                transcriptStore: store,
+                audio: audio,
+                permission: FakePermission(granted: true),
+                sessionFactory: { localSession }
+            )
+            weakModel = model
+            localSession.onConnect = { _ = model.phase }
+            localSession.beforeSendToolResponses = { model.end() }
+            await model.start()
+            model.end()
+        }
+        try await waitUntil { weakModel == nil && weakSession == nil }
     }
 }
 
