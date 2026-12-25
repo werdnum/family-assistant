@@ -4,20 +4,15 @@ struct NoteDetailView: View {
     @Environment(AuthManager.self) private var authManager
 
     let title: String
-    let onEdit: () -> Void
     let onDeleted: () -> Void
 
     @State private var note: NativeNote?
-    @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var isConfirmingDelete = false
 
     var body: some View {
         Group {
-            if isLoading && note == nil {
-                ProgressView("Loading note...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let errorMessage, note == nil {
+            if let errorMessage, note == nil {
                 ContentUnavailableView {
                     Label("Could Not Load Note", systemImage: "exclamationmark.triangle")
                 } description: {
@@ -118,7 +113,6 @@ struct NoteDetailView: View {
     }
 
     private func loadNote() async {
-        isLoading = true
         errorMessage = nil
         note = nil
         do {
@@ -127,7 +121,6 @@ struct NoteDetailView: View {
             errorMessage = error.localizedDescription
             ErrorReporter.shared.report(error, component: "Notes.detail.load")
         }
-        isLoading = false
     }
 
     private func deleteNote() async {

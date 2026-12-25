@@ -4,8 +4,6 @@ struct NotesRootView: View {
     let route: NotesRoute
     let onRouteChange: (NotesRoute) -> Void
 
-    @State private var listReloadToken = UUID()
-
     var body: some View {
         NavigationStack {
             content
@@ -26,7 +24,6 @@ struct NotesRootView: View {
         switch route {
         case .list:
             NotesListView(
-                reloadToken: listReloadToken,
                 onAdd: { onRouteChange(.add) },
                 onSelect: { onRouteChange(.detail(title: $0)) },
                 onEdit: { onRouteChange(.edit(title: $0)) }
@@ -34,17 +31,12 @@ struct NotesRootView: View {
         case .detail(let title):
             NoteDetailView(
                 title: title,
-                onEdit: { onRouteChange(.edit(title: title)) },
-                onDeleted: {
-                    refreshList()
-                    onRouteChange(.list)
-                }
+                onDeleted: { onRouteChange(.list) }
             )
         case .add:
             NoteEditorView(
                 originalTitle: nil,
                 onSaved: { savedTitle in
-                    refreshList()
                     onRouteChange(.detail(title: savedTitle))
                 },
                 onCancel: { onRouteChange(.list) }
@@ -53,7 +45,6 @@ struct NotesRootView: View {
             NoteEditorView(
                 originalTitle: title,
                 onSaved: { savedTitle in
-                    refreshList()
                     onRouteChange(.detail(title: savedTitle))
                 },
                 onCancel: { onRouteChange(.detail(title: title)) }
@@ -93,9 +84,5 @@ struct NotesRootView: View {
         case .add, .edit:
             EmptyView()
         }
-    }
-
-    private func refreshList() {
-        listReloadToken = UUID()
     }
 }
