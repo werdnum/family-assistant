@@ -44,17 +44,18 @@ def sent_config(calls: list[RecordedCall]) -> types.GenerateContentConfig:
     return config
 
 
+@pytest.fixture
+def google_client() -> GoogleGenAIClient:
+    """Create a GoogleGenAIClient instance for testing."""
+    return GoogleGenAIClient(
+        api_key="test_key_for_unit_tests",
+        model="gemini-2.0-flash",
+        use_interactions_api=False,
+    )
+
+
 class TestGoogleGenAIToolChoice:
     """Tests for tool_choice parameter handling in Google GenAI client."""
-
-    @pytest.fixture
-    def google_client(self) -> GoogleGenAIClient:
-        """Create a GoogleGenAIClient instance for testing."""
-        return GoogleGenAIClient(
-            api_key="test_key_for_unit_tests",
-            model="gemini-2.0-flash",
-            use_interactions_api=False,
-        )
 
     @pytest.fixture
     def sample_tools(self) -> list[ToolDefinition]:
@@ -100,80 +101,46 @@ class TestGoogleGenAIToolChoice:
         return [UserMessage(content="Hello, can you help me?")]
 
     @pytest.mark.asyncio
-    async def test_tool_choice_required_sets_any_mode(
+    @pytest.mark.parametrize(
+        ("tool_choice", "allowed_names"),
+        [
+            pytest.param("required", [], id="required"),
+            pytest.param(
+                "attach_to_response", ["attach_to_response"], id="attach_to_response"
+            ),
+            pytest.param("search_calendar", ["search_calendar"], id="search_calendar"),
+        ],
+    )
+    async def test_forced_tool_choice(
         self,
         google_client: GoogleGenAIClient,
         sample_tools: list[ToolDefinition],
         sample_messages: list[Any],
+        tool_choice: str,
+        allowed_names: list[str],
     ) -> None:
-        """Test that tool_choice='required' sets FunctionCallingConfigMode.ANY."""
+        """'required' forces any tool; a tool name also restricts the call to it."""
         generate = RecordingAsyncCall(text_response("Tool response"))
         with patch.object(
             google_client.client.aio.models, "generate_content", new=generate
         ):
-            # Call generate_response with tool_choice="required"
             await google_client.generate_response(
                 sample_messages,
                 tools=sample_tools,
-                tool_choice="required",
+                tool_choice=tool_choice,
             )
 
-            config = sent_config(generate.calls)
+        config = sent_config(generate.calls)
 
-            # Verify tool_config is set with mode ANY
-            assert config.tool_config is not None
-            assert config.tool_config.function_calling_config is not None
+        assert config.tool_config is not None
+        calling_config = config.tool_config.function_calling_config
+        assert calling_config is not None
+        assert calling_config.mode == types.FunctionCallingConfigMode.ANY
+        assert (calling_config.allowed_function_names or []) == allowed_names
 
-            assert (
-                config.tool_config.function_calling_config.mode
-                == types.FunctionCallingConfigMode.ANY
-            )
-
-            # Verify no allowed_function_names restriction when tool_choice="required"
-            assert (
-                config.tool_config.function_calling_config.allowed_function_names
-                is None
-                or len(
-                    config.tool_config.function_calling_config.allowed_function_names
-                )
-                == 0
-            )
-
-    @pytest.mark.asyncio
-    async def test_tool_choice_specific_tool_sets_allowed_names(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that specific tool_choice restricts to allowed_function_names."""
-        generate = RecordingAsyncCall(text_response("Tool response"))
-        with patch.object(
-            google_client.client.aio.models, "generate_content", new=generate
-        ):
-            # Call generate_response with specific tool name
-            await google_client.generate_response(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="attach_to_response",
-            )
-
-            config = sent_config(generate.calls)
-
-            # Verify tool_config is set with mode ANY and allowed_function_names
-            assert config.tool_config is not None
-            assert config.tool_config.function_calling_config is not None
-
-            assert (
-                config.tool_config.function_calling_config.mode
-                == types.FunctionCallingConfigMode.ANY
-            )
-
-            # Verify allowed_function_names is set to the specific tool
-            assert (
-                config.tool_config.function_calling_config.allowed_function_names
-                == ["attach_to_response"]
-            )
+        assert config.tools
+        assert config.automatic_function_calling is not None
+        assert config.automatic_function_calling.disable is True
 
     @pytest.mark.asyncio
     async def test_tool_choice_auto_no_restrictive_config(
@@ -196,24 +163,20 @@ class TestGoogleGenAIToolChoice:
 
             config = sent_config(generate.calls)
 
-            # Verify tool_config is not set for "auto" mode
-            # In "auto" mode, we rely on the model's default behavior
-            # tool_config should be None or not contain function_calling_config
-            if config.tool_config is not None:
-                # If tool_config exists, it shouldn't have function_calling_config set
-                assert (
-                    config.tool_config.function_calling_config is None
-                    or not hasattr(config.tool_config, "function_calling_config")
-                )
+            # "auto" relies on the model's default behaviour
+            assert (
+                config.tool_config is None
+                or config.tool_config.function_calling_config is None
+            )
 
     @pytest.mark.asyncio
-    async def test_tool_choice_none_sets_none_mode(
+    async def test_tool_choice_none(
         self,
         google_client: GoogleGenAIClient,
         sample_tools: list[ToolDefinition],
         sample_messages: list[Any],
     ) -> None:
-        """Test that tool_choice='none' sets FunctionCallingConfigMode.NONE."""
+        """Test that tool_choice='none' sets mode NONE and sends no tools."""
         generate = RecordingAsyncCall(text_response("Text only response"))
         with patch.object(
             google_client.client.aio.models, "generate_content", new=generate
@@ -235,106 +198,7 @@ class TestGoogleGenAIToolChoice:
                 config.tool_config.function_calling_config.mode
                 == types.FunctionCallingConfigMode.NONE
             )
-
-    @pytest.mark.asyncio
-    async def test_tool_choice_none_prevents_tool_inclusion(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that tool_choice='none' prevents tools from being included in config."""
-        generate = RecordingAsyncCall(text_response("Text only response"))
-        with patch.object(
-            google_client.client.aio.models, "generate_content", new=generate
-        ):
-            # Call generate_response with tool_choice="none" and tools provided
-            await google_client.generate_response(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="none",
-            )
-
-            config = sent_config(generate.calls)
-
-            # Verify tools are not included in generation config
-            # When tool_choice="none", _prepare_all_tools should return empty list
-            assert config.tools is None or len(config.tools) == 0
-
-    @pytest.mark.asyncio
-    async def test_tool_choice_required_includes_tools(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that tool_choice='required' includes tools in config."""
-        generate = RecordingAsyncCall(text_response("Tool response"))
-        with patch.object(
-            google_client.client.aio.models, "generate_content", new=generate
-        ):
-            # Call generate_response with tool_choice="required"
-            await google_client.generate_response(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="required",
-            )
-
-            config = sent_config(generate.calls)
-
-            # Verify tools are included in generation config
-            assert config.tools is not None
-            assert len(config.tools) > 0
-
-    @pytest.mark.asyncio
-    async def test_tool_choice_specific_tool_includes_tools(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that specific tool_choice includes tools in config."""
-        generate = RecordingAsyncCall(text_response("Tool response"))
-        with patch.object(
-            google_client.client.aio.models, "generate_content", new=generate
-        ):
-            # Call generate_response with specific tool name
-            await google_client.generate_response(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="search_calendar",
-            )
-
-            config = sent_config(generate.calls)
-
-            # Verify tools are included in generation config
-            assert config.tools is not None
-            assert len(config.tools) > 0
-
-    @pytest.mark.asyncio
-    async def test_automatic_function_calling_disabled(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that automatic function calling is disabled when tools are provided."""
-        generate = RecordingAsyncCall(text_response("Response"))
-        with patch.object(
-            google_client.client.aio.models, "generate_content", new=generate
-        ):
-            # Call generate_response with tools
-            await google_client.generate_response(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="required",
-            )
-
-            config = sent_config(generate.calls)
-
-            # Verify automatic_function_calling is disabled
-            assert config.automatic_function_calling is not None
-            assert config.automatic_function_calling.disable is True
+            assert not config.tools
 
     @pytest.mark.asyncio
     async def test_tool_choice_with_empty_tools_list(
@@ -364,15 +228,6 @@ class TestGoogleGenAIToolChoiceStreaming:
     """Tests for tool_choice parameter in streaming mode."""
 
     @pytest.fixture
-    def google_client(self) -> GoogleGenAIClient:
-        """Create a GoogleGenAIClient instance for testing."""
-        return GoogleGenAIClient(
-            api_key="test_key_for_unit_tests",
-            model="gemini-2.0-flash",
-            use_interactions_api=False,
-        )
-
-    @pytest.fixture
     def sample_tools(self) -> list[ToolDefinition]:
         """Create sample tool definitions for testing."""
         return [
@@ -398,93 +253,46 @@ class TestGoogleGenAIToolChoiceStreaming:
         return [UserMessage(content="Hello")]
 
     @pytest.mark.asyncio
-    async def test_stream_tool_choice_required(
+    @pytest.mark.parametrize(
+        ("tool_choice", "mode", "allowed_names"),
+        [
+            pytest.param(
+                "required", types.FunctionCallingConfigMode.ANY, [], id="required"
+            ),
+            pytest.param(
+                "test_tool",
+                types.FunctionCallingConfigMode.ANY,
+                ["test_tool"],
+                id="test_tool",
+            ),
+            pytest.param("none", types.FunctionCallingConfigMode.NONE, [], id="none"),
+        ],
+    )
+    async def test_stream_tool_choice(
         self,
         google_client: GoogleGenAIClient,
         sample_tools: list[ToolDefinition],
         sample_messages: list[Any],
+        tool_choice: str,
+        mode: types.FunctionCallingConfigMode,
+        allowed_names: list[str],
     ) -> None:
-        """Test that tool_choice='required' works in streaming mode."""
+        """Test that each tool_choice configures function calling when streaming."""
         stream = RecordingAsyncCall(stream_of(text_response("Streamed")))
         with patch.object(
             google_client.client.aio.models, "generate_content_stream", new=stream
         ):
-            # Consume the stream
             async for _ in google_client.generate_response_stream(
                 sample_messages,
                 tools=sample_tools,
-                tool_choice="required",
+                tool_choice=tool_choice,
             ):
                 pass
 
-            config = sent_config(stream.calls)
+        config = sent_config(stream.calls)
 
-            # Verify tool_config is set
-            assert config.tool_config is not None
-            assert config.tool_config.function_calling_config is not None
-
-            assert (
-                config.tool_config.function_calling_config.mode
-                == types.FunctionCallingConfigMode.ANY
-            )
-
-    @pytest.mark.asyncio
-    async def test_stream_tool_choice_specific_tool(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that specific tool_choice works in streaming mode."""
-        stream = RecordingAsyncCall(stream_of(text_response("Streamed")))
-        with patch.object(
-            google_client.client.aio.models, "generate_content_stream", new=stream
-        ):
-            # Consume the stream
-            async for _ in google_client.generate_response_stream(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="test_tool",
-            ):
-                pass
-
-            config = sent_config(stream.calls)
-
-            # Verify allowed_function_names is set
-            assert config.tool_config is not None
-            assert config.tool_config.function_calling_config is not None
-            assert (
-                config.tool_config.function_calling_config.allowed_function_names
-                == ["test_tool"]
-            )
-
-    @pytest.mark.asyncio
-    async def test_stream_tool_choice_none(
-        self,
-        google_client: GoogleGenAIClient,
-        sample_tools: list[ToolDefinition],
-        sample_messages: list[Any],
-    ) -> None:
-        """Test that tool_choice='none' works in streaming mode."""
-        stream = RecordingAsyncCall(stream_of(text_response("Streamed")))
-        with patch.object(
-            google_client.client.aio.models, "generate_content_stream", new=stream
-        ):
-            # Consume the stream
-            async for _ in google_client.generate_response_stream(
-                sample_messages,
-                tools=sample_tools,
-                tool_choice="none",
-            ):
-                pass
-
-            config = sent_config(stream.calls)
-
-            # Verify mode is NONE
-            assert config.tool_config is not None
-            assert config.tool_config.function_calling_config is not None
-
-            assert (
-                config.tool_config.function_calling_config.mode
-                == types.FunctionCallingConfigMode.NONE
-            )
+        assert config.tool_config is not None
+        calling_config = config.tool_config.function_calling_config
+        assert calling_config is not None
+        assert calling_config.mode == mode
+        assert (calling_config.allowed_function_names or []) == allowed_names
