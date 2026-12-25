@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
+import Pagination from '@/shared/Pagination';
 import EventCard from './EventCard';
 import EventFilters from './EventFilters';
 import styles from './EventsList.module.css';
-import EventsPagination from './EventsPagination';
 
 const EventsList = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -174,10 +174,11 @@ const EventsList = () => {
           </div>
 
           {/* Pagination */}
-          <EventsPagination
+          <Pagination
             currentPage={currentPage}
             totalPages={totalPages}
             totalItems={totalCount}
+            itemLabel="events"
             pageSize={pageSize}
             onPageChange={handlePageChange}
             loading={loading}

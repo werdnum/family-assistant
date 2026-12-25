@@ -48,9 +48,9 @@ Filter controls component with:
 - **Triggered Filter**: Checkbox to show only events that triggered listeners
 - **Active Indicator**: Visual feedback when filters are applied
 
-### EventsPagination.jsx
+### Pagination.jsx (`src/shared/`)
 
-Pagination component supporting:
+Pagination component shared with the History page, supporting:
 
 - **Page Navigation**: Previous/Next buttons with state management
 - **Results Info**: Shows current range and total count
