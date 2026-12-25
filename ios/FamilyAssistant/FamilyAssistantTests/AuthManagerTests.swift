@@ -1231,11 +1231,11 @@ final class AuthManagerTests: XCTestCase {
 }
 
 private final class BoundedResponseGate: @unchecked Sendable {
-    private let release = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var entered = false
     private var released = false
     private var timedOut = false
+    private var completion: (() -> Void)?
 
     var hasEntered: Bool {
         lock.withLock { entered }
@@ -1246,26 +1246,43 @@ private final class BoundedResponseGate: @unchecked Sendable {
     }
 
     func signal() {
-        lock.withLock {
-            guard !released else { return }
+        let action: (() -> Void)? = lock.withLock {
+            guard !released else { return nil }
             released = true
-            release.signal()
+            let cb = completion
+            completion = nil
+            return cb
+        }
+        if let action {
+            DispatchQueue.global().async { action() }
         }
     }
 
-    func awaitRelease(timeout: TimeInterval = 5) -> Bool {
-        let alreadyReleased: Bool = lock.withLock {
+    func park(timeout: TimeInterval = 5, action: @escaping () -> Void) {
+        let runImmediately: Bool = lock.withLock {
             entered = true
-            return released
+            if released {
+                return true
+            }
+            completion = action
+            return false
         }
-        if alreadyReleased {
-            return true
+        if runImmediately {
+            DispatchQueue.global().async { action() }
+            return
         }
-        let ok = release.wait(timeout: .now() + timeout) == .success
-        if !ok {
-            lock.withLock { timedOut = true }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self else { return }
+            let timedOutAction: (() -> Void)? = self.lock.withLock {
+                guard !self.released else { return nil }
+                self.released = true
+                self.timedOut = true
+                let cb = self.completion
+                self.completion = nil
+                return cb
+            }
+            timedOutAction?()
         }
-        return ok
     }
 }
 
@@ -1275,11 +1292,14 @@ private final class AuthBackendURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var handler: Handler?
     private static var recordedRequests: [URLRequest] = []
-    /// When set, the next matching request blocks on this bounded one-shot gate
-    /// before producing a response, so a test can hold a request in flight while it
-    /// exercises concurrent auth transitions without blocking repeated requests.
+    /// When set, the next matching request parks on this bounded one-shot gate
+    /// before producing a response (without blocking CFNetwork's custom-protocol queue),
+    /// so a test can hold a request in flight while concurrent requests proceed.
     private static var responseGate: BoundedResponseGate?
     private static var oneShotGates: [(path: String, gate: BoundedResponseGate)] = []
+
+    private let stateLock = NSLock()
+    private var cancelled = false
 
     static var requests: [URLRequest] {
         lock.withLock { recordedRequests }
@@ -1341,24 +1361,35 @@ private final class AuthBackendURLProtocol: URLProtocol {
             return (Self.handler, matchedGate)
         }
 
-        _ = gate?.awaitRelease(timeout: 5)
+        let deliver = { [self] in
+            let isCancelled = self.stateLock.withLock { self.cancelled }
+            guard !isCancelled else { return }
 
-        guard let handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
+            guard let handler else {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+
+            do {
+                let response = try handler(self.request)
+                self.client?.urlProtocol(self, didReceive: response.urlResponse(for: self.request), cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: response.data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
         }
 
-        do {
-            let response = try handler(request)
-            client?.urlProtocol(self, didReceive: response.urlResponse(for: request), cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: response.data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        if let gate {
+            gate.park(timeout: 5, action: deliver)
+        } else {
+            deliver()
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stateLock.withLock { cancelled = true }
+    }
 }
 
 private struct AuthMockResponse {
