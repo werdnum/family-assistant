@@ -105,6 +105,11 @@ once: anything slower stalls the scheduler and leaves slots empty. Use
 `scripts/run-tests.sh --xdist-pytest` or `PYTEST_RUNNER=xdist scripts/run-tests.sh` to use direct
 pytest-xdist instead.
 
+Manifests, the job log and per-shard results go to `.pytest-adaptive/` in the checkout. The location
+is fixed: each run starts by deleting the previous run's output there, and nothing else. A second
+run in the same checkout exits with an error while the first is still going; use a separate worktree
+to run two at once.
+
 Useful environment variables:
 
 - `GNU_PARALLEL`: path to GNU Parallel when `parallel` is not on `PATH`

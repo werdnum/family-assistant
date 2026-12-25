@@ -209,3 +209,138 @@ def test_merge_summary_records_wall_duration_separately_from_shard_sum() -> None
     assert merged["wall_duration"] == 16.25
     assert merged["summary"] == {"passed": 5}
     assert merged["tests"] == [{"nodeid": "a"}, {"nodeid": "b"}]
+
+
+NODEID = "tests/test_sample.py::test_ok"
+
+FAKE_PYTEST = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+prefix = "--adaptive-nodeids-file="
+report = next(arg for arg in sys.argv if arg.startswith(prefix))
+Path(report.removeprefix(prefix)).write_text(
+    json.dumps({{"nodeids": ["{NODEID}"], "playwright_nodeids": []}})
+)
+"""
+
+FAKE_PARALLEL = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv
+Path(args[args.index("--joblog") + 1]).write_text("joblog")
+Path(args[args.index("--results") + 1]).parent.mkdir()
+manifests = Path(args[-1]).read_text().splitlines()
+nodeids = [nodeid for path in manifests for nodeid in json.loads(Path(path).read_text())]
+reports = Path(os.environ["PYTEST_ADAPTIVE_SHARD_REPORT_DIR"])
+(reports / "shard-0.json").write_text(
+    json.dumps({{"summary": {{"passed": len(nodeids)}}, "tests": nodeids}})
+)
+"""
+
+
+@pytest.fixture
+def fake_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A throwaway checkout, so no cleanup under test can reach the real one."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "sentinel.txt").write_text("keep")
+    for name, source, variable in (
+        ("pytest", FAKE_PYTEST, "PYTEST_BIN"),
+        ("parallel", FAKE_PARALLEL, "GNU_PARALLEL"),
+    ):
+        executable = tmp_path / name
+        executable.write_text(source)
+        executable.chmod(0o755)
+        monkeypatch.setenv(variable, str(executable))
+    monkeypatch.setattr(sys, "argv", ["runner", "--json-report-file=.report.json"])
+    return repo
+
+
+def _runner_for(repo: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    runner = _load_runner_module()
+    monkeypatch.setattr(runner, "_repo_root", lambda: repo)
+    return runner
+
+
+@pytest.mark.parametrize("configured", [None, "", ".", "src", "../unrelated"])
+def test_repeated_runs_only_replace_the_runners_own_output(
+    fake_repo: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None
+) -> None:
+    """No environment setting may aim the cleanup outside the work directory."""
+    runner = _runner_for(fake_repo, monkeypatch)
+    if configured is None:
+        monkeypatch.delenv("PYTEST_ADAPTIVE_DIR", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_ADAPTIVE_DIR", configured)
+    work_dir = fake_repo / ".pytest-adaptive"
+    sentinels = [
+        fake_repo / "sentinel.txt",
+        fake_repo / "results" / "sentinel.txt",
+        fake_repo / "src" / "sentinel.txt",
+        fake_repo.parent / "unrelated" / "sentinel.txt",
+        work_dir / "sentinel.txt",
+    ]
+    for sentinel in sentinels:
+        sentinel.parent.mkdir(exist_ok=True)
+        sentinel.write_text("keep")
+
+    for _ in range(2):
+        assert runner.main() == 0
+        (work_dir / "results" / "stale").write_text("from this run")
+    assert runner.main() == 0
+
+    assert [sentinel.read_text() for sentinel in sentinels] == ["keep"] * 5
+    assert not (work_dir / "results" / "stale").exists()
+    assert (work_dir / "joblog.tsv").read_text() == "joblog"
+    report = json.loads((fake_repo / ".report.json").read_text())
+    assert report["summary"] == {"passed": 1}
+    assert report["tests"] == [NODEID]
+
+
+def test_a_symlinked_work_directory_is_refused(
+    fake_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _runner_for(fake_repo, monkeypatch)
+    target = fake_repo.parent / "target"
+    (target / "results").mkdir(parents=True)
+    (target / "results" / "sentinel.txt").write_text("keep")
+    (fake_repo / ".pytest-adaptive").symlink_to(target)
+
+    with pytest.raises(SystemExit, match="symlink"):
+        runner.main()
+
+    assert (target / "results" / "sentinel.txt").read_text() == "keep"
+
+
+def test_a_symlinked_artifact_is_unlinked_without_touching_its_target(
+    fake_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _runner_for(fake_repo, monkeypatch)
+    target = fake_repo.parent / "target"
+    target.mkdir()
+    (target / "sentinel.txt").write_text("keep")
+    work_dir = fake_repo / ".pytest-adaptive"
+    work_dir.mkdir()
+    (work_dir / "results").symlink_to(target)
+    (work_dir / "nodeids.txt").symlink_to(target / "sentinel.txt")
+
+    assert runner.main() == 0
+
+    assert (target / "sentinel.txt").read_text() == "keep"
+    assert not (work_dir / "results").is_symlink()
+
+
+def test_a_concurrent_run_is_refused_and_leaves_the_first_runs_output(
+    fake_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _runner_for(fake_repo, monkeypatch)
+
+    with runner._claimed_work_dir() as work_dir:
+        (work_dir / "nodeids.txt").write_text("in progress")
+        with pytest.raises(SystemExit, match="Another adaptive pytest run"):
+            runner.main()
+        assert (work_dir / "nodeids.txt").read_text() == "in progress"
+
+    assert runner.main() == 0

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -11,11 +13,24 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Generator
 from pathlib import Path
 from typing import cast
 
 PYTEST_EXIT_NO_TESTS_COLLECTED = 5
 DEFAULT_COLLECTION_SELECTOR = "tests"
+WORK_DIR_NAME = ".pytest-adaptive"
+# Everything a run writes to its work directory, and so all the next run deletes.
+WORK_DIR_ARTIFACTS = (
+    "joblog.tsv",
+    "json-reports",
+    "memory-gate-state.json",
+    "nodeids.json",
+    "nodeids.txt",
+    "results",
+    "shards",
+    "shards.txt",
+)
 JsonObject = dict[str, object]
 
 OPTION_TAKES_VALUE = {
@@ -368,20 +383,44 @@ def _default_jobs(cpu_count: int | None = None) -> str:
     return str(cpus + 2)
 
 
-def main() -> int:
+@contextlib.contextmanager
+def _claimed_work_dir() -> Generator[Path]:
+    """Hold the work directory for one run, cleared of the previous run's output.
+
+    The location is fixed and only the runner's own artifacts are removed, so no
+    setting can point the cleanup at someone else's files. The lock keeps a second
+    run in this checkout from deleting the output of one still in progress.
+    """
+    work_dir = _repo_root() / WORK_DIR_NAME
+    if work_dir.is_symlink():
+        raise SystemExit(f"Refusing to use {work_dir}: it is a symlink.")
+    work_dir.mkdir(exist_ok=True)
+
+    with (work_dir / "lock").open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(
+                f"Another adaptive pytest run is using {work_dir}. "
+                "Wait for it to finish, or run from a separate worktree."
+            ) from None
+
+        for name in WORK_DIR_ARTIFACTS:
+            artifact = work_dir / name
+            if artifact.is_dir() and not artifact.is_symlink():
+                shutil.rmtree(artifact)
+            else:
+                artifact.unlink(missing_ok=True)
+        yield work_dir
+
+
+def _run(work_dir: Path) -> int:
     pytest_bin = _pytest_bin()
     parallel_bin = _parallel_bin()
     json_report_file = _json_report_file(sys.argv[1:])
     pytest_args = _sanitize_pytest_args(sys.argv[1:])
     collection_pytest_args = _with_default_collection_selector(pytest_args)
     shard_pytest_args = _strip_collection_selectors(pytest_args)
-
-    work_dir = Path(os.environ.get("PYTEST_ADAPTIVE_DIR", ".pytest-adaptive"))
-    if not work_dir.is_absolute():
-        work_dir = _repo_root() / work_dir
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(parents=True)
 
     nodeids_file = work_dir / "nodeids.txt"
     collect_exit = _collect_nodeids(pytest_bin, collection_pytest_args, nodeids_file)
@@ -484,6 +523,11 @@ def main() -> int:
         # The merged report holds everything the shard reports did.
         shutil.rmtree(shard_reports_dir)
     return result.returncode
+
+
+def main() -> int:
+    with _claimed_work_dir() as work_dir:
+        return _run(work_dir)
 
 
 if __name__ == "__main__":
