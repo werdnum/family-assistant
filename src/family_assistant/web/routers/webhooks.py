@@ -701,7 +701,10 @@ async def handle_generic_webhook(
     # Build event data for the processor
     # Extra fields first so system-generated values take precedence
     persisted_data = body.data
-    if effective_event_type == "worker_started" and persisted_data:
+    if (
+        effective_event_type in {"worker_started", WORKER_COMPLETION_EVENT_TYPE}
+        and persisted_data
+    ):
         persisted_data = {
             key: value
             for key, value in persisted_data.items()
@@ -728,13 +731,15 @@ async def handle_generic_webhook(
             request.headers.get("X-Worker-Callback-Token"),
         )
     elif effective_event_type == WORKER_COMPLETION_EVENT_TYPE:
-        await _handle_worker_completion(
+        accepted = await _handle_worker_completion(
             db_context,
             body.data,
             notification_dispatcher=getattr(
                 request.app.state, "notification_dispatcher", None
             ),
         )
+        if not accepted:
+            return WebhookEventResponse(status="ignored", event_id=event_id)
 
     # Get webhook source and emit event
     webhook_source: WebhookEventSource | None = getattr(
@@ -797,28 +802,34 @@ async def _handle_worker_completion(
     # ast-grep-ignore: no-dict-any - Webhook data is dynamic from external worker
     data: dict[str, Any] | None,
     notification_dispatcher: "Notifier | None" = None,
-) -> None:
-    """Handle worker completion webhook by updating task status.
+) -> bool:
+    """Record a worker's completion and notify the conversation owner.
+
+    A failed write propagates, so the sender sees an error and nothing is published.
 
     Args:
         db_context: Database context for data access
         data: The webhook data containing task_id, outcome, output, exit_code, callback_token
         notification_dispatcher: Optional dispatcher used to push-notify the conversation owner.
+
+    Returns:
+        True if this callback completed the task, False if it was rejected or a
+        duplicate, in which case the event must not be published.
     """
     if not data:
         logger.warning("Worker completion event missing data payload")
-        return
+        return False
 
     task_id = data.get("task_id")
     if not task_id:
         logger.warning("Worker completion event missing task_id")
-        return
+        return False
 
     # Verify callback token if the task has one stored
     task = await db_context.worker_tasks.get_task(task_id)
     if not task:
         logger.warning(f"Worker task {task_id} not found for completion update")
-        return
+        return False
 
     stored_token = task.get("callback_token")
     provided_token = data.get("callback_token")
@@ -829,18 +840,18 @@ async def _handle_worker_completion(
             logger.warning(
                 f"Worker completion for task {task_id} missing required callback_token"
             )
-            return
+            return False
         if not hmac.compare_digest(stored_token, provided_token):
             logger.warning(
                 f"Worker completion for task {task_id} has invalid callback_token"
             )
-            return
+            return False
         logger.debug(f"Callback token verified for task {task_id}")
 
     outcome = data.get("outcome", "unknown")
     output = data.get("output")
     exit_code = data.get("exit_code")
-    output_files = data.get("files", [])
+    output_files = data.get("files") or []
 
     # Map outcome to status
     status_map = {
@@ -852,43 +863,40 @@ async def _handle_worker_completion(
     }
     status = status_map.get(outcome, "failed")
 
-    async def update_task() -> None:
-        # Update task status
-        updated = await db_context.worker_tasks.update_task_status(
-            task_id=task_id,
-            status=status,
-            completed_at=datetime.now(UTC),
-            exit_code=exit_code,
-            output_files=output_files,
-            summary=output,
-            error_message=output if status == "failed" else None,
+    completed = await db_context.worker_tasks.record_completion(
+        task_id=task_id,
+        status=status,
+        completed_at=datetime.now(UTC),
+        exit_code=exit_code,
+        output_files=output_files,
+        summary=output,
+        error_message=output if status == "failed" else None,
+    )
+    if not completed:
+        logger.warning(
+            f"Ignoring completion for worker task {task_id}: "
+            "already completed or cancelled"
         )
+        return False
 
-        if updated:
-            logger.info(f"Updated worker task {task_id} status to {status}")
-            if notification_dispatcher is not None:
-                conversation_id = task.get("conversation_id")
-                try:
-                    await notify_conversation(
-                        notification_dispatcher,
-                        db_context,
-                        interface_type=task.get("interface_type"),
-                        conversation_id=conversation_id,
-                        title="Worker task complete",
-                        body=f"A spawned worker task finished ({status}).",
-                        metadata=NotificationMetadata(
-                            category=MESSAGE_CATEGORY,
-                            conversation_id=conversation_id,
-                        ),
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to send worker completion notification", exc_info=True
-                    )
-        else:
-            logger.warning(f"Worker task {task_id} not found for completion update")
-
-    try:
-        await update_task()
-    except Exception as e:
-        logger.exception(f"Failed to update worker task {task_id}: {e}")
+    logger.info(f"Updated worker task {task_id} status to {status}")
+    if notification_dispatcher is not None:
+        conversation_id = task.get("conversation_id")
+        try:
+            await notify_conversation(
+                notification_dispatcher,
+                db_context,
+                interface_type=task.get("interface_type"),
+                conversation_id=conversation_id,
+                title="Worker task complete",
+                body=f"A spawned worker task finished ({status}).",
+                metadata=NotificationMetadata(
+                    category=MESSAGE_CATEGORY,
+                    conversation_id=conversation_id,
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to send worker completion notification", exc_info=True
+            )
+    return True

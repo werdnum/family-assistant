@@ -308,8 +308,6 @@ class WorkerTasksRepository(BaseRepository):
         completed_at: datetime | None = None,
         duration_seconds: int | None = None,
         exit_code: int | None = None,
-        # ast-grep-ignore: no-dict-any - output_files contains dynamic file metadata from worker
-        output_files: list[dict[str, Any]] | None = None,
         summary: str | None = None,
         error_message: str | None = None,
     ) -> bool:
@@ -323,7 +321,6 @@ class WorkerTasksRepository(BaseRepository):
             completed_at: When the task completed
             duration_seconds: Task duration in seconds
             exit_code: Exit code from the worker
-            output_files: List of output file metadata
             summary: Summary of the task result
             error_message: Error message if failed
 
@@ -343,8 +340,6 @@ class WorkerTasksRepository(BaseRepository):
             values["duration_seconds"] = duration_seconds
         if exit_code is not None:
             values["exit_code"] = exit_code
-        if output_files is not None:
-            values["output_files"] = output_files
         if summary is not None:
             values["summary"] = summary
         if error_message is not None:
@@ -366,6 +361,51 @@ class WorkerTasksRepository(BaseRepository):
             self._logger.warning(f"Worker task not found for update: {task_id}")
 
         return updated
+
+    async def record_completion(
+        self,
+        task_id: str,
+        status: str,
+        completed_at: datetime,
+        exit_code: int | None,
+        # ast-grep-ignore: no-dict-any - output_files contains dynamic file metadata from worker
+        output_files: list[dict[str, Any]],
+        summary: str | None,
+        error_message: str | None,
+    ) -> bool:
+        """Record the one completion a worker reports for its task.
+
+        ``output_files`` is written only here, so a non-null value means the
+        worker has already reported. Status cannot stand in for that: startup
+        reconciliation and the stale-task sweep mark a task failed on inference
+        while its worker may still be running, and that worker's real result
+        must still be accepted. A cancelled task stays cancelled.
+
+        Returns:
+            True if this call recorded the completion, False if the task does
+            not exist, was cancelled, or has already completed.
+        """
+        stmt = (
+            update(worker_tasks_table)
+            .where(
+                worker_tasks_table.c.task_id == task_id,
+                worker_tasks_table.c.output_files.is_(None),
+                worker_tasks_table.c.status != "cancelled",
+            )
+            .values(
+                status=status,
+                completed_at=completed_at,
+                exit_code=exit_code,
+                output_files=output_files,
+                summary=summary,
+                error_message=error_message,
+                updated_at=datetime.now(UTC),
+            )
+        )
+
+        result = await self._execute_with_logging("record_completion", stmt)
+        # CursorResult.rowcount returns int but type stubs don't reflect this for async
+        return result.rowcount > 0  # type: ignore[union-attr]
 
     async def record_task_submission(self, task_id: str, job_name: str) -> bool:
         """Record a backend job ID and submit a task that is still pending.
