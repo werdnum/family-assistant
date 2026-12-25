@@ -28,6 +28,7 @@ from family_assistant.tools.catalog import (
 )
 from family_assistant.tools.confirmation import (
     TOOL_CONFIRMATION_RENDERERS,
+    render_add_calendar_event_confirmation,
     render_delete_calendar_event_confirmation,
     render_modify_calendar_event_confirmation,
 )
@@ -760,3 +761,71 @@ async def test_modify_calendar_confirmation_shows_empty_string_changes(
 
     assert "Set summary" in confirmation_prompt
     assert "Set description" in confirmation_prompt
+
+
+@pytest.mark.asyncio
+async def test_modify_calendar_confirmation_escapes_and_omits_unsupported_changes(
+    db_engine: AsyncEngine,
+) -> None:
+    """A recurrence value stays inert, and only supported changes are shown."""
+    rule = "FREQ=DAILY\n```\n*approved*"
+    prompt = await render_modify_calendar_event_confirmation(
+        args={
+            "uid": "event@example.com",
+            "recurrence_rule": rule,
+            "new_description": "",
+            "new_all_day": True,
+        },
+        context=create_test_execution_context(Database(engine=db_engine)),
+    )
+
+    assert f"- Set recurrence rule to:\n````\n{rule}\n````" in prompt
+    assert "- Set description to empty (removes any description)" in prompt
+    assert "all-day" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bypass_args", "enabled", "expected"),
+    [
+        ({}, True, "On: does not create the event if a similar one is found"),
+        (
+            {"bypass_duplicate_check": False},
+            True,
+            "On: does not create the event if a similar one is found",
+        ),
+        (
+            {"bypass_duplicate_check": True},
+            True,
+            "BYPASSED: creates the event even if a similar one already exists",
+        ),
+        (
+            {"bypass_duplicate_check": True},
+            False,
+            "Off (disabled in the calendar settings)",
+        ),
+    ],
+)
+async def test_add_calendar_confirmation_shows_duplicate_check(
+    db_engine: AsyncEngine,
+    bypass_args: dict[str, bool],
+    enabled: bool,
+    expected: str,
+) -> None:
+    """An approver can tell a bypassed duplicate check from the default."""
+    prompt = await render_add_calendar_event_confirmation(
+        args={
+            "summary": "Dentist",
+            "start_time": "2026-05-01T09:00:00Z",
+            "end_time": "2026-05-01T10:00:00Z",
+            **bypass_args,
+        },
+        context=create_test_execution_context(
+            Database(engine=db_engine),
+            calendar_config=cast(
+                "CalendarConfig", {"duplicate_detection": {"enabled": enabled}}
+            ),
+        ),
+    )
+
+    assert f"- Duplicate check:\n```\n{expected}\n```" in prompt
