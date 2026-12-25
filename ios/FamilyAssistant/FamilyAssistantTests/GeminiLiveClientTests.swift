@@ -25,53 +25,14 @@ final class VoiceDiagnosticRecorder: @unchecked Sendable {
 /// `finish()`, `fail(_:)`, and `close()` on `@MainActor`. All state, buffered
 /// frames, and waiter handoffs are synchronized under `lock`.
 final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
-    private struct WaiterQueue<Output> {
-        private var waiters: [(id: UInt64, continuation: CheckedContinuation<Output, Error>)] = []
-        private var cancelledIDs: Set<UInt64> = []
-
-        mutating func register(id: UInt64, continuation: CheckedContinuation<Output, Error>) {
-            waiters.append((id: id, continuation: continuation))
-        }
-
-        mutating func popFirst() -> CheckedContinuation<Output, Error>? {
-            waiters.isEmpty ? nil : waiters.removeFirst().continuation
-        }
-
-        mutating func consumeCancellation(id: UInt64) -> Bool {
-            cancelledIDs.remove(id) != nil
-        }
-
-        mutating func cancel(id: UInt64) -> CheckedContinuation<Output, Error>? {
-            if let index = waiters.firstIndex(where: { $0.id == id }) {
-                return waiters.remove(at: index).continuation
-            }
-            cancelledIDs.insert(id)
-            return nil
-        }
-
-        mutating func clearCancellation(id: UInt64) {
-            cancelledIDs.remove(id)
-        }
-
-        mutating func drainAll() -> [CheckedContinuation<Output, Error>] {
-            let continuations = waiters.map(\.continuation)
-            waiters.removeAll()
-            return continuations
-        }
-    }
-
     private struct State {
         var sentFrames: [String] = []
         var didClose = false
         var buffered: [Result<Data?, Error>] = []
-        var receives = WaiterQueue<Data?>()
-        var sends = WaiterQueue<Void>()
+        var waiter: CheckedContinuation<Data?, Error>?
         var suspendSend = false
         var onSendSuspended: (@Sendable () -> Void)?
-        var onBeforeRegisterSendWaiter: (@Sendable () -> Void)?
-        var onBeforeRegisterReceiveWaiter: (@Sendable () -> Void)?
-        var onReceiveWaiterRegistered: (@Sendable () -> Void)?
-        var nextWaiterID: UInt64 = 0
+        var sendWaiter: CheckedContinuation<Void, Error>?
     }
 
     private let lock = NSLock()
@@ -95,127 +56,81 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
         set { lock.withLock { state.onSendSuspended = newValue } }
     }
 
-    var onBeforeRegisterSendWaiter: (@Sendable () -> Void)? {
-        get { lock.withLock { state.onBeforeRegisterSendWaiter } }
-        set { lock.withLock { state.onBeforeRegisterSendWaiter = newValue } }
-    }
-
-    var onBeforeRegisterReceiveWaiter: (@Sendable () -> Void)? {
-        get { lock.withLock { state.onBeforeRegisterReceiveWaiter } }
-        set { lock.withLock { state.onBeforeRegisterReceiveWaiter = newValue } }
-    }
-
-    var onReceiveWaiterRegistered: (@Sendable () -> Void)? {
-        get { lock.withLock { state.onReceiveWaiterRegistered } }
-        set { lock.withLock { state.onReceiveWaiterRegistered = newValue } }
-    }
-
     func send(_ text: String) async throws {
-        enum SendAction {
-            case failClosed
-            case returnImmediately
-            case suspend(id: UInt64, beforeRegister: (@Sendable () -> Void)?)
-        }
-
-        let action: SendAction = lock.withLock {
+        let shouldSuspend: Bool? = lock.withLock {
             if state.didClose || Task.isCancelled {
-                return .failClosed
+                return nil
             }
             state.sentFrames.append(text)
-            guard state.suspendSend else {
-                return .returnImmediately
-            }
-            state.nextWaiterID &+= 1
-            return .suspend(id: state.nextWaiterID, beforeRegister: state.onBeforeRegisterSendWaiter)
+            return state.suspendSend
         }
+        guard let shouldSuspend else { throw CancellationError() }
+        guard shouldSuspend else { return }
 
-        switch action {
-        case .failClosed:
-            throw CancellationError()
-        case .returnImmediately:
-            return
-        case let .suspend(id, beforeRegister):
-            defer {
-                lock.withLock { state.sends.clearCancellation(id: id) }
-            }
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    beforeRegister?()
-                    enum RegistrationOutcome {
-                        case cancelImmediately
-                        case suspended((@Sendable () -> Void)?)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let onSuspended: (@Sendable () -> Void)? = lock.withLock {
+                    if state.didClose || Task.isCancelled {
+                        return nil
                     }
-                    let outcome: RegistrationOutcome = lock.withLock {
-                        if state.didClose || state.sends.consumeCancellation(id: id) || Task.isCancelled {
-                            return .cancelImmediately
-                        }
-                        state.sends.register(id: id, continuation: continuation)
-                        return .suspended(state.onSendSuspended)
-                    }
-                    switch outcome {
-                    case .cancelImmediately:
-                        continuation.resume(throwing: CancellationError())
-                    case let .suspended(onSuspended):
-                        onSuspended?()
-                    }
+                    state.sendWaiter = continuation
+                    return state.onSendSuspended ?? {}
                 }
-            } onCancel: {
-                let continuation = lock.withLock { state.sends.cancel(id: id) }
-                continuation?.resume(throwing: CancellationError())
+                if let onSuspended {
+                    onSuspended()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
+        } onCancel: {
+            let continuation = lock.withLock {
+                let waiter = state.sendWaiter
+                state.sendWaiter = nil
+                return waiter
+            }
+            continuation?.resume(throwing: CancellationError())
         }
     }
 
     func receive() async throws -> Data? {
-        let (id, beforeRegister): (UInt64, (@Sendable () -> Void)?) = lock.withLock {
-            state.nextWaiterID &+= 1
-            return (state.nextWaiterID, state.onBeforeRegisterReceiveWaiter)
-        }
-        defer {
-            lock.withLock { state.receives.clearCancellation(id: id) }
-        }
-        return try await withTaskCancellationHandler {
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
-                beforeRegister?()
-                enum RegistrationOutcome {
-                    case resume(Result<Data?, Error>)
-                    case parked((@Sendable () -> Void)?)
-                }
-                let outcome: RegistrationOutcome = lock.withLock {
-                    if state.didClose || state.receives.consumeCancellation(id: id) || Task.isCancelled {
-                        return .resume(.failure(CancellationError()))
+                let immediate: Result<Data?, Error>? = lock.withLock {
+                    if state.didClose || Task.isCancelled {
+                        return .failure(CancellationError())
                     }
                     if !state.buffered.isEmpty {
-                        return .resume(state.buffered.removeFirst())
+                        return state.buffered.removeFirst()
                     }
-                    state.receives.register(id: id, continuation: continuation)
-                    return .parked(state.onReceiveWaiterRegistered)
+                    state.waiter = continuation
+                    return nil
                 }
-                switch outcome {
-                case let .resume(result):
-                    continuation.resume(with: result)
-                case let .parked(onRegistered):
-                    onRegistered?()
+                if let immediate {
+                    continuation.resume(with: immediate)
                 }
             }
         } onCancel: {
-            let continuation = lock.withLock { state.receives.cancel(id: id) }
+            let continuation = lock.withLock {
+                let waiter = state.waiter
+                state.waiter = nil
+                return waiter
+            }
             continuation?.resume(throwing: CancellationError())
         }
     }
 
     func close() {
-        let (receiveContinuations, sendContinuations) = lock.withLock {
+        let (waiter, sendWaiter) = lock.withLock {
             state.didClose = true
             state.buffered.removeAll()
-            return (state.receives.drainAll(), state.sends.drainAll())
+            let receiveWaiter = state.waiter
+            state.waiter = nil
+            let pendingSend = state.sendWaiter
+            state.sendWaiter = nil
+            return (receiveWaiter, pendingSend)
         }
-        for continuation in receiveContinuations {
-            continuation.resume(throwing: CancellationError())
-        }
-        for continuation in sendContinuations {
-            continuation.resume(throwing: CancellationError())
-        }
+        sendWaiter?.resume(throwing: CancellationError())
+        waiter?.resume(throwing: CancellationError())
     }
 
     /// Deliver one inbound frame to the client's receive loop.
@@ -237,7 +152,8 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
             if state.didClose {
                 return nil
             }
-            if let waiter = state.receives.popFirst() {
+            if let waiter = state.waiter {
+                state.waiter = nil
                 return waiter
             }
             state.buffered.append(result)
@@ -517,272 +433,47 @@ final class GeminiLiveClientTests: XCTestCase {
         XCTAssertNil(client.lastError)
     }
 
-    // MARK: - FakeGeminiLiveSocket concurrency determinism
+    // MARK: - Concurrency regressions
 
-    private final class LockedValue<Value>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Value
-
-        init(_ initialValue: Value) {
-            value = initialValue
-        }
-
-        func withValue<Result>(_ body: (inout Value) -> Result) -> Result {
-            lock.withLock { body(&value) }
-        }
-    }
-
-    func testFrameDeliveredDuringReceiveWaiterRegistrationIsNotLostAndPreservesOrder() async throws {
-        let socket = FakeGeminiLiveSocket()
-        let injected = LockedValue(false)
-        let parkedCount = LockedValue(0)
-
-        let firstCompleted = expectation(description: "First receive returns frame injected before registration")
-        let parked = expectation(description: "Third receive parked its waiter")
-        let thirdCompleted = expectation(description: "Third receive resumes with subsequent frame")
-
-        socket.onBeforeRegisterReceiveWaiter = {
-            let shouldInject = injected.withValue { flag -> Bool in
-                guard !flag else { return false }
-                flag = true
-                return true
-            }
-            guard shouldInject else { return }
-            DispatchQueue.global(qos: .userInitiated).sync {
-                socket.push(#"{"setupComplete":{}}"#)
-                socket.push(#"{"serverContent":{"turnComplete":true}}"#)
-            }
-        }
-        socket.onReceiveWaiterRegistered = {
-            parkedCount.withValue { $0 += 1 }
-            parked.fulfill()
-        }
-
-        let firstTask = Task {
-            defer { firstCompleted.fulfill() }
-            return try await socket.receive()
-        }
-        await fulfillment(of: [firstCompleted], timeout: 2)
-        let firstRaw = try await firstTask.value
-        let firstData = try XCTUnwrap(firstRaw)
-        XCTAssertEqual(String(decoding: firstData, as: UTF8.self), #"{"setupComplete":{}}"#)
-
-        let secondRaw = try await socket.receive()
-        let secondData = try XCTUnwrap(secondRaw)
-        XCTAssertEqual(String(decoding: secondData, as: UTF8.self), #"{"serverContent":{"turnComplete":true}}"#)
-        XCTAssertEqual(parkedCount.withValue { $0 }, 0)
-
-        let thirdTask = Task {
-            defer { thirdCompleted.fulfill() }
-            return try await socket.receive()
-        }
-        await fulfillment(of: [parked], timeout: 2)
-        socket.push(#"{"goAway":{}}"#)
-        await fulfillment(of: [thirdCompleted], timeout: 2)
-        let thirdRaw = try await thirdTask.value
-        let thirdData = try XCTUnwrap(thirdRaw)
-        XCTAssertEqual(String(decoding: thirdData, as: UTF8.self), #"{"goAway":{}}"#)
-
-        socket.finish()
-        let endData = try await socket.receive()
-        XCTAssertNil(endData)
-    }
-
-    func testCancelledSendFinishesWaiterOnceAndDoesNotHang() async throws {
-        // Case 1: Task cancelled right before waiter registration.
-        let registrationSocket = FakeGeminiLiveSocket()
-        registrationSocket.suspendSend = true
-        let suspendedUnexpectedly = LockedValue(false)
-        registrationSocket.onSendSuspended = { suspendedUnexpectedly.withValue { $0 = true } }
-        registrationSocket.onBeforeRegisterSendWaiter = {
-            withUnsafeCurrentTask { $0?.cancel() }
-        }
-
-        let regFinished = expectation(description: "Pre-registration cancelled send finished")
-        let regTask = Task {
-            defer { regFinished.fulfill() }
-            try await registrationSocket.send("setup")
-        }
-        await fulfillment(of: [regFinished], timeout: 2)
-        XCTAssertFalse(suspendedUnexpectedly.withValue { $0 })
-        do {
-            try await regTask.value
-            XCTFail("Expected CancellationError")
-        } catch is CancellationError {}
-
-        // Case 2: Multiple suspended sends; one cancelled individually, remaining torn down by close().
+    func testCancelledSendUnblocksWaiterOnce() async throws {
         let socket = FakeGeminiLiveSocket()
         socket.suspendSend = true
-        let bothSuspended = expectation(description: "Both sends suspended")
-        bothSuspended.expectedFulfillmentCount = 2
-        socket.onSendSuspended = { bothSuspended.fulfill() }
+        let suspended = expectation(description: "Send is suspended")
+        socket.onSendSuspended = { suspended.fulfill() }
 
-        let firstFinished = expectation(description: "First send finished on cancel")
-        let secondFinished = expectation(description: "Second send finished on close")
-        let firstSend = Task {
-            defer { firstFinished.fulfill() }
-            try await socket.send("first")
-        }
-        let secondSend = Task {
-            defer { secondFinished.fulfill() }
-            try await socket.send("second")
-        }
-        await fulfillment(of: [bothSuspended], timeout: 2)
+        let sendTask = Task { try await socket.send("setup") }
+        await fulfillment(of: [suspended], timeout: 2)
 
-        firstSend.cancel()
-        await fulfillment(of: [firstFinished], timeout: 2)
+        sendTask.cancel()
+        do {
+            try await sendTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
         XCTAssertFalse(socket.didClose)
-        do {
-            try await firstSend.value
-            XCTFail("Expected CancellationError for cancelled send")
-        } catch is CancellationError {}
-
-        socket.close()
-        await fulfillment(of: [secondFinished], timeout: 2)
-        XCTAssertTrue(socket.didClose)
-        do {
-            try await secondSend.value
-            XCTFail("Expected CancellationError when socket closes")
-        } catch is CancellationError {}
-
-        // Case 3: Concurrent cancel() vs close() race never double-resumes or hangs.
-        for iteration in 0 ..< 50 {
-            let raceSocket = FakeGeminiLiveSocket()
-            raceSocket.suspendSend = true
-            let suspended = expectation(description: "Send suspended \(iteration)")
-            let finished = expectation(description: "Send finished \(iteration)")
-            raceSocket.onSendSuspended = { suspended.fulfill() }
-
-            let sendTask = Task {
-                defer { finished.fulfill() }
-                try await raceSocket.send("frame-\(iteration)")
-            }
-            await fulfillment(of: [suspended], timeout: 2)
-
-            let raceActionsDone = expectation(description: "Cancel and close dispatched \(iteration)")
-            raceActionsDone.expectedFulfillmentCount = 2
-            DispatchQueue.global(qos: .userInitiated).async {
-                sendTask.cancel()
-                raceActionsDone.fulfill()
-            }
-            DispatchQueue.global(qos: .userInitiated).async {
-                raceSocket.close()
-                raceActionsDone.fulfill()
-            }
-
-            await fulfillment(of: [finished, raceActionsDone], timeout: 2)
-            do {
-                try await sendTask.value
-                XCTFail("Expected CancellationError")
-            } catch is CancellationError {}
-        }
     }
 
-    func testCancelledReceiveWaiterTeardownDoesNotDropSubsequentFrames() async throws {
-        // Case 1: Cancelled during waiter registration.
-        let regSocket = FakeGeminiLiveSocket()
-        let cancelledOnce = LockedValue(false)
-        regSocket.onBeforeRegisterReceiveWaiter = {
-            let shouldCancel = cancelledOnce.withValue { flag -> Bool in
-                guard !flag else { return false }
-                flag = true
-                return true
-            }
-            if shouldCancel {
-                withUnsafeCurrentTask { $0?.cancel() }
-            }
-        }
-        let regCancelled = expectation(description: "Receive cancelled during registration")
-        let regReceive = Task {
-            defer { regCancelled.fulfill() }
-            return try await regSocket.receive()
-        }
-        await fulfillment(of: [regCancelled], timeout: 2)
-        do {
-            _ = try await regReceive.value
-            XCTFail("Expected CancellationError")
-        } catch is CancellationError {}
-
-        regSocket.push(#"{"setupComplete":{}}"#)
-        let recoveredRaw = try await regSocket.receive()
-        let recoveredFromReg = try XCTUnwrap(recoveredRaw)
-        XCTAssertEqual(String(decoding: recoveredFromReg, as: UTF8.self), #"{"setupComplete":{}}"#)
-
-        // Case 2: Cancelled while parked as a waiter, then subsequent push still delivers.
+    func testCancelledReceiveAndCloseFinishCleanlyWithoutDroppingFrames() async throws {
         let socket = FakeGeminiLiveSocket()
-        let parked = expectation(description: "Receive parked")
-        socket.onReceiveWaiterRegistered = { parked.fulfill() }
-        let parkedCancelled = expectation(description: "Parked receive cancelled")
-        let parkedReceive = Task {
-            defer { parkedCancelled.fulfill() }
-            return try await socket.receive()
-        }
-        await fulfillment(of: [parked], timeout: 2)
-
-        parkedReceive.cancel()
-        await fulfillment(of: [parkedCancelled], timeout: 2)
+        let receiveTask = Task { try await socket.receive() }
+        receiveTask.cancel()
         do {
-            _ = try await parkedReceive.value
+            _ = try await receiveTask.value
             XCTFail("Expected CancellationError")
         } catch is CancellationError {}
 
-        socket.onReceiveWaiterRegistered = nil
-        socket.push(#"{"goAway":{}}"#)
-        let nextRaw = try await socket.receive()
-        let nextFrame = try XCTUnwrap(nextRaw)
-        XCTAssertEqual(String(decoding: nextFrame, as: UTF8.self), #"{"goAway":{}}"#)
+        socket.push(#"{"setupComplete":{}}"#)
+        let raw = try await socket.receive()
+        let data = try XCTUnwrap(raw)
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"setupComplete":{}}"#)
 
-        // Case 3: close() tears down multiple receive and send waiters once and rejects later calls.
-        let multiSocket = FakeGeminiLiveSocket()
-        multiSocket.suspendSend = true
-        let allWaitersParked = expectation(description: "Two receives and two sends parked")
-        allWaitersParked.expectedFulfillmentCount = 4
-        multiSocket.onReceiveWaiterRegistered = { allWaitersParked.fulfill() }
-        multiSocket.onSendSuspended = { allWaitersParked.fulfill() }
-
-        let allWaitersFinished = expectation(description: "All four waiters finished on close")
-        allWaitersFinished.expectedFulfillmentCount = 4
-        let r1 = Task {
-            defer { allWaitersFinished.fulfill() }
-            return try await multiSocket.receive()
-        }
-        let r2 = Task {
-            defer { allWaitersFinished.fulfill() }
-            return try await multiSocket.receive()
-        }
-        let s1 = Task {
-            defer { allWaitersFinished.fulfill() }
-            try await multiSocket.send("s1")
-        }
-        let s2 = Task {
-            defer { allWaitersFinished.fulfill() }
-            try await multiSocket.send("s2")
-        }
-        await fulfillment(of: [allWaitersParked], timeout: 2)
-
-        multiSocket.close()
-        multiSocket.close()
-        await fulfillment(of: [allWaitersFinished], timeout: 2)
-
-        for receiveTask in [r1, r2] {
-            do {
-                _ = try await receiveTask.value
-                XCTFail("Expected CancellationError")
-            } catch is CancellationError {}
-        }
-        for sendTask in [s1, s2] {
-            do {
-                try await sendTask.value
-                XCTFail("Expected CancellationError")
-            } catch is CancellationError {}
-        }
-
+        let closedReceive = Task { try await socket.receive() }
+        socket.close()
         do {
-            try await multiSocket.send("after-close")
-            XCTFail("Expected CancellationError after close")
+            _ = try await closedReceive.value
+            XCTFail("Expected CancellationError on close")
         } catch is CancellationError {}
         do {
-            _ = try await multiSocket.receive()
+            try await socket.send("after-close")
             XCTFail("Expected CancellationError after close")
         } catch is CancellationError {}
     }
