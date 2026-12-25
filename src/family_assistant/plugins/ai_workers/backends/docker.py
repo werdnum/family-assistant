@@ -26,6 +26,37 @@ logger = logging.getLogger(__name__)
 # Default max turns for the AI agent
 DEFAULT_MAX_TURNS = 50
 
+# Container variables whose values are safe to log. Anything else passed with
+# ``-e`` is treated as a credential, so a newly added variable is redacted until
+# it is listed here. The webhook URL is left out because an operator-supplied URL
+# can carry userinfo or a query token.
+LOGGABLE_ENV_VARS = frozenset({
+    "TASK_ID",
+    "TASK_INPUT",
+    "TASK_OUTPUT_DIR",
+    "AI_AGENT",
+    "MAX_TURNS",
+    "TASK_TIMEOUT_MINUTES",
+})
+
+
+def _redact_env_values(text: str, cmd: list[str]) -> str:
+    """Remove the values of ``cmd``'s non-loggable ``-e`` variables from ``text``."""
+    assignments = [
+        value.partition("=")
+        for flag, value in zip(cmd, cmd[1:], strict=False)
+        if flag == "-e"
+    ]
+    secrets = {
+        value
+        for name, _, value in assignments
+        if value and name not in LOGGABLE_ENV_VARS
+    }
+    # Longest first, so a secret contained in another cannot leave a remnant of it.
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    return text
+
 
 @dataclass
 class DockerTask:
@@ -139,7 +170,7 @@ class DockerBackend:
         )
 
         logger.info(f"Starting Docker container for task {task_id}")
-        logger.debug(f"Docker command: {' '.join(cmd)}")
+        logger.debug(f"Docker command: {_redact_env_values(' '.join(cmd), cmd)}")
 
         # Start the container
         proc = await asyncio.create_subprocess_exec(
@@ -151,7 +182,11 @@ class DockerBackend:
         stdout, stderr = await proc.communicate()
 
         if proc.returncode != 0:
-            error_msg = stderr.decode().strip() if stderr else "Unknown error"
+            error_msg = (
+                _redact_env_values(stderr.decode(), cmd).strip()
+                if stderr
+                else "Unknown error"
+            )
             logger.error(f"Failed to start container for task {task_id}: {error_msg}")
             raise RuntimeError(f"Failed to start Docker container: {error_msg}")
 
