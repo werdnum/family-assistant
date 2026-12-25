@@ -28,8 +28,8 @@ against all applicable databases by default.
 
 ### 3. Migration Tools Created
 
-- `scripts/migrate_tests_to_db_engine.py` - Uses ast-grep for migration
-- `scripts/migrate_tests_simple.py` - Regex-based fallback approach
+- `migrate_tests_to_db_engine.py` - Used ast-grep for migration (removed, migration finished)
+- `migrate_tests_simple.py` - Regex-based fallback approach (removed, migration finished)
 - `scripts/mark_postgres_tests.py` - Marks PostgreSQL-specific tests
 
 ## Migration Complete!

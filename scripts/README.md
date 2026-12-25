@@ -11,8 +11,8 @@ Utility scripts for developing, testing, and deploying the Family Assistant. Rou
   `run_pytest_shard.py`, `memory_gate.py`, and `run_with_memory_limit.sh` implement the load- and
   memory-aware parallel runner. `failing-test-summary.sh` digests a JSON test report.
 - **Test data and maintenance** — `validate_cassettes.py` checks VCR cassettes;
-  `mark_postgres_tests.py`, `mark_postgres_tests_simple.py`, and `migrate_tests_to_db_engine.py` are
-  one-off codemods over the test suite.
+  `mark_postgres_tests.py` and `mark_postgres_tests_simple.py` are one-off codemods over the test
+  suite.
 - **Key and asset generation** — `generate_vapid_keys.py` (web push), `generate_credential_key.py`
   (credential encryption), `generate_tts_greeting.py` (Asterisk greeting audio).
 - **Deployment and diagnostics** — `deploy-gke.sh`, `container-smoke-test.sh`, `wait-for-server.sh`,

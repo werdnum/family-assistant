@@ -95,11 +95,9 @@ shell = "pytest --db sqlite -xq"
 Since the primary goal has been achieved, migration is now optional. Tests can gradually be updated
 to use the explicit `db_engine` parameter for clarity, but this is not required for functionality.
 
-Migration scripts are available but not urgently needed:
-
-- `scripts/migrate_tests_to_db_engine.py` - For automated migration
-- `scripts/migrate_tests_simple.py` - Regex-based approach
-- `scripts/mark_postgres_tests.py` - Mark PostgreSQL-specific tests
+`scripts/mark_postgres_tests.py` marks PostgreSQL-specific tests. The two scripts that moved tests
+to `db_engine`, `migrate_tests_to_db_engine.py` (ast-grep) and `migrate_tests_simple.py` (regex),
+have been removed now that no test uses `test_db_engine`.
 
 ## Current State
 
