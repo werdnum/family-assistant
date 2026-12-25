@@ -202,32 +202,54 @@ async def render_modify_calendar_event_confirmation(
             "- Set summary to:\n"
             f"{markdown_code_block(confirmation_value(args['new_summary']))}"
         )
-    if args.get("new_start_time") is not None:
+    # Both backends ignore an empty time, so it is not a change.
+    if args.get("new_start_time"):
         changes.append(
             "- Set start time to:\n"
             f"{markdown_code_block(confirmation_value(args['new_start_time']))}"
         )
-    if args.get("new_end_time") is not None:
+    if args.get("new_end_time"):
         changes.append(
             "- Set end time to:\n"
             f"{markdown_code_block(confirmation_value(args['new_end_time']))}"
         )
-    if args.get("new_description") is not None:
+    new_description = args.get("new_description")
+    if new_description:
         changes.append(
             "- Set description to:\n"
-            f"{markdown_code_block(confirmation_value(args['new_description']))}"
+            f"{markdown_code_block(confirmation_value(new_description))}"
         )
-    if args.get("new_all_day") is not None:
-        changes.append(
-            "- Set all-day status to:\n"
-            f"{markdown_code_block(confirmation_value(args['new_all_day']))}"
-        )
+    elif new_description is not None:
+        changes.append("- Set description to empty (removes any description)")
+    changes.append(_recurrence_change(args.get("recurrence_rule")))
 
     return (
         f"Please confirm you want to *modify* the event:\n"
         f"Event:\n{markdown_code_block(event_desc)}\n"
         f"With the following changes:\n" + "\n".join(changes)
     )
+
+
+def _recurrence_change(recurrence_rule: object) -> str:
+    """Describe what a modify call does to the event's recurrence."""
+    if recurrence_rule is None:
+        return "- Recurrence: unchanged"
+    rule = confirmation_value(recurrence_rule)
+    if not rule.strip():
+        return "- Remove recurrence (the event will no longer repeat)"
+    return f"- Set recurrence rule to:\n{markdown_code_block(rule)}"
+
+
+def _duplicate_check_status(
+    args: ToolArgumentsView, context: ToolExecutionContext
+) -> str:
+    """Describe whether creating the event checks for similar events first."""
+    detection = (context.calendar_config or {}).get("duplicate_detection") or {}
+    if not detection.get("enabled", True):
+        return "Off (disabled in the calendar settings)"
+    if args.get("bypass_duplicate_check"):
+        return "BYPASSED: creates the event even if a similar one already exists"
+    return "On: does not create the event if a similar one is found"
 
 
 async def render_add_calendar_event_confirmation(
@@ -285,6 +307,9 @@ async def render_add_calendar_event_confirmation(
         fields.append(confirmation_field("Recurrence", args.get("recurrence_rule")))
     if args.get("description"):
         fields.append(confirmation_field("Description", args.get("description")))
+    fields.append(
+        confirmation_field("Duplicate check", _duplicate_check_status(args, context))
+    )
     return "Please confirm you want to *create* this calendar event:\n" + "\n".join(
         fields
     )
@@ -305,6 +330,7 @@ async def render_add_or_update_note_confirmation(
         confirmation_field("Append", args.get("append", False)),
         confirmation_field("Include in prompt", args.get("include_in_prompt", False)),
         confirmation_field("Content", args.get("content")),
+        confirmation_field("Attachments", await _note_attachment_change(args, context)),
     ]
 
     requested_raw = args.get("visibility_labels")
@@ -320,6 +346,62 @@ async def render_add_or_update_note_confirmation(
         )
     )
     return "Please confirm you want to *save* this note:\n" + "\n".join(fields)
+
+
+async def _note_attachment_change(
+    args: ToolArgumentsView,
+    context: ToolExecutionContext,
+) -> str:
+    """Describe what a note write does to the note's attachments.
+
+    Identifies attachments by ID only, never by description or content. Mirrors
+    ``add_or_update_note_tool``: omitted IDs preserve the stored list, supplied
+    IDs replace it, and IDs the acting user cannot resolve are skipped.
+    """
+    title = args.get("title")
+    current: list[str] = []
+    if isinstance(title, str) and context.db_context is not None:
+        # The writer's own view, so a note it cannot see discloses nothing here.
+        existing = await context.db_context.notes.get_by_title(
+            title,
+            read_policy=context.note_write_policy().see_before_overwrite_read_policy(),
+        )
+        if existing is not None:
+            current = existing.attachment_ids
+
+    requested = args.get("attachment_ids")
+    if requested is None:
+        return f"Unchanged (keeps {len(current)})" if current else "None"
+    if not isinstance(requested, list):
+        return confirmation_value(requested)
+
+    final: list[str] = []
+    skipped: list[str] = []
+    for attachment_id in dict.fromkeys(str(item) for item in requested):
+        found = (
+            context.attachment_registry is None
+            or await context.attachment_registry.get_attachment(
+                context.db_context, attachment_id, acting_user_id=context.user_id
+            )
+            is not None
+        )
+        (final if found else skipped).append(attachment_id)
+
+    if not final:
+        outcome = f"Remove all {len(current)}" if current else "None"
+    else:
+        outcome = f"Set to exactly these {len(final)}"
+    lines = [outcome]
+    # Lists are shown as literals so an ID cannot break out onto its own line.
+    for label, ids in (
+        ("Keep", [item for item in final if item in current]),
+        ("Add", [item for item in final if item not in current]),
+        ("Remove", [item for item in current if item not in final]),
+        ("Skip (not found)", skipped),
+    ):
+        if ids:
+            lines.append(f"{label}: {ids}")
+    return "\n".join(lines)
 
 
 async def _effective_note_labels(

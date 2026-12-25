@@ -67,7 +67,8 @@ The assistant finds the event first, then asks you to approve the change:
 - "Delete the 'Dentist Appointment' on June 5th."
 
 You'll see a confirmation with the details — inline buttons in Telegram, a dialog in the web
-interface, an actionable notification on iOS. See
+interface, an actionable notification on iOS. For a change, it says whether the event's repeat
+pattern is changed, removed or left alone. See
 [confirmations-and-safety.md](confirmations-and-safety.md).
 
 If several events could match, the assistant asks which one you mean. Naming the date narrows it

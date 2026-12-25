@@ -39,6 +39,7 @@ from family_assistant.tools.calendar import (
 )
 from family_assistant.tools.confirmation import (
     render_delete_calendar_event_confirmation,
+    render_modify_calendar_event_confirmation,
 )
 from family_assistant.tools.types import ToolExecutionContext
 from family_assistant.utils.clock import MockClock
@@ -1013,6 +1014,70 @@ async def test_delete_confirmation_shows_google_event(db_engine: AsyncEngine) ->
     )
 
     assert "'Dentist'" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recurrence_args", "prompt_line", "written"),
+    [
+        ({}, "- Recurrence: unchanged", {}),
+        (
+            {"recurrence_rule": "FREQ=WEEKLY;BYDAY=MO"},
+            "- Set recurrence rule to:\n```\nFREQ=WEEKLY;BYDAY=MO\n```",
+            {"recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO"]},
+        ),
+        (
+            {"recurrence_rule": ""},
+            "- Remove recurrence (the event will no longer repeat)",
+            {"recurrence": []},
+        ),
+    ],
+)
+async def test_modify_confirmation_matches_the_recurrence_written(
+    db_engine: AsyncEngine,
+    recurrence_args: dict[str, str],
+    prompt_line: str,
+    written: dict[str, object],
+) -> None:
+    db = Database(db_engine)
+    await _connect(db)
+    backend = _alice_backend()
+    path = "/calendars/primary/events/evt-dentist"
+    event = _event("evt-dentist", "Dentist")
+    backend.serve("tok-alice", "GET", path, event)
+    backend.serve("tok-alice", "PATCH", path, event)
+    ctx = _context(db, resolver=_alice_resolver(), backend=backend)
+
+    # An empty time is ignored by the write, so the prompt must not claim it.
+    prompt = await render_modify_calendar_event_confirmation(
+        {
+            "uid": "evt-dentist",
+            "calendar_id": "google:primary",
+            "new_summary": "Checkup",
+            "new_start_time": "",
+            **recurrence_args,
+        },
+        ctx,
+    )
+    result = await modify_calendar_event_tool(
+        ctx,
+        NO_DUPLICATE_CHECK,
+        uid="evt-dentist",
+        calendar_id="google:primary",
+        new_summary="Checkup",
+        new_start_time="",
+        **recurrence_args,
+    )
+
+    assert result.startswith("OK."), result
+    assert backend.requests[-1].method == "PATCH"
+    assert _without_provenance(backend.requests[-1].body) == {
+        "summary": "Checkup",
+        **written,
+    }
+    assert prompt_line in prompt
+    assert prompt.lower().count("recurrence") == 1
+    assert "start time" not in prompt
 
 
 def _invite(event_id: str, summary: str, response: str) -> dict[str, object]:
