@@ -18,7 +18,6 @@ final class AuthManager {
     var isLoading = false
     var errorMessage: String?
     private(set) var isLoggingOut = false
-    @ObservationIgnored @MainActor private var activeLogoutCount = 0
     private(set) var companionSessionID = UserDefaults.standard.string(forKey: "fa_companion_session_id") ?? UUID().uuidString
 
     @MainActor var watchPairingIdentity: String {
@@ -103,25 +102,11 @@ final class AuthManager {
     /// in-flight refresh so a resume that fans out several requests cannot race
     /// token rotation. The task clears this on completion; every caller awaits the
     /// same task rather than blocking the main actor.
-    private struct InFlightRefresh {
-        let id: UUID
-        let epoch: Int
-        let task: Task<Void, Error>
-    }
-
-    @ObservationIgnored @MainActor private var inFlightRefresh: InFlightRefresh?
-    /// Monotonic counter bumped on every login attempt, logout, and watch credential
-    /// replacement so a superseded login callback cannot persist tokens or flip
-    /// `isAuthenticated` after logout or replacement.
-    @ObservationIgnored @MainActor private var loginGeneration = 0
-    /// Monotonic counter bumped only when a replacement session commits new credentials
-    /// (`handleCallback` or `installWatchCredentials`), so `logout()` can distinguish an
-    /// actual replacement session from its own missing-credentials transition.
-    @ObservationIgnored @MainActor private var sessionReplacementGeneration = 0
+    @ObservationIgnored @MainActor private var inFlightRefresh: (epoch: Int, task: Task<Void, Error>)?
 
     @ObservationIgnored private let websiteDataCleaner: @MainActor () async -> Void
 
-    private var codeVerifier: String?
+    var codeVerifier: String?
     private var authSession: ASWebAuthenticationSession?
     #if os(iOS)
     private var contextProvider: PresentationContextProvider?
@@ -164,11 +149,31 @@ final class AuthManager {
 
     @MainActor
     func login() {
-        guard let authURL = prepareAuthorizationURL() else {
+        guard let baseURL = validatedServerURL() else {
+            errorMessage = "Please enter a valid server URL"
             return
         }
 
-        let generation = loginGeneration
+        isLoading = true
+        errorMessage = nil
+
+        let verifier = generateCodeVerifier()
+        codeVerifier = verifier
+        let challenge = codeChallenge(for: verifier)
+        let entryEpoch = authEpoch
+
+        var components = URLComponents(url: baseURL.appendingPathComponent("app-auth"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+        ]
+
+        guard let authURL = components.url else {
+            errorMessage = "Failed to construct auth URL"
+            isLoading = false
+            return
+        }
+
         let callbackScheme = "familyassistant"
 
         // Cancel any existing session before creating a new one
@@ -177,7 +182,11 @@ final class AuthManager {
 
         authSession = ASWebAuthenticationSession(url: authURL, callbackURLScheme: callbackScheme) { [weak self] callbackURL, error in
             Task { @MainActor in
-                guard let self, self.loginGeneration == generation, !self.isLoggingOut else { return }
+                guard let self,
+                      self.codeVerifier == verifier,
+                      self.isCurrentAuthEpoch(entryEpoch),
+                      !self.isLoggingOut
+                else { return }
                 if let error {
                     if (error as NSError).code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
                         self.isLoading = false
@@ -208,38 +217,6 @@ final class AuthManager {
         }
     }
 
-    /// Prepare PKCE state and construct the `/app-auth` authorization URL for a new login.
-    @MainActor
-    @discardableResult
-    func prepareAuthorizationURL() -> URL? {
-        guard let baseURL = validatedServerURL() else {
-            errorMessage = "Please enter a valid server URL"
-            return nil
-        }
-
-        loginGeneration += 1
-        isLoading = true
-        errorMessage = nil
-
-        let verifier = generateCodeVerifier()
-        codeVerifier = verifier
-        let challenge = codeChallenge(for: verifier)
-
-        var components = URLComponents(url: baseURL.appendingPathComponent("app-auth"), resolvingAgainstBaseURL: false)!
-        components.queryItems = [
-            URLQueryItem(name: "code_challenge", value: challenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-        ]
-
-        guard let authURL = components.url else {
-            errorMessage = "Failed to construct auth URL"
-            isLoading = false
-            return nil
-        }
-
-        return authURL
-    }
-
     // MARK: - Callback Handling
 
     @MainActor
@@ -258,42 +235,30 @@ final class AuthManager {
         }
 
         codeVerifier = nil
-        loginGeneration += 1
-        let generation = loginGeneration
+        let entryEpoch = authEpoch
         var loginEpoch: Int?
 
         defer {
-            if loginGeneration == generation {
+            if isCurrentAuthEpoch(loginEpoch ?? entryEpoch) {
                 isLoading = false
             }
         }
 
         do {
             let tokens = try await exchangeCode(code: code, codeVerifier: verifier)
-            guard loginGeneration == generation, !isLoggingOut else { return }
+            guard isCurrentAuthEpoch(entryEpoch), !isLoggingOut else { return }
             saveTokens(tokens)
-            sessionReplacementGeneration += 1
             // Supersede any abandoned bootstrap bridge so it cannot clobber this
             // fresh login's cookie; this login's own bridge captures the new epoch.
             bumpAuthEpoch()
-            let capturedLoginEpoch = authEpoch
-            loginEpoch = capturedLoginEpoch
+            let currentLoginEpoch = authEpoch
+            loginEpoch = currentLoginEpoch
             try await establishSession(apiToken: tokens.apiToken)
-            guard isCurrentAuthEpoch(capturedLoginEpoch),
-                  loginGeneration == generation,
-                  !isLoggingOut
-            else {
-                return
-            }
+            guard isCurrentAuthEpoch(currentLoginEpoch), !isLoggingOut else { return }
             isAuthenticated = true
-            if authRequired {
-                setAuthRequired(false)
-            } else {
-                emitAuthStateSignal(.ok)
-            }
+            setAuthRequired(false)
         } catch {
-            let stillCurrentEpoch = loginEpoch.map { isCurrentAuthEpoch($0) } ?? true
-            guard stillCurrentEpoch, loginGeneration == generation, !isLoggingOut else { return }
+            guard isCurrentAuthEpoch(loginEpoch ?? entryEpoch), !isLoggingOut else { return }
             errorMessage = "Authentication failed: \(error.localizedDescription)"
             ErrorReporter.shared.report(error, component: "Auth.callback")
         }
@@ -335,7 +300,7 @@ final class AuthManager {
         defer { isBootstrapping = false }
 
         guard KeychainHelper.readString(key: Keys.apiToken) != nil else {
-            clearLocalAuthState()
+            if !isLoggingOut { clearLocalAuthState() }
             return
         }
 
@@ -654,16 +619,15 @@ final class AuthManager {
             }
         }
 
-        let refreshID = UUID()
         let refresh = Task { @MainActor [weak self] in
             defer {
-                if self?.inFlightRefresh?.id == refreshID {
+                if self?.inFlightRefresh?.epoch == currentEpoch {
                     self?.inFlightRefresh = nil
                 }
             }
             try await self?.performRefresh(ownerEpoch: ownerEpoch)
         }
-        inFlightRefresh = InFlightRefresh(id: refreshID, epoch: currentEpoch, task: refresh)
+        inFlightRefresh = (epoch: currentEpoch, task: refresh)
         try await refresh.value
         // If the session advanced while our refresh was in flight, `performRefresh`
         // dropped the (now stale) rotation and returned normally. Do not report
@@ -881,11 +845,8 @@ final class AuthManager {
 
     // MARK: - Logout
 
-    /// Cancel any open web auth session and clear pending PKCE/callback state so a
-    /// superseded login attempt cannot continue after logout or credential replacement.
     @MainActor
     private func invalidatePendingLogin() {
-        loginGeneration += 1
         authSession?.cancel()
         authSession = nil
         codeVerifier = nil
@@ -894,17 +855,13 @@ final class AuthManager {
 
     @MainActor
     func logout() async {
-        activeLogoutCount += 1
         isLoggingOut = true
-        defer {
-            activeLogoutCount -= 1
-            isLoggingOut = activeLogoutCount > 0
-        }
+        defer { isLoggingOut = false }
         // Supersede any in-flight login, refresh, or session bridge before clearing
         // credentials and WebKit data, so late completions cannot resurrect state.
         invalidatePendingLogin()
         bumpAuthEpoch()
-        let replacementGeneration = sessionReplacementGeneration
+        let logoutEpoch = authEpoch
 
         // Revoke token server-side (best effort), clearing local credentials first.
         let apiTokenToRevoke = KeychainHelper.readString(key: Keys.apiToken)
@@ -925,7 +882,7 @@ final class AuthManager {
         // re-login's fresh session cookie cannot be wiped by this cleanup.
         await websiteDataCleaner()
 
-        guard sessionReplacementGeneration == replacementGeneration else { return }
+        guard isCurrentAuthEpoch(logoutEpoch) else { return }
         isAuthenticated = false
         authRequired = false
     }
@@ -982,18 +939,13 @@ final class AuthManager {
             clearLocalAuthState()
             throw AuthError.noCredentials
         }
-        sessionReplacementGeneration += 1
         serverURL = credentials.serverURL
         saveServerURL()
         UserDefaults.standard.set(ISO8601DateFormatter().string(from: Date().addingTimeInterval(Double(ttl))), forKey: Keys.tokenExpiry)
         UserDefaults.standard.set(ttl, forKey: Keys.tokenLifetime)
         isBootstrapping = false
         isAuthenticated = true
-        if authRequired {
-            setAuthRequired(false)
-        } else {
-            emitAuthStateSignal(.ok)
-        }
+        setAuthRequired(false)
     }
 
     /// Return a usable access token, refreshing first when it is due. Components

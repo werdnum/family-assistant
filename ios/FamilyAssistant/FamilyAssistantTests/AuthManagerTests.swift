@@ -865,7 +865,7 @@ final class AuthManagerTests: XCTestCase {
         try await waitUntil(timeout: 2) { refreshGate.hasEntered }
 
         // Start replacement session B via login callback while A's refresh is still in flight.
-        XCTAssertNotNil(authManager.prepareAuthorizationURL())
+        authManager.codeVerifier = "pkce-verifier"
         let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=auth-code-b"))
         await authManager.handleCallback(url: callbackURL)
         XCTAssertTrue(authManager.isAuthenticated)
@@ -890,49 +890,7 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(tokenAfterRelease, "session-b-token")
     }
 
-    func testStaleRefreshSuccessDoesNotOverwriteReplacementSessionCredentials() async throws {
-        seedStoredAuth(apiToken: "session-a-expired", refreshToken: "session-a-refresh", expiresIn: -60)
-        let authManager = makeAuthManager(websiteDataCleaner: {})
-        let refreshGate = AuthBackendURLProtocol.installOneShotGate(forPath: "/api/auth/refresh")
-
-        AuthBackendURLProtocol.respond { request in
-            XCTAssertEqual(request.url?.path, "/api/auth/refresh")
-            return .json(#"{"api_token":"stale-a-rotated","refresh_token":"stale-a-refresh","expires_in":7200}"#)
-        }
-
-        let staleRefreshTask = Task<Error?, Never> {
-            do {
-                try await authManager.refreshIfNeeded()
-                return nil
-            } catch {
-                return error
-            }
-        }
-        try await waitUntil(timeout: 2) { refreshGate.hasEntered }
-
-        try authManager.installWatchCredentials(WatchCredentials(
-            serverURL: serverURL,
-            phoneSessionID: "phone-session-b",
-            tokens: TokenResponse(apiToken: "session-b-token", refreshToken: "session-b-refresh", expiresIn: 3600)
-        ))
-
-        let tokenBeforeRelease = try await authManager.validAccessToken()
-        XCTAssertEqual(tokenBeforeRelease, "session-b-token")
-
-        refreshGate.signal()
-        let staleError = await staleRefreshTask.value
-        XCTAssertFalse(refreshGate.didTimeOut)
-        guard case AuthError.noCredentials? = staleError else {
-            return XCTFail("Expected AuthError.noCredentials for superseded refresh, got \(String(describing: staleError))")
-        }
-
-        XCTAssertTrue(authManager.isAuthenticated)
-        XCTAssertFalse(authManager.authRequired)
-        XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "session-b-token")
-        XCTAssertEqual(KeychainHelper.readString(key: "fa_refresh_token"), "session-b-refresh")
-    }
-
-    func testReplacementSessionRefreshesIndependentlyWhileStaleRefreshIsHeld() async throws {
+    func testReplacementSessionRefreshesIndependentlyAndIgnoresStaleSuccess() async throws {
         seedStoredAuth(apiToken: "session-a-expired", refreshToken: "session-a-refresh", expiresIn: -60)
         let authManager = makeAuthManager(websiteDataCleaner: {})
         let staleGate = AuthBackendURLProtocol.installOneShotGate(forPath: "/api/auth/refresh")
@@ -941,7 +899,7 @@ final class AuthManagerTests: XCTestCase {
             XCTAssertEqual(request.url?.path, "/api/auth/refresh")
             let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: String])
             if payload["refresh_token"] == "session-a-refresh" {
-                return .json("{}", statusCode: 401)
+                return .json(#"{"api_token":"stale-a-rotated","refresh_token":"stale-a-refresh","expires_in":7200}"#)
             }
             XCTAssertEqual(payload["refresh_token"], "session-b-refresh")
             return .json(#"{"api_token":"session-b-rotated","refresh_token":"session-b-refresh-2","expires_in":7200}"#)
@@ -949,7 +907,7 @@ final class AuthManagerTests: XCTestCase {
 
         let staleRefreshTask = Task<Error?, Never> {
             do {
-                _ = try await authManager.validAccessToken()
+                try await authManager.refreshIfNeeded()
                 return nil
             } catch {
                 return error
@@ -973,8 +931,11 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(tokenB, "session-b-rotated")
 
         staleGate.signal()
-        _ = await staleRefreshTask.value
+        let staleError = await staleRefreshTask.value
         XCTAssertFalse(staleGate.didTimeOut)
+        guard case AuthError.noCredentials? = staleError else {
+            return XCTFail("Expected AuthError.noCredentials for superseded refresh, got \(String(describing: staleError))")
+        }
 
         XCTAssertTrue(authManager.isAuthenticated)
         XCTAssertFalse(authManager.authRequired)
@@ -982,46 +943,78 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(KeychainHelper.readString(key: "fa_refresh_token"), "session-b-refresh-2")
     }
 
-    func testLogoutWinsOverSuspendedLoginBridge() async throws {
-        let authManager = makeAuthManager(websiteDataCleaner: {})
-        let bridgeGate = AuthBackendURLProtocol.installOneShotGate(forPath: "/api/auth/token-session")
-
-        AuthBackendURLProtocol.respond { request in
-            switch request.url?.path {
-            case "/api/auth/exchange":
-                return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
-            case "/api/auth/token-session":
-                return .json("{}", headers: ["Set-Cookie": "session=stale-login-cookie; Path=/; HttpOnly"])
-            case "/api/auth/logout":
-                return .json("{}")
-            default:
-                XCTFail("Unexpected path: \(request.url?.path ?? "<nil>")")
-                return .json("{}", statusCode: 404)
+    private func assertLogoutWinsOverSuspendedCallback(
+        gatePath: String,
+        preseedReauth: Bool = false,
+        respond: @escaping AuthBackendURLProtocol.Handler
+    ) async throws {
+        if preseedReauth {
+            seedStoredAuth(apiToken: "expired-token", refreshToken: "expired-refresh", expiresIn: -60)
+        } else {
+            for key in ["fa_api_token", "fa_refresh_token"] {
+                KeychainHelper.delete(key: key)
+            }
+            for key in ["fa_token_expiry", "fa_server_url"] {
+                UserDefaults.standard.removeObject(forKey: key)
             }
         }
 
-        XCTAssertNotNil(authManager.prepareAuthorizationURL())
+        let authManager = makeAuthManager(websiteDataCleaner: {})
+        if preseedReauth {
+            authManager.markAuthRequired()
+            XCTAssertTrue(authManager.isAuthenticated)
+            XCTAssertTrue(authManager.authRequired)
+        }
+
+        let gate = AuthBackendURLProtocol.installOneShotGate(forPath: gatePath)
+        AuthBackendURLProtocol.respond(with: respond)
+
+        authManager.codeVerifier = "pkce-verifier"
+        authManager.isLoading = true
         let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
         let callbackTask = Task {
             await authManager.handleCallback(url: callbackURL)
         }
 
-        try await waitUntil(timeout: 2) { bridgeGate.hasEntered }
-
+        try await waitUntil(timeout: 2) { gate.hasEntered }
         await authManager.logout()
         XCTAssertFalse(authManager.isAuthenticated)
         XCTAssertFalse(authManager.authRequired)
 
-        bridgeGate.signal()
+        gate.signal()
         await callbackTask.value
-        XCTAssertFalse(bridgeGate.didTimeOut)
+        XCTAssertFalse(gate.didTimeOut)
 
-        XCTAssertFalse(authManager.isAuthenticated, "late login bridge must not authenticate after logout")
+        XCTAssertFalse(authManager.isAuthenticated)
         XCTAssertFalse(authManager.authRequired)
         XCTAssertFalse(authManager.isLoading)
         XCTAssertNil(authManager.errorMessage)
         XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
         XCTAssertNil(KeychainHelper.readString(key: "fa_refresh_token"))
+    }
+
+    func testLogoutWinsOverSuspendedLoginBridge() async throws {
+        for (preseedReauth, bridgeResponse) in [
+            (true, AuthMockResponse.json("{}", headers: ["Set-Cookie": "session=stale-login-cookie; Path=/; HttpOnly"])),
+            (false, AuthMockResponse.json("{}", statusCode: 401)),
+        ] {
+            try await assertLogoutWinsOverSuspendedCallback(
+                gatePath: "/api/auth/token-session",
+                preseedReauth: preseedReauth
+            ) { request in
+                switch request.url?.path {
+                case "/api/auth/exchange":
+                    return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
+                case "/api/auth/token-session":
+                    return bridgeResponse
+                case "/api/auth/logout":
+                    return .json("{}")
+                default:
+                    XCTFail("Unexpected path: \(request.url?.path ?? "<nil>")")
+                    return .json("{}", statusCode: 404)
+                }
+            }
+        }
 
         #if os(iOS)
         let store = WKWebsiteDataStore.default().httpCookieStore
@@ -1032,87 +1025,8 @@ final class AuthManagerTests: XCTestCase {
         #endif
     }
 
-    func testLogoutWinsOverSuspendedLoginBridgeFailure() async throws {
-        let authManager = makeAuthManager(websiteDataCleaner: {})
-        let bridgeGate = AuthBackendURLProtocol.installOneShotGate(forPath: "/api/auth/token-session")
-
-        AuthBackendURLProtocol.respond { request in
-            switch request.url?.path {
-            case "/api/auth/exchange":
-                return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
-            case "/api/auth/token-session":
-                return .json("{}", statusCode: 401)
-            case "/api/auth/logout":
-                return .json("{}")
-            default:
-                return .json("{}", statusCode: 404)
-            }
-        }
-
-        XCTAssertNotNil(authManager.prepareAuthorizationURL())
-        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
-        let callbackTask = Task {
-            await authManager.handleCallback(url: callbackURL)
-        }
-
-        try await waitUntil(timeout: 2) { bridgeGate.hasEntered }
-        await authManager.logout()
-
-        bridgeGate.signal()
-        await callbackTask.value
-        XCTAssertFalse(bridgeGate.didTimeOut)
-
-        XCTAssertFalse(authManager.isAuthenticated)
-        XCTAssertFalse(authManager.authRequired)
-        XCTAssertNil(authManager.errorMessage, "superseded login failure must not surface an error after logout")
-        XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
-    }
-
-    func testLogoutWinsOverSuspendedReauthLoginBridge() async throws {
-        seedStoredAuth(apiToken: "expired-token", refreshToken: "expired-refresh", expiresIn: -60)
-        let authManager = makeAuthManager(websiteDataCleaner: {})
-        authManager.markAuthRequired()
-        XCTAssertTrue(authManager.isAuthenticated)
-        XCTAssertTrue(authManager.authRequired)
-
-        let bridgeGate = AuthBackendURLProtocol.installOneShotGate(forPath: "/api/auth/token-session")
-        AuthBackendURLProtocol.respond { request in
-            switch request.url?.path {
-            case "/api/auth/exchange":
-                return .json(#"{"api_token":"reauth-token","refresh_token":"reauth-refresh","expires_in":3600}"#)
-            case "/api/auth/token-session":
-                return .json("{}")
-            case "/api/auth/logout":
-                return .json("{}")
-            default:
-                return .json("{}", statusCode: 404)
-            }
-        }
-
-        XCTAssertNotNil(authManager.prepareAuthorizationURL())
-        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=reauth-code"))
-        let callbackTask = Task {
-            await authManager.handleCallback(url: callbackURL)
-        }
-
-        try await waitUntil(timeout: 2) { bridgeGate.hasEntered }
-        await authManager.logout()
-
-        bridgeGate.signal()
-        await callbackTask.value
-        XCTAssertFalse(bridgeGate.didTimeOut)
-
-        XCTAssertFalse(authManager.isAuthenticated, "late re-auth bridge must not re-authenticate after logout")
-        XCTAssertFalse(authManager.authRequired)
-        XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
-        XCTAssertNil(KeychainHelper.readString(key: "fa_refresh_token"))
-    }
-
     func testLogoutWinsOverSuspendedCodeExchange() async throws {
-        let authManager = makeAuthManager(websiteDataCleaner: {})
-        let exchangeGate = AuthBackendURLProtocol.installOneShotGate(forPath: "/api/auth/exchange")
-
-        AuthBackendURLProtocol.respond { request in
+        try await assertLogoutWinsOverSuspendedCallback(gatePath: "/api/auth/exchange") { request in
             switch request.url?.path {
             case "/api/auth/exchange":
                 return .json(#"{"api_token":"stale-exchange-token","refresh_token":"stale-exchange-refresh","expires_in":3600}"#)
@@ -1123,25 +1037,6 @@ final class AuthManagerTests: XCTestCase {
                 return .json("{}")
             }
         }
-
-        XCTAssertNotNil(authManager.prepareAuthorizationURL())
-        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
-        let callbackTask = Task {
-            await authManager.handleCallback(url: callbackURL)
-        }
-
-        try await waitUntil(timeout: 2) { exchangeGate.hasEntered }
-        await authManager.logout()
-
-        exchangeGate.signal()
-        await callbackTask.value
-        XCTAssertFalse(exchangeGate.didTimeOut)
-
-        XCTAssertFalse(authManager.isAuthenticated)
-        XCTAssertFalse(authManager.authRequired)
-        XCTAssertNil(authManager.errorMessage)
-        XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
-        XCTAssertNil(KeychainHelper.readString(key: "fa_refresh_token"))
         XCTAssertFalse(AuthBackendURLProtocol.requests.contains { $0.url?.path == "/api/auth/token-session" })
     }
 
