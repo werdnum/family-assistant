@@ -142,45 +142,12 @@ class TestLocalToolsProvider:
     @pytest.mark.asyncio
     async def test_execute_tool_none_result_handling(self) -> None:
         """Test that None results are handled gracefully."""
+        provider = self._provider_returning("tool_returns_none", None)
 
-        # Define a tool that returns None
-        async def tool_returns_none(**kwargs: Any) -> None:  # noqa: ANN401 # Test tool needs flexibility
-            return None
-
-        provider = LocalToolsProvider(
-            definitions=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "tool_returns_none",
-                        "description": "Test tool that returns None",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                }
-            ],
-            implementations={"tool_returns_none": tool_returns_none},
+        result = await provider.execute_tool(
+            "tool_returns_none", {}, self._make_context("test-conv-4")
         )
 
-        db_context = unconnected_database()
-        context = ToolExecutionContext(
-            conversation_id="test-conv-4",
-            user_name="test-user",
-            interface_type="test",
-            timezone=ZoneInfo("UTC"),
-            turn_id=None,
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,
-            credential_resolvers=None,
-            api_backend=None,
-        )
-
-        result = await provider.execute_tool("tool_returns_none", {}, context)
-
-        # Should return a descriptive message
         assert isinstance(result, str)
         assert "None" in result
         assert "successfully" in result
@@ -188,89 +155,25 @@ class TestLocalToolsProvider:
     @pytest.mark.asyncio
     async def test_execute_tool_string_result_unchanged(self) -> None:
         """Test that string results are returned unchanged."""
-
-        # Define a tool that returns a string
-        async def tool_returns_string(**kwargs: Any) -> str:  # noqa: ANN401 # Test tool needs flexibility
-            return "This is a plain string result"
-
-        provider = LocalToolsProvider(
-            definitions=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "tool_returns_string",
-                        "description": "Test tool that returns a string",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                }
-            ],
-            implementations={"tool_returns_string": tool_returns_string},
+        provider = self._provider_returning(
+            "tool_returns_string", "This is a plain string result"
         )
 
-        db_context = unconnected_database()
-        context = ToolExecutionContext(
-            conversation_id="test-conv-5",
-            user_name="test-user",
-            interface_type="test",
-            timezone=ZoneInfo("UTC"),
-            turn_id=None,
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,
-            credential_resolvers=None,
-            api_backend=None,
+        result = await provider.execute_tool(
+            "tool_returns_string", {}, self._make_context("test-conv-5")
         )
 
-        result = await provider.execute_tool("tool_returns_string", {}, context)
-
-        # Should return the string unchanged
         assert result == "This is a plain string result"
 
     @pytest.mark.asyncio
     async def test_execute_tool_number_result_stringified(self) -> None:
         """Test that numeric results are converted to strings."""
+        provider = self._provider_returning("tool_returns_number", 42)
 
-        # Define a tool that returns a number
-        async def tool_returns_number(**kwargs: Any) -> int:  # noqa: ANN401 # Test tool needs flexibility
-            return 42
-
-        provider = LocalToolsProvider(
-            definitions=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "tool_returns_number",
-                        "description": "Test tool that returns a number",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                }
-            ],
-            implementations={"tool_returns_number": tool_returns_number},
+        result = await provider.execute_tool(
+            "tool_returns_number", {}, self._make_context("test-conv-6")
         )
 
-        db_context = unconnected_database()
-        context = ToolExecutionContext(
-            conversation_id="test-conv-6",
-            user_name="test-user",
-            interface_type="test",
-            timezone=ZoneInfo("UTC"),
-            turn_id=None,
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,
-            credential_resolvers=None,
-            api_backend=None,
-        )
-
-        result = await provider.execute_tool("tool_returns_number", {}, context)
-
-        # Should be converted to string
         assert isinstance(result, str)
         assert result == "42"
 
@@ -278,12 +181,10 @@ class TestLocalToolsProvider:
     async def test_execute_tool_invalid_attachment_fails_gracefully(self) -> None:
         """Test that tools with invalid attachment IDs fail with proper error messages."""
 
-        # Define a tool that expects an attachment parameter
         async def tool_with_attachment(
             exec_context: ToolExecutionContext,
             image_attachment_id: Any,  # noqa: ANN401
         ) -> str:
-            # This should never be reached when attachment is invalid
             return f"Processed attachment: {image_attachment_id}"
 
         provider = LocalToolsProvider(
@@ -309,22 +210,7 @@ class TestLocalToolsProvider:
             implementations={"tool_with_attachment": tool_with_attachment},
         )
 
-        db_context = unconnected_database()
-        context = ToolExecutionContext(
-            conversation_id="test-conv-attachment",
-            user_name="test-user",
-            interface_type="test",
-            timezone=ZoneInfo("UTC"),
-            turn_id=None,
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,  # No attachment registry
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        context = self._make_context("test-conv-attachment")
 
         # Test with a valid UUID format but non-existent attachment
         result = await provider.execute_tool(
@@ -333,7 +219,6 @@ class TestLocalToolsProvider:
             context,
         )
 
-        # Should return an error message, not crash
         assert isinstance(result, str)
         assert result.startswith("Error:")
         assert "not found or access denied" in result
@@ -371,22 +256,7 @@ class TestLocalToolsProvider:
             implementations={"tool_needs_exec_context": tool_needs_exec_context},
         )
 
-        db_context = unconnected_database()
-        context = ToolExecutionContext(
-            conversation_id="test-conv-inject",
-            user_name="test-user",
-            interface_type="test",
-            timezone=ZoneInfo("UTC"),
-            turn_id=None,
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        context = self._make_context("test-conv-inject")
 
         result = await provider.execute_tool(
             "tool_needs_exec_context", {"query": "test"}, context
@@ -394,8 +264,6 @@ class TestLocalToolsProvider:
 
         assert result == "Got query: test"
         assert received_context[0] is context
-        assert received_context[0] is not None
-        assert received_context[0].db_context is db_context
 
     @pytest.mark.asyncio
     async def test_execute_tool_injects_db_context(self) -> None:
@@ -429,29 +297,14 @@ class TestLocalToolsProvider:
             implementations={"tool_needs_db_context": tool_needs_db_context},
         )
 
-        db_context = unconnected_database()
-        context = ToolExecutionContext(
-            conversation_id="test-conv-db",
-            user_name="test-user",
-            interface_type="test",
-            timezone=ZoneInfo("UTC"),
-            turn_id=None,
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        context = self._make_context("test-conv-db")
 
         result = await provider.execute_tool(
             "tool_needs_db_context", {"query": "test"}, context
         )
 
         assert result == "Got query: test"
-        assert received_db[0] is db_context
+        assert received_db[0] is context.db_context
 
     @pytest.mark.asyncio
     async def test_execute_tool_injects_db_context_with_string_annotation(
@@ -503,29 +356,14 @@ class TestLocalToolsProvider:
                 },
             )
 
-            db_context = unconnected_database()
-            context = ToolExecutionContext(
-                conversation_id="test-conv-str-db",
-                user_name="test-user",
-                interface_type="test",
-                timezone=ZoneInfo("UTC"),
-                turn_id=None,
-                db_context=db_context,
-                processing_service=None,
-                clock=None,
-                plugins=None,
-                event_sources=None,
-                attachment_registry=None,
-                credential_resolvers=None,
-                api_backend=None,
-            )
+            context = self._make_context("test-conv-str-db")
 
             result = await provider.execute_tool(
                 "tool_with_string_annotation", {"query": "test"}, context
             )
 
             assert result == "Got query: test"
-            assert received_db[0] is db_context
+            assert received_db[0] is context.db_context
         finally:
             del sys.modules["fake_tool_module"]
 
@@ -675,6 +513,35 @@ class TestPolicyConfirmationFlow:
         ]
 
 
+class _StubDescriptorProvider:
+    def __init__(self, descriptors: list[ToolDescriptor]) -> None:
+        self._descriptors = descriptors
+
+    async def get_tool_definitions(self) -> list[ToolDefinition]:
+        return [descriptor.definition for descriptor in self._descriptors]
+
+    async def get_tool_descriptors(self) -> list[ToolDescriptor]:
+        return list(self._descriptors)
+
+    async def get_tool_descriptor(self, name: str) -> ToolDescriptor | None:
+        for descriptor in self._descriptors:
+            if descriptor.name == name:
+                return descriptor
+        return None
+
+    async def execute_tool(
+        self,
+        name: str,
+        arguments: dict[str, object],
+        context: ToolExecutionContext,
+        call_id: str | None = None,
+    ) -> str:
+        return f"executed:{name}"
+
+    async def close(self) -> None:
+        return None
+
+
 class TestPolicyEnforcingToolsProvider:
     """Test cases for PolicyEnforcingToolsProvider."""
 
@@ -697,6 +564,19 @@ class TestPolicyEnforcingToolsProvider:
             tags=frozenset(tags),
             origin="local",
         )
+
+    @classmethod
+    def _note_descriptors(cls) -> list[ToolDescriptor]:
+        return [
+            cls._make_descriptor(
+                "get_note",
+                tags={ToolTag.NOTES, ToolTag.READ_ONLY, ToolTag.SENSITIVE_DATA},
+            ),
+            cls._make_descriptor(
+                "delete_note",
+                tags={ToolTag.NOTES, ToolTag.DESTRUCTIVE, ToolTag.STATE_CHANGING},
+            ),
+        ]
 
     @staticmethod
     def _make_context_without_confirmation() -> ToolExecutionContext:
@@ -722,44 +602,6 @@ class TestPolicyEnforcingToolsProvider:
     async def test_get_tool_definitions_hides_confirm_only_tools_without_confirmation(
         self,
     ) -> None:
-        class StubDescriptorProvider:
-            def __init__(self, descriptors: list[ToolDescriptor]) -> None:
-                self._descriptors = descriptors
-
-            async def get_tool_definitions(self) -> list[ToolDefinition]:
-                return [descriptor.definition for descriptor in self._descriptors]
-
-            async def get_tool_descriptors(self) -> list[ToolDescriptor]:
-                return list(self._descriptors)
-
-            async def get_tool_descriptor(self, name: str) -> ToolDescriptor | None:
-                for descriptor in self._descriptors:
-                    if descriptor.name == name:
-                        return descriptor
-                return None
-
-            async def execute_tool(
-                self,
-                name: str,
-                arguments: dict[str, object],
-                context: ToolExecutionContext,
-                call_id: str | None = None,
-            ) -> str:
-                return f"executed:{name}"
-
-            async def close(self) -> None:
-                return None
-
-        descriptors = [
-            self._make_descriptor(
-                "get_note",
-                tags={ToolTag.NOTES, ToolTag.READ_ONLY, ToolTag.SENSITIVE_DATA},
-            ),
-            self._make_descriptor(
-                "delete_note",
-                tags={ToolTag.NOTES, ToolTag.DESTRUCTIVE, ToolTag.STATE_CHANGING},
-            ),
-        ]
         policy_engine = PolicyEngine.from_policy_config(
             ToolPolicyConfig(
                 default_decision=ToolPolicyDecision.DENY,
@@ -778,7 +620,7 @@ class TestPolicyEnforcingToolsProvider:
             )
         )
         provider = PolicyEnforcingToolsProvider(
-            wrapped_provider=StubDescriptorProvider(descriptors),
+            wrapped_provider=_StubDescriptorProvider(self._note_descriptors()),
             policy_engine=policy_engine,
         )
 
@@ -797,46 +639,8 @@ class TestPolicyEnforcingToolsProvider:
 
     @pytest.mark.asyncio
     async def test_get_tool_descriptors_filters_denied_tools(self) -> None:
-        class StubDescriptorProvider:
-            def __init__(self, descriptors: list[ToolDescriptor]) -> None:
-                self._descriptors = descriptors
-
-            async def get_tool_definitions(self) -> list[ToolDefinition]:
-                return [descriptor.definition for descriptor in self._descriptors]
-
-            async def get_tool_descriptors(self) -> list[ToolDescriptor]:
-                return list(self._descriptors)
-
-            async def get_tool_descriptor(self, name: str) -> ToolDescriptor | None:
-                for descriptor in self._descriptors:
-                    if descriptor.name == name:
-                        return descriptor
-                return None
-
-            async def execute_tool(
-                self,
-                name: str,
-                arguments: dict[str, object],
-                context: ToolExecutionContext,
-                call_id: str | None = None,
-            ) -> str:
-                return f"executed:{name}"
-
-            async def close(self) -> None:
-                return None
-
-        descriptors = [
-            self._make_descriptor(
-                "get_note",
-                tags={ToolTag.NOTES, ToolTag.READ_ONLY, ToolTag.SENSITIVE_DATA},
-            ),
-            self._make_descriptor(
-                "delete_note",
-                tags={ToolTag.NOTES, ToolTag.DESTRUCTIVE, ToolTag.STATE_CHANGING},
-            ),
-        ]
         provider = PolicyEnforcingToolsProvider(
-            wrapped_provider=StubDescriptorProvider(descriptors),
+            wrapped_provider=_StubDescriptorProvider(self._note_descriptors()),
             policy_engine=PolicyEngine.from_policy_config(
                 ToolPolicyConfig(
                     default_decision=ToolPolicyDecision.DENY,
@@ -857,46 +661,8 @@ class TestPolicyEnforcingToolsProvider:
 
     @pytest.mark.asyncio
     async def test_get_tool_descriptor_returns_none_for_denied_tool(self) -> None:
-        class StubDescriptorProvider:
-            def __init__(self, descriptors: list[ToolDescriptor]) -> None:
-                self._descriptors = descriptors
-
-            async def get_tool_definitions(self) -> list[ToolDefinition]:
-                return [descriptor.definition for descriptor in self._descriptors]
-
-            async def get_tool_descriptors(self) -> list[ToolDescriptor]:
-                return list(self._descriptors)
-
-            async def get_tool_descriptor(self, name: str) -> ToolDescriptor | None:
-                for descriptor in self._descriptors:
-                    if descriptor.name == name:
-                        return descriptor
-                return None
-
-            async def execute_tool(
-                self,
-                name: str,
-                arguments: dict[str, object],
-                context: ToolExecutionContext,
-                call_id: str | None = None,
-            ) -> str:
-                return f"executed:{name}"
-
-            async def close(self) -> None:
-                return None
-
-        descriptors = [
-            self._make_descriptor(
-                "get_note",
-                tags={ToolTag.NOTES, ToolTag.READ_ONLY, ToolTag.SENSITIVE_DATA},
-            ),
-            self._make_descriptor(
-                "delete_note",
-                tags={ToolTag.NOTES, ToolTag.DESTRUCTIVE, ToolTag.STATE_CHANGING},
-            ),
-        ]
         provider = PolicyEnforcingToolsProvider(
-            wrapped_provider=StubDescriptorProvider(descriptors),
+            wrapped_provider=_StubDescriptorProvider(self._note_descriptors()),
             policy_engine=PolicyEngine.from_policy_config(
                 ToolPolicyConfig(
                     default_decision=ToolPolicyDecision.DENY,
@@ -922,39 +688,12 @@ class TestPolicyEnforcingToolsProvider:
     async def test_execute_tool_denies_confirm_only_tool_without_confirmation_path(
         self,
     ) -> None:
-        class StubDescriptorProvider:
-            def __init__(self, descriptor: ToolDescriptor) -> None:
-                self._descriptor = descriptor
-
-            async def get_tool_definitions(self) -> list[ToolDefinition]:
-                return [self._descriptor.definition]
-
-            async def get_tool_descriptors(self) -> list[ToolDescriptor]:
-                return [self._descriptor]
-
-            async def get_tool_descriptor(self, name: str) -> ToolDescriptor | None:
-                if name == self._descriptor.name:
-                    return self._descriptor
-                return None
-
-            async def execute_tool(
-                self,
-                name: str,
-                arguments: dict[str, object],
-                context: ToolExecutionContext,
-                call_id: str | None = None,
-            ) -> str:
-                return "executed"
-
-            async def close(self) -> None:
-                return None
-
         descriptor = self._make_descriptor(
             "delete_note",
             tags={ToolTag.NOTES, ToolTag.DESTRUCTIVE, ToolTag.STATE_CHANGING},
         )
         provider = PolicyEnforcingToolsProvider(
-            wrapped_provider=StubDescriptorProvider(descriptor),
+            wrapped_provider=_StubDescriptorProvider([descriptor]),
             policy_engine=PolicyEngine.from_policy_config(
                 ToolPolicyConfig(
                     default_decision=ToolPolicyDecision.DENY,
