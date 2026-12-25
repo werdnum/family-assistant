@@ -15,10 +15,12 @@ from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.worker_tasks import worker_tasks_table
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
     from pathlib import Path
 
     from sqlalchemy.ext.asyncio import AsyncEngine
+
+    from family_assistant.storage.repositories.worker_tasks import QuietTime
 
 
 @dataclass
@@ -61,6 +63,21 @@ async def _backdate_task(db_context: Database, task_id: str, age: timedelta) -> 
         .values(created_at=old_time)
     )
     await db_context.execute(stmt)
+
+
+def _make_task_directory(workspace: Path, task_id: str, *, age: timedelta) -> Path:
+    """Lay out a task directory as spawn_worker does, then write a fresh output.
+
+    The write lands inside ``output/``, so the task directory's own mtime stays
+    ``age`` old however recently the worker wrote. Returns the output file.
+    """
+    task_dir = workspace / "tasks" / task_id
+    output_file = task_dir / "output" / "nested" / "report.md"
+    output_file.parent.mkdir(parents=True)
+    output_file.write_text("still being written")
+    old_time = (datetime.now(UTC) - age).timestamp()
+    os.utime(task_dir, (old_time, old_time))
+    return output_file
 
 
 class TestWorkerTaskCleanup:
@@ -198,3 +215,70 @@ class TestWorkerTaskCleanup:
         await handle_worker_task_cleanup(exec_context, {"retention_hours": 24})  # type: ignore[arg-type]  # MinimalContext duck-types ToolExecutionContext
 
         assert old_task_dir.exists()
+
+    @pytest.mark.asyncio
+    async def test_running_task_keeps_its_directory(
+        self,
+        exec_context: MinimalContext,
+        db_context: Database,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A worker inside its timeout keeps its files past a short retention."""
+        age = timedelta(minutes=90)
+        for task_id, status in (("running", "running"), ("finished", "success")):
+            await db_context.worker_tasks.create_task(
+                task_id=task_id,
+                conversation_id="conv-1",
+                interface_type="test",
+                task_description="Write a report",
+                timeout_minutes=120,
+            )
+            await db_context.worker_tasks.update_task_status(
+                task_id=task_id, status=status
+            )
+            await _backdate_task(db_context, task_id, age)
+        running, finished, unrecorded = (
+            _make_task_directory(tmp_path, name, age=age)
+            for name in ("running", "finished", "unrecorded")
+        )
+
+        with caplog.at_level("INFO"):
+            await handle_worker_task_cleanup(
+                exec_context,  # type: ignore[arg-type]  # MinimalContext duck-types ToolExecutionContext
+                {"retention_hours": 1, "workspace_path": str(tmp_path)},
+            )
+
+        assert await db_context.worker_tasks.get_task("running") is not None
+        assert running.exists()
+        assert not finished.exists()
+        assert not unrecorded.exists()
+        assert "deleted 1 database records, 2 task directories" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_failed_ownership_check_deletes_no_directory(
+        self,
+        exec_context: MinimalContext,
+        db_context: Database,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Without the records there is no telling which directories are live."""
+        output = _make_task_directory(tmp_path, "unknown", age=timedelta(hours=72))
+
+        async def fail(task_ids: Sequence[str]) -> dict[str, QuietTime]:
+            raise RuntimeError("database unavailable")
+
+        repository = db_context.worker_tasks
+        monkeypatch.setattr(repository, "get_quiet_times", fail)
+        monkeypatch.setattr(
+            type(db_context), "worker_tasks", property(lambda _self: repository)
+        )
+
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await handle_worker_task_cleanup(
+                exec_context,  # type: ignore[arg-type]  # MinimalContext duck-types ToolExecutionContext
+                {"retention_hours": 48, "workspace_path": str(tmp_path)},
+            )
+
+        assert output.exists()

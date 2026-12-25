@@ -107,6 +107,42 @@ async def _cleanup_dead_worker_completion_listeners(
     return await db_context.events.delete_event_listeners_by_id(doomed)
 
 
+async def _delete_expired_task_directories(
+    db_context: Database, tasks_dir: Path, *, cutoff: datetime
+) -> int:
+    """Delete old directories under ``tasks_dir`` that no task record owns.
+
+    A directory is named for its task. Its mtime alone cannot show that the task
+    is over, because it does not move when a worker writes inside ``output/``.
+    If the records cannot be read, the error propagates before any deletion.
+    """
+    if not await aiofiles.os.path.exists(tasks_dir):
+        return 0
+
+    old_dirs: dict[str, Path] = {}
+    for entry in await aiofiles.os.listdir(tasks_dir):
+        task_path = tasks_dir / entry
+        if await aiofiles.os.path.isdir(task_path):
+            stat_info = await aiofiles.os.stat(task_path)
+            if datetime.fromtimestamp(stat_info.st_mtime, tz=UTC) < cutoff:
+                old_dirs[entry] = task_path
+
+    owned = await db_context.worker_tasks.get_quiet_times(list(old_dirs))
+
+    deleted = 0
+    for task_id, task_path in old_dirs.items():
+        if task_id in owned:
+            continue
+        try:
+            await asyncio.to_thread(shutil.rmtree, task_path)
+        except OSError as e:
+            logger.warning(f"Failed to remove task directory {task_path}: {e}")
+        else:
+            deleted += 1
+            logger.debug(f"Removed old task directory: {task_path}")
+    return deleted
+
+
 async def handle_worker_task_cleanup(
     exec_context: ToolExecutionContext,
     payload: WorkerTaskCleanupPayload,
@@ -115,7 +151,8 @@ async def handle_worker_task_cleanup(
 
     In order: completion listeners whose worker can no longer report, stale
     tasks (marked failed), old task records, and, when the payload names the
-    workspace, old task directories under its ``tasks/``.
+    workspace, old task directories under its ``tasks/`` that no remaining task
+    record owns.
 
     Payload can include:
         retention_hours: How long finished task records and directories are
@@ -160,28 +197,11 @@ async def handle_worker_task_cleanup(
 
         # Step 2: Clean up old task directories from filesystem
         if workspace_path:
-            tasks_dir = Path(workspace_path) / "tasks"
-            if await aiofiles.os.path.exists(tasks_dir):
-                cutoff = datetime.now(UTC) - timedelta(hours=retention_hours)
-
-                # List directories in tasks/
-                for entry in await aiofiles.os.listdir(tasks_dir):
-                    task_path = tasks_dir / entry
-                    if await aiofiles.os.path.isdir(task_path):
-                        # Check directory modification time
-                        stat_info = await aiofiles.os.stat(task_path)
-                        mtime = datetime.fromtimestamp(stat_info.st_mtime, tz=UTC)
-
-                        if mtime < cutoff:
-                            # Remove old task directory
-                            try:
-                                await asyncio.to_thread(shutil.rmtree, task_path)
-                                dirs_deleted += 1
-                                logger.debug(f"Removed old task directory: {task_path}")
-                            except OSError as e:
-                                logger.warning(
-                                    f"Failed to remove task directory {task_path}: {e}"
-                                )
+            dirs_deleted = await _delete_expired_task_directories(
+                exec_context.db_context,
+                Path(workspace_path) / "tasks",
+                cutoff=datetime.now(UTC) - timedelta(hours=retention_hours),
+            )
 
         logger.info(
             f"Worker task cleanup completed. "
