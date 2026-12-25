@@ -16,7 +16,11 @@ from family_assistant.embeddings import MockEmbeddingGenerator
 from family_assistant.memory.invariants import MEMORY_LABEL
 from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.notes import NoteReadPolicy
-from family_assistant.storage.vector import add_document, add_embedding
+from family_assistant.storage.vector import (
+    add_document,
+    add_embedding,
+    get_document_by_id,
+)
 from family_assistant.storage.vector_search import VectorSearchQuery, query_vector_store
 from family_assistant.tools.documents import get_full_document_content_tool
 from family_assistant.tools.types import ToolExecutionContext
@@ -372,6 +376,105 @@ async def test_get_full_document_content_no_grants_allows_all(
     )
     result = await get_full_document_content_tool(ctx, doc_id)
     assert result == "Admin-only content"
+
+
+async def _can_read(db: Database, doc_id: int, grants: set[str]) -> bool:
+    result = await get_full_document_content_tool(
+        _profile_context(db, grants=grants, memory_read=False), doc_id
+    )
+    return result == "Bank details"
+
+
+@pytest.mark.asyncio
+async def test_reindexing_without_labels_keeps_a_document_restricted(
+    db_engine: AsyncEngine,
+    embedder: MockEmbeddingGenerator,
+) -> None:
+    """Omitting labels says nothing about access; the rest of the record updates."""
+    db = Database(engine=db_engine)
+    doc_id = await _add_doc_with_embedding(
+        db,
+        MockDoc("pdf", "statement", "Statement", visibility_labels=["finance"]),
+        embedder,
+        "sensitive",
+        "Bank details",
+    )
+
+    reindexed_id = await add_document(
+        db, MockDoc("pdf", "statement", "March statement", visibility_labels=None)
+    )
+
+    assert reindexed_id == doc_id
+    record = await get_document_by_id(db, doc_id)
+    assert record is not None
+    assert record.title == "March statement"
+    assert await _can_read(db, doc_id, {"finance"})
+    assert not await _can_read(db, doc_id, {"other"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_labels", "finance_reads", "other_reads"),
+    [([], True, True), (["other"], False, True)],
+)
+async def test_reindexing_with_explicit_labels_replaces_them(
+    db_engine: AsyncEngine,
+    embedder: MockEmbeddingGenerator,
+    new_labels: list[str],
+    finance_reads: bool,
+    other_reads: bool,
+) -> None:
+    db = Database(engine=db_engine)
+    doc_id = await _add_doc_with_embedding(
+        db,
+        MockDoc("pdf", "statement", "Statement", visibility_labels=["finance"]),
+        embedder,
+        "sensitive",
+        "Bank details",
+    )
+
+    await add_document(
+        db, MockDoc("pdf", "statement", "Statement", visibility_labels=new_labels)
+    )
+
+    assert await _can_read(db, doc_id, {"finance"}) is finance_reads
+    assert await _can_read(db, doc_id, {"other"}) is other_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_search_still_hides_a_document_reindexed_without_labels(
+    pg_vector_db_engine: AsyncEngine,
+    embedder: MockEmbeddingGenerator,
+) -> None:
+    db = Database(engine=pg_vector_db_engine)
+    doc_id = await _add_doc_with_embedding(
+        db,
+        MockDoc("pdf", "statement", "Statement", visibility_labels=["finance"]),
+        embedder,
+        "sensitive",
+        "Bank details",
+    )
+    await add_document(
+        db, MockDoc("pdf", "statement", "Statement", visibility_labels=None)
+    )
+
+    async def found(grants: set[str]) -> set[int]:
+        results = await query_vector_store(
+            db,
+            VectorSearchQuery(
+                search_type="hybrid",
+                semantic_query="bank",
+                keywords="bank",
+                embedding_model=embedder.model_name,
+                read_policy=NoteReadPolicy(grants=frozenset(grants)),
+            ),
+            query_embedding=embedder.embedding_map["query"],
+        )
+        return {r["document_id"] for r in results}
+
+    assert doc_id in await found({"finance"})
+    assert doc_id not in await found({"other"})
 
 
 # ---------------------------------------------------------------------------

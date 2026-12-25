@@ -282,6 +282,10 @@ async def add_document(
     """
     Adds a document record to the database or updates it based on source_id.
 
+    A document whose ``visibility_labels`` is None says nothing about who may read
+    it: a new record is stored unlabelled, and an existing one keeps its labels.
+    An empty list clears them.
+
     Args:
         db_context: The Database to use for the operation.
         doc: An object conforming to the Document protocol.
@@ -328,6 +332,7 @@ async def _add_document(
         column: getattr(stmt.excluded, column)
         for column in values_to_insert
         if column != "source_id"
+        and not (column == "visibility_labels" and doc.visibility_labels is None)
     }
     stmt = stmt.on_conflict_do_update(
         index_elements=["source_id"],
