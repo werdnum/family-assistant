@@ -572,11 +572,6 @@ final class NotificationManager {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NotificationError.invalidResponse
         }
-        try AuthWallDetection.rejectIfLikely(
-            response: httpResponse,
-            data: data,
-            throwing: NotificationError.authWall
-        )
         guard 200..<300 ~= httpResponse.statusCode else {
             let body = String(data: data, encoding: .utf8)
             throw NotificationError.server(statusCode: httpResponse.statusCode, body: body)

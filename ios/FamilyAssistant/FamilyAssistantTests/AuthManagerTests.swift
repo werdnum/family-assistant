@@ -166,6 +166,24 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(KeychainHelper.readString(key: "fa_refresh_token"), "phone-refresh")
     }
 
+    func testProvisionWatchSurfacesAuthWallBeforeStatusHandling() async throws {
+        seedStoredAuth(apiToken: "phone-token", refreshToken: "phone-refresh", expiresIn: 7200)
+        let auth = makeAuthManager()
+        auth.isBootstrapping = false
+        AuthBackendURLProtocol.respond { request in
+            XCTAssertEqual(request.url?.path, "/api/auth/watch-credentials")
+            return .json("<html><body>Sign in</body></html>", statusCode: 403)
+        }
+
+        do {
+            _ = try await auth.provisionWatchCredentials()
+            XCTFail("Expected watch credentials markup to surface as an authentication wall")
+        } catch AuthError.authWall {}
+
+        XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "phone-token")
+        XCTAssertEqual(KeychainHelper.readString(key: "fa_refresh_token"), "phone-refresh")
+    }
+
     func testWatchPairingIdentityIsStableAcrossLaunchButInvalidatedByReauth() {
         seedStoredAuth(apiToken: "phone-token", refreshToken: "phone-refresh", expiresIn: 7200)
         let auth = makeAuthManager()
@@ -637,6 +655,21 @@ final class AuthManagerTests: XCTestCase {
             try await authManager.establishSession(apiToken: "valid-token")
             XCTFail("Expected session bridge markup to surface as an authentication wall")
         } catch AuthError.authWall {}
+    }
+
+    func testHandleCallbackSurfacesExchangeAuthWallBeforeStatusHandling() async throws {
+        let authManager = makeAuthManager(websiteDataCleaner: {})
+        authManager.codeVerifier = "pkce-verifier"
+        AuthBackendURLProtocol.respond { request in
+            XCTAssertEqual(request.url?.path, "/api/auth/exchange")
+            return .json("<html><body>Sign in</body></html>", statusCode: 403)
+        }
+
+        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=auth-code"))
+        await authManager.handleCallback(url: callbackURL)
+
+        XCTAssertFalse(authManager.isAuthenticated)
+        XCTAssertTrue(authManager.errorMessage?.contains("authentication wall detected") == true)
     }
 
     func testBootstrapSessionClearsLocalStateWhenRefreshIsRejected() async {

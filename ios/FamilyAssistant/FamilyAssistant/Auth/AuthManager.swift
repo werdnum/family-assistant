@@ -281,11 +281,6 @@ final class AuthManager {
         ])
 
         let (data, response) = try await URLSession.shared.dataExpectingJSON(for: request, authWallError: AuthError.authWall)
-        try AuthWallDetection.rejectIfLikely(
-            response: response,
-            data: data,
-            throwing: AuthError.authWall
-        )
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw AuthError.exchangeFailed
         }
@@ -679,11 +674,6 @@ final class AuthManager {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw AuthError.transient(underlying: nil)
         }
-        try AuthWallDetection.rejectIfLikely(
-            response: httpResponse,
-            data: data,
-            throwing: AuthError.authWall
-        )
 
         switch httpResponse.statusCode {
         case 200:
@@ -792,11 +782,6 @@ final class AuthManager {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw AuthError.transient(underlying: nil)
         }
-        try AuthWallDetection.rejectIfLikely(
-            response: httpResponse,
-            data: data,
-            throwing: AuthError.authWall
-        )
 
         switch httpResponse.statusCode {
         case 200:
@@ -914,7 +899,6 @@ final class AuthManager {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["refresh_token": refresh])
         let (data, response) = try await URLSession.shared.dataExpectingJSON(for: request, authWallError: AuthError.authWall)
-        try AuthWallDetection.rejectIfLikely(response: response, data: data, throwing: AuthError.authWall)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw AuthError.authRejected
         }
