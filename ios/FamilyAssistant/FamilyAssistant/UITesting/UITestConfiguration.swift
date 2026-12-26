@@ -944,8 +944,8 @@ private final class UITestBackendURLProtocol: URLProtocol {
                     title: body.title,
                     content: body.content,
                     includeInPrompt: body.includeInPrompt,
-                    attachmentIds: body.attachmentIds.isEmpty ? existing?.attachmentIds ?? [] : body.attachmentIds,
-                    visibilityLabels: body.visibilityLabels.isEmpty ? existing?.visibilityLabels ?? [] : body.visibilityLabels,
+                    attachmentIds: body.attachmentIds,
+                    visibilityLabels: body.visibilityLabels,
                     isSkill: existing?.isSkill ?? false,
                     skillName: existing?.skillName,
                     skillDescription: existing?.skillDescription

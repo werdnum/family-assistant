@@ -88,15 +88,17 @@ struct NotesListView: View {
                 get: { notePendingDeletion != nil },
                 set: { if !$0 { notePendingDeletion = nil } }
             ),
-            titleVisibility: .visible
-        ) {
+            titleVisibility: .visible,
+            presenting: notePendingDeletion
+        ) { note in
             Button("Delete Note", role: .destructive) {
-                Task { await deletePendingNote() }
+                notePendingDeletion = nil
+                Task { await deleteNote(note) }
             }
             Button("Cancel", role: .cancel) {
                 notePendingDeletion = nil
             }
-        } message: {
+        } message: { _ in
             Text("This removes the note from Family Assistant.")
         }
         .alert(
@@ -124,9 +126,7 @@ struct NotesListView: View {
         isLoading = false
     }
 
-    private func deletePendingNote() async {
-        guard let note = notePendingDeletion else { return }
-        notePendingDeletion = nil
+    private func deleteNote(_ note: NativeNote) async {
         do {
             try await NotesAPIClient(authManager: authManager).deleteNote(title: note.title)
             notes.removeAll { $0.title == note.title }

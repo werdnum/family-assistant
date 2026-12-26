@@ -55,7 +55,7 @@ final class FamilyAssistantUITests: XCTestCase {
         XCTAssertTrue(editor.waitForExistence(timeout: 4))
         typeText("Appointment is Tuesday at 10.", into: editor)
 
-        app.buttons["Save Note"].tap()
+        tapSaveNoteButton()
 
         XCTAssertTrue(app.navigationBars["Note"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.staticTexts["Dentist"].waitForExistence(timeout: 4))
@@ -79,6 +79,89 @@ final class FamilyAssistantUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: 4))
         XCTAssertTrue(waitForNonExistence(of: app.staticTexts["Shopping"], timeout: 4))
+        XCTAssertTrue(app.staticTexts["School Pickup"].exists)
+    }
+
+    func testEditNoteRetainsAttachmentsAndVisibility() {
+        launch(initialPath: "/notes")
+        XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
+        XCTAssertTrue(app.staticTexts["School Pickup"].waitForExistence(timeout: 4))
+        app.staticTexts["School Pickup"].tap()
+
+        XCTAssertTrue(app.navigationBars["Note"].waitForExistence(timeout: 4))
+        app.buttons["Edit"].tap()
+
+        XCTAssertTrue(app.navigationBars["Edit Note"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["1 attachments"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["parents"].exists)
+
+        let editor = app.textViews["note-content-editor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 4))
+        typeText(" Bring raincoat.", into: editor)
+
+        tapSaveNoteButton()
+
+        XCTAssertTrue(app.navigationBars["Note"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["School Pickup"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["1 attachments"].exists)
+        XCTAssertTrue(app.staticTexts["parents"].exists)
+        let updatedContent = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Bring raincoat.")
+        ).firstMatch
+        XCTAssertTrue(updatedContent.waitForExistence(timeout: 4))
+    }
+
+    func testEditNoteFailedLoadShowsRetryWithoutSave() {
+        launch(initialPath: "/notes/edit/Missing%20Note")
+        XCTAssertTrue(app.navigationBars["Edit Note"].waitForExistence(timeout: Self.readyTimeout))
+        XCTAssertTrue(app.staticTexts["Could Not Load Note"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Retry"].exists)
+        XCTAssertTrue(app.buttons["Cancel"].exists)
+        XCTAssertFalse(app.buttons["Save Note"].exists)
+        XCTAssertFalse(app.textFields["Note title"].exists)
+        XCTAssertFalse(app.textViews["note-content-editor"].exists)
+
+        app.buttons["Retry"].tap()
+        XCTAssertTrue(app.staticTexts["Could Not Load Note"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Save Note"].exists)
+    }
+
+    func testSwipeDeleteInNotesListCancelsAndDeletesSelectedNote() {
+        launch(initialPath: "/notes")
+        XCTAssertTrue(app.navigationBars["Notes"].waitForExistence(timeout: Self.readyTimeout))
+        let shopping = app.staticTexts["Shopping"]
+        XCTAssertTrue(shopping.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["School Pickup"].waitForExistence(timeout: 4))
+
+        let shoppingCell = app.cells.containing(.staticText, identifier: "Shopping").firstMatch
+        XCTAssertTrue(shoppingCell.waitForExistence(timeout: 4))
+        shoppingCell.swipeLeft()
+
+        let deleteSwipeButton = app.buttons["Delete"]
+        XCTAssertTrue(deleteSwipeButton.waitForExistence(timeout: 4))
+        deleteSwipeButton.tap()
+
+        let deleteSheet = app.sheets["Delete Shopping?"]
+        XCTAssertTrue(deleteSheet.waitForExistence(timeout: 4))
+        let cancelButton = app.buttons["Cancel"]
+        if cancelButton.waitForExistence(timeout: 2) {
+            cancelButton.tap()
+        } else {
+            let dismissRegion = app.otherElements["PopoverDismissRegion"]
+            XCTAssertTrue(dismissRegion.waitForExistence(timeout: 2))
+            dismissRegion.tap()
+        }
+        XCTAssertTrue(waitForNonExistence(of: deleteSheet, timeout: 4))
+        XCTAssertTrue(shopping.exists)
+
+        shoppingCell.swipeLeft()
+        XCTAssertTrue(deleteSwipeButton.waitForExistence(timeout: 4))
+        deleteSwipeButton.tap()
+
+        XCTAssertTrue(deleteSheet.waitForExistence(timeout: 4))
+        deleteSheet.buttons["Delete Note"].tap()
+
+        XCTAssertTrue(waitForNonExistence(of: shopping, timeout: 4))
         XCTAssertTrue(app.staticTexts["School Pickup"].exists)
     }
 
@@ -566,6 +649,22 @@ final class FamilyAssistantUITests: XCTestCase {
 
         XCTAssertTrue(waitForNonExistence(of: app.navigationBars["Approval Needed"], timeout: 5))
         XCTAssertTrue(waitForNonExistence(of: banner, timeout: 5))
+    }
+
+    private func tapSaveNoteButton() {
+        let saveButton = app.buttons["Save Note"]
+        if app.keyboards.firstMatch.exists {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        for _ in 0..<4 where !saveButton.exists || !saveButton.isHittable {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 4))
+        saveButton.tap()
     }
 
     private func launch(initialPath: String, extraEnvironment: [String: String] = [:]) {
