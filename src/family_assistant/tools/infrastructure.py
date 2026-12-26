@@ -996,14 +996,9 @@ class LocalToolsProvider:
             raise ToolNotFoundError(f"Local tool '{name}' not found.")
 
         callable_func = self._implementations[name]
-        logger.info(f"Executing local tool '{name}' with args: {arguments}")
+        logger.info("Executing local tool '%s'", name)
 
         async def _execute() -> str | ToolResult:
-            # Prepare arguments, potentially injecting context or generator
-            call_args = arguments.copy()
-            logger.debug(f"Tool '{name}' - Initial arguments from LLM: {arguments}")
-            logger.debug(f"Tool '{name}' - Initial call_args (copy): {call_args}")
-
             # Process attachment arguments (convert string IDs to ScriptAttachment objects)
             try:
                 # Find the tool definition to know which parameters are attachments
@@ -1014,7 +1009,7 @@ class LocalToolsProvider:
                         break
 
                 call_args = await process_attachment_arguments(
-                    call_args, context, tool_definition
+                    arguments, context, tool_definition
                 )
             except ValueError as e:
                 logger.error(f"Attachment processing failed for tool '{name}': {e}")
@@ -1057,8 +1052,6 @@ class LocalToolsProvider:
             for param_name in sig.parameters:
                 if param_name in arguments and param_name not in call_args:
                     call_args[param_name] = arguments[param_name]
-
-            logger.debug(f"Tool '{name}' - Final call_args after cleanup: {call_args}")
 
             # Execute the function with prepared arguments
             result = await callable_func(**call_args)

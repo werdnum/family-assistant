@@ -550,9 +550,7 @@ class MontyEngine:
                         if i < len(required):
                             kwargs[required[i]] = arg
 
-            logger.info(
-                f"Executing tool '{tool_name}' from Monty (async) with args: {kwargs}"
-            )
+            logger.info("Executing tool '%s' from Monty (async)", tool_name)
 
             tool_definition = _find_raw_definition(tool_name)
             processed_kwargs = await process_attachment_arguments(
