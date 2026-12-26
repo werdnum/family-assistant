@@ -54,15 +54,21 @@ from family_assistant.tools.google_data import (
     gmail_search_tool,
 )
 from family_assistant.tools.metadata import build_tool_descriptor
-from family_assistant.tools.types import ToolExecutionContext, get_attachment_limits
+from family_assistant.tools.types import (
+    ToolExecutionContext,
+    ToolResult,
+    get_attachment_limits,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from family_assistant.scripting.apis.attachments import ScriptAttachment
     from family_assistant.services.api_backend import ApiBackend
+    from family_assistant.services.attachment_registry import AttachmentMetadata
     from family_assistant.services.oauth_credentials import OAuthCredentialResolver
     from family_assistant.tools.metadata import ToolDescriptor
 
@@ -541,44 +547,86 @@ async def test_gmail_get_message_html_fallback_and_truncation(
 # --------------------------------------------------------------------------- #
 
 
+def _gmail_part(
+    filename: str,
+    mime_type: str,
+    *,
+    attachment_id: str = "att-1",
+    part_id: str | None = None,
+) -> dict[str, object]:
+    """One attachment part as ``messages.get`` lists it."""
+    part: dict[str, object] = {
+        "mimeType": mime_type,
+        "filename": filename,
+        "body": {"attachmentId": attachment_id, "size": 1},
+    }
+    if part_id is not None:
+        part["partId"] = part_id
+    return part
+
+
+def _gmail_attachment_context(
+    db_engine: AsyncEngine,
+    content: bytes,
+    *parts: dict[str, object],
+    downloaded_id: str = "att-1",
+) -> tuple[ToolExecutionContext, AttachmentRegistry, FakeApiBackend]:
+    """User A's context, where msg-1 lists ``parts`` and ``downloaded_id`` serves ``content``."""
+    backend = FakeApiBackend(
+        routes={
+            "token-a": {
+                ("GET", f"/attachments/{downloaded_id}"): {
+                    "data": base64.urlsafe_b64encode(content).decode().rstrip("=")
+                },
+                ("GET", "/messages/msg-1"): {
+                    "id": "msg-1",
+                    "payload": {
+                        "mimeType": "multipart/mixed",
+                        "filename": "",
+                        "body": {},
+                        "parts": list(parts),
+                    },
+                },
+            }
+        }
+    )
+    registry = _registry(db_engine)
+    context = _make_context(
+        Database(engine=db_engine),
+        user_id="user-a",
+        resolver=FakeCredentialResolver(tokens={"user-a": "token-a"}),
+        backend=backend,
+        attachment_registry=registry,
+    )
+    return context, registry, backend
+
+
+async def _stored_gmail_attachment(
+    context: ToolExecutionContext, registry: AttachmentRegistry, result: ToolResult
+) -> tuple[AttachmentMetadata, Path]:
+    """The record and file user A's download was stored as."""
+    data = result.get_data()
+    assert isinstance(data, dict), f"expected attachment reference, got {data}"
+    stored = await registry.get_attachment(
+        context.db_context, data["attachment_id"], acting_user_id="user-a"
+    )
+    path = await registry.resolve_attachment_path(
+        data["attachment_id"], context.db_context, acting_user_id="user-a"
+    )
+    assert stored is not None
+    assert path is not None
+    return stored, path
+
+
 @pytest.mark.asyncio
 async def test_gmail_get_attachment_registers_with_owner(
     db_engine: AsyncEngine,
 ) -> None:
     content = b"PDF-BYTES-HERE"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "mimeType": "application/pdf",
-                    "filename": "form.pdf",
-                    "body": {"attachmentId": "att-1", "size": len(content)},
-                }
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-1"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, backend = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part("form.pdf", "application/pdf"),
     )
     result = await gmail_get_attachment_tool(
         context, message_id="msg-1", attachment_id="att-1", filename="form.pdf"
@@ -590,7 +638,7 @@ async def test_gmail_get_attachment_registers_with_owner(
     assert result.attachments[0].attachment_id == attachment_id
 
     owned = await registry.get_attachment_content(
-        db, attachment_id, acting_user_id="user-a"
+        context.db_context, attachment_id, acting_user_id="user-a"
     )
     assert owned == content
     # The download is bounded by the attachment limit (base64-inflated), not the
@@ -602,12 +650,14 @@ async def test_gmail_get_attachment_registers_with_owner(
     # Another actor (or no actor) cannot read the owned attachment.
     assert (
         await registry.get_attachment_content(
-            db, attachment_id, acting_user_id="user-b"
+            context.db_context, attachment_id, acting_user_id="user-b"
         )
         is None
     )
     assert (
-        await registry.get_attachment_content(db, attachment_id, acting_user_id=None)
+        await registry.get_attachment_content(
+            context.db_context, attachment_id, acting_user_id=None
+        )
         is None
     )
 
@@ -617,49 +667,15 @@ async def test_gmail_get_attachment_without_filename_uses_part_metadata(
     db_engine: AsyncEngine,
 ) -> None:
     content = b"PDF-BYTES-HERE"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "mimeType": "application/pdf",
-                    "filename": "invite.pdf",
-                    "body": {"attachmentId": "att-1", "size": len(content)},
-                }
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-1"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part("invite.pdf", "application/pdf"),
     )
     result = await gmail_get_attachment_tool(
         context, message_id="msg-1", attachment_id="att-1"
     )
-    data = result.get_data()
-    assert isinstance(data, dict), f"expected attachment reference, got {data}"
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, _ = await _stored_gmail_attachment(context, registry, result)
     assert stored.mime_type == "application/pdf"
     assert stored.description == "Gmail attachment invite.pdf"
 
@@ -675,50 +691,21 @@ async def test_gmail_get_attachment_part_id_survives_rotated_attachment_id(
     re-reads the parts. The stable partId does.
     """
     content = b"%PDF-1.4\nQBE CTP certificate\n"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "partId": "1",
-                    "mimeType": "application/pdf",
-                    "filename": "certificate.pdf",
-                    "body": {"attachmentId": "att-rotated", "size": len(content)},
-                }
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-original"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part(
+            "certificate.pdf",
+            "application/pdf",
+            attachment_id="att-rotated",
+            part_id="1",
+        ),
+        downloaded_id="att-original",
     )
     result = await gmail_get_attachment_tool(
         context, message_id="msg-1", attachment_id="att-original", part_id="1"
     )
-    data = result.get_data()
-    assert isinstance(data, dict), f"expected attachment reference, got {data}"
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, _ = await _stored_gmail_attachment(context, registry, result)
     assert stored.mime_type == "application/pdf"
     assert stored.description == "Gmail attachment certificate.pdf"
 
@@ -734,56 +721,19 @@ async def test_gmail_get_attachment_id_wins_over_a_mismatched_part_id(
     under the other's name and type.
     """
     content = b"%PDF-1.4\ninvoice\n"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "partId": "1",
-                    "mimeType": "image/jpeg",
-                    "filename": "photo.jpg",
-                    "body": {"attachmentId": "att-photo", "size": 10},
-                },
-                {
-                    "partId": "2",
-                    "mimeType": "application/pdf",
-                    "filename": "invoice.pdf",
-                    "body": {"attachmentId": "att-invoice", "size": len(content)},
-                },
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-invoice"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part("photo.jpg", "image/jpeg", attachment_id="att-photo", part_id="1"),
+        _gmail_part(
+            "invoice.pdf", "application/pdf", attachment_id="att-invoice", part_id="2"
+        ),
+        downloaded_id="att-invoice",
     )
     result = await gmail_get_attachment_tool(
         context, message_id="msg-1", attachment_id="att-invoice", part_id="1"
     )
-    data = result.get_data()
-    assert isinstance(data, dict), f"expected attachment reference, got {data}"
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, _ = await _stored_gmail_attachment(context, registry, result)
     assert stored.mime_type == "application/pdf"
     assert stored.description == "Gmail attachment invoice.pdf"
 
@@ -798,50 +748,15 @@ async def test_gmail_get_attachment_sniffs_past_declared_octet_stream(
     attachment generically, which the registry allowlist rejects.
     """
     content = b"%PDF-1.4\nQBE CTP certificate\n"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "partId": "1",
-                    "mimeType": "application/octet-stream",
-                    "filename": "certificate.pdf",
-                    "body": {"attachmentId": "att-1", "size": len(content)},
-                }
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-1"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part("certificate.pdf", "application/octet-stream", part_id="1"),
     )
     result = await gmail_get_attachment_tool(
         context, message_id="msg-1", attachment_id="att-1", part_id="1"
     )
-    data = result.get_data()
-    assert isinstance(data, dict), f"expected attachment reference, got {data}"
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, _ = await _stored_gmail_attachment(context, registry, result)
     assert stored.mime_type == "application/pdf"
 
 
@@ -849,57 +764,25 @@ async def test_gmail_get_attachment_sniffs_past_declared_octet_stream(
 async def test_gmail_get_attachment_sniffs_type_when_part_is_unmatchable(
     db_engine: AsyncEngine,
 ) -> None:
-    """With no part match at all, the bytes decide the type, not octet-stream."""
+    """With no part match at all, the bytes decide the type.
+
+    The message's only part declares a different type, so falling back to it
+    would be visible.
+    """
     content = b"%PDF-1.4\nQBE CTP certificate\n"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "partId": "1",
-                    "mimeType": "application/pdf",
-                    "filename": "certificate.pdf",
-                    "body": {"attachmentId": "att-rotated", "size": len(content)},
-                }
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-original"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part(
+            "photo.jpg", "image/jpeg", attachment_id="att-rotated", part_id="1"
+        ),
+        downloaded_id="att-original",
     )
     result = await gmail_get_attachment_tool(
         context, message_id="msg-1", attachment_id="att-original"
     )
-    data = result.get_data()
-    assert isinstance(data, dict), f"expected attachment reference, got {data}"
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    stored_path = await registry.resolve_attachment_path(
-        data["attachment_id"], db, acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, stored_path = await _stored_gmail_attachment(context, registry, result)
     assert stored.mime_type == "application/pdf"
-    assert stored_path is not None
     assert stored_path.suffix == ".pdf"
 
 
@@ -916,40 +799,11 @@ async def test_gmail_get_attachment_filename_cannot_reclassify_content(
     the part's MIME type.
     """
     content = b"PDF-BYTES-HERE"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "mimeType": "application/pdf",
-                    # Sender-controlled name disagreeing with the part MIME.
-                    "filename": "sender-chosen.txt",
-                    "body": {"attachmentId": "att-1", "size": len(content)},
-                }
-            ],
-        },
-    }
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-1"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        # Sender-controlled name disagreeing with the part MIME.
+        _gmail_part("sender-chosen.txt", "application/pdf"),
     )
     result = await gmail_get_attachment_tool(
         context,
@@ -957,18 +811,9 @@ async def test_gmail_get_attachment_filename_cannot_reclassify_content(
         attachment_id="att-1",
         filename="invoice.txt",
     )
-    data = result.get_data()
-    assert isinstance(data, dict), f"expected attachment reference, got {data}"
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    stored_path = await registry.resolve_attachment_path(
-        data["attachment_id"], db, acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, stored_path = await _stored_gmail_attachment(context, registry, result)
     assert stored.mime_type == "application/pdf"
     assert stored.description == "Gmail attachment invoice.txt"
-    assert stored_path is not None
     assert stored_path.suffix == ".pdf"
 
 
@@ -1304,9 +1149,13 @@ async def test_gmail_create_draft_uses_only_drafts_create_and_owned_attachment(
     assert parsed["To"] == "recipient@example.com"
     assert parsed["Cc"] == "copy@example.com"
     assert parsed["Subject"] == "Draft subject"
-    assert [part.get_filename() for part in parsed.iter_attachments()] == [
-        "details.txt"
-    ]
+    body = parsed.get_body(preferencelist=("plain",))
+    assert body is not None
+    assert body.get_content().strip() == "Draft body"
+    (draft_attachment,) = parsed.iter_attachments()
+    assert draft_attachment.get_filename() == "details.txt"
+    assert draft_attachment.get_content_type() == "text/plain"
+    assert draft_attachment.get_payload(decode=True) == b"draft attachment"
 
 
 @pytest.mark.parametrize("invalid_address", ["not-an-address", "a@b@c"])
@@ -1331,46 +1180,26 @@ async def test_gmail_create_draft_rejects_invalid_address_before_google_request(
     assert backend.requests == []
 
 
+@pytest.mark.parametrize(
+    ("owner_user_id", "filename", "expected_error"),
+    [
+        pytest.param(
+            "user-b",
+            "private.txt",
+            "not found for the requesting user",
+            id="another-users-attachment",
+        ),
+        pytest.param(
+            "user-a", "unsafe\nname.txt", "invalid filename", id="newline-in-filename"
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_gmail_create_draft_rejects_another_users_attachment(
+async def test_gmail_create_draft_rejects_attachment_before_google_request(
     db_engine: AsyncEngine,
-) -> None:
-    registry = _registry(db_engine)
-    backend = FakeApiBackend()
-    resolver = FakeCredentialResolver(tokens={"user-a": "token-a"})
-    db = Database(engine=db_engine)
-    await _store_google_connection(db)
-    attachment = await registry.store_and_register_tool_attachment(
-        file_content=b"private to user b",
-        filename="private.txt",
-        content_type="text/plain",
-        tool_name="test",
-        owner_user_id="user-b",
-        db_context=db,
-        taint_state=TurnTaintState.empty(),
-    )
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=resolver,
-        backend=backend,
-        attachment_registry=registry,
-    )
-    result = await gmail_create_draft_tool(
-        context,
-        to=["recipient@example.com"],
-        subject="No leak",
-        body="No leak",
-        attachment_ids=[attachment.attachment_id],
-    )
-
-    assert "not found for the requesting user" in result.get_text().lower()
-    assert backend.requests == []
-
-
-@pytest.mark.asyncio
-async def test_gmail_create_draft_rejects_attachment_filename_with_newline(
-    db_engine: AsyncEngine,
+    owner_user_id: str,
+    filename: str,
+    expected_error: str,
 ) -> None:
     registry = _registry(db_engine)
     backend = FakeApiBackend()
@@ -1379,10 +1208,10 @@ async def test_gmail_create_draft_rejects_attachment_filename_with_newline(
     await _store_google_connection(db)
     attachment = await registry.store_and_register_tool_attachment(
         file_content=b"draft attachment",
-        filename="unsafe\nname.txt",
+        filename=filename,
         content_type="text/plain",
         tool_name="test",
-        owner_user_id="user-a",
+        owner_user_id=owner_user_id,
         db_context=db,
         taint_state=TurnTaintState.empty(),
     )
@@ -1396,12 +1225,12 @@ async def test_gmail_create_draft_rejects_attachment_filename_with_newline(
     result = await gmail_create_draft_tool(
         context,
         to=["recipient@example.com"],
-        subject="No invalid MIME headers",
-        body="No invalid MIME headers",
+        subject="Nope",
+        body="Nope",
         attachment_ids=[attachment.attachment_id],
     )
 
-    assert "invalid filename" in result.get_text().lower()
+    assert expected_error in result.get_text().lower()
     assert backend.requests == []
 
 
@@ -1935,38 +1764,10 @@ async def _download_with_turn_at(
 ) -> SourceTrustTier:
     """Download one Gmail attachment as dispatch runs it, returning its stamp."""
     content = b"PDF-BYTES-HERE"
-    payload = {"data": base64.urlsafe_b64encode(content).decode("ascii").rstrip("=")}
-    message = {
-        "id": "msg-1",
-        "payload": {
-            "mimeType": "multipart/mixed",
-            "filename": "",
-            "body": {},
-            "parts": [
-                {
-                    "mimeType": "application/pdf",
-                    "filename": "form.pdf",
-                    "body": {"attachmentId": "att-1", "size": len(content)},
-                }
-            ],
-        },
-    }
-    backend = FakeApiBackend(
-        routes={
-            "token-a": {
-                ("GET", "/attachments/att-1"): payload,
-                ("GET", "/messages/msg-1"): message,
-            }
-        }
-    )
-    registry = _registry(db_engine)
-    db = Database(engine=db_engine)
-    context = _make_context(
-        db,
-        user_id="user-a",
-        resolver=FakeCredentialResolver(tokens={"user-a": "token-a"}),
-        backend=backend,
-        attachment_registry=registry,
+    context, registry, _ = _gmail_attachment_context(
+        db_engine,
+        content,
+        _gmail_part("form.pdf", "application/pdf"),
     )
     tracker = InMemoryTurnTaintTracker()
     if tier is not None:
@@ -1989,12 +1790,7 @@ async def _download_with_turn_at(
         context, message_id="msg-1", attachment_id="att-1", filename="form.pdf"
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict)
-    stored = await registry.get_attachment(
-        db, data["attachment_id"], acting_user_id="user-a"
-    )
-    assert stored is not None
+    stored, _ = await _stored_gmail_attachment(context, registry, result)
     return TurnTaintState.from_metadata(stored.metadata.get("taint_metadata")).max_tier
 
 
