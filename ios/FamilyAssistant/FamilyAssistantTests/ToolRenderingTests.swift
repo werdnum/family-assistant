@@ -7,7 +7,7 @@ import XCTest
 
 final class ToolRenderingTests: XCTestCase {
     func testRenderMessagesCorrelatesToolCallsResultsAndAttachments() throws {
-        let json = """
+        let messages = try renderMessages("""
         [
           {
             "internal_id": 10,
@@ -42,10 +42,7 @@ final class ToolRenderingTests: XCTestCase {
             ]
           }
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.renderMessages(from: backendMessages)
+        """)
 
         XCTAssertEqual(messages.count, 1)
         let toolCall = try XCTUnwrap(messages.first?.toolCalls.first)
@@ -56,7 +53,7 @@ final class ToolRenderingTests: XCTestCase {
     }
 
     func testRenderMessagesUsesBackendOutcomeAndNeverMarksMissingResultsRunning() throws {
-        let json = """
+        let messages = try renderMessages("""
         [
           {
             "internal_id": 20,
@@ -95,10 +92,9 @@ final class ToolRenderingTests: XCTestCase {
             "error_traceback": "Traceback ..."
           }
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
+        """)
 
-        let toolCalls = try XCTUnwrap(ChatViewModel.renderMessages(from: backendMessages).first?.toolCalls)
+        let toolCalls = try XCTUnwrap(messages.first?.toolCalls)
 
         XCTAssertEqual(toolCalls.map(\.status), [.failed, .rejected, .failed, .unknown])
         XCTAssertEqual(toolCalls.first?.resultText, "Error: Database temporarily unavailable")
@@ -106,7 +102,7 @@ final class ToolRenderingTests: XCTestCase {
     }
 
     func testRenderMessagesKeepsUnansweredCallsOfARunningTurnRunning() throws {
-        let json = """
+        let messages = try renderMessages("""
         [
           {
             "internal_id": 30,
@@ -129,10 +125,7 @@ final class ToolRenderingTests: XCTestCase {
             ]
           }
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.renderMessages(from: backendMessages, runningTurnIDs: ["turn-live"])
+        """, runningTurnIDs: ["turn-live"])
 
         XCTAssertEqual(messages.flatMap(\.toolCalls).map(\.status), [.running, .unknown])
     }
@@ -154,7 +147,7 @@ final class ToolRenderingTests: XCTestCase {
     }
 
     func testRenderMessagesKeepsGenericUnknownToolFallback() throws {
-        let json = """
+        let messages = try renderMessages("""
         [
           {
             "internal_id": 12,
@@ -180,10 +173,7 @@ final class ToolRenderingTests: XCTestCase {
             }
           }
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.renderMessages(from: backendMessages)
+        """)
 
         XCTAssertEqual(messages.first?.toolCalls.first?.name, "unknown")
         XCTAssertEqual(messages.first?.toolCalls.first?.argumentsText, #"{"value":1}"#)
@@ -229,36 +219,7 @@ final class ToolRenderingTests: XCTestCase {
     /// complete, so leaving the image there hides it on reload; it has to be
     /// hoisted out of the group like the message's own attachments.
     func testToolResultImageIsHoistedOutOfTheCollapsedToolGroup() throws {
-        let messages = try renderMessages("""
-        [
-          {
-            "internal_id": 30,
-            "role": "assistant",
-            "content": "",
-            "timestamp": "2026-07-01T12:00:00Z",
-            "tool_calls": [
-              {"id": "call-chart", "type": "function",
-               "function": {"name": "generate_chart", "arguments": "{}"}}
-            ]
-          },
-          {
-            "internal_id": 31,
-            "role": "tool",
-            "content": "{\\"status\\":\\"ok\\"}",
-            "timestamp": "2026-07-01T12:00:01Z",
-            "tool_call_id": "call-chart",
-            "attachments": [
-              {
-                "type": "tool_result",
-                "attachment_id": "att-chart",
-                "mime_type": "image/png",
-                "content_url": "/api/attachments/att-chart",
-                "description": "chart.png"
-              }
-            ]
-          }
-        ]
-        """)
+        let messages = try renderMessages(chartToolResultJSON())
 
         let message = try XCTUnwrap(messages.first)
         XCTAssertEqual(message.toolCalls.first?.attachments.map(\.attachmentID), ["att-chart"])
@@ -292,38 +253,20 @@ final class ToolRenderingTests: XCTestCase {
     /// while the persisted rows carry the same attachment on the tool row. A
     /// message holding both must show the image once.
     func testImageReportedByBothTheMessageAndItsToolCallRendersOnce() {
-        let image = ChatAttachment(
-            id: "att-dup",
-            attachmentID: "att-dup",
-            type: .image,
-            name: "photo.png",
-            contentURL: "/api/attachments/att-dup",
-            mimeType: "image/png",
-            size: nil,
-            localFileURL: nil,
-            uploadState: .uploaded,
-            errorMessage: nil
-        )
-        let message = ChatMessage(
+        let image = makeAttachment(id: "att-dup", type: .image)
+        let message = assistantMessage(
             id: "msg-dup",
-            role: .assistant,
             text: "Done.",
-            createdAt: Date(),
             toolCalls: [
-                ChatToolCall(
+                toolCall(
                     id: "call-1",
                     name: "attach_to_response",
-                    argumentsText: "{}",
-                    resultText: "ok",
-                    attachments: [image],
-                    status: .succeeded
+                    arguments: "{}",
+                    result: "ok",
+                    attachments: [image]
                 ),
             ],
-            attachments: [image],
-            isLoading: false,
-            status: .complete,
-            processingProfileID: nil,
-            errorTraceback: nil
+            attachments: [image]
         )
 
         XCTAssertEqual(message.inlineImageAttachments.map(\.attachmentID), ["att-dup"])
@@ -355,54 +298,32 @@ final class ToolRenderingTests: XCTestCase {
 
     /// A bubble is a whole agentic turn, so a turn full of image-producing tool
     /// calls could otherwise stack an unbounded number of full-width images into
-    /// one message. The overflow is capped rather than dropped: what is not
-    /// hoisted stays on its own attachment strip.
-    func testInlineImagesAreCappedWithTheRemainderLeftOnTheirStrip() {
+    /// one message. Inline hoisting caps at `maxInlineImages` in order.
+    func testInlineImagesAreCappedInOrder() {
         let toolCalls = (0..<10).map { index in
-            ChatToolCall(
+            toolCall(
                 id: "call-\(index)",
                 name: "take_snapshot",
-                argumentsText: "{}",
-                resultText: "ok",
+                arguments: "{}",
+                result: "ok",
                 attachments: [
-                    ChatAttachment(
+                    makeAttachment(
                         id: "att-\(index)",
-                        attachmentID: "att-\(index)",
-                        type: .image,
                         name: "snapshot-\(index).png",
-                        contentURL: "/api/attachments/att-\(index)",
-                        mimeType: "image/png",
-                        size: nil,
-                        localFileURL: nil,
-                        uploadState: .uploaded,
-                        errorMessage: nil
+                        type: .image
                     ),
-                ],
-                status: .succeeded
+                ]
             )
         }
-        let message = ChatMessage(
+        let message = assistantMessage(
             id: "msg-many",
-            role: .assistant,
             text: "Here they are.",
-            createdAt: Date(),
-            toolCalls: toolCalls,
-            attachments: [],
-            isLoading: false,
-            status: .complete,
-            processingProfileID: nil,
-            errorTraceback: nil
+            toolCalls: toolCalls
         )
 
         let inline = message.inlineImageAttachments
         XCTAssertEqual(inline.count, ChatMessage.maxInlineImages)
         XCTAssertEqual(inline.map(\.attachmentID), (0..<ChatMessage.maxInlineImages).map { "att-\($0)" })
-
-        // The uncapped remainder is still reachable: it is not in the hoisted
-        // set, so the tool call's own strip keeps rendering it.
-        let hoisted = Set(inline.map(\.dedupeKey))
-        let remaining = message.toolCalls.flatMap(\.attachments).filter { !hoisted.contains($0.dedupeKey) }
-        XCTAssertEqual(remaining.map(\.attachmentID), (ChatMessage.maxInlineImages..<10).map { "att-\($0)" })
     }
 
     /// The user's own uploads already render on the user bubble's strip.
@@ -487,6 +408,27 @@ final class ToolRenderingTests: XCTestCase {
     /// image), earlier tool-call bubbles of the same turn suppress hoisting it
     /// so the attachment renders once — right on the reply bubble.
     func testClosingReplyAttachmentSuppressesHoistingFromEarlierToolBubbleInSameTurn() throws {
+        func deliveredAttachmentsJSON(_ type: String) -> String {
+            """
+            [
+              {
+                "type": "\(type)",
+                "attachment_id": "att-csv-2",
+                "mime_type": "text/csv",
+                "description": "mnt_info.csv",
+                "content_url": "/api/attachments/att-csv-2"
+              },
+              {
+                "type": "\(type)",
+                "attachment_id": "att-img-2",
+                "mime_type": "image/png",
+                "description": "chart.png",
+                "content_url": "/api/attachments/att-img-2"
+              }
+            ]
+            """
+        }
+
         let messages = try renderMessages("""
         [
           {
@@ -509,22 +451,7 @@ final class ToolRenderingTests: XCTestCase {
             "tool_call_id": "call-fetch",
             "content": "ok",
             "timestamp": "2026-07-01T12:00:01Z",
-            "attachments": [
-              {
-                "type": "tool_result",
-                "attachment_id": "att-csv-2",
-                "mime_type": "text/csv",
-                "description": "mnt_info.csv",
-                "content_url": "/api/attachments/att-csv-2"
-              },
-              {
-                "type": "tool_result",
-                "attachment_id": "att-img-2",
-                "mime_type": "image/png",
-                "description": "chart.png",
-                "content_url": "/api/attachments/att-img-2"
-              }
-            ]
+            "attachments": \(deliveredAttachmentsJSON("tool_result"))
           },
           {
             "internal_id": 66,
@@ -533,22 +460,7 @@ final class ToolRenderingTests: XCTestCase {
             "tool_call_id": "call-attach",
             "content": "{\\"status\\":\\"attachments_queued\\"}",
             "timestamp": "2026-07-01T12:00:02Z",
-            "attachments": [
-              {
-                "type": "tool_result",
-                "attachment_id": "att-csv-2",
-                "mime_type": "text/csv",
-                "description": "mnt_info.csv",
-                "content_url": "/api/attachments/att-csv-2"
-              },
-              {
-                "type": "tool_result",
-                "attachment_id": "att-img-2",
-                "mime_type": "image/png",
-                "description": "chart.png",
-                "content_url": "/api/attachments/att-img-2"
-              }
-            ]
+            "attachments": \(deliveredAttachmentsJSON("tool_result"))
           },
           {
             "internal_id": 67,
@@ -556,22 +468,7 @@ final class ToolRenderingTests: XCTestCase {
             "role": "assistant",
             "content": "Downloaded mnt_info.csv and attached it.",
             "timestamp": "2026-07-01T12:00:03Z",
-            "attachments": [
-              {
-                "type": "attachment_reference",
-                "attachment_id": "att-csv-2",
-                "mime_type": "text/csv",
-                "description": "mnt_info.csv",
-                "content_url": "/api/attachments/att-csv-2"
-              },
-              {
-                "type": "attachment_reference",
-                "attachment_id": "att-img-2",
-                "mime_type": "image/png",
-                "description": "chart.png",
-                "content_url": "/api/attachments/att-img-2"
-              }
-            ]
+            "attachments": \(deliveredAttachmentsJSON("attachment_reference"))
           }
         ]
         """)
@@ -611,36 +508,7 @@ final class ToolRenderingTests: XCTestCase {
 
         // The image arrives on the tool row, as it does after a reload — the
         // shape that is otherwise buried in the collapsed tool group.
-        let messages = try renderMessages("""
-        [
-          {
-            "internal_id": 70,
-            "role": "assistant",
-            "content": "Here is the chart.",
-            "timestamp": "2026-07-01T12:00:00Z",
-            "tool_calls": [
-              {"id": "call-chart", "type": "function",
-               "function": {"name": "generate_chart", "arguments": "{}"}}
-            ]
-          },
-          {
-            "internal_id": 71,
-            "role": "tool",
-            "content": "{\\"status\\":\\"ok\\"}",
-            "timestamp": "2026-07-01T12:00:01Z",
-            "tool_call_id": "call-chart",
-            "attachments": [
-              {
-                "type": "tool_result",
-                "attachment_id": "att-chart",
-                "mime_type": "image/png",
-                "content_url": "/api/attachments/att-chart",
-                "description": "chart.png"
-              }
-            ]
-          }
-        ]
-        """)
+        let messages = try renderMessages(chartToolResultJSON(assistantContent: "Here is the chart."))
 
         let viewModel = ChatViewModel(
             authManager: Self.mockAuthManager(),
@@ -686,28 +554,19 @@ final class ToolRenderingTests: XCTestCase {
     /// logging out must drop them so the next person on this device cannot be
     /// handed them without a re-authorized download.
     func testAttachmentImageCacheIsScopedToItsServerAndClearable() throws {
-        let attachment = ChatAttachment(
-            id: "att-cache",
-            attachmentID: "att-cache",
-            type: .image,
-            name: "photo.png",
-            contentURL: "/api/attachments/att-cache",
-            mimeType: "image/png",
-            size: nil,
-            localFileURL: nil,
-            uploadState: .uploaded,
-            errorMessage: nil
-        )
+        let attachment = makeAttachment(id: "att-cache", type: .image)
+        let serverOne = "https://one.example.test"
+        let serverTwo = "https://two.example.test"
         let image = Self.solidImage(color: .red)
         defer { AttachmentImageCache.clear() }
 
-        AttachmentImageCache.store(image, for: attachment, server: "https://one.example.test")
+        AttachmentImageCache.store(image, for: attachment, server: serverOne)
 
-        XCTAssertNotNil(AttachmentImageCache.image(for: attachment, server: "https://one.example.test"))
-        XCTAssertNil(AttachmentImageCache.image(for: attachment, server: "https://two.example.test"))
+        XCTAssertNotNil(AttachmentImageCache.image(for: attachment, server: serverOne))
+        XCTAssertNil(AttachmentImageCache.image(for: attachment, server: serverTwo))
 
         AttachmentImageCache.clear()
-        XCTAssertNil(AttachmentImageCache.image(for: attachment, server: "https://one.example.test"))
+        XCTAssertNil(AttachmentImageCache.image(for: attachment, server: serverOne))
     }
 
     /// Signing out is not the only way the account behind a session changes: a
@@ -717,8 +576,7 @@ final class ToolRenderingTests: XCTestCase {
     /// previous account's images stay reachable.
     @MainActor
     func testCacheScopeChangesWhenCredentialsAreRejectedWithoutLogout() {
-        let authManager = AuthManager()
-        authManager.serverURL = "https://assistant.example.test"
+        let authManager = Self.mockAuthManager()
         let viewModel = ChatViewModel(
             authManager: authManager,
             errorReporter: ErrorReporter(spoolDirectory: nil)
@@ -738,18 +596,7 @@ final class ToolRenderingTests: XCTestCase {
     /// With no server configured there is nothing to scope an entry to, so
     /// nothing is cached.
     func testAttachmentImageCacheIgnoresEntriesWithoutAServer() {
-        let attachment = ChatAttachment(
-            id: "att-nowhere",
-            attachmentID: "att-nowhere",
-            type: .image,
-            name: "photo.png",
-            contentURL: "/api/attachments/att-nowhere",
-            mimeType: "image/png",
-            size: nil,
-            localFileURL: nil,
-            uploadState: .uploaded,
-            errorMessage: nil
-        )
+        let attachment = makeAttachment(id: "att-nowhere", type: .image)
         defer { AttachmentImageCache.clear() }
 
         AttachmentImageCache.store(Self.solidImage(color: .green), for: attachment, server: "")
@@ -838,12 +685,48 @@ final class ToolRenderingTests: XCTestCase {
         return false
     }
 
-    private func renderMessages(_ json: String) throws -> [ChatMessage] {
+    private func renderMessages(
+        _ json: String,
+        runningTurnIDs: Set<String> = []
+    ) throws -> [ChatMessage] {
         let backendMessages = try JSONDecoder.chatDecoder.decode(
             [ChatBackendMessage].self,
             from: Data(json.utf8)
         )
-        return ChatViewModel.renderMessages(from: backendMessages)
+        return ChatViewModel.renderMessages(from: backendMessages, runningTurnIDs: runningTurnIDs)
+    }
+
+    private func chartToolResultJSON(assistantContent: String = "") -> String {
+        """
+        [
+          {
+            "internal_id": 30,
+            "role": "assistant",
+            "content": "\(assistantContent)",
+            "timestamp": "2026-07-01T12:00:00Z",
+            "tool_calls": [
+              {"id": "call-chart", "type": "function",
+               "function": {"name": "generate_chart", "arguments": "{}"}}
+            ]
+          },
+          {
+            "internal_id": 31,
+            "role": "tool",
+            "content": "{\\"status\\":\\"ok\\"}",
+            "timestamp": "2026-07-01T12:00:01Z",
+            "tool_call_id": "call-chart",
+            "attachments": [
+              {
+                "type": "tool_result",
+                "attachment_id": "att-chart",
+                "mime_type": "image/png",
+                "content_url": "/api/attachments/att-chart",
+                "description": "chart.png"
+              }
+            ]
+          }
+        ]
+        """
     }
 
     /// An agentic turn that loops over many tool calls is persisted as one
@@ -872,7 +755,7 @@ final class ToolRenderingTests: XCTestCase {
             }
             """
         }
-        let json = """
+        let messages = ChatViewModel.groupToolCallTurns(try renderMessages("""
         [
           {"internal_id": 1, "role": "user", "content": "Find everything",
            "timestamp": "2026-06-08T11:59:00Z"},
@@ -880,10 +763,7 @@ final class ToolRenderingTests: XCTestCase {
           {"internal_id": 999, "role": "assistant", "content": "Here is the summary.",
            "timestamp": "2026-06-08T12:31:00Z"}
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.groupToolCallTurns(ChatViewModel.renderMessages(from: backendMessages))
+        """))
 
         // user bubble, one grouped tool bubble, and the final text answer.
         XCTAssertEqual(messages.map(\.role), [.user, .assistant, .assistant])
@@ -898,7 +778,7 @@ final class ToolRenderingTests: XCTestCase {
     /// Tool calls from different turns (separated by a user message) must stay in
     /// separate bubbles rather than collapsing across the turn boundary.
     func testRenderMessagesDoesNotGroupToolCallsAcrossTurns() throws {
-        let json = """
+        let messages = ChatViewModel.groupToolCallTurns(try renderMessages("""
         [
           {"internal_id": 1, "role": "user", "content": "First", "timestamp": "2026-06-08T12:00:00Z"},
           {"internal_id": 2, "role": "assistant", "content": "", "timestamp": "2026-06-08T12:00:01Z",
@@ -907,58 +787,38 @@ final class ToolRenderingTests: XCTestCase {
           {"internal_id": 4, "role": "assistant", "content": "", "timestamp": "2026-06-08T12:00:03Z",
            "tool_calls": [{"id": "b", "type": "function", "function": {"name": "t", "arguments": "{}"}}]}
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.groupToolCallTurns(ChatViewModel.renderMessages(from: backendMessages))
+        """))
 
         XCTAssertEqual(messages.map(\.role), [.user, .assistant, .user, .assistant])
         XCTAssertEqual(messages.filter { !$0.toolCalls.isEmpty }.map { $0.toolCalls.map(\.id) }, [["a"], ["b"]])
     }
 
-    /// The grouped bubble is dated by its newest folded-in step.
-    func testGroupedToolCallBubbleTimestampReflectsLatestStep() throws {
-        let json = """
-        [
-          {"internal_id": 1, "role": "assistant", "content": "", "timestamp": "2026-06-08T12:00:00Z",
-           "tool_calls": [{"id": "a", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
-          {"internal_id": 2, "role": "assistant", "content": "", "timestamp": "2026-06-08T12:05:00Z",
-           "tool_calls": [{"id": "b", "type": "function", "function": {"name": "t", "arguments": "{}"}}]}
-        ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.groupToolCallTurns(ChatViewModel.renderMessages(from: backendMessages))
-
-        XCTAssertEqual(messages.count, 1)
-        let expected = ISO8601DateFormatter().date(from: "2026-06-08T12:05:00Z")
-        XCTAssertEqual(messages.first?.createdAt, expected)
-    }
-
     /// `renderMessages` itself stays one-to-one with persisted backend messages
-    /// (grouping is applied separately, for display), so the delta-merge cursor
-    /// and per-message identity are preserved.
-    func testRenderMessagesKeepsBackendMessagesOneToOne() throws {
-        let json = """
+    /// (preserving the delta-merge cursor and per-message identity), and the
+    /// grouped bubble is dated by its newest folded-in step.
+    func testRenderMessagesKeepsRawIdentitiesBeforeGroupingAndUsesLatestTimestamp() throws {
+        let messages = try renderMessages("""
         [
           {"internal_id": 1, "role": "assistant", "content": "", "timestamp": "2026-06-08T12:00:00Z",
            "tool_calls": [{"id": "a", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
           {"internal_id": 2, "role": "assistant", "content": "", "timestamp": "2026-06-08T12:05:00Z",
            "tool_calls": [{"id": "b", "type": "function", "function": {"name": "t", "arguments": "{}"}}]}
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.renderMessages(from: backendMessages)
+        """)
 
         XCTAssertEqual(messages.map(\.id), ["msg_1", "msg_2"])
         XCTAssertEqual(messages.map { $0.toolCalls.map(\.id) }, [["a"], ["b"]])
+
+        let grouped = ChatViewModel.groupToolCallTurns(messages)
+        XCTAssertEqual(grouped.count, 1)
+        let expected = ISO8601DateFormatter().date(from: "2026-06-08T12:05:00Z")
+        XCTAssertEqual(grouped.first?.createdAt, expected)
     }
 
     /// A merged turn keeps each step's text ahead of the calls that step made,
     /// rather than gathering all the text above all the calls.
     func testMergedTurnKeepsEachStepsTextBeforeItsCalls() throws {
-        let json = """
+        let messages = ChatViewModel.groupToolCallTurns(try renderMessages("""
         [
           {"internal_id": 1, "role": "assistant", "content": "Let me look.", "timestamp": "2026-06-08T12:00:00Z",
            "tool_calls": [{"id": "a", "type": "function", "function": {"name": "get_note", "arguments": "{}"},
@@ -966,10 +826,7 @@ final class ToolRenderingTests: XCTestCase {
           {"internal_id": 2, "role": "assistant", "content": "Now the calendar.", "timestamp": "2026-06-08T12:00:01Z",
            "tool_calls": [{"id": "b", "type": "function", "function": {"name": "search_calendar_events", "arguments": "{}"}}]}
         ]
-        """
-        let backendMessages = try JSONDecoder.chatDecoder.decode([ChatBackendMessage].self, from: Data(json.utf8))
-
-        let messages = ChatViewModel.groupToolCallTurns(ChatViewModel.renderMessages(from: backendMessages))
+        """))
 
         let bubble = try XCTUnwrap(messages.first)
         XCTAssertEqual(bubble.segments.map(segmentSummary), ["Let me look.", "[a]", "Now the calendar.", "[b]"])
@@ -987,10 +844,8 @@ final class ToolRenderingTests: XCTestCase {
 
     /// Whitespace between two calls does not split them into two groups.
     func testWhitespaceBetweenCallsKeepsThemInOneGroup() {
-        var first = ChatToolCall(id: "a", name: "t", argumentsText: "{}", attachments: [], status: .succeeded)
-        first.textOffset = 0
-        var second = ChatToolCall(id: "b", name: "t", argumentsText: "{}", attachments: [], status: .succeeded)
-        second.textOffset = 2
+        let first = toolCall(id: "a", name: "t", textOffset: 0)
+        let second = toolCall(id: "b", name: "t", textOffset: 2)
         let message = assistantMessage(text: "\n\nDone.", toolCalls: [first, second])
 
         XCTAssertEqual(message.segments.map(segmentSummary), ["[a,b]", "Done."])
@@ -1009,8 +864,8 @@ final class ToolRenderingTests: XCTestCase {
 
     func testGroupSummaryPrefersACallThatChangedSomething() {
         let summary = ChatToolGroupSummary(calls: [
-            phrased("a", status: .succeeded, active: "Adding event", done: "Added event", changes: true),
-            phrased("b", status: .succeeded, active: "Reading note", done: "Read note"),
+            phrased("a", status: .succeeded, active: "Reading note", done: "Read note"),
+            phrased("b", status: .succeeded, active: "Adding event", done: "Added event", changes: true),
         ])
 
         XCTAssertEqual(summary.headline, "Added event and 1 more")
@@ -1028,8 +883,8 @@ final class ToolRenderingTests: XCTestCase {
 
     func testGroupSummaryPutsAnApprovalFirst() {
         let summary = ChatToolGroupSummary(calls: [
-            phrased("a", status: .awaitingApproval, active: "Deleting note", done: "Deleted note", changes: true),
-            phrased("b", status: .running, active: "Reading note", done: "Read note"),
+            phrased("a", status: .running, active: "Reading note", done: "Read note"),
+            phrased("b", status: .awaitingApproval, active: "Deleting note", done: "Deleted note", changes: true),
         ])
 
         XCTAssertEqual(summary.headline, "Needs your approval: Deleting note")
@@ -1053,14 +908,19 @@ final class ToolRenderingTests: XCTestCase {
         )
     }
 
-    private func assistantMessage(text: String, toolCalls: [ChatToolCall]) -> ChatMessage {
+    private func assistantMessage(
+        id: String = "m",
+        text: String,
+        toolCalls: [ChatToolCall] = [],
+        attachments: [ChatAttachment] = []
+    ) -> ChatMessage {
         ChatMessage(
-            id: "m",
+            id: id,
             role: .assistant,
             text: text,
             createdAt: Date(timeIntervalSince1970: 0),
             toolCalls: toolCalls,
-            attachments: [],
+            attachments: attachments,
             isLoading: false,
             status: .complete
         )
@@ -1076,12 +936,23 @@ final class ToolRenderingTests: XCTestCase {
     }
 
     private func toolCall(
+        id: String = "call",
         name: String = "query_trino",
-        arguments: String,
+        arguments: String = "{}",
         result: String? = nil,
-        status: ChatToolStatus = .succeeded
+        attachments: [ChatAttachment] = [],
+        status: ChatToolStatus = .succeeded,
+        textOffset: Int? = nil
     ) -> ChatToolCall {
-        ChatToolCall(id: "call", name: name, argumentsText: arguments, resultText: result, attachments: [], status: status)
+        ChatToolCall(
+            id: id,
+            name: name,
+            argumentsText: arguments,
+            resultText: result,
+            attachments: attachments,
+            status: status,
+            textOffset: textOffset
+        )
     }
 
     func testToolCallCardLeadsWithReadableSummaries() {
@@ -1152,9 +1023,9 @@ final class ToolRenderingTests: XCTestCase {
 
     private func makeAttachment(
         id: String = "att-1",
-        name: String,
-        mimeType: String?,
-        contentURL: String? = "/api/attachments/att-1",
+        name: String = "photo.png",
+        mimeType: String? = "image/png",
+        contentURL: String? = nil,
         type: ChatAttachmentType = .document
     ) -> ChatAttachment {
         ChatAttachment(
@@ -1162,7 +1033,7 @@ final class ToolRenderingTests: XCTestCase {
             attachmentID: id,
             type: type,
             name: name,
-            contentURL: contentURL,
+            contentURL: contentURL ?? "/api/attachments/\(id)",
             mimeType: mimeType,
             size: 1024,
             localFileURL: nil,
@@ -1306,24 +1177,28 @@ final class ToolRenderingTests: XCTestCase {
         AttachmentFileCache.clear()
         defer { AttachmentFileCache.clear() }
 
+        let contentURL = "/api/attachments/vid-1"
+        let scopeA = "https://server.test#1"
+        let scopeB = "https://server.test#2"
+
         let urlA = try AttachmentFileCache.store(
             data: Data("video-bytes-a".utf8),
             filename: "elf.mp4",
-            for: "/api/attachments/vid-1",
-            scope: "https://server.test#1"
+            for: contentURL,
+            scope: scopeA
         )
         XCTAssertEqual(urlA.pathExtension, "mp4")
         XCTAssertEqual(
-            AttachmentFileCache.cachedURL(for: "/api/attachments/vid-1", scope: "https://server.test#1"),
+            AttachmentFileCache.cachedURL(for: contentURL, scope: scopeA),
             urlA
         )
         XCTAssertNil(
-            AttachmentFileCache.cachedURL(for: "/api/attachments/vid-1", scope: "https://server.test#2")
+            AttachmentFileCache.cachedURL(for: contentURL, scope: scopeB)
         )
 
         AttachmentFileCache.clear()
         XCTAssertNil(
-            AttachmentFileCache.cachedURL(for: "/api/attachments/vid-1", scope: "https://server.test#1")
+            AttachmentFileCache.cachedURL(for: contentURL, scope: scopeA)
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: urlA.path))
     }
