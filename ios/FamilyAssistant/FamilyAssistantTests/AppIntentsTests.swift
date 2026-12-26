@@ -256,10 +256,25 @@ final class AppIntentsTests: XCTestCase {
         XCTAssertEqual(IntentNavigationCenter.shared.consumePendingNavigationPath(), "/voice")
     }
 
-    func testHomeScreenShortcutSceneDelegateHandlesWindowSceneLifecycle() {
-        let sceneDelegate: UIWindowSceneDelegate = HomeScreenShortcutSceneDelegate()
+    func testHomeScreenShortcutSceneDelegateHandlesShortcutCallback() throws {
+        let windowScene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        // SwiftUI wraps the configured HomeScreenShortcutSceneDelegate in its
+        // own scene delegate and forwards quick-action callbacks through it.
+        let sceneDelegate = try XCTUnwrap(windowScene.delegate as? UIWindowSceneDelegate)
+        let shortcutItem = UIApplicationShortcutItem(
+            type: HomeScreenShortcutRouter.newChatType,
+            localizedTitle: "New Chat"
+        )
 
-        XCTAssertTrue(sceneDelegate is HomeScreenShortcutSceneDelegate)
+        var handled: Bool?
+        sceneDelegate.windowScene?(windowScene, performActionFor: shortcutItem) { result in
+            handled = result
+        }
+
+        XCTAssertEqual(handled, true)
+        XCTAssertEqual(IntentNavigationCenter.shared.consumePendingNavigationPath(), "/chat?new=1")
     }
 
     // MARK: - Deep links & shortcuts
