@@ -177,21 +177,31 @@ class TestKubernetesBackendSpawnTask:
             )
 
 
+def _build_manifest(
+    backend: KubernetesBackend,
+    *,
+    model: str = "claude",
+    timeout_minutes: int = 30,
+) -> V1Job:
+    """Build the manifest for the standard test task on the given backend."""
+    return backend._build_job_manifest(
+        job_name="ai-worker-task-123",
+        task_id="task-123",
+        prompt_path="tasks/task-123/prompt.md",
+        output_dir="tasks/task-123/output",
+        webhook_url="http://localhost:8000/webhook/event",
+        model=model,
+        timeout_minutes=timeout_minutes,
+    )
+
+
 class TestKubernetesBackendBuildJobManifest:
     """Tests for KubernetesBackend._build_job_manifest()."""
 
     def test_build_manifest_without_config_uses_defaults(self) -> None:
         """Default settings reach the Job that would be submitted."""
         backend = KubernetesBackend()
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         assert manifest.metadata.namespace == "ml-bot"
         assert manifest.spec.ttl_seconds_after_finished == 3600
@@ -202,15 +212,7 @@ class TestKubernetesBackendBuildJobManifest:
 
     def test_build_manifest_basic(self, backend: KubernetesBackend) -> None:
         """Test building basic job manifest."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend, timeout_minutes=30)
 
         assert manifest.api_version == "batch/v1"
         assert manifest.kind == "Job"
@@ -240,15 +242,7 @@ class TestKubernetesBackendBuildJobManifest:
 
     def test_build_manifest_env_vars(self, backend: KubernetesBackend) -> None:
         """Test job manifest includes correct environment variables."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=45,
-        )
+        manifest = _build_manifest(backend, timeout_minutes=45)
 
         container = manifest.spec.template.spec.containers[0]
         env_vars = {e.name: e for e in container.env}
@@ -285,15 +279,7 @@ class TestKubernetesBackendBuildJobManifest:
 
     def test_build_manifest_gemini_model(self, backend: KubernetesBackend) -> None:
         """Test job manifest for gemini model uses gemini config volume."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="gemini",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend, model="gemini")
 
         container = manifest.spec.template.spec.containers[0]
         env_vars = {e.name: e for e in container.env}
@@ -319,15 +305,7 @@ class TestKubernetesBackendBuildJobManifest:
 
     def test_build_manifest_security_context(self, backend: KubernetesBackend) -> None:
         """Test job manifest includes security context."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         pod_spec = manifest.spec.template.spec
         security_context = pod_spec.security_context
@@ -350,17 +328,8 @@ class TestKubernetesBackendBuildJobManifest:
             enable_rootless_podman=True,
         )
         custom_backend = KubernetesBackend(config=config)
-        custom_backend._config_loaded = True
 
-        manifest = custom_backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(custom_backend)
 
         container_security = manifest.spec.template.spec.containers[0].security_context
         assert container_security.allow_privilege_escalation is True
@@ -379,17 +348,8 @@ class TestKubernetesBackendBuildJobManifest:
             fs_group=2002,
         )
         custom_backend = KubernetesBackend(config=config)
-        custom_backend._config_loaded = True
 
-        manifest = custom_backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(custom_backend)
 
         security_context = manifest.spec.template.spec.security_context
         assert security_context.run_as_non_root is True
@@ -408,17 +368,8 @@ class TestKubernetesBackendBuildJobManifest:
             fs_group=None,
         )
         custom_backend = KubernetesBackend(config=config)
-        custom_backend._config_loaded = True
 
-        manifest = custom_backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(custom_backend)
 
         security_context = manifest.spec.template.spec.security_context
         assert security_context.run_as_non_root is False
@@ -428,15 +379,7 @@ class TestKubernetesBackendBuildJobManifest:
 
     def test_build_manifest_volume_mounts(self, backend: KubernetesBackend) -> None:
         """Test job manifest includes volume mounts."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         pod_spec = manifest.spec.template.spec
         container = pod_spec.containers[0]
@@ -474,17 +417,8 @@ class TestKubernetesBackendBuildJobManifest:
             ),
         )
         backend = KubernetesBackend(config=config)
-        backend._config_loaded = True
 
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         pod_spec = manifest.spec.template.spec
         volumes = {v.name: v for v in pod_spec.volumes}
@@ -517,17 +451,8 @@ class TestKubernetesBackendBuildJobManifest:
             ],
         )
         backend = KubernetesBackend(config=config)
-        backend._config_loaded = True
 
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         pod_spec = manifest.spec.template.spec
         volumes = {v.name: v for v in pod_spec.volumes}
@@ -555,18 +480,9 @@ class TestKubernetesBackendBuildJobManifest:
             ],
         )
         backend = KubernetesBackend(config=config)
-        backend._config_loaded = True
 
         with pytest.raises(ValueError, match="conflicts with existing volume"):
-            backend._build_job_manifest(
-                job_name="ai-worker-task-123",
-                task_id="task-123",
-                prompt_path="tasks/task-123/prompt.md",
-                output_dir="tasks/task-123/output",
-                webhook_url="http://localhost:8000/webhook/event",
-                model="claude",
-                timeout_minutes=30,
-            )
+            _build_manifest(backend)
 
     def test_extra_mount_path_collision_raises(self) -> None:
         """Test that extra volume mount paths colliding with existing mounts raise an error."""
@@ -579,18 +495,9 @@ class TestKubernetesBackendBuildJobManifest:
             ],
         )
         backend = KubernetesBackend(config=config)
-        backend._config_loaded = True
 
         with pytest.raises(ValueError, match="conflicts with existing mount"):
-            backend._build_job_manifest(
-                job_name="ai-worker-task-123",
-                task_id="task-123",
-                prompt_path="tasks/task-123/prompt.md",
-                output_dir="tasks/task-123/output",
-                webhook_url="http://localhost:8000/webhook/event",
-                model="claude",
-                timeout_minutes=30,
-            )
+            _build_manifest(backend)
 
     def test_extra_mount_references_nonexistent_volume_raises(self) -> None:
         """Test that extra volume mounts referencing non-existent volumes raise an error."""
@@ -603,30 +510,13 @@ class TestKubernetesBackendBuildJobManifest:
             ],
         )
         backend = KubernetesBackend(config=config)
-        backend._config_loaded = True
 
         with pytest.raises(ValueError, match="references non-existent volume"):
-            backend._build_job_manifest(
-                job_name="ai-worker-task-123",
-                task_id="task-123",
-                prompt_path="tasks/task-123/prompt.md",
-                output_dir="tasks/task-123/output",
-                webhook_url="http://localhost:8000/webhook/event",
-                model="claude",
-                timeout_minutes=30,
-            )
+            _build_manifest(backend)
 
     def test_none_extra_volumes_no_change(self, backend: KubernetesBackend) -> None:
         """Test that None extra_volumes doesn't change existing behavior."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         pod_spec = manifest.spec.template.spec
         volume_names = {v.name for v in pod_spec.volumes}
@@ -651,15 +541,7 @@ class TestKubernetesBackendBuildJobManifest:
             ],
         )
         backend = KubernetesBackend(config)
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         container = manifest.spec.template.spec.containers[0]
         env_by_name = {e.name: e for e in container.env}
@@ -678,27 +560,11 @@ class TestKubernetesBackendBuildJobManifest:
         )
         backend = KubernetesBackend(config)
         with pytest.raises(ValueError, match="TASK_ID.*collides"):
-            backend._build_job_manifest(
-                job_name="ai-worker-task-123",
-                task_id="task-123",
-                prompt_path="tasks/task-123/prompt.md",
-                output_dir="tasks/task-123/output",
-                webhook_url="http://localhost:8000/webhook/event",
-                model="claude",
-                timeout_minutes=30,
-            )
+            _build_manifest(backend)
 
     def test_none_extra_env_no_change(self, backend: KubernetesBackend) -> None:
         """Test that None extra_env doesn't change existing behavior."""
-        manifest = backend._build_job_manifest(
-            job_name="ai-worker-task-123",
-            task_id="task-123",
-            prompt_path="tasks/task-123/prompt.md",
-            output_dir="tasks/task-123/output",
-            webhook_url="http://localhost:8000/webhook/event",
-            model="claude",
-            timeout_minutes=30,
-        )
+        manifest = _build_manifest(backend)
 
         container = manifest.spec.template.spec.containers[0]
         env_names = {e.name for e in container.env}
