@@ -2,14 +2,13 @@
 
 import asyncio
 import os
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 from assertpy import assert_that, soft_assertions  # type: ignore[import-untyped]
 
+from family_assistant.indexing.ingestion import IngestedDocument
 from family_assistant.indexing.pipeline import IndexableContent
 from family_assistant.indexing.processors.network_processors import (
     WebFetcherProcessor,
@@ -23,78 +22,15 @@ from family_assistant.utils.scraping import MockScraper, ScrapeResult
 # --- Mocks and Fixtures ---
 
 
-class MockDocumentImpl:  # Copied from tests/functional/indexing/test_indexing_pipeline.py
-    """Simple implementation of the Document protocol for test data."""
-
-    def __init__(
-        self,
-        source_type: str,
-        source_id: str,
-        title: str | None = None,
-        created_at: datetime | None = None,
-        # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-        metadata: dict[str, Any] | None = None,
-        source_uri: str | None = None,
-    ) -> None:
-        self._source_type = source_type
-        self._source_id = source_id
-        self._title = title
-        self._created_at = (
-            created_at.astimezone(UTC)
-            if created_at and created_at.tzinfo is None
-            else created_at
-        )
-        self._metadata = metadata or {}
-        self._source_uri = source_uri
-        self._id: int | None = None  # Add an internal attribute for ID
-
-    @property
-    def id(self) -> int | None:
-        return self._id
-
-    @property
-    def source_type(self) -> str:
-        return self._source_type
-
-    @property
-    def source_id(self) -> str:
-        return self._source_id
-
-    @property
-    def source_uri(self) -> str | None:
-        return self._source_uri
-
-    @property
-    def title(self) -> str | None:
-        return self._title
-
-    @property
-    def created_at(self) -> datetime | None:
-        return self._created_at
-
-    @property
-    # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-    def metadata(self) -> dict[str, Any] | None:
-        return self._metadata
-
-    @property
-    def file_path(self) -> str | None:
-        return None  # Mock documents don't have file paths by default
-
-    @property
-    def visibility_labels(self) -> list[str] | None:
-        return None
-
-
 @pytest.fixture
-def mock_document() -> MockDocumentImpl:  # Changed return type
-    """Provides a mock Document object using MockDocumentImpl."""
-    # Provide some default values, tests can override metadata if needed
-    return MockDocumentImpl(
+def document() -> IngestedDocument:
+    return IngestedDocument(
         source_type="test_doc_type",
         source_id="test_doc_id_123",
+        source_uri=None,
         title="Test Document Title from Fixture",
-        metadata={"fixture_key": "fixture_value"},  # Example metadata
+        created_at=None,
+        metadata={"fixture_key": "fixture_value"},
     )
 
 
@@ -135,7 +71,7 @@ def default_config() -> WebFetcherProcessorConfig:
 @pytest.mark.asyncio
 async def test_fetch_markdown_content_success(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test successful fetching and processing of Markdown content."""
@@ -157,7 +93,7 @@ async def test_fetch_markdown_content_success(
         content=url, embedding_type="extracted_link", source_processor="test_source"
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore
@@ -180,7 +116,7 @@ async def test_fetch_markdown_content_success(
 @pytest.mark.asyncio
 async def test_fetch_text_content_success(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test successful fetching and processing of plain text content."""
@@ -202,7 +138,7 @@ async def test_fetch_text_content_success(
         content=url, embedding_type="raw_url", source_processor="test_source"
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore
@@ -217,7 +153,7 @@ async def test_fetch_text_content_success(
 @pytest.mark.asyncio
 async def test_fetch_image_content_success(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test successful fetching and storing of image content."""
@@ -240,7 +176,7 @@ async def test_fetch_image_content_success(
         content=url, embedding_type="extracted_link", source_processor="test_source"
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore
@@ -269,7 +205,7 @@ async def test_fetch_image_content_success(
 @pytest.mark.asyncio
 async def test_scraper_error_passes_through_item(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test that if scraper returns an error, the original item is passed through."""
@@ -289,7 +225,7 @@ async def test_scraper_error_passes_through_item(
         content=url, embedding_type="extracted_link", source_processor="test_source"
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore
@@ -301,7 +237,7 @@ async def test_scraper_error_passes_through_item(
 @pytest.mark.asyncio
 async def test_non_target_embedding_type_passes_through(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test that items with non-target embedding_types are passed through."""
@@ -314,7 +250,7 @@ async def test_non_target_embedding_type_passes_through(
         content=url, embedding_type="some_other_type", source_processor="test_source"
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore
@@ -326,7 +262,7 @@ async def test_non_target_embedding_type_passes_through(
 @pytest.mark.asyncio
 async def test_non_url_content_passes_through(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test that items with non-URL content are passed through."""
@@ -339,7 +275,7 @@ async def test_non_url_content_passes_through(
         source_processor="test_source",
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore[attr-defined]
@@ -351,7 +287,7 @@ async def test_non_url_content_passes_through(
 @pytest.mark.asyncio
 async def test_empty_input_list(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test that an empty list of input items results in an empty list."""
@@ -360,7 +296,7 @@ async def test_empty_input_list(
 
     results = await processor.process(
         [],
-        mock_document,
+        document,
         IndexableContent(embedding_type="raw_url", source_processor="test"),
         mock_tool_execution_context,
     )
@@ -373,7 +309,7 @@ async def test_empty_input_list(
 @pytest.mark.asyncio
 async def test_multiple_items_processing(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test processing a mix of items: successful fetch, error, and pass-through."""
@@ -438,7 +374,7 @@ async def test_multiple_items_processing(
     )
 
     results = await processor.process(
-        initial_items, mock_document, mock_initial_ref, mock_tool_execution_context
+        initial_items, document, mock_initial_ref, mock_tool_execution_context
     )
 
     with soft_assertions():  # type: ignore
@@ -480,7 +416,7 @@ async def test_multiple_items_processing(
 @pytest.mark.asyncio
 async def test_cleanup_temp_files_file_externally_deleted(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,  # Changed type hint
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test cleanup_temp_files when a tracked file was deleted externally."""
@@ -512,7 +448,7 @@ async def test_cleanup_temp_files_file_externally_deleted(
         for url in (missing_url, remaining_url)
     ]
     results = await processor.process(
-        input_items, mock_document, input_items[0], mock_tool_execution_context
+        input_items, document, input_items[0], mock_tool_execution_context
     )
 
     assert_that(results).is_length(2)
@@ -532,7 +468,7 @@ async def test_cleanup_temp_files_file_externally_deleted(
 @pytest.mark.asyncio
 async def test_del_cleanup_fallback(
     default_config: WebFetcherProcessorConfig,
-    mock_document: MockDocumentImpl,
+    document: IngestedDocument,
     mock_tool_execution_context: ToolExecutionContext,
 ) -> None:
     """Test that deleting a processor removes binary content left for cleanup."""
@@ -550,7 +486,7 @@ async def test_del_cleanup_fallback(
         content=url, embedding_type="extracted_link", source_processor="test_source"
     )
     results = await processor.process(
-        [input_item], mock_document, input_item, mock_tool_execution_context
+        [input_item], document, input_item, mock_tool_execution_context
     )
     assert_that(results).is_length(1)
     temp_file_path = results[0].ref
