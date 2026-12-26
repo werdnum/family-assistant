@@ -2,14 +2,11 @@
 
 import asyncio
 from collections.abc import Callable
-from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
-from family_assistant.processing import ProcessingService, ProcessingServiceConfig
+from family_assistant.processing import ProcessingService
 from family_assistant.storage.database import Database
 from family_assistant.storage.tasks import TaskPriority
 from family_assistant.task_worker import TaskWorker, handle_script_execution
@@ -22,8 +19,8 @@ from family_assistant.tools.types import (
     ToolExecutionContext,
     ToolResult,
 )
+from tests.functional.scripting.script_worker_helpers import make_processing_service
 from tests.helpers import wait_for_tasks_to_complete
-from tests.mocks.mock_llm import LLMOutput, RuleBasedMockLLMClient
 from tests.mocks.recording_chat_interface import RecordingChatInterface
 
 FAILING_TOOL_DEFINITION: list[ToolDefinition] = [
@@ -44,32 +41,15 @@ async def failing_tool(exec_context: ToolExecutionContext) -> ToolResult:
 
 
 def _processing_service() -> ProcessingService:
-    tools_provider = CompositeToolsProvider(
-        providers=[
-            LocalToolsProvider(
-                definitions=FAILING_TOOL_DEFINITION,
-                implementations={"failing_tool": failing_tool},
-            )
-        ]
-    )
-    return ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id="event_handler",
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
+    return make_processing_service(
+        CompositeToolsProvider(
+            providers=[
+                LocalToolsProvider(
+                    definitions=FAILING_TOOL_DEFINITION,
+                    implementations={"failing_tool": failing_tool},
+                )
+            ]
+        )
     )
 
 
