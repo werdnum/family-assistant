@@ -158,10 +158,10 @@ async def _merged_taint_read_tool(exec_context: ToolExecutionContext) -> ToolRes
     return ToolResult(text="tainted note content")
 
 
-def _registration(
+def _tagged_registration(
     name: str,
     implementation: ToolImplementation,
-    output_tag: ToolTag,
+    *tags: ToolTag,
 ) -> ToolRegistration:
     return ToolRegistration(
         definition=cast(
@@ -176,8 +176,16 @@ def _registration(
             },
         ),
         implementation=implementation,
-        metadata=make_local_tool_metadata([ToolTag.READ_ONLY, output_tag]),
+        metadata=make_local_tool_metadata(tags),
     )
+
+
+def _registration(
+    name: str,
+    implementation: ToolImplementation,
+    output_tag: ToolTag,
+) -> ToolRegistration:
+    return _tagged_registration(name, implementation, ToolTag.READ_ONLY, output_tag)
 
 
 def _tainting_provider() -> TaintTrackingToolsProvider:
@@ -199,75 +207,29 @@ def _tainting_provider() -> TaintTrackingToolsProvider:
                     _unspecified_tool,
                     ToolTag.OUTPUT_UNSPECIFIED,
                 ),
-                ToolRegistration(
-                    definition=cast(
-                        "ToolDefinition",
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "missing_metadata_tool",
-                                "description": "Run a legacy tool.",
-                                "parameters": {"type": "object", "properties": {}},
-                            },
-                        },
-                    ),
-                    implementation=_missing_metadata_tool,
-                    metadata=make_local_tool_metadata([ToolTag.READ_ONLY]),
+                _tagged_registration(
+                    "missing_metadata_tool",
+                    _missing_metadata_tool,
+                    ToolTag.READ_ONLY,
                 ),
-                ToolRegistration(
-                    definition=cast(
-                        "ToolDefinition",
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "browser_tool",
-                                "description": "Open a browser URL.",
-                                "parameters": {"type": "object", "properties": {}},
-                            },
-                        },
-                    ),
-                    implementation=_browser_tool,
-                    metadata=make_local_tool_metadata([
-                        ToolTag.BROWSER,
-                        ToolTag.OUTPUT_TRUSTED,
-                    ]),
+                _tagged_registration(
+                    "browser_tool",
+                    _browser_tool,
+                    ToolTag.BROWSER,
+                    ToolTag.OUTPUT_TRUSTED,
                 ),
-                ToolRegistration(
-                    definition=cast(
-                        "ToolDefinition",
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "worker_tool",
-                                "description": "Run network-capable worker code.",
-                                "parameters": {"type": "object", "properties": {}},
-                            },
-                        },
-                    ),
-                    implementation=_worker_tool,
-                    metadata=make_local_tool_metadata([
-                        ToolTag.WORKER,
-                        ToolTag.CODE_EXECUTION,
-                        ToolTag.OUTPUT_TRUSTED,
-                    ]),
+                _tagged_registration(
+                    "worker_tool",
+                    _worker_tool,
+                    ToolTag.WORKER,
+                    ToolTag.CODE_EXECUTION,
+                    ToolTag.OUTPUT_TRUSTED,
                 ),
-                ToolRegistration(
-                    definition=cast(
-                        "ToolDefinition",
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "home_tool",
-                                "description": "Read local home state.",
-                                "parameters": {"type": "object", "properties": {}},
-                            },
-                        },
-                    ),
-                    implementation=_home_tool,
-                    metadata=make_local_tool_metadata([
-                        ToolTag.HOME_AUTOMATION,
-                        ToolTag.OUTPUT_TRUSTED,
-                    ]),
+                _tagged_registration(
+                    "home_tool",
+                    _home_tool,
+                    ToolTag.HOME_AUTOMATION,
+                    ToolTag.OUTPUT_TRUSTED,
                 ),
             ]
         )
@@ -1551,23 +1513,11 @@ def _delegation_provider(mode: TaintPolicyMode) -> TaintTrackingToolsProvider:
     return TaintTrackingToolsProvider(
         LocalToolsProvider(
             registrations=[
-                ToolRegistration(
-                    definition=cast(
-                        "ToolDefinition",
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "delegate_to_service",
-                                "description": "Hand the turn to another profile.",
-                                "parameters": {"type": "object", "properties": {}},
-                            },
-                        },
-                    ),
-                    implementation=_worker_tool,
-                    metadata=make_local_tool_metadata([
-                        ToolTag.DELEGATION,
-                        ToolTag.OUTPUT_UNSPECIFIED,
-                    ]),
+                _tagged_registration(
+                    "delegate_to_service",
+                    _worker_tool,
+                    ToolTag.DELEGATION,
+                    ToolTag.OUTPUT_UNSPECIFIED,
                 )
             ]
         ),
@@ -1603,13 +1553,15 @@ async def test_observe_mode_delegation_records_no_approval(
     tracker = _tracker_at(SourceTrustTier.KNOWN_CONTACT)
     context = _minimal_context(Database(db_engine), tracker)
 
-    await _delegation_provider(TaintPolicyMode.OBSERVE).execute_tool(
+    result = await _delegation_provider(TaintPolicyMode.OBSERVE).execute_tool(
         "delegate_to_service",
         {"target_service_id": "coder"},
         context,
         "call_observe",
     )
 
+    assert isinstance(result, ToolResult)
+    assert result.get_text() == "worker output"
     assert not tracker.snapshot().is_sink_approved(
         SinkClass.SANDBOX_NETWORK, profile_id="coder"
     )
@@ -1628,13 +1580,15 @@ async def test_an_unconfirmed_delegation_records_no_approval(
     tracker = _tracker_at(SourceTrustTier.TRUSTED_USER)
     context = _minimal_context(Database(db_engine), tracker)
 
-    await _delegation_provider(TaintPolicyMode.ENFORCE).execute_tool(
+    result = await _delegation_provider(TaintPolicyMode.ENFORCE).execute_tool(
         "delegate_to_service",
         {"target_service_id": "coder"},
         context,
         "call_allowed",
     )
 
+    assert isinstance(result, ToolResult)
+    assert result.get_text() == "worker output"
     assert not tracker.snapshot().is_sink_approved(
         SinkClass.SANDBOX_NETWORK, profile_id="coder"
     )
@@ -1843,27 +1797,9 @@ def test_reading_the_open_browser_page_is_local_not_egress() -> None:
 def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes() -> (
     None
 ):
-    def descriptor(name: str, *tags: ToolTag) -> ToolDescriptor:
-        return ToolDescriptor(
-            name=name,
-            definition=cast(
-                "ToolDefinition",
-                {
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": f"Run {name}.",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                },
-            ),
-            tags=frozenset(tags),
-            origin="local",
-        )
-
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "get_message_history",
                 ToolTag.READ_ONLY,
                 ToolTag.SENSITIVE_DATA,
@@ -1874,7 +1810,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "delegate_to_service",
                 ToolTag.DELEGATION,
                 ToolTag.OUTPUT_UNSPECIFIED,
@@ -1884,7 +1820,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "schedule_reminder",
                 ToolTag.STATE_CHANGING,
                 ToolTag.SCHEDULING,
@@ -1895,7 +1831,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "plain_read_only_tool",
                 ToolTag.READ_ONLY,
                 ToolTag.OUTPUT_TRUSTED,
@@ -1908,7 +1844,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     # It must keep the egress classification, not the read-broadening class.
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "open_world_search",
                 ToolTag.READ_ONLY,
                 ToolTag.OPEN_WORLD,
@@ -1921,7 +1857,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     # resolves to the read-broadening class.
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "closed_world_read_only",
                 ToolTag.READ_ONLY,
                 ToolTag.OUTPUT_TRUSTED,
@@ -1930,12 +1866,12 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
         is SinkClass.SENSITIVE_READ_BROADENING
     )
     assert (
-        resolve_tool_sink_class(descriptor("legacy_unclassified_tool"))
+        resolve_tool_sink_class(_tool_descriptor("legacy_unclassified_tool"))
         is SinkClass.ARBITRARY_EXTERNAL_MESSAGE
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "search_provider",
                 ToolTag.READ_ONLY,
                 ToolTag.LOW_BANDWIDTH_EXTERNAL,
@@ -1946,7 +1882,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "turn_on_light",
                 ToolTag.HOME_AUTOMATION,
                 ToolTag.STATE_CHANGING,
@@ -1957,7 +1893,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "send_ha_notification",
                 ToolTag.HOME_AUTOMATION,
                 ToolTag.EXTERNAL_COMM,
@@ -1969,7 +1905,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "add_calendar_event",
                 ToolTag.STATE_CHANGING,
                 ToolTag.SENSITIVE_DATA,
@@ -1982,7 +1918,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
     )
     assert (
         resolve_tool_sink_class(
-            descriptor(
+            _tool_descriptor(
                 "sensitive_automation_read",
                 ToolTag.READ_ONLY,
                 ToolTag.SENSITIVE_DATA,
@@ -1997,22 +1933,7 @@ def test_tool_sink_resolution_uses_nonlocal_sinks_for_private_reads_and_writes()
 def test_registered_tool_metadata_resolves_expected_sink_classes() -> None:
     def registered_descriptor(name: str) -> ToolDescriptor:
         metadata = LOCAL_TOOL_METADATA_BY_NAME[name]
-        return ToolDescriptor(
-            name=name,
-            definition=cast(
-                "ToolDefinition",
-                {
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": f"Run {name}.",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                },
-            ),
-            tags=metadata.tags,
-            origin="local",
-        )
+        return _tool_descriptor(name, *metadata.tags)
 
     # mqtt_publish talks only to the operator-configured home broker; the
     # taint design doc lists "MQTT to configured broker" as home_local.
@@ -2089,22 +2010,7 @@ def test_registered_tool_metadata_resolves_expected_sink_classes() -> None:
 )
 def test_derived_media_tools_do_not_introduce_external_taint(name: str) -> None:
     metadata = LOCAL_TOOL_METADATA_BY_NAME[name]
-    descriptor = ToolDescriptor(
-        name=name,
-        definition=cast(
-            "ToolDefinition",
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": f"Run {name}.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        tags=metadata.tags,
-        origin="local",
-    )
+    descriptor = _tool_descriptor(name, *metadata.tags)
     assert (
         derive_tool_result_taint_source(descriptor=descriptor, call_id="call") is None
     )
@@ -2140,22 +2046,7 @@ def test_home_assistant_action_sink_class_depends_on_domain(
     expected: SinkClass,
 ) -> None:
     metadata = LOCAL_TOOL_METADATA_BY_NAME["call_home_assistant_action"]
-    descriptor = ToolDescriptor(
-        name="call_home_assistant_action",
-        definition=cast(
-            "ToolDefinition",
-            {
-                "type": "function",
-                "function": {
-                    "name": "call_home_assistant_action",
-                    "description": "Run a Home Assistant action.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        tags=metadata.tags,
-        origin="local",
-    )
+    descriptor = _tool_descriptor("call_home_assistant_action", *metadata.tags)
 
     resolved = resolve_tool_sink_class(descriptor, {"domain": domain, "action": "x"})
 
@@ -2165,22 +2056,7 @@ def test_home_assistant_action_sink_class_depends_on_domain(
 def test_home_assistant_action_without_a_usable_domain_stays_conservative() -> None:
     """A malformed or absent domain must not fall through to household-local."""
     metadata = LOCAL_TOOL_METADATA_BY_NAME["call_home_assistant_action"]
-    descriptor = ToolDescriptor(
-        name="call_home_assistant_action",
-        definition=cast(
-            "ToolDefinition",
-            {
-                "type": "function",
-                "function": {
-                    "name": "call_home_assistant_action",
-                    "description": "Run a Home Assistant action.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        tags=metadata.tags,
-        origin="local",
-    )
+    descriptor = _tool_descriptor("call_home_assistant_action", *metadata.tags)
 
     for arguments in ({"action": "turn_on"}, {"domain": None}, {"domain": 42}, {}):
         assert (
@@ -2226,22 +2102,7 @@ async def test_a_tool_result_can_close_the_sink_mid_turn(
 def test_evaluate_tool_threads_arguments_into_sink_resolution() -> None:
     """The evaluator must pass call arguments through, or domains never apply."""
     metadata = LOCAL_TOOL_METADATA_BY_NAME["call_home_assistant_action"]
-    descriptor = ToolDescriptor(
-        name="call_home_assistant_action",
-        definition=cast(
-            "ToolDefinition",
-            {
-                "type": "function",
-                "function": {
-                    "name": "call_home_assistant_action",
-                    "description": "Run a Home Assistant action.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        tags=metadata.tags,
-        origin="local",
-    )
+    descriptor = _tool_descriptor("call_home_assistant_action", *metadata.tags)
     evaluator = TaintPolicyEvaluator(
         TaintPolicyConfig(mode=TaintPolicyMode.ENFORCE),
     )
@@ -2758,22 +2619,7 @@ async def test_full_document_read_restores_stored_provenance_taint(
 def test_document_tools_are_graded_by_document_provenance(name: str) -> None:
     """The document tools carry no wholesale output tier of their own."""
     metadata = LOCAL_TOOL_METADATA_BY_NAME[name]
-    descriptor = ToolDescriptor(
-        name=name,
-        definition=cast(
-            "ToolDefinition",
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": f"Run {name}.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        tags=metadata.tags,
-        origin="local",
-    )
+    descriptor = _tool_descriptor(name, *metadata.tags)
     assert (
         derive_tool_result_taint_source(descriptor=descriptor, call_id="call") is None
     )
@@ -4026,21 +3872,8 @@ def test_an_unparseable_persisted_read_still_counts_as_a_read() -> None:
 def _self_grading_descriptor(
     cleanest_result_tier: SourceTrustTier | None,
 ) -> ToolDescriptor:
-    return ToolDescriptor(
-        name="self_grading",
-        definition=cast(
-            "ToolDefinition",
-            {
-                "type": "function",
-                "function": {
-                    "name": "self_grading",
-                    "description": "Grade its own result.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        tags=frozenset({ToolTag.OUTPUT_UNTRUSTED}),
-        origin="local",
+    return replace(
+        _tool_descriptor("self_grading", ToolTag.OUTPUT_UNTRUSTED),
         cleanest_result_tier=cleanest_result_tier,
     )
 
