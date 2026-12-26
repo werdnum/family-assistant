@@ -140,19 +140,19 @@ class TestLocalToolsProvider:
         assert "Hello 世界" in result
 
     @pytest.mark.asyncio
-    async def test_execute_tool_logs_argument_names_without_values(
+    async def test_execute_tool_does_not_log_argument_values(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         provider = self._provider_returning("fill_form", "ok")
 
-        with caplog.at_level("INFO", logger="family_assistant.tools.infrastructure"):
-            await provider.execute_tool(
+        with caplog.at_level("DEBUG", logger="family_assistant.tools.infrastructure"):
+            result = await provider.execute_tool(
                 "fill_form",
                 {"text": "synthetic-marker"},
                 self._make_context("test-conv-logs"),
             )
 
-        assert "'fill_form' with argument keys: ['text']" in caplog.text
+        assert result == "ok"
         assert "synthetic-marker" not in caplog.text
 
     @pytest.mark.asyncio

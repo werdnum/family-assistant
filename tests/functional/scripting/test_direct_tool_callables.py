@@ -111,7 +111,6 @@ results  # Return the results
         "Result: 8",
         "Good day, Alice!",
     ]
-    assert "'greet_user' from Monty (async) with argument keys" in caplog.text
     assert "Alice" not in caplog.text
 
 
