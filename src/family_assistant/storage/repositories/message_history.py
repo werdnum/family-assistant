@@ -3562,6 +3562,34 @@ class MessageHistoryRepository(BaseRepository):
         row = await self._db.fetch_one(stmt)
         return row["count"] if row else 0
 
+    async def get_latest_user_id(
+        self, *, interface_type: str, conversation_id: str, max_age: timedelta
+    ) -> str | None:
+        """Return the ``user_id`` of the newest user message that carries one.
+
+        Rows without a sender are filtered out before the newest is taken, so
+        the answer does not depend on how many other rows surround it. ``None``
+        when no such message exists within ``max_age``.
+        """
+        stmt = (
+            select(message_history_table.c.user_id)
+            .where(
+                message_history_table.c.interface_type == interface_type,
+                message_history_table.c.conversation_id == conversation_id,
+                message_history_table.c.timestamp >= datetime.now(UTC) - max_age,
+                message_history_table.c.role == "user",
+                message_history_table.c.user_id.is_not(None),
+                message_history_table.c.user_id.is_distinct_from(""),
+            )
+            .order_by(
+                message_history_table.c.timestamp.desc(),
+                message_history_table.c.internal_id.desc(),
+            )
+            .limit(1)
+        )
+        row = await self._db.fetch_one(stmt)
+        return row["user_id"] if row else None
+
     async def get_latest_user_profile_id(
         self, conversation_id: str, include_subconversations: bool = False
     ) -> str | None:

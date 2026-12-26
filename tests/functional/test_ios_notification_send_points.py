@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.llm.messages import UserMessage
+from family_assistant.llm.messages import AssistantMessage, UserMessage
 from family_assistant.services.confirmation_service import ConfirmationService
 from family_assistant.services.notification_targets import notify_conversation
 from family_assistant.services.notifier import (
@@ -45,14 +45,19 @@ class _RecordingNotifier:
 
 
 async def _add_user_message(
-    db_engine: AsyncEngine, *, interface_type: str, conversation_id: str, user_id: str
+    db_engine: AsyncEngine,
+    *,
+    interface_type: str,
+    conversation_id: str,
+    user_id: str | None,
+    timestamp: datetime | None = None,
 ) -> None:
     db = Database(engine=db_engine)
     await db.message_history.add_message(
         message=UserMessage.from_trusted_user(content="please do the thing"),
         interface_type=interface_type,
         conversation_id=conversation_id,
-        timestamp=SystemClock().now(),
+        timestamp=timestamp or SystemClock().now(),
         user_id=user_id,
     )
 
@@ -79,6 +84,90 @@ async def test_notify_conversation_resolves_and_dispatches(
 
     assert dispatched is True
     assert notifier.calls == [("owner-1", "Title", "Body")]
+
+
+@pytest.mark.asyncio
+async def test_notify_conversation_targets_latest_eligible_sender(
+    db_engine: AsyncEngine,
+) -> None:
+    """Only the newest identified sender is notified, however many rows surround them."""
+    db = Database(engine=db_engine)
+    start = SystemClock().now() - timedelta(hours=1)
+
+    async def add_replies(first_minute: int) -> None:
+        for minute in range(first_minute, first_minute + 21):
+            await db.message_history.add_message(
+                message=AssistantMessage(content="working on it"),
+                interface_type="web",
+                conversation_id="conv-1",
+                timestamp=start + timedelta(minutes=minute),
+                user_id="user-a",
+            )
+
+    async def add_sender(
+        user_id: str | None,
+        minute: int,
+        *,
+        interface_type: str = "web",
+        conversation_id: str = "conv-1",
+    ) -> None:
+        await _add_user_message(
+            db_engine,
+            interface_type=interface_type,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            timestamp=start + timedelta(minutes=minute),
+        )
+
+    await add_sender("user-a", 0)
+    await add_replies(1)
+    # The same timestamp: the later row wins.
+    await add_sender("user-a", 25)
+    await add_sender("user-b", 25)
+    await add_replies(26)
+    await add_sender(None, 50)
+    await add_sender("", 51)
+    await add_sender("user-c", 52, interface_type="telegram")
+    await add_sender("user-c", 53, conversation_id="conv-2")
+
+    notifier = _RecordingNotifier()
+    dispatched = await notify_conversation(
+        notifier,
+        db,
+        interface_type="web",
+        conversation_id="conv-1",
+        title="Title",
+        body="Body",
+    )
+
+    assert dispatched is True
+    assert notifier.calls == [("user-b", "Title", "Body")]
+
+
+@pytest.mark.asyncio
+async def test_notify_conversation_ignores_senders_beyond_lookback(
+    db_engine: AsyncEngine,
+) -> None:
+    """A sender last seen over a year ago is not notified."""
+    await _add_user_message(
+        db_engine,
+        interface_type="web",
+        conversation_id="conv-1",
+        user_id="owner-1",
+        timestamp=SystemClock().now() - timedelta(days=366),
+    )
+    notifier = _RecordingNotifier()
+    dispatched = await notify_conversation(
+        notifier,
+        Database(engine=db_engine),
+        interface_type="web",
+        conversation_id="conv-1",
+        title="Title",
+        body="Body",
+    )
+
+    assert dispatched is False
+    assert notifier.calls == []
 
 
 @pytest.mark.asyncio
