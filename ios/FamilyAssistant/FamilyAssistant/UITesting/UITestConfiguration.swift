@@ -187,7 +187,6 @@ private final class UITestBackendURLProtocol: URLProtocol {
     private static var streamBehavior: UITestStreamBehavior?
     private static var followConnectCount = 0
     private static var activityConnectCount = 0
-    private static var burst503Count = 0
     private static var failedProfileLoads = 0
     // Threads the user marked done, and threads they have read, this launch.
     private static var markedDoneThreadIDs: Set<String> = []
@@ -205,7 +204,6 @@ private final class UITestBackendURLProtocol: URLProtocol {
             streamBehavior = UITestStreamBehavior.fromEnvironment()
             followConnectCount = 0
             activityConnectCount = 0
-            burst503Count = 0
             pendingConfirmations = seededPendingConfirmationsFromEnvironment()
             notes = [
                 "Shopping": UITestNote(
@@ -280,8 +278,6 @@ private final class UITestBackendURLProtocol: URLProtocol {
         }
     }
 
-    /// Threads are on only when a test asks for them, so every other test sees
-    /// the server it always has: no Home, and the conversation list.
     /// Fails the first `FAMILY_ASSISTANT_UITEST_PROFILE_FAILURES` profile
     /// loads, as a server that timed out at launch would.
     private static func shouldFailProfileLoad() -> Bool {
@@ -296,6 +292,8 @@ private final class UITestBackendURLProtocol: URLProtocol {
         }
     }
 
+    /// Threads are on only when a test asks for them, so every other test sees
+    /// the server it always has: no Home, and the conversation list.
     private static var threadsEnabled: Bool {
         ProcessInfo.processInfo.environment["FAMILY_ASSISTANT_UITEST_THREADS"] == "1"
     }
@@ -319,7 +317,9 @@ private final class UITestBackendURLProtocol: URLProtocol {
         }
     }
 
-    /// `POST /api/v1/chat/home/threads/{id}/done` and
+    /// `POST /api/v1/chat/home/threads`,
+    /// `POST /api/v1/chat/home/threads/{id}/moved-turns`,
+    /// `POST /api/v1/chat/home/threads/{id}/done`, and
     /// `POST /api/v1/chat/conversations/{id}/read`.
     private static func threadAction(for request: URLRequest) -> UITestResponse? {
         guard threadsEnabled, request.httpMethod == "POST", let path = request.url?.path else {
@@ -673,7 +673,7 @@ private final class UITestBackendURLProtocol: URLProtocol {
             ))
         case ("GET", "/api/v1/chat/confirmations/pending"):
             let confirmations = lock.withLock { pendingConfirmations }
-            return encodeChatJSON(UITestPendingConfirmationsResponse(confirmations: confirmations))
+            return encode(UITestPendingConfirmationsResponse(confirmations: confirmations), encoder: .chatEncoder)
         case ("POST", "/api/v1/chat/confirm_tool"):
             return handleConfirmTool(from: request)
         case ("GET", "/api/v1/chat/activity/stream"):
@@ -693,19 +693,16 @@ private final class UITestBackendURLProtocol: URLProtocol {
             if let action = threadAction(for: request) {
                 return action
             }
-            if request.httpMethod == "GET", shareConversationID(from: request) != nil {
+            if request.httpMethod == "GET", conversationID(from: request, suffix: "/share") != nil {
                 return .json(#"{"active":false}"#)
             }
-            if request.httpMethod == "GET",
-               let path = request.url?.path,
-               path.hasPrefix("/api/v1/chat/conversations/"),
-               path.hasSuffix("/pending-delegations") {
+            if request.httpMethod == "GET", conversationID(from: request, suffix: "/pending-delegations") != nil {
                 return .json(#"{"conversation_id":"","delegations":[]}"#)
             }
-            if request.httpMethod == "GET", let conversationID = streamConversationID(from: request) {
+            if request.httpMethod == "GET", let conversationID = conversationID(from: request, suffix: "/stream") {
                 return chatStreamResponse(conversationID: conversationID)
             }
-            if request.httpMethod == "GET", let conversationID = conversationID(from: request) {
+            if request.httpMethod == "GET", let conversationID = conversationID(from: request, suffix: "/messages") {
                 let messages = lock.withLock { chatMessages[conversationID] ?? [] }
                 var response = UITestConversationMessagesResponse(
                     conversationID: conversationID,
@@ -744,14 +741,15 @@ private final class UITestBackendURLProtocol: URLProtocol {
     /// Echoes the uploaded file's multipart filename and content type back so
     /// tests can assert on the specific attachment they added.
     private static func attachmentUploadResponse(from request: URLRequest) -> UITestResponse {
-        let body = String(data: request.bodyData, encoding: .isoLatin1) ?? ""
+        let bodyData = request.bodyData
+        let body = String(data: bodyData, encoding: .isoLatin1) ?? ""
         let filename = firstMatch(of: #"filename="([^"]+)""#, in: body) ?? "uploaded-file"
         let contentType = firstMatch(of: #"Content-Type: (\S+)"#, in: body) ?? "application/octet-stream"
         return encode(UITestUploadResponse(
             attachmentID: "44444444-4444-4444-4444-444444444444",
             filename: filename,
             contentType: contentType,
-            size: request.bodyData.count,
+            size: bodyData.count,
             url: "/api/attachments/44444444-4444-4444-4444-444444444444"
         ))
     }
@@ -895,7 +893,7 @@ private final class UITestBackendURLProtocol: URLProtocol {
             (pendingChatReplies[conversationID] ?? "Native reply",
              pendingChatTurnIDs[conversationID] ?? "mock-turn")
         }
-        let escapedReply = reply.replacingOccurrences(of: "\"", with: "\\\"")
+        let textEventJSON = String(decoding: encode(["turn_id": turnID, "content": reply]).data, as: UTF8.self)
         // Stamp every event with the real (client-supplied) turn_id so the
         // native client's send-and-watch turn filter accepts them.
         return .json(
@@ -904,7 +902,7 @@ private final class UITestBackendURLProtocol: URLProtocol {
             data: {"turn_id":"\(turnID)","seq":0}
 
             event: text
-            data: {"turn_id":"\(turnID)","content":"\(escapedReply)"}
+            data: \(textEventJSON)
 
             event: tool_call
             data: {"turn_id":"\(turnID)","tool_call":{"id":"call-ui-test","type":"function","function":{"name":"search_notes","arguments":"{\\"query\\":\\"shopping\\"}"},"display":{"active":"Searching notes for “shopping”","done":"Searched notes for “shopping”","changes":false}}}
@@ -918,19 +916,6 @@ private final class UITestBackendURLProtocol: URLProtocol {
             """,
             headers: ["Content-Type": "text/event-stream"]
         )
-    }
-
-    private static func streamConversationID(from request: URLRequest) -> String? {
-        guard let url = request.url,
-              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
-              path.hasPrefix("/api/v1/chat/conversations/"),
-              path.hasSuffix("/stream")
-        else {
-            return nil
-        }
-        let withoutPrefix = String(path.dropFirst("/api/v1/chat/conversations/".count))
-        let encodedID = String(withoutPrefix.dropLast("/stream".count))
-        return encodedID.removingPercentEncoding
     }
 
     private static func saveNote(from request: URLRequest) -> UITestResponse {
@@ -968,30 +953,18 @@ private final class UITestBackendURLProtocol: URLProtocol {
         return encodedTitle.removingPercentEncoding
     }
 
-    private static func conversationID(from request: URLRequest) -> String? {
+    private static func conversationID(from request: URLRequest, suffix: String) -> String? {
+        let prefix = "/api/v1/chat/conversations/"
         guard let url = request.url,
               let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
-              path.hasPrefix("/api/v1/chat/conversations/"),
-              path.hasSuffix("/messages")
+              path.hasPrefix(prefix),
+              path.hasSuffix(suffix),
+              path.count >= prefix.count + suffix.count
         else {
             return nil
         }
-        let withoutPrefix = String(path.dropFirst("/api/v1/chat/conversations/".count))
-        let encodedID = String(withoutPrefix.dropLast("/messages".count))
-        return encodedID.removingPercentEncoding
-    }
-
-    private static func shareConversationID(from request: URLRequest) -> String? {
-        guard let url = request.url,
-              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
-              path.hasPrefix("/api/v1/chat/conversations/"),
-              path.hasSuffix("/share")
-        else {
-            return nil
-        }
-        let withoutPrefix = String(path.dropFirst("/api/v1/chat/conversations/".count))
-        let encodedID = String(withoutPrefix.dropLast("/share".count))
-        return encodedID.removingPercentEncoding
+        let encodedID = path.dropFirst(prefix.count).dropLast(suffix.count)
+        return String(encodedID).removingPercentEncoding
     }
 
     /// A long, markdown-heavy thread used to reproduce / verify the chat-thread
@@ -1237,23 +1210,14 @@ private final class UITestBackendURLProtocol: URLProtocol {
         return .json(#"{"success":true}"#)
     }
 
-    private static func encodeChatJSON<T: Encodable>(_ value: T) -> UITestResponse {
+    private static func encode<T: Encodable>(
+        _ value: T,
+        encoder: JSONEncoder = JSONEncoder()
+    ) -> UITestResponse {
         do {
             return UITestResponse(
                 statusCode: 200,
-                data: try JSONEncoder.chatEncoder.encode(value),
-                headers: ["Content-Type": "application/json"]
-            )
-        } catch {
-            return .json(#"{"detail":"Failed to encode response."}"#, statusCode: 500)
-        }
-    }
-
-    private static func encode<T: Encodable>(_ value: T) -> UITestResponse {
-        do {
-            return UITestResponse(
-                statusCode: 200,
-                data: try JSONEncoder().encode(value),
+                data: try encoder.encode(value),
                 headers: ["Content-Type": "application/json"]
             )
         } catch {
@@ -1460,7 +1424,7 @@ private struct UITestHomeThreadsResponse: Codable {
     }
 }
 
-/// Home and two of its threads, served when `FAMILY_ASSISTANT_UITEST_THREADS=1`.
+/// Home and three of its threads, served when `FAMILY_ASSISTANT_UITEST_THREADS=1`.
 /// Home's transcript holds the `start_thread` call that started the first
 /// thread, so its card can be found by that call's id.
 private enum UITestThreadsFixture {
