@@ -560,24 +560,3 @@ private final class MockErrorURLProtocol: URLProtocol {
 
     override func stopLoading() {}
 }
-
-private extension Data {
-    init?(reading stream: InputStream?) {
-        guard let stream else { return nil }
-        self.init()
-        stream.open()
-        defer { stream.close() }
-
-        let bufferSize = 1024
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-        defer { buffer.deallocate() }
-
-        while stream.hasBytesAvailable {
-            let bytesRead = stream.read(buffer, maxLength: bufferSize)
-            if bytesRead < 0 {
-                return nil
-            }
-            append(buffer, count: bytesRead)
-        }
-    }
-}
