@@ -840,9 +840,6 @@ async def send_message_to_user_tool(
     # (JSON deserialization may pass integers for Telegram chat IDs)
     target_chat_id = str(target_chat_id)
 
-    logger.info(
-        f"Executing send_message_to_user_tool to chat_id {target_chat_id} with content: '{message_content[:50]}...' and {len(attachment_ids) if attachment_ids else 0} attachment(s)"
-    )
     db_context = exec_context.db_context
     # The turn_id from the exec_context is the ID of the turn that *requested* this tool call.
     # This is useful for linking the sent message back to the originating interaction.
@@ -909,7 +906,6 @@ async def send_message_to_user_tool(
                 if not attachment:
                     logger.warning(f"Attachment {actual_attachment_id} not found")
                     return None
-                logger.debug(f"Validated attachment {actual_attachment_id} for sending")
                 return actual_attachment_id
 
             for attachment_id in attachment_ids:
@@ -961,6 +957,16 @@ async def send_message_to_user_tool(
         if validated_attachment_ids:
             attachment_msg = f" with {len(validated_attachment_ids)} attachment(s)"
 
+        omission_msg = ""
+        requested_count = len(attachment_ids or [])
+        omitted_count = requested_count - len(validated_attachment_ids or [])
+        if omitted_count:
+            omission_msg = (
+                f" The message text was delivered, but {omitted_count} of "
+                f"{requested_count} requested attachment(s) could not be included. "
+                "Do not resend the text."
+            )
+
         logger.info(
             f"Message sent to chat_id {target_chat_id}{attachment_msg}. Interface Message ID: {sent_message_id_str}"
         )
@@ -988,17 +994,14 @@ async def send_message_to_user_tool(
                         exec_context, "processing_profile_id", None
                     ),
                 )
-                logger.info(
-                    f"Message sent to chat_id {target_chat_id} was recorded in history."
-                )
             except Exception as db_err:
                 logger.exception(
                     f"Message sent to chat_id {target_chat_id}, but failed to record in history: {db_err}"
                 )
                 # Still return success for sending, but note the history failure.
-                return f"Message sent to user with Chat ID {target_chat_id}{attachment_msg}, but failed to record in history."
+                return f"Message sent to user with Chat ID {target_chat_id}{attachment_msg}, but failed to record in history.{omission_msg}"
 
-        return f"Message sent successfully to user with Chat ID {target_chat_id}{attachment_msg}."
+        return f"Message sent successfully to user with Chat ID {target_chat_id}{attachment_msg}.{omission_msg}"
 
     try:
         return await send_and_record()
