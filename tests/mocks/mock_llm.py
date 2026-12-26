@@ -3,6 +3,7 @@ Mock LLM implementations for testing purposes.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ from family_assistant.llm import (
 )
 from family_assistant.llm.call_context import current_model_selection
 from family_assistant.llm.messages import (
+    ImageUrlContentPart,
     MessageReasoningInfo,
     UserMessage,
     is_turn_scaffolding,
@@ -568,6 +570,20 @@ def extract_text_from_content(content: str | list | None) -> str:
     return ""
 
 
+def get_message_media(msg: LLMMessage, mime_type: str) -> list[bytes]:
+    """Decode the message's inline media parts of exactly this MIME type."""
+    content = get_message_content(msg)
+    if not isinstance(content, list):
+        return []
+    prefix = f"data:{mime_type};base64,"
+    return [
+        base64.b64decode(part.image_url["url"].removeprefix(prefix), validate=True)
+        for part in content
+        if isinstance(part, ImageUrlContentPart)
+        and part.image_url["url"].startswith(prefix)
+    ]
+
+
 # --- Helper function to extract text from messages ---
 # (Useful for writing matchers)
 def last_real_message(messages: list[LLMMessage]) -> LLMMessage | None:
@@ -623,6 +639,7 @@ __all__ = [
     "extract_text_from_content",
     "get_last_message_text",
     "get_message_content",
+    "get_message_media",
     "get_message_role",
     "get_system_prompt",
     "last_real_message",
