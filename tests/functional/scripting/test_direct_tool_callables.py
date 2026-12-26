@@ -9,13 +9,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.scripting.config import ScriptConfig
 from family_assistant.scripting.errors import ScriptExecutionError
 from family_assistant.scripting.monty_engine import MontyEngine
-from family_assistant.storage.database import Database
 from family_assistant.tools.types import ToolDefinition, ToolExecutionContext
+
+from .test_tools_api import MockToolsProvider
 
 # Script prelude: name_error(call) runs call() and returns the NameError message if
 # the name it calls was never injected into the script, or None if the call ran.
@@ -29,50 +29,12 @@ def name_error(call):
 """
 
 
-class MockToolsProvider:
-    """Mock tools provider for testing direct callables."""
+class GreetingMockToolsProvider(MockToolsProvider):
+    """The mock echo and add_numbers tools, plus one with an optional parameter."""
 
-    async def get_tool_definitions(self) -> list[ToolDefinition]:
-        """Return mock tool definitions."""
+    def get_raw_tool_definitions(self) -> list[ToolDefinition]:
         return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "echo",
-                    "description": "Echo back the input message",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "message": {
-                                "type": "string",
-                                "description": "Message to echo",
-                            }
-                        },
-                        "required": ["message"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "add_numbers",
-                    "description": "Add two numbers together",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "a": {
-                                "type": "number",
-                                "description": "First number",
-                            },
-                            "b": {
-                                "type": "number",
-                                "description": "Second number",
-                            },
-                        },
-                        "required": ["a", "b"],
-                    },
-                },
-            },
+            *super().get_raw_tool_definitions(),
             {
                 "type": "function",
                 "function": {
@@ -105,119 +67,19 @@ class MockToolsProvider:
         context: ToolExecutionContext,
         call_id: str | None = None,
     ) -> str:
-        """Execute a mock tool."""
-        if name == "echo":
-            return f"Echo: {arguments.get('message', '')}"
-        elif name == "add_numbers":
-            a = arguments.get("a", 0)
-            b = arguments.get("b", 0)
-            return f"Result: {a + b}"
-        elif name == "greet_user":
-            user_name = arguments.get("name", "")
-            formal = arguments.get("formal", False)
-            if formal:
-                return f"Good day, {user_name}!"
-            else:
-                return f"Hello, {user_name}!"
-        else:
-            raise ValueError(f"Unknown tool: {name}")
-
-    # ast-grep-ignore: no-dict-any - tool definitions match external OpenAI JSON schema
-    def get_raw_tool_definitions(self) -> list[dict[str, Any]]:
-        """Return raw tool definitions (same as translated for mock)."""
-        # For the mock, raw and translated definitions are the same
-        # Return the definitions synchronously to avoid event loop issues
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "echo",
-                    "description": "Echo back the input message",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "message": {
-                                "type": "string",
-                                "description": "Message to echo",
-                            }
-                        },
-                        "required": ["message"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "add_numbers",
-                    "description": "Add two numbers together",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "a": {
-                                "type": "number",
-                                "description": "First number",
-                            },
-                            "b": {
-                                "type": "number",
-                                "description": "Second number",
-                            },
-                        },
-                        "required": ["a", "b"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "greet_user",
-                    "description": "Greet a user",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "user_name": {
-                                "type": "string",
-                                "description": "Name of the user to greet",
-                            },
-                            "formal": {
-                                "type": "boolean",
-                                "description": "Whether to use formal greeting",
-                            },
-                        },
-                        "required": ["user_name"],
-                    },
-                },
-            },
-        ]
-
-    async def close(self) -> None:
-        """No cleanup needed for mock."""
+        if name != "greet_user":
+            return await super().execute_tool(name, arguments, context, call_id)
+        user_name = arguments.get("name", "")
+        if arguments.get("formal", False):
+            return f"Good day, {user_name}!"
+        return f"Hello, {user_name}!"
 
 
 @pytest.mark.asyncio
-async def test_direct_tool_callable(db_engine: AsyncEngine) -> None:
+async def test_direct_tool_callable(tool_context: ToolExecutionContext) -> None:
     """Test calling tools directly as functions."""
-    # Create mock tools provider
-    tools_provider = MockToolsProvider()
+    tools_provider = GreetingMockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
     )
@@ -238,8 +100,7 @@ results = [result1, result2, result3]
 results  # Return the results
 """
 
-    # Execute the script
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
 
     # Verify results
     assert result == [
@@ -250,30 +111,10 @@ results  # Return the results
 
 
 @pytest.mark.asyncio
-async def test_tool_prefix_fallback(db_engine: AsyncEngine) -> None:
+async def test_tool_prefix_fallback(tool_context: ToolExecutionContext) -> None:
     """Test that tools can also be called with tool_ prefix."""
-    # Create mock tools provider
-    tools_provider = MockToolsProvider()
+    tools_provider = GreetingMockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
     )
@@ -292,8 +133,7 @@ results = [result1, result2, result3, result4]
 results  # Return the results
 """
 
-    # Execute the script
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
 
     # Verify results
     assert result == [
@@ -305,30 +145,12 @@ results  # Return the results
 
 
 @pytest.mark.asyncio
-async def test_direct_callable_with_security(db_engine: AsyncEngine) -> None:
+async def test_direct_callable_with_security(
+    tool_context: ToolExecutionContext,
+) -> None:
     """Test that security controls still apply to direct callables."""
-    # Create mock tools provider
-    tools_provider = MockToolsProvider()
+    tools_provider = GreetingMockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine with only echo allowed
     config = ScriptConfig(allowed_tools={"echo"})
     engine = MontyEngine(
         tools_provider=tools_provider,
@@ -351,7 +173,7 @@ async def test_direct_callable_with_security(db_engine: AsyncEngine) -> None:
 """
     )
 
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
 
     assert result["allowed"] == "Echo: Allowed tool"
     assert set(result["denied"]) == {"add_numbers", "tool_add_numbers", "greet_user"}
@@ -377,11 +199,11 @@ async def test_direct_callable_with_security(db_engine: AsyncEngine) -> None:
 
 @pytest.mark.asyncio
 async def test_direct_callable_surfaces_tool_parameter_error(
-    db_engine: AsyncEngine,
+    tool_context: ToolExecutionContext,
 ) -> None:
     """A parameter error raised by the tool fails the script with the tool's message."""
 
-    class ValidatingMockToolsProvider(MockToolsProvider):
+    class ValidatingMockToolsProvider(GreetingMockToolsProvider):
         async def execute_tool(
             self,
             name: str,
@@ -397,28 +219,8 @@ async def test_direct_callable_surfaces_tool_parameter_error(
                 return f"Echo: {arguments.get('message', '')}"
             return await super().execute_tool(name, arguments, context, call_id)
 
-    # Create tools provider
     tools_provider = ValidatingMockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
     )
@@ -427,34 +229,14 @@ async def test_direct_callable_surfaces_tool_parameter_error(
         ScriptExecutionError,
         match=r"ValueError: Required parameter 'message' is missing",
     ):
-        await engine.evaluate_async("echo()", execution_context=context)
+        await engine.evaluate_async("echo()", execution_context=tool_context)
 
 
 @pytest.mark.asyncio
-async def test_tools_api_still_works(db_engine: AsyncEngine) -> None:
+async def test_tools_api_still_works(tool_context: ToolExecutionContext) -> None:
     """Test that the old tools API still works alongside direct callables."""
-    # Create mock tools provider
-    tools_provider = MockToolsProvider()
+    tools_provider = GreetingMockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
     )
@@ -482,8 +264,7 @@ results = {
 results  # Return the results
 """
 
-    # Execute the script
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
 
     # Verify both APIs work
     assert result["old"] == "Echo: Old API"
@@ -493,30 +274,10 @@ results  # Return the results
 
 
 @pytest.mark.asyncio
-async def test_no_tools_when_denied(db_engine: AsyncEngine) -> None:
+async def test_no_tools_when_denied(tool_context: ToolExecutionContext) -> None:
     """Test that no direct callables are created when all tools are denied."""
-    # Create mock tools provider
-    tools_provider = MockToolsProvider()
+    tools_provider = GreetingMockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine with all tools denied
     config = ScriptConfig(deny_all_tools=True)
     engine = MontyEngine(
         tools_provider=tools_provider,
@@ -537,7 +298,7 @@ async def test_no_tools_when_denied(db_engine: AsyncEngine) -> None:
 """
     )
 
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
 
     assert result["tools"] == []
     for name in ("echo", "tool_echo", "add_numbers", "tool_add_numbers"):
@@ -552,19 +313,9 @@ class _InScriptProbeToolsProvider:
         self.in_script_seen: bool | None = None
 
     async def get_tool_definitions(self) -> list[ToolDefinition]:
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "probe",
-                    "description": "Record whether the execution context is in-script",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            }
-        ]
+        return self.get_raw_tool_definitions()
 
-    # ast-grep-ignore: no-dict-any - tool definitions match external OpenAI JSON schema
-    def get_raw_tool_definitions(self) -> list[dict[str, Any]]:
+    def get_raw_tool_definitions(self) -> list[ToolDefinition]:
         return [
             {
                 "type": "function",
@@ -593,7 +344,9 @@ class _InScriptProbeToolsProvider:
 
 
 @pytest.mark.asyncio
-async def test_engine_marks_context_in_script(db_engine: AsyncEngine) -> None:
+async def test_engine_marks_context_in_script(
+    tool_context: ToolExecutionContext,
+) -> None:
     """MontyEngine.evaluate_async marks the context in_script for every caller.
 
     The marking lives in the single script entry point, so both the execute_script
@@ -603,27 +356,11 @@ async def test_engine_marks_context_in_script(db_engine: AsyncEngine) -> None:
     """
     tools_provider = _InScriptProbeToolsProvider()
 
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-    assert context.in_script is False
+    assert tool_context.in_script is False
 
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("UTC")
     )
-    await engine.evaluate_async("probe()", execution_context=context)
+    await engine.evaluate_async("probe()", execution_context=tool_context)
 
     assert tools_provider.in_script_seen is True
