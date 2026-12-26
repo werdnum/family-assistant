@@ -7,7 +7,6 @@ import XCTest
 final class VoiceToolRunnerTests: XCTestCase {
     private final class FakeToolExecutor: VoiceToolExecuting {
         var handler: (String, JSONValue) async throws -> JSONValue = { _, _ in .null }
-        private(set) var voiceSessionIDs: [String?] = []
         private(set) var calls: [(name: String, arguments: JSONValue, profileID: String?, voiceConversationID: String?, taintMetadata: JSONValue)] = []
 
         func executeTool(
@@ -18,7 +17,6 @@ final class VoiceToolRunnerTests: XCTestCase {
             voiceSessionID: String?,
             taintMetadata: JSONValue
         ) async throws -> JSONValue {
-            voiceSessionIDs.append(voiceSessionID)
             calls.append((name, arguments, profileID, voiceConversationID, taintMetadata))
             return try await handler(name, arguments)
         }
@@ -208,46 +206,18 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
     func testExecuteToolSurfacesAuthWallForHTMLBody() async throws {
         // An edge authentication wall answers 200 with HTML; without the sniff
         // this surfaces as a cryptic DecodingError in voice mode.
-        ChatMockBackendURLProtocol.respond { _ in
-            .json(
-                "<html><head><title>Just a moment...</title></head><body></body></html>",
-                headers: ["Content-Type": "text/html; charset=utf-8"]
-            )
-        }
-
-        do {
-            _ = try await makeClient().executeTool(
-                name: "get_weather",
-                arguments: .object(["city": .string("NYC")]),
-                profileID: nil,
-                voiceConversationID: nil,
-                voiceSessionID: nil,
-                taintMetadata: VoiceToolRunner.initialTaintMetadata
-            )
-            XCTFail("Expected an auth-wall HTML body to throw authWall")
-        } catch ChatAPIError.authWall {}
+        try await assertExecuteToolThrowsAuthWall(
+            htmlBody: "<html><head><title>Just a moment...</title></head><body></body></html>",
+            failureMessage: "Expected an auth-wall HTML body to throw authWall"
+        )
     }
 
     func testExecuteToolSurfacesAuthWallForNonSuccessHTMLBody() async throws {
-        ChatMockBackendURLProtocol.respond { _ in
-            .json(
-                "<html><body>Sign in</body></html>",
-                statusCode: 403,
-                headers: ["Content-Type": "text/html; charset=utf-8"]
-            )
-        }
-
-        do {
-            _ = try await makeClient().executeTool(
-                name: "get_weather",
-                arguments: .object(["city": .string("NYC")]),
-                profileID: nil,
-                voiceConversationID: nil,
-                voiceSessionID: nil,
-                taintMetadata: VoiceToolRunner.initialTaintMetadata
-            )
-            XCTFail("Expected a non-success auth-wall body to throw authWall")
-        } catch ChatAPIError.authWall {}
+        try await assertExecuteToolThrowsAuthWall(
+            htmlBody: "<html><body>Sign in</body></html>",
+            statusCode: 403,
+            failureMessage: "Expected a non-success auth-wall body to throw authWall"
+        )
     }
 
     func testExecuteToolNon2xxJSONErrorBodyStillDecodes() async throws {
@@ -265,6 +235,34 @@ final class ChatAPIClientToolExecuteTests: XCTestCase {
         )
 
         XCTAssertEqual(result, .object(["detail": .string("policy denied")]))
+    }
+
+    private func assertExecuteToolThrowsAuthWall(
+        htmlBody: String,
+        statusCode: Int = 200,
+        failureMessage: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        ChatMockBackendURLProtocol.respond { _ in
+            .json(
+                htmlBody,
+                statusCode: statusCode,
+                headers: ["Content-Type": "text/html; charset=utf-8"]
+            )
+        }
+
+        do {
+            _ = try await makeClient().executeTool(
+                name: "get_weather",
+                arguments: .object(["city": .string("NYC")]),
+                profileID: nil,
+                voiceConversationID: nil,
+                voiceSessionID: nil,
+                taintMetadata: VoiceToolRunner.initialTaintMetadata
+            )
+            XCTFail(failureMessage, file: file, line: line)
+        } catch ChatAPIError.authWall {}
     }
 
     private func makeClient() -> ChatAPIClient {
