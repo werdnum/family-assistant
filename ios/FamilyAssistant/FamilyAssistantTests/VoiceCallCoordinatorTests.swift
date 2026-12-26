@@ -61,9 +61,10 @@ private final class EventLog {
     }
 }
 
-/// Collects what the coordinator records, so a test can assert the breadcrumb
-/// a start left as well as what it did to the call.
-private final class RecordingVoiceCallTelemetry: VoiceCallTelemetryRecording {
+/// Collects telemetry breadcrumbs in memory across voice call, request center,
+/// and CarPlay tests, with per-instance locking so calls from any thread stay
+/// isolated and thread-safe.
+final class RecordingVoiceCallTelemetry: VoiceCallTelemetryRecording, @unchecked Sendable {
     private let lock = NSLock()
     private var records: [(event: String, component: String, extraData: [String: String])] = []
 
