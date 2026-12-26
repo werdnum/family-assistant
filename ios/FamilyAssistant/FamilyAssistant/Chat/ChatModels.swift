@@ -837,6 +837,16 @@ extension ChatMessage {
     static let maxInlineImages = 6
     static let maxInlineVideos = 4
 
+    /// Candidate attachments eligible for hoisting out of the bubble's tool
+    /// group: the message's own attachments followed by unsuppressed tool-call
+    /// attachments.
+    private var hoistedAttachmentCandidates: [ChatAttachment] {
+        attachments
+            + toolCalls.flatMap(\.attachments).filter {
+                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
+            }
+    }
+
     /// The reply's image attachments, to be shown inline in the bubble rather
     /// than inside the tool group.
     ///
@@ -856,11 +866,7 @@ extension ChatMessage {
         }
         var seen: Set<String> = []
         var images: [ChatAttachment] = []
-        let candidates = attachments
-            + toolCalls.flatMap(\.attachments).filter {
-                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
-            }
-        for attachment in candidates {
+        for attachment in hoistedAttachmentCandidates {
             guard images.count < Self.maxInlineImages else {
                 break
             }
@@ -882,11 +888,7 @@ extension ChatMessage {
         }
         var seen: Set<String> = []
         var videos: [ChatAttachment] = []
-        let candidates = attachments
-            + toolCalls.flatMap(\.attachments).filter {
-                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
-            }
-        for attachment in candidates {
+        for attachment in hoistedAttachmentCandidates {
             guard videos.count < Self.maxInlineVideos else {
                 break
             }
@@ -907,11 +909,7 @@ extension ChatMessage {
         }
         var seen: Set<String> = []
         var audios: [ChatAttachment] = []
-        let candidates = attachments
-            + toolCalls.flatMap(\.attachments).filter {
-                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
-            }
-        for attachment in candidates {
+        for attachment in hoistedAttachmentCandidates {
             guard let audio = attachment.displayableAudio,
                   seen.insert(audio.dedupeKey).inserted
             else {
@@ -939,11 +937,7 @@ extension ChatMessage {
             .union(inlineAudioAttachments.map(\.dedupeKey))
         var seen: Set<String> = []
         var files: [ChatAttachment] = []
-        let candidates = attachments
-            + toolCalls.flatMap(\.attachments).filter {
-                !suppressedHoistedAttachmentKeys.contains($0.dedupeKey)
-            }
-        for attachment in candidates {
+        for attachment in hoistedAttachmentCandidates {
             guard attachment.type != .image,
                   !inlineMediaKeys.contains(attachment.dedupeKey)
             else {
