@@ -3,7 +3,6 @@ import SwiftUI
 struct NotesListView: View {
     @Environment(AuthManager.self) private var authManager
 
-    let reloadToken: UUID
     let onAdd: () -> Void
     let onSelect: (String) -> Void
     let onEdit: (String) -> Void
@@ -80,7 +79,7 @@ struct NotesListView: View {
         .refreshable {
             await loadNotes()
         }
-        .task(id: reloadToken) {
+        .task {
             await loadNotes()
         }
         .confirmationDialog(
