@@ -1,5 +1,12 @@
 <!-- Managed by werdnum/kube-config (.github/scripts/reconcile_codeowners.py). -->
 
+## Summary
+
+<!-- 2-4 lines in plain English, as if explaining to a product manager. No symbol
+dumping (avoid file paths, function/class names, flags, or internal
+identifiers). State what changes from a user's perspective, or explicitly say
+that nothing user-facing changes. -->
+
 ## Architecture
 
 <!-- Plain-English explanation of what exists and how the pieces interact after
