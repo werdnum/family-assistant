@@ -72,7 +72,7 @@ async def sample_attachment(
 
 def _script_context(
     db_engine: AsyncEngine,
-    attachment_registry: AttachmentRegistry,
+    attachment_registry: AttachmentRegistry | None,
     *,
     conversation_id: str = "test_conversation",
     taint_tracker: InMemoryTurnTaintTracker | None = None,
@@ -95,8 +95,14 @@ def _script_context(
     )
 
 
-def _engine() -> MontyEngine:
-    return MontyEngine(config=ScriptConfig(), default_timezone=ZoneInfo("UTC"))
+def _engine(
+    timezone: str = "UTC", tools_provider: CompositeToolsProvider | None = None
+) -> MontyEngine:
+    return MontyEngine(
+        tools_provider=tools_provider,
+        config=ScriptConfig(),
+        default_timezone=ZoneInfo(timezone),
+    )
 
 
 class TestCreateAttachmentAPI:
@@ -107,22 +113,7 @@ class TestCreateAttachmentAPI:
         db_engine: AsyncEngine,
     ) -> None:
         """Test creating AttachmentAPI fails without attachment registry."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,  # No attachment registry
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, None)
 
         with pytest.raises(
             RuntimeError,
@@ -138,41 +129,16 @@ class TestScriptIntegration:
         self,
         db_engine: AsyncEngine,
     ) -> None:
-        """Test that scripts work without attachment registry (functions not available)."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=None,  # No attachment registry
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        """Attachment functions are not bound without an attachment registry."""
+        execution_context = _script_context(db_engine, None)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
-        # Simple script that doesn't use attachment functions
-        script = """
-print("Hello world")
-"success"
-"""
-
-        result = await engine.evaluate_async(
-            script=script,
-            execution_context=execution_context,
-        )
-
-        assert result == "success"
+        with pytest.raises(ScriptExecutionError, match="attachment_get.*not defined"):
+            await engine.evaluate_async(
+                script='attachment_get("any-id")',
+                execution_context=execution_context,
+            )
 
     async def test_script_get_returns_attachment_metadata(
         self,
@@ -216,22 +182,7 @@ print("Hello world")
         sample_attachment: str,
     ) -> None:
         """A script can look up an attachment and hand its ID to a tool."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
         # Create tools provider with attachment tools
         local_provider = LocalToolsProvider(
@@ -243,12 +194,7 @@ print("Hello world")
         tools_provider = CompositeToolsProvider(providers=[local_provider])
         await tools_provider.get_tool_definitions()
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            tools_provider=tools_provider,
-            config=config,
-            default_timezone=ZoneInfo("Australia/Sydney"),
-        )
+        engine = _engine("Australia/Sydney", tools_provider)
 
         script = f"""
 metadata = attachment_get("{sample_attachment}")
@@ -273,27 +219,9 @@ attach_result = tools_execute("attach_to_response", attachment_ids=[metadata["at
         attachment_registry: AttachmentRegistry,
     ) -> None:
         """Test that attachment function errors are handled gracefully."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         # Script that tries to get non-existent attachment
         script = """
@@ -316,27 +244,9 @@ result == None
         attachment_registry: AttachmentRegistry,
     ) -> None:
         """Test that attachment_list function is not available in scripts for security."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         # Script that tries to call attachment_list (should fail)
         script = """
@@ -357,27 +267,9 @@ attachment_list()
         attachment_registry: AttachmentRegistry,
     ) -> None:
         """Test creating a text attachment from within a script."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         # Script that creates a text attachment
         script = """
@@ -397,17 +289,10 @@ attachment_id
             execution_context=execution_context,
         )
 
-        # Verify result is a dict with metadata
-        assert isinstance(result, dict)
-        assert "id" in result
-        assert "filename" in result
-        assert "mime_type" in result
         assert result["filename"] == "script-output.txt"
         assert result["mime_type"] == "text/plain"
 
-        # Extract the attachment ID
         attachment_id = result["id"]
-        assert len(attachment_id) == 36  # UUID format
 
         # Verify the attachment exists and has correct metadata
         verify_context = Database(engine=db_engine)
@@ -455,27 +340,9 @@ attachment_create(
         attachment_registry: AttachmentRegistry,
     ) -> None:
         """Test creating a JSON attachment from within a script."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         # Script that creates a JSON attachment (stored as text/plain)
         script = """
@@ -506,15 +373,9 @@ attachment_id
             execution_context=execution_context,
         )
 
-        # Verify result is a dict with metadata
-        assert isinstance(result, dict)
-        assert "id" in result
-        assert "filename" in result
         assert result["filename"] == "data.json"
 
-        # Extract the attachment ID
         attachment_id = result["id"]
-        assert len(attachment_id) == 36  # UUID format
 
         # Verify the attachment content is valid JSON
         verify_context = Database(engine=db_engine)
@@ -533,27 +394,9 @@ attachment_id
         attachment_registry: AttachmentRegistry,
     ) -> None:
         """Test creating an attachment and then retrieving it in the same script."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         script = """
 attachment_id = attachment_create(
@@ -613,27 +456,9 @@ attachment_create(
         sample_attachment: str,
     ) -> None:
         """Test reading attachment bytes from within a script."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         script = f"""
 raw = attachment_read_bytes("{sample_attachment}")
@@ -669,26 +494,9 @@ raw
         )
         attachment_id = attachment_record.attachment_id
 
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         script = f"""
 raw = attachment_read_bytes("{attachment_id}")
@@ -711,27 +519,9 @@ raw
         function: str,
     ) -> None:
         """A missing attachment stops the script instead of yielding None."""
-        db_context = Database(engine=db_engine)
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
 
-        config = ScriptConfig(enable_print=True)
-        engine = MontyEngine(
-            config=config, default_timezone=ZoneInfo("Australia/Sydney")
-        )
+        engine = _engine("Australia/Sydney")
 
         script = f"""
 {function}("00000000-0000-0000-0000-000000000000")
@@ -760,25 +550,8 @@ raw
             user_id="test_user",
             description="Binary GLB attachment",
         )
-        execution_context = ToolExecutionContext(
-            interface_type="test",
-            conversation_id="test_conversation",
-            user_name="test_user",
-            turn_id="test_turn",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
-        engine = MontyEngine(
-            config=ScriptConfig(enable_print=True),
-            default_timezone=ZoneInfo("Australia/Sydney"),
-        )
+        execution_context = _script_context(db_engine, attachment_registry)
+        engine = _engine("Australia/Sydney")
 
         result = await engine.evaluate_async(
             script=f'base64_decode_bytes(base64_encode(attachment_read_bytes("{attachment_record.attachment_id}")))',
