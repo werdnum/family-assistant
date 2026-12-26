@@ -7,12 +7,10 @@ struct NoteEditorView: View {
     let onSaved: (String) -> Void
     let onCancel: () -> Void
 
+    @State private var loadedNote: NativeNote?
     @State private var title = ""
     @State private var content = ""
     @State private var includeInPrompt = true
-    @State private var attachmentIds: [String] = []
-    @State private var visibilityLabels: [String] = []
-    @State private var isLoading = false
     @State private var isSaving = false
     @State private var errorMessage: String?
 
@@ -20,18 +18,44 @@ struct NoteEditorView: View {
         originalTitle != nil
     }
 
+    private var hasLoadedRequestedNote: Bool {
+        guard let originalTitle else { return true }
+        return loadedNote?.title == originalTitle
+    }
+
+    private var attachmentIds: [String] {
+        loadedNote?.attachmentIds ?? []
+    }
+
+    private var visibilityLabels: [String] {
+        loadedNote?.visibilityLabels ?? []
+    }
+
     private var canSave: Bool {
-        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hasLoadedRequestedNote
+            && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isLoading
             && !isSaving
     }
 
     var body: some View {
         Group {
-            if isLoading {
-                ProgressView("Loading note...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !hasLoadedRequestedNote {
+                if let errorMessage {
+                    ContentUnavailableView {
+                        Label("Could Not Load Note", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Retry") {
+                            Task { await loadExistingNoteIfNeeded() }
+                        }
+                        Button("Cancel", role: .cancel, action: onCancel)
+                    }
+                } else {
+                    ProgressView("Loading note...")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 Form {
                     if let errorMessage {
@@ -102,31 +126,36 @@ struct NoteEditorView: View {
 
     private func loadExistingNoteIfNeeded() async {
         guard let originalTitle else {
+            loadedNote = nil
             title = ""
             content = ""
             includeInPrompt = true
-            attachmentIds = []
-            visibilityLabels = []
+            errorMessage = nil
             return
         }
 
-        isLoading = true
+        loadedNote = nil
         errorMessage = nil
         do {
             let note = try await NotesAPIClient(authManager: authManager).getNote(title: originalTitle)
+            guard !Task.isCancelled else { return }
+            guard note.title == originalTitle else {
+                errorMessage = "Loaded note \"\(note.title)\" did not match \"\(originalTitle)\"."
+                return
+            }
+            loadedNote = note
             title = note.title
             content = note.content
             includeInPrompt = note.includeInPrompt
-            attachmentIds = note.attachmentIds
-            visibilityLabels = note.visibilityLabels
         } catch {
+            if Task.isCancelled { return }
             errorMessage = error.localizedDescription
             ErrorReporter.shared.report(error, component: "Notes.editor.load")
         }
-        isLoading = false
     }
 
     private func saveNote() async {
+        guard hasLoadedRequestedNote else { return }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty, !trimmedContent.isEmpty else {
@@ -141,7 +170,7 @@ struct NoteEditorView: View {
                 title: trimmedTitle,
                 content: trimmedContent,
                 includeInPrompt: includeInPrompt,
-                originalTitle: originalTitle,
+                originalTitle: loadedNote?.title,
                 attachmentIds: attachmentIds,
                 visibilityLabels: visibilityLabels
             )
