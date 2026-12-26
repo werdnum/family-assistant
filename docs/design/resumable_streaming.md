@@ -93,12 +93,12 @@ authorization boundary (404, not 403, on mismatch). Because of that, the hub doe
 per-subscriber filtering: every registered subscriber is entitled to every event. The check enforces
 that invariant:
 
-- Create/read endpoints (`POST /turns`, `POST /send_message`, `GET /messages`) require the caller be
-  *an* owner, or the conversation to be brand-new.
-- Subscribe/ack endpoints (`GET /stream`, `POST /ack`) require the caller be the **sole** owner of a
-  non-empty conversation. A genuinely multi-author conversation (e.g. a Telegram group `chat_id`,
-  which `get_conversation_owner_ids` legitimately returns several owners for) is refused — the
-  unfiltered hub would otherwise leak co-owners' turns to each other.
+- Every endpoint, whether it creates, reads, subscribes or acks, requires the caller be the **sole**
+  persisted owner of a non-empty conversation. A turn the hub still retains for the caller does not
+  stand in for that: the conversation can have gained another owner since. A genuinely multi-author
+  conversation (e.g. a Telegram group `chat_id`, which `get_conversation_owner_ids` legitimately
+  returns several owners for) is refused — the unfiltered hub would otherwise leak co-owners' turns
+  to each other.
 - An empty (brand-new) conversation is allowed to subscribe: the always-on live-update stream
   attaches to the user's own new conversation before any message is sent. `conversation_id`s are
   unguessable UUIDs, so this is not a meaningful way to wait on someone else's future conversation.

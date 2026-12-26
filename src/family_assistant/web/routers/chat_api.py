@@ -1802,7 +1802,7 @@ async def _ensure_user_owns_conversation(
     current_user: Mapping[str, object],
     conversation_id: str,
     *,
-    allow_new: bool,
+    require_persisted: bool = False,
 ) -> str:
     """Verify ``current_user`` may act on ``conversation_id``. Returns the
     authoritative user_id. 404 (not 403) on mismatch so the API doesn't leak
@@ -1820,12 +1820,12 @@ async def _ensure_user_owns_conversation(
     resolves the create/subscribe asymmetry where a turn could be started on a
     conversation that then could not be watched or acked.
 
-    ``allow_new`` governs only the hub fast path: endpoints that *create* into
-    the conversation (``POST /turns``, ``POST /send_message``) and the
-    point-in-time ``GET /messages`` read may short-circuit on an in-memory hub
-    turn the caller owns. Brand-new / empty conversations are allowed for every
-    endpoint regardless of ``allow_new`` (the always-on live-update stream
-    attaches to the user's own freshly-created conversation before any message).
+    The persisted owners decide even when the hub retains a turn of the
+    caller's: a conversation can gain another owner after that turn started.
+
+    Brand-new / empty conversations are allowed (the always-on live-update
+    stream attaches to the user's own freshly-created conversation before any
+    message) unless ``require_persisted``, which refuses them with the same 404.
     """
     raw_user_id = current_user.get("user_identifier")
     if not isinstance(raw_user_id, str) or not raw_user_id:
@@ -1833,23 +1833,14 @@ async def _ensure_user_owns_conversation(
 
     resolver = get_user_identity_resolver(request)
 
-    # Fast path (create/read only): if the hub already has a turn for this
-    # conversation owned by the caller, they own it — no DB hit needed. The
-    # subscribe/ack path needs the full owner set for the sole-owner check, so
-    # it always queries below.
-    hub = get_stream_hub(request)
-    caller_owns_hub_turn = any(
-        turn.user_id == raw_user_id for turn in hub.active_turns(conversation_id)
-    )
-    if allow_new and caller_owns_hub_turn:
-        return raw_user_id
-
     # Persisted owners across ALL interface types.
     db_context = Database(request.app.state.database_engine)
     owners = await db_context.message_history.get_conversation_owner_ids(
         conversation_id
     )
     if not owners:
+        if require_persisted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         # Brand-new / empty conversation: allowed for everyone, including the
         # subscribe path. The always-on live-update stream attaches to the
         # user's own freshly-created conversation BEFORE any message is sent, so
@@ -1872,13 +1863,9 @@ async def _ensure_user_owns_persisted_conversation(
     conversation_id: str,
 ) -> str:
     """Return the owner id for a non-empty conversation owned by the caller."""
-    user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
+    return await _ensure_user_owns_conversation(
+        request, current_user, conversation_id, require_persisted=True
     )
-    db_context = Database(request.app.state.database_engine)
-    if not await db_context.message_history.get_conversation_owner_ids(conversation_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    return user_id
 
 
 async def ensure_caller_owns_conversation(
@@ -2029,7 +2016,7 @@ async def start_chat_turn(
     # message is written, otherwise an attacker could "self-add" to a victim's
     # conversation and then pass the owner check on subsequent calls.
     user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=True
+        request, current_user, conversation_id
     )
 
     log_turn_event(
@@ -2790,7 +2777,7 @@ async def api_chat_conversation_stream(
           a reconnect loop can keep using ``follow=false`` and re-subscribe.
     """
     user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
+        request, current_user, conversation_id
     )
     hub = get_stream_hub(request)
     return await _build_hub_sse_response(
@@ -2828,7 +2815,7 @@ async def api_chat_subconversation_stream(
 ) -> StreamingResponse | JSONResponse:
     """Read-only resumable SSE stream for peeking into a delegated subconversation."""
     user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
+        request, current_user, conversation_id
     )
     await _ensure_subconversation_in_conversation(
         db_context, conversation_id, subconversation_id
@@ -2974,9 +2961,7 @@ async def api_chat_ack(
     SSE stream open: send the highest received seq after handling a notify
     push, and the hub will mark any covered turn as delivered.
     """
-    await _ensure_user_owns_conversation(
-        request, current_user, payload.conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, payload.conversation_id)
     hub = get_stream_hub(request)
     await hub.ack_conversation(payload.conversation_id, payload.ack_seq)
     return AckResponse(ok=True)
@@ -2997,9 +2982,7 @@ async def api_chat_cancel_turn(
     interrupt a long in-flight LLM/tool call. Idempotent: cancelling an
     already-finished turn is a no-op that echoes the terminal status.
     """
-    await _ensure_user_owns_conversation(
-        request, current_user, payload.conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, payload.conversation_id)
     hub = get_stream_hub(request)
     turn = hub.get_turn(payload.conversation_id, turn_id)
     if turn is None:
@@ -3133,9 +3116,7 @@ async def api_chat_steer_turn(
     message stamped with its send time. Returns 409 if the turn has already finished or is not
     steerable, so the client can fall back to starting a new turn.
     """
-    await _ensure_user_owns_conversation(
-        request, current_user, payload.conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, payload.conversation_id)
     hub = get_stream_hub(request)
     turn = hub.get_turn(payload.conversation_id, turn_id)
     if turn is None:
@@ -3519,9 +3500,7 @@ async def latest_reply(
     is still running, or ended without one. Raises the same 404 as the other
     conversation endpoints for a conversation the caller does not own.
     """
-    await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, conversation_id)
     # Not get_recent: it drops messages older than a day, and a reply collected
     # the next day is still the reply.
     (
@@ -3573,7 +3552,7 @@ async def run_non_streaming_turn(
     # Enforce conversation ownership before processing: a client may not post
     # into a conversation that already belongs to another user (404, not 403).
     user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=True
+        request, current_user, conversation_id
     )
 
     # turn_id idempotency (minimal): the client may supply a UUID so a retried
@@ -4174,7 +4153,7 @@ async def get_conversation_messages(
     # /messages is a point-in-time read: an empty conversation just returns an
     # empty list, so a brand-new conversation id is allowed.
     user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=True
+        request, current_user, conversation_id
     )
     if after_id is not None and (before_id is not None or before is not None):
         raise HTTPException(
@@ -4390,9 +4369,7 @@ async def get_pending_delegations(
     its result has been delivered into the conversation. Clients refetch this
     whenever the conversation stream reports a change.
     """
-    await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=True
-    )
+    await _ensure_user_owns_conversation(request, current_user, conversation_id)
     pending = await db_context.delegation_runs.list_pending_for_conversation(
         conversation_id=conversation_id
     )
@@ -4421,7 +4398,7 @@ async def get_subconversation_messages(
 ) -> SubconversationMessagesResponse:
     """Get read-only messages and live turn state for a delegated subconversation."""
     user_id = await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
+        request, current_user, conversation_id
     )
     run = await _ensure_subconversation_in_conversation(
         db_context, conversation_id, subconversation_id
@@ -4541,9 +4518,7 @@ async def get_conversation_browser_view(
     current_user: Annotated[dict, Depends(get_current_user)],
 ) -> BrowserViewResponse:
     """Return metadata for the latest live browser screenshot in a conversation."""
-    await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, conversation_id)
     frame_info = _browser_view_frame_info(get_stream_hub(request), conversation_id)
     return BrowserViewResponse(available=frame_info is not None, frame=frame_info)
 
@@ -4555,9 +4530,7 @@ async def get_conversation_browser_view_frame(
     current_user: Annotated[dict, Depends(get_current_user)],
 ) -> Response:
     """Return the latest live browser screenshot image for a conversation."""
-    await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, conversation_id)
     return _browser_view_image_response(get_stream_hub(request), conversation_id)
 
 
@@ -4572,9 +4545,7 @@ async def get_subconversation_browser_view(
     db_context: Annotated[Database, Depends(get_db)],
 ) -> BrowserViewResponse:
     """Return metadata for the latest live browser screenshot in a subconversation."""
-    await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, conversation_id)
     await _ensure_subconversation_in_conversation(
         db_context, conversation_id, subconversation_id
     )
@@ -4595,9 +4566,7 @@ async def get_subconversation_browser_view_frame(
     db_context: Annotated[Database, Depends(get_db)],
 ) -> Response:
     """Return the latest live browser screenshot image for a subconversation."""
-    await _ensure_user_owns_conversation(
-        request, current_user, conversation_id, allow_new=False
-    )
+    await _ensure_user_owns_conversation(request, current_user, conversation_id)
     await _ensure_subconversation_in_conversation(
         db_context, conversation_id, subconversation_id
     )
@@ -4946,7 +4915,7 @@ async def api_chat_save_voice_session(
         # conversation multi-owner and break the sole-owner predicate that gates
         # the real owner's list/reads. Raises 404 on mismatch, like other paths.
         await _ensure_user_owns_conversation(
-            request, current_user, payload.conversation_id, allow_new=True
+            request, current_user, payload.conversation_id
         )
         conversation_id = payload.conversation_id
     else:
