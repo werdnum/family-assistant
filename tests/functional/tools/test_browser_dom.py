@@ -14,6 +14,7 @@ tools work against a real browser.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -417,8 +418,11 @@ async def test_browser_open_returns_snapshot_with_refs(
 
 
 async def test_browser_fill_and_submit_navigates(
-    fixture_server: BoundFixtureServer, exec_context: ToolExecutionContext
+    fixture_server: BoundFixtureServer,
+    exec_context: ToolExecutionContext,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="family_assistant")
     await browser_open_tool(exec_context, fixture_server.url + "/")
     snap = await browser_snapshot_tool(exec_context, query="search")
     input_ref = _first_ref_for(snap, role="textbox")
@@ -430,6 +434,11 @@ async def test_browser_fill_and_submit_navigates(
     assert isinstance(data, dict)
     assert "/submit" in data["url"]
     assert "kittens" in result.get_text() or "kittens" in str(data)
+    app_logs = [
+        r.getMessage() for r in caplog.records if r.name.startswith("family_assistant")
+    ]
+    assert app_logs
+    assert not any("kittens" in message for message in app_logs)
 
 
 async def test_browser_select_changes_value(
