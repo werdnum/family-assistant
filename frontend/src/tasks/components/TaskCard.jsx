@@ -49,7 +49,7 @@ const TaskCard = ({ task, onRetry, onCancel }) => {
 
   // Check if task can be retried
   const canRetry = (status) => {
-    return ['failed', 'processing'].includes(status?.toLowerCase());
+    return status?.toLowerCase() === 'failed';
   };
 
   // Check if task can be cancelled

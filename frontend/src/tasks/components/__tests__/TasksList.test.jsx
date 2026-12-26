@@ -38,4 +38,22 @@ describe('TasksList', () => {
     await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
     expect(screen.getByText('No tasks match the current filters.')).toBeInTheDocument();
   });
+
+  it('offers Retry only for failed tasks', async () => {
+    const tasks = ['pending', 'processing', 'done', 'failed'].map((status, index) => ({
+      id: index + 1,
+      task_id: `task-${status}`,
+      status,
+    }));
+    server.use(http.get('/api/tasks/', () => HttpResponse.json({ tasks })));
+    render(
+      <MemoryRouter>
+        <TasksList />
+      </MemoryRouter>
+    );
+    await screen.findByText('Task ID: task-processing');
+    const retryButtons = screen.getAllByRole('button', { name: 'Retry' });
+    expect(retryButtons).toHaveLength(1);
+    expect(retryButtons[0].closest('[class*="taskCard"]')).toHaveTextContent('task-failed');
+  });
 });
