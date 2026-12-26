@@ -35,6 +35,7 @@ final class HomeThreadsStore {
     @ObservationIgnored private let maxConcurrentTurnWatches: Int
     @ObservationIgnored private var threadsRefreshGeneration = 0
     @ObservationIgnored private nonisolated(unsafe) var inFlightThreadsRefreshTask: Task<Bool, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var postSendRefreshTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var needsTrailingThreadsRefresh = false
     @ObservationIgnored private var fullConversationsRefreshGeneration = 0
     @ObservationIgnored private var recentConversationsRefreshGeneration = 0
@@ -61,6 +62,9 @@ final class HomeThreadsStore {
 
     deinit {
         inFlightThreadsRefreshTask?.cancel()
+        for task in postSendRefreshTasks.values {
+            task.cancel()
+        }
         for task in turnWatches.values {
             task.cancel()
         }
@@ -237,23 +241,40 @@ final class HomeThreadsStore {
             actionFailure = ThreadActionFailure(title: "Couldn’t Start Thread", message: error.localizedDescription)
             return false
         }
-        await showStartedThread(started)
+        showStartedThread(started)
         return true
     }
 
-    private func showStartedThread(_ started: ChatStartThreadResult) async {
+    private func showStartedThread(_ started: ChatStartThreadResult) {
         insertOrReplace(started.thread)
         if let turn = started.turn, !turn.alreadyComplete {
             watchTurnEnd(conversationID: started.thread.conversationID, turnID: turn.turnID, firstSeq: turn.firstSeq)
         }
-        await homeModel?.mergeNewHistory()
-        await refreshThreads()
+        schedulePostSendRefresh(includeHomeHistory: true)
+    }
+
+    private func schedulePostSendRefresh(includeHomeHistory: Bool) {
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            defer { self?.postSendRefreshTasks.removeValue(forKey: taskID) }
+            guard let self else {
+                return
+            }
+            if includeHomeHistory {
+                async let merge: Void = homeModel?.mergeNewHistory() ?? ()
+                async let refresh: Bool = refreshThreads()
+                _ = await (merge, refresh)
+            } else {
+                await refreshThreads()
+            }
+        }
+        postSendRefreshTasks[taskID] = task
     }
 
     private func queuedSendDelivered(_ delivery: SendOutbox.Delivery) {
         switch delivery {
         case let .homeThread(started):
-            Task { [weak self] in await self?.showStartedThread(started) }
+            showStartedThread(started)
         case let .turn(sent, turn):
             // A conversation open over Home follows its own turn.
             if !turn.alreadyComplete, thread(conversationID: sent.conversationID) != nil,
@@ -261,7 +282,7 @@ final class HomeThreadsStore {
             {
                 watchTurnEnd(conversationID: sent.conversationID, turnID: sent.turnID, firstSeq: turn.firstSeq)
             }
-            Task { [weak self] in await self?.refreshThreads() }
+            schedulePostSendRefresh(includeHomeHistory: false)
         }
     }
 
@@ -304,7 +325,7 @@ final class HomeThreadsStore {
         if !turn.alreadyComplete {
             watchTurnEnd(conversationID: reply.conversationID, turnID: reply.turnID, firstSeq: turn.firstSeq)
         }
-        await refreshThreads()
+        schedulePostSendRefresh(includeHomeHistory: false)
         return true
     }
 

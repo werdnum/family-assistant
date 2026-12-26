@@ -1805,14 +1805,30 @@ private struct ChatComposerTextInput: UIViewRepresentable {
         uiView.allowsImagePaste = allowsImagePaste
         uiView.accessibilityIdentifier = accessibilityIdentifier
         // Skip programmatic writes while IME marked text is active so CJK or
-        // accented composition is not interrupted.
-        if uiView.markedTextRange == nil, uiView.text != text {
-            uiView.text = text
-            uiView.updatePlaceholderVisibility()
-            uiView.updateScrollEnabledIfNeeded(maxLines: Self.maxLines, scrollCaretIntoView: false)
-            uiView.invalidateIntrinsicContentSize()
+        // accented composition is not interrupted, unless the draft was cleared
+        // (for example on send) and the text view must empty immediately.
+        if text.isEmpty {
+            if !(uiView.text ?? "").isEmpty || uiView.markedTextRange != nil {
+                context.coordinator.applyingProgrammaticText {
+                    if uiView.markedTextRange != nil {
+                        uiView.unmarkText()
+                    }
+                    applyText("", to: uiView)
+                }
+            }
+        } else if uiView.markedTextRange == nil, uiView.text != text {
+            context.coordinator.applyingProgrammaticText {
+                applyText(text, to: uiView)
+            }
         }
         context.coordinator.syncFocus(of: uiView, requested: isFocused)
+    }
+
+    private func applyText(_ text: String, to uiView: ComposerTextView) {
+        uiView.text = text
+        uiView.updatePlaceholderVisibility()
+        uiView.updateScrollEnabledIfNeeded(maxLines: Self.maxLines, scrollCaretIntoView: false)
+        uiView.invalidateIntrinsicContentSize()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposerTextView, context: Context) -> CGSize? {
@@ -1832,6 +1848,7 @@ private struct ChatComposerTextInput: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ChatComposerTextInput
         private var lastAppliedFocus = false
+        private var isApplyingProgrammaticText = false
         lazy var pasteHandler = ComposerImagePasteHandler(
             allowsImagePaste: { [weak self] in self?.parent.allowsImagePaste ?? false },
             onPasteImage: { [weak self] image in self?.parent.onPasteImage(image) },
@@ -1840,6 +1857,13 @@ private struct ChatComposerTextInput: UIViewRepresentable {
 
         init(parent: ChatComposerTextInput) {
             self.parent = parent
+        }
+
+        func applyingProgrammaticText(_ body: () -> Void) {
+            let wasApplying = isApplyingProgrammaticText
+            isApplyingProgrammaticText = true
+            defer { isApplyingProgrammaticText = wasApplying }
+            body()
         }
 
         @MainActor
@@ -1889,6 +1913,9 @@ private struct ChatComposerTextInput: UIViewRepresentable {
                 composer.updateScrollEnabledIfNeeded(maxLines: ChatComposerTextInput.maxLines, scrollCaretIntoView: true)
             }
             textView.invalidateIntrinsicContentSize()
+            guard !isApplyingProgrammaticText else {
+                return
+            }
             let updatedText = textView.text ?? ""
             if parent.text != updatedText {
                 parent.text = updatedText
