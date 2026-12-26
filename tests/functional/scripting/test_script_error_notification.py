@@ -6,19 +6,14 @@ enqueue an llm_callback task to notify the user about the failure.
 """
 
 import asyncio
-import logging
 import uuid
 from collections.abc import Callable
 from typing import cast
-from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
-from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.storage.database import Database
 from family_assistant.storage.tasks import TaskPriority, tasks_table
 from family_assistant.storage.types import TaskDict
@@ -27,62 +22,12 @@ from family_assistant.task_worker import (
     handle_llm_callback,
     handle_script_execution,
 )
-from family_assistant.tools.catalog import (
-    AVAILABLE_FUNCTIONS as local_tool_implementations,
+from tests.functional.scripting.script_worker_helpers import (
+    make_note_writer_tools_provider,
+    make_processing_service,
 )
-from family_assistant.tools.infrastructure import (
-    CompositeToolsProvider,
-    LocalToolsProvider,
-)
-from family_assistant.tools.notes import NOTE_TOOLS_DEFINITION
 from tests.helpers import wait_for_condition, wait_for_tasks_to_complete
-from tests.mocks.mock_llm import LLMOutput, RuleBasedMockLLMClient
 from tests.mocks.recording_chat_interface import RecordingChatInterface
-
-logger = logging.getLogger(__name__)
-
-
-def _make_processing_service(
-    tools_provider: CompositeToolsProvider,
-    *,
-    service_id: str = "event_handler",
-    allow_wake_llm: bool = True,
-    processing_services_registry: dict[str, ProcessingService] | None = None,
-) -> ProcessingService:
-    return ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id=service_id,
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-            allow_wake_llm=allow_wake_llm,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
-        processing_services_registry=processing_services_registry,
-    )
-
-
-async def _make_tools_provider() -> CompositeToolsProvider:
-    local_provider = LocalToolsProvider(
-        definitions=NOTE_TOOLS_DEFINITION,
-        implementations={
-            "add_or_update_note": local_tool_implementations["add_or_update_note"],
-        },
-    )
-    provider = CompositeToolsProvider(providers=[local_provider])
-    await provider.get_tool_definitions()
-    return provider
-
 
 SENTINEL_TASK_TYPE = "test_queue_sentinel"
 
@@ -141,8 +86,8 @@ async def test_script_failure_notification_is_processable(
 ) -> None:
     """After max retries, a failed script_execution task enqueues an llm_callback notification
     that can be successfully processed by handle_llm_callback end-to-end."""
-    tools_provider = await _make_tools_provider()
-    processing_service = _make_processing_service(tools_provider)
+    tools_provider = await make_note_writer_tools_provider()
+    processing_service = make_processing_service(tools_provider)
     chat_interface = RecordingChatInterface()
 
     worker, new_task_event, shutdown_event = task_worker_manager(
@@ -218,8 +163,8 @@ async def test_notify_on_failure_false_suppresses_notification(
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
 ) -> None:
     """Setting notify_on_failure=False in config suppresses the notification."""
-    tools_provider = await _make_tools_provider()
-    processing_service = _make_processing_service(tools_provider)
+    tools_provider = await make_note_writer_tools_provider()
+    processing_service = make_processing_service(tools_provider)
 
     worker, new_task_event, shutdown_event = task_worker_manager(
         processing_service,
@@ -264,8 +209,8 @@ async def test_llm_callback_failure_does_not_trigger_notification(
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
 ) -> None:
     """An llm_callback task failure should NOT trigger error notification (loop prevention)."""
-    tools_provider = await _make_tools_provider()
-    processing_service = _make_processing_service(tools_provider)
+    tools_provider = await make_note_writer_tools_provider()
+    processing_service = make_processing_service(tools_provider)
 
     worker, new_task_event, shutdown_event = task_worker_manager(
         processing_service,
@@ -316,8 +261,8 @@ async def test_notification_contains_event_data(
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
 ) -> None:
     """Notification payload includes event data when available."""
-    tools_provider = await _make_tools_provider()
-    processing_service = _make_processing_service(tools_provider)
+    tools_provider = await make_note_writer_tools_provider()
+    processing_service = make_processing_service(tools_provider)
 
     worker, new_task_event, shutdown_event = task_worker_manager(
         processing_service,
@@ -372,13 +317,13 @@ async def test_confined_profile_failure_skips_llm_notification(
     """A failed script stamped with an allow_wake_llm=False profile must not wake
     any LLM: the error notification is an llm_callback and would otherwise run
     with the failed script/error/event data in its prompt."""
-    tools_provider = await _make_tools_provider()
-    ops_service = _make_processing_service(
+    tools_provider = await make_note_writer_tools_provider()
+    ops_service = make_processing_service(
         tools_provider,
         service_id="ops_automation",
         allow_wake_llm=False,
     )
-    default_service = _make_processing_service(
+    default_service = make_processing_service(
         tools_provider,
         service_id="default_assistant",
         processing_services_registry={"ops_automation": ops_service},
@@ -430,12 +375,12 @@ async def test_stamped_profile_carried_into_notification(
     """When the failed script's profile may wake the LLM, the notification is
     stamped with that profile so the woken turn keeps its tool policy and
     visibility confinement (never the worker's default trusted profile)."""
-    tools_provider = await _make_tools_provider()
-    creator_service = _make_processing_service(
+    tools_provider = await make_note_writer_tools_provider()
+    creator_service = make_processing_service(
         tools_provider,
         service_id="complex_tasks",
     )
-    default_service = _make_processing_service(
+    default_service = make_processing_service(
         tools_provider,
         service_id="default_assistant",
         processing_services_registry={"complex_tasks": creator_service},

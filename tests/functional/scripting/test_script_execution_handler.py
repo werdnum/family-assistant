@@ -11,10 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.events.processor import EventProcessor
-from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.security.note_provenance import NoteProvenanceStamp
 from family_assistant.storage.database import Database
 from family_assistant.storage.events import EventActionType, EventSourceType
@@ -30,11 +27,39 @@ from family_assistant.tools.infrastructure import (
 from family_assistant.tools.notes import NOTE_TOOLS_DEFINITION
 from family_assistant.tools.stored_scripts import save_script_tool
 from family_assistant.tools.types import ToolExecutionContext
+from tests.functional.scripting.script_worker_helpers import (
+    make_note_writer_tools_provider,
+    make_processing_service,
+)
 from tests.helpers import wait_for_tasks_to_complete
-from tests.mocks.mock_llm import LLMOutput, RuleBasedMockLLMClient
 from tests.mocks.recording_chat_interface import RecordingChatInterface
 
 logger = logging.getLogger(__name__)
+
+
+async def _start_script_event_worker(
+    db_engine: AsyncEngine,
+    task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
+    tools_provider: CompositeToolsProvider,
+) -> tuple[EventProcessor, asyncio.Event]:
+    """Start an event processor and a worker that runs the scripts it queues.
+
+    Create event listeners first: the processor loads them when it starts.
+    """
+    processor = EventProcessor(
+        sources={},
+        sample_interval_hours=1.0,
+        get_db_context_func=lambda: Database(db_engine),
+        timezone=ZoneInfo("Australia/Sydney"),
+    )
+    await processor.start()
+
+    worker, new_task_event, _ = task_worker_manager(
+        make_processing_service(tools_provider),
+        RecordingChatInterface(),
+    )
+    worker.register_task_handler("script_execution", handle_script_execution)
+    return processor, new_task_event
 
 
 @pytest.mark.asyncio
@@ -70,53 +95,9 @@ add_or_update_note(
     )
 
     # Step 2: Create minimal infrastructure
-    # Event processor with database access
-    processor = EventProcessor(
-        sources={},
-        sample_interval_hours=1.0,
-        get_db_context_func=lambda: Database(db_engine),
-        timezone=ZoneInfo("Australia/Sydney"),
+    processor, new_task_event = await _start_script_event_worker(
+        db_engine, task_worker_manager, await make_note_writer_tools_provider()
     )
-
-    await processor.start()
-
-    # Real tools provider with note tool
-    local_provider = LocalToolsProvider(
-        definitions=NOTE_TOOLS_DEFINITION,
-        implementations={
-            "add_or_update_note": local_tool_implementations["add_or_update_note"]
-        },
-    )
-    tools_provider = CompositeToolsProvider(providers=[local_provider])
-    await tools_provider.get_tool_definitions()
-
-    # Processing service for event_handler profile
-    processing_service = ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id="event_handler",
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
-    )
-
-    # Start task worker using the fixture
-    worker, new_task_event, shutdown_event = task_worker_manager(
-        processing_service,
-        RecordingChatInterface(),
-    )
-    worker.register_task_handler("script_execution", handle_script_execution)
 
     # Step 3: Process event that triggers the script
     await processor.process_event(
@@ -156,14 +137,7 @@ async def test_script_execution_by_stored_name(
     logger.info(f"\n--- Running Stored Script Execution Test ({test_run_id}) ---")
 
     # Set up tools provider for save_script_tool validation
-    save_local_provider = LocalToolsProvider(
-        definitions=NOTE_TOOLS_DEFINITION,
-        implementations={
-            "add_or_update_note": local_tool_implementations["add_or_update_note"]
-        },
-    )
-    save_tools_provider = CompositeToolsProvider(providers=[save_local_provider])
-    await save_tools_provider.get_tool_definitions()
+    save_tools_provider = await make_note_writer_tools_provider()
 
     # Step 1: Save a script via save_script_tool (declares 'event' in schema so
     # validation accepts the runtime global) and create automation referencing it by name
@@ -215,48 +189,9 @@ async def test_script_execution_by_stored_name(
     )
 
     # Step 2: Minimal infrastructure
-    processor = EventProcessor(
-        sources={},
-        sample_interval_hours=1.0,
-        get_db_context_func=lambda: Database(db_engine),
-        timezone=ZoneInfo("Australia/Sydney"),
+    processor, new_task_event = await _start_script_event_worker(
+        db_engine, task_worker_manager, await make_note_writer_tools_provider()
     )
-    await processor.start()
-
-    local_provider = LocalToolsProvider(
-        definitions=NOTE_TOOLS_DEFINITION,
-        implementations={
-            "add_or_update_note": local_tool_implementations["add_or_update_note"]
-        },
-    )
-    tools_provider = CompositeToolsProvider(providers=[local_provider])
-    await tools_provider.get_tool_definitions()
-
-    processing_service = ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id="event_handler",
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
-    )
-
-    worker, new_task_event, _shutdown_event = task_worker_manager(
-        processing_service,
-        RecordingChatInterface(),
-    )
-    worker.register_task_handler("script_execution", handle_script_execution)
 
     # Step 3: Trigger the event
     await processor.process_event(
@@ -307,50 +242,9 @@ async def test_script_with_syntax_error_creates_no_note(
     )
 
     # Step 2: Create infrastructure
-    processor = EventProcessor(
-        sources={},
-        sample_interval_hours=1.0,
-        get_db_context_func=lambda: Database(db_engine),
-        timezone=ZoneInfo("Australia/Sydney"),
+    processor, new_task_event = await _start_script_event_worker(
+        db_engine, task_worker_manager, await make_note_writer_tools_provider()
     )
-
-    await processor.start()
-
-    local_provider = LocalToolsProvider(
-        definitions=NOTE_TOOLS_DEFINITION,
-        implementations={
-            "add_or_update_note": local_tool_implementations["add_or_update_note"]
-        },
-    )
-    tools_provider = CompositeToolsProvider(providers=[local_provider])
-    await tools_provider.get_tool_definitions()
-
-    processing_service = ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id="event_handler",
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
-    )
-
-    # Start task worker using the fixture
-    worker, new_task_event, shutdown_event = task_worker_manager(
-        processing_service,
-        RecordingChatInterface(),
-    )
-    worker.register_task_handler("script_execution", handle_script_execution)
 
     # Step 3: Process event
     await processor.process_event(
@@ -364,8 +258,10 @@ async def test_script_with_syntax_error_creates_no_note(
 
     new_task_event.set()
 
-    # Expect the task to fail due to syntax error
-    with pytest.raises(RuntimeError, match="Task.*failed"):
+    # Match the parser's own error so an unrelated setup failure can't pass
+    with pytest.raises(
+        RuntimeError, match="Cannot parse script closure source: invalid syntax"
+    ):
         await wait_for_tasks_to_complete(db_engine, task_types={"script_execution"})
 
     # Step 4: Verify no notes were created
@@ -384,7 +280,7 @@ async def test_script_creates_multiple_notes(
     db_engine: AsyncEngine,
     task_worker_manager: Callable[..., tuple[TaskWorker, asyncio.Event, asyncio.Event]],
 ) -> None:
-    """Test that script can create multiple notes using different tools."""
+    """Test that a script can create two notes with separate writes."""
     test_run_id = uuid.uuid4()
     logger.info(f"\n--- Running Script Multi-Note Test ({test_run_id}) ---")
 
@@ -419,50 +315,9 @@ add_or_update_note(
     )
 
     # Step 2: Create infrastructure
-    processor = EventProcessor(
-        sources={},
-        sample_interval_hours=1.0,
-        get_db_context_func=lambda: Database(db_engine),
-        timezone=ZoneInfo("Australia/Sydney"),
+    processor, new_task_event = await _start_script_event_worker(
+        db_engine, task_worker_manager, await make_note_writer_tools_provider()
     )
-
-    await processor.start()
-
-    local_provider = LocalToolsProvider(
-        definitions=NOTE_TOOLS_DEFINITION,
-        implementations={
-            "add_or_update_note": local_tool_implementations["add_or_update_note"],
-        },
-    )
-    tools_provider = CompositeToolsProvider(providers=[local_provider])
-    await tools_provider.get_tool_definitions()
-
-    processing_service = ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id="event_handler",
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
-    )
-
-    # Start task worker using the fixture
-    worker, new_task_event, shutdown_event = task_worker_manager(
-        processing_service,
-        RecordingChatInterface(),
-    )
-    worker.register_task_handler("script_execution", handle_script_execution)
 
     # Step 3: Process event
     await processor.process_event(
@@ -556,15 +411,6 @@ add_or_update_note(
     )
 
     # Step 3: Create infrastructure with all note tools
-    processor = EventProcessor(
-        sources={},
-        sample_interval_hours=1.0,
-        get_db_context_func=lambda: Database(db_engine),
-        timezone=ZoneInfo("Australia/Sydney"),
-    )
-
-    await processor.start()
-
     local_provider = LocalToolsProvider(
         definitions=NOTE_TOOLS_DEFINITION,
         implementations={
@@ -576,31 +422,9 @@ add_or_update_note(
     tools_provider = CompositeToolsProvider(providers=[local_provider])
     await tools_provider.get_tool_definitions()
 
-    processing_service = ProcessingService(
-        llm_client=RuleBasedMockLLMClient(
-            rules=[], default_response=LLMOutput(content="N/A")
-        ),
-        tools_provider=tools_provider,
-        service_config=ProcessingServiceConfig(
-            id="event_handler",
-            prompts={"system_prompt": "Event handler"},
-            timezone=ZoneInfo("UTC"),
-            history_compact_at_tokens=0,
-            history_min_turns=0,
-            history_max_age_hours=1,
-            tools_config=ToolsConfig(),
-            delegation_security_level=DelegationSecurityLevel.BLOCKED,
-        ),
-        app_config=AppConfig(),
-        context_providers=[],
-        server_url=None,
+    processor, new_task_event = await _start_script_event_worker(
+        db_engine, task_worker_manager, tools_provider
     )
-
-    worker, new_task_event, shutdown_event = task_worker_manager(
-        processing_service,
-        RecordingChatInterface(),
-    )
-    worker.register_task_handler("script_execution", handle_script_execution)
 
     # Step 4: Process event that triggers the script
     await processor.process_event(
