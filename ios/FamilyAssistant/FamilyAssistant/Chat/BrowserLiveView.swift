@@ -7,9 +7,9 @@ import UIKit
 final class BrowserLiveViewController {
     private(set) var latestFrame: ChatBrowserViewFrame?
     private(set) var currentImage: UIImage?
-    private(set) var isLoadingImage = false
 
     private let fetchImageData: @MainActor (String) async throws -> Data
+    private var decodedFrameID: String?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration = 0
 
@@ -22,7 +22,7 @@ final class BrowserLiveViewController {
             reset()
             return
         }
-        if latestFrame?.frameID == frame.frameID, currentImage != nil {
+        if decodedFrameID == frame.frameID, currentImage != nil {
             latestFrame = frame
             return
         }
@@ -30,16 +30,11 @@ final class BrowserLiveViewController {
         loadTask?.cancel()
         loadGeneration += 1
         let generation = loadGeneration
+        let frameID = frame.frameID
         let path = frame.imageURL
-        isLoadingImage = true
 
         loadTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.loadGeneration == generation {
-                    self.isLoadingImage = false
-                }
-            }
             do {
                 let data = try await self.fetchImageData(path)
                 guard !Task.isCancelled, self.loadGeneration == generation else {
@@ -47,6 +42,7 @@ final class BrowserLiveViewController {
                 }
                 if let image = UIImage(data: data) {
                     self.currentImage = image
+                    self.decodedFrameID = frameID
                 }
             } catch {
                 // Best-effort live preview: keep displaying the previous frame.
@@ -60,7 +56,7 @@ final class BrowserLiveViewController {
         loadGeneration += 1
         latestFrame = nil
         currentImage = nil
-        isLoadingImage = false
+        decodedFrameID = nil
     }
 }
 
