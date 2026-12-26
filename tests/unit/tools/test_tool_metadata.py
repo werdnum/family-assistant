@@ -67,6 +67,9 @@ def test_local_tool_catalog_has_complete_metadata_coverage() -> None:
     assert ToolTag.STATE_PERSISTING in descriptor_map["add_or_update_note"].tags
     assert ToolTag.DELEGATION in descriptor_map["delegate_to_service"].tags
     assert ToolTag.CODE_EXECUTION in descriptor_map["execute_script"].tags
+    export_tags = descriptor_map["workspace_export_notes"].tags
+    assert ToolTag.READ_ONLY not in export_tags
+    assert export_tags == descriptor_map["workspace_write"].tags | {ToolTag.NOTES}
 
 
 def test_every_registered_tool_declares_output_trust() -> None:
