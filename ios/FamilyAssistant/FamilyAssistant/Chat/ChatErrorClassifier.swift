@@ -72,8 +72,7 @@ enum ChatOperation: String {
 }
 
 /// The inputs the classifier keys on. The error is optional so a clean EOF (the
-/// follow stream finishing without throwing) is expressible; `midTurn`
-/// disambiguates an expected post-`turn_ended` EOF from a suspicious mid-turn one.
+/// follow stream finishing without throwing) is expressible.
 struct ChatErrorContext {
     let operation: ChatOperation
     let error: Error?
@@ -81,10 +80,6 @@ struct ChatErrorContext {
     /// attachment op, pull-to-refresh, bootstrap). Advisory resync/push refreshes
     /// pass `false`.
     let userInitiated: Bool
-    /// A clean EOF landing mid-turn is suspicious (drop/resume territory); the same
-    /// EOF after `turn_ended` is the expected idle close. Only meaningful for the
-    /// clean-EOF (`error == nil`) case.
-    let midTurn: Bool
     /// The server's `Retry-After`, parsed by the caller when the response carried
     /// it. Only consulted for a 429 verdict.
     let retryAfter: TimeInterval?
@@ -93,13 +88,11 @@ struct ChatErrorContext {
         operation: ChatOperation,
         error: Error?,
         userInitiated: Bool,
-        midTurn: Bool = false,
         retryAfter: TimeInterval? = nil
     ) {
         self.operation = operation
         self.error = error
         self.userInitiated = userInitiated
-        self.midTurn = midTurn
         self.retryAfter = retryAfter
     }
 }
@@ -173,11 +166,10 @@ enum ChatErrorClassifier {
             return classifyStatus(statusCode, context: context)
         }
 
-        // A clean EOF (the follow stream closed without throwing). Expected after a
-        // turn ends (idle proxy / server shutdown) — silent; suspicious mid-turn —
-        // hand to the drop/resume machinery, which is silent to the user too.
+        // A clean EOF (the follow stream closed without throwing) is silent to the
+        // user; stream drop/resume handles any mid-turn recovery separately.
         if context.error == nil {
-            return context.operation.isAdvisoryRead ? advisorySurface(context) : .silent
+            return .silent
         }
 
         // Transport errors (URLError timeouts, connection loss) and everything else
@@ -220,14 +212,6 @@ enum ChatErrorClassifier {
     }
 
     // MARK: - Defaults
-
-    private static func advisorySurface(_ context: ChatErrorContext) -> ChatErrorSurface {
-        // A single advisory failure is silent; the caller's consecutive-failure
-        // counter promotes it to `degradedHealth` once the threshold is crossed.
-        // The classifier states the ceiling (never modal); the caller supplies the
-        // count, so the classifier stays pure.
-        .silent
-    }
 
     private static func defaultSurface(_ context: ChatErrorContext) -> ChatErrorSurface {
         if context.operation.isAdvisoryRead {

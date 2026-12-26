@@ -15,7 +15,6 @@ final class ChatErrorClassifierTests: XCTestCase {
         _ operation: ChatOperation,
         _ error: Error?,
         userInitiated: Bool = false,
-        midTurn: Bool = false,
         retryAfter: TimeInterval? = nil
     ) -> ChatErrorSurface {
         ChatErrorClassifier.classify(
@@ -23,7 +22,6 @@ final class ChatErrorClassifierTests: XCTestCase {
                 operation: operation,
                 error: error,
                 userInitiated: userInitiated,
-                midTurn: midTurn,
                 retryAfter: retryAfter
             )
         )
@@ -189,13 +187,8 @@ final class ChatErrorClassifierTests: XCTestCase {
 
     // MARK: - Clean EOF
 
-    func testCleanEOFPostTurnIsSilentForAdvisoryMerge() {
-        XCTAssertEqual(classify(.messagesMerge, nil, midTurn: false), .silent)
-    }
-
-    func testCleanEOFMidTurnAdvisoryStaysSilent() {
-        // The drop/resume machinery handles mid-turn EOF; it is silent to the user.
-        XCTAssertEqual(classify(.messagesMerge, nil, midTurn: true), .silent)
+    func testCleanEOFIsSilentForAdvisoryMerge() {
+        XCTAssertEqual(classify(.messagesMerge, nil), .silent)
     }
 
     func testCleanEOFOnUserActionIsSilent() {
