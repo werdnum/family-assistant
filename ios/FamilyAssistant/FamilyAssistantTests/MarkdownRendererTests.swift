@@ -1,43 +1,16 @@
-import Markdown
 import XCTest
 
 @testable import FamilyAssistant
 
 final class MarkdownRendererTests: XCTestCase {
-    func testSwiftMarkdownParsesLinksCodeListsAndTables() throws {
-        let markdown = """
-        # Heading
-
-        See [docs](https://example.test).
-
-        - one
-        - `two`
-
-        ```swift
-        let value = 1
-        ```
-
-        | Name | Value |
-        | --- | --- |
-        | A | B |
-        """
-
-        let document = Document(parsing: markdown)
-        let debug = document.debugDescription()
-
-        XCTAssertTrue(debug.contains("Heading"))
-        XCTAssertTrue(debug.contains("Link"))
-        XCTAssertTrue(debug.contains("InlineCode"))
-        XCTAssertTrue(debug.contains("CodeBlock"))
-        XCTAssertTrue(debug.contains("Table"))
-    }
-
-    func testMalformedMarkdownFallsBackToAttributedStringText() throws {
+    func testMalformedMarkdownKeepsVisibleTextThroughAppPath() {
         let markdown = "[unterminated link"
+        let text = visibleText(from: MarkdownRenderBudget.renderPlan(for: markdown, pages: 1))
 
-        XCTAssertNoThrow(Document(parsing: markdown))
-        let attributed = try AttributedString(markdown: markdown)
-        XCTAssertTrue(String(attributed.characters).contains("unterminated link"))
+        XCTAssertTrue(
+            text.contains("unterminated link"),
+            "Expected malformed markdown text to remain visible, got: \(text)"
+        )
     }
 
     func testNativeRendererProducesBlockNodes() throws {
@@ -47,7 +20,7 @@ final class MarkdownRendererTests: XCTestCase {
         See [docs](https://example.test) and `code`.
 
         - one
-        - two
+        - `two`
 
         ```swift
         let value = 1
@@ -66,7 +39,7 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(blocks.contains(.paragraph("See [docs](https://example.test) and `code`.")))
         XCTAssertTrue(blocks.contains(.unorderedList([
             NativeMarkdownListItem(checkbox: nil, blocks: [.paragraph("one")]),
-            NativeMarkdownListItem(checkbox: nil, blocks: [.paragraph("two")]),
+            NativeMarkdownListItem(checkbox: nil, blocks: [.paragraph("`two`")]),
         ])))
         XCTAssertTrue(blocks.contains(.codeBlock(language: "swift", code: "let value = 1")), "\(blocks)")
         XCTAssertTrue(blocks.contains(.table(header: ["Name", "Value"], rows: [["A", "B"]])), "\(blocks)")
@@ -96,6 +69,17 @@ final class MarkdownRendererTests: XCTestCase {
         )
 
         XCTAssertEqual(String(attributed.characters), "See docs and code.")
+
+        let linkRuns = attributed.runs.filter { $0.link != nil }
+        XCTAssertEqual(linkRuns.count, 1)
+        let linkRun = try XCTUnwrap(linkRuns.first)
+        XCTAssertEqual(String(attributed[linkRun.range].characters), "docs")
+        XCTAssertEqual(linkRun.link, URL(string: "https://example.test"))
+
+        let codeRuns = attributed.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }
+        XCTAssertEqual(codeRuns.count, 1)
+        let codeRun = try XCTUnwrap(codeRuns.first)
+        XCTAssertEqual(String(attributed[codeRun.range].characters), "code")
     }
 
     func testBlockParsingIsStableAcrossRepeatedCalls() throws {
@@ -135,5 +119,42 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(containsMarkdownSyntax("- bullet\n- list"))
         XCTAssertTrue(containsMarkdownSyntax("1. first\n2. second"))
         XCTAssertTrue(containsMarkdownSyntax("  - indented bullet"))
+    }
+
+    private func visibleText(from plan: MarkdownRenderBudget.RenderPlan) -> String {
+        switch plan {
+        case let .plain(text, _):
+            return text
+        case let .markdown(blocks, _, _):
+            return blocks.map(visibleText(from:)).joined(separator: "\n")
+        }
+    }
+
+    private func visibleText(from block: NativeMarkdownBlock) -> String {
+        switch block {
+        case let .paragraph(markdown), let .fallback(markdown):
+            return inlineVisibleText(from: markdown)
+        case let .heading(_, text):
+            return text
+        case let .codeBlock(_, code):
+            return code
+        case let .unorderedList(items), let .orderedList(_, items):
+            return items.map { $0.blocks.map(visibleText(from:)).joined(separator: "\n") }.joined(separator: "\n")
+        case let .blockQuote(blocks):
+            return blocks.map(visibleText(from:)).joined(separator: "\n")
+        case let .table(header, rows):
+            let headerText = header.map(inlineVisibleText(from:)).joined(separator: " ")
+            let rowsText = rows.map { $0.map(inlineVisibleText(from:)).joined(separator: " ") }.joined(separator: "\n")
+            return [headerText, rowsText].filter { !$0.isEmpty }.joined(separator: "\n")
+        case .thematicBreak:
+            return ""
+        }
+    }
+
+    private func inlineVisibleText(from markdown: String) -> String {
+        if let attributed = NativeMarkdownRenderer.inlineAttributedString(from: markdown) {
+            return String(attributed.characters)
+        }
+        return markdown
     }
 }
