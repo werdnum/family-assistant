@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.scripting.errors import ScriptExecutionError
 from family_assistant.scripting.monty_engine import MontyEngine
-from family_assistant.storage.database import Database
 from family_assistant.tools.infrastructure import (
     CompositeToolsProvider,
     LocalToolsProvider,
@@ -22,7 +21,11 @@ class MockToolsProvider:
     """Mock tools provider for testing."""
 
     async def get_tool_definitions(self) -> list[ToolDefinition]:
-        """Return mock tool definitions."""
+        """Return mock tool definitions (the mock has nothing to translate)."""
+        return self.get_raw_tool_definitions()
+
+    def get_raw_tool_definitions(self) -> list[ToolDefinition]:
+        """Return mock tool definitions, built afresh on each call."""
         return [
             {
                 "type": "function",
@@ -82,81 +85,15 @@ class MockToolsProvider:
         else:
             raise ValueError(f"Unknown tool: {name}")
 
-    # ast-grep-ignore: no-dict-any - tool definitions match external OpenAI JSON schema
-    def get_raw_tool_definitions(self) -> list[dict[str, Any]]:
-        """Return raw tool definitions (same as translated for mock)."""
-        # For the mock, raw and translated definitions are the same
-        # Return the definitions synchronously to avoid event loop issues
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "echo",
-                    "description": "Echo back the input message",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "message": {
-                                "type": "string",
-                                "description": "Message to echo",
-                            }
-                        },
-                        "required": ["message"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "add_numbers",
-                    "description": "Add two numbers together",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "a": {
-                                "type": "number",
-                                "description": "First number",
-                            },
-                            "b": {
-                                "type": "number",
-                                "description": "Second number",
-                            },
-                        },
-                        "required": ["a", "b"],
-                    },
-                },
-            },
-        ]
-
     async def close(self) -> None:
         """No cleanup needed for mock."""
 
 
 @pytest.mark.asyncio
-async def test_tools_api_list(db_engine: AsyncEngine) -> None:
+async def test_tools_api_list(tool_context: ToolExecutionContext) -> None:
     """Test listing tools from script."""
-    # Create mock tools provider
     tools_provider = MockToolsProvider()
 
-    # Create execution context
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-    # Create engine
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
     )
@@ -168,34 +105,16 @@ tool_names = [tool["name"] for tool in tools_list]
 tool_names
 """
 
-    # Execute script
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
 
     # Verify we got the expected tools
     assert result == ["echo", "add_numbers"]
 
 
 @pytest.mark.asyncio
-async def test_tools_api_get(db_engine: AsyncEngine) -> None:
+async def test_tools_api_get(tool_context: ToolExecutionContext) -> None:
     """Test getting a specific tool from script."""
     tools_provider = MockToolsProvider()
-
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
 
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
@@ -207,7 +126,7 @@ echo_tool = tools_get("echo")
 echo_tool["name"] if echo_tool else None
 """
 
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
     assert result == "echo"
 
     # Test getting non-existent tool
@@ -216,31 +135,14 @@ fake_tool = tools_get("nonexistent")
 fake_tool
 """
 
-    result2 = await engine.evaluate_async(script2, execution_context=context)
+    result2 = await engine.evaluate_async(script2, execution_context=tool_context)
     assert result2 is None
 
 
 @pytest.mark.asyncio
-async def test_tools_api_execute(db_engine: AsyncEngine) -> None:
+async def test_tools_api_execute(tool_context: ToolExecutionContext) -> None:
     """Test executing tools from script."""
     tools_provider = MockToolsProvider()
-
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
 
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
@@ -252,7 +154,7 @@ result = tools_execute("echo", message="Hello, Script!")
 result
 """
 
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
     assert result == "Echo: Hello, Script!"
 
     # Test executing add_numbers tool
@@ -261,31 +163,14 @@ result = tools_execute("add_numbers", a=5, b=3)
 result
 """
 
-    result2 = await engine.evaluate_async(script2, execution_context=context)
+    result2 = await engine.evaluate_async(script2, execution_context=tool_context)
     assert result2 == "Result: 8"
 
 
 @pytest.mark.asyncio
-async def test_tools_api_execute_json(db_engine: AsyncEngine) -> None:
+async def test_tools_api_execute_json(tool_context: ToolExecutionContext) -> None:
     """Test executing tools with JSON arguments from script."""
     tools_provider = MockToolsProvider()
-
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
 
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
@@ -298,7 +183,7 @@ result = tools_execute_json("echo", args_json)
 result
 """
 
-    result = await engine.evaluate_async(script, execution_context=context)
+    result = await engine.evaluate_async(script, execution_context=tool_context)
     assert result == "Echo: JSON test"
 
 
@@ -319,7 +204,7 @@ async def _echo(message: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_tools_api_invalid_tool(db_engine: AsyncEngine) -> None:
+async def test_tools_api_invalid_tool(tool_context: ToolExecutionContext) -> None:
     """Test that executing a tool no provider registers fails the script."""
     echo_definition: ToolDefinition = {
         "type": "function",
@@ -341,23 +226,6 @@ async def test_tools_api_invalid_tool(db_engine: AsyncEngine) -> None:
         ]
     )
 
-    db = Database(engine=db_engine)
-    context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-123",
-        user_name="Test User",
-        turn_id="turn-1",
-        db_context=db,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
     engine = MontyEngine(
         tools_provider=tools_provider, default_timezone=ZoneInfo("Australia/Sydney")
     )
@@ -367,4 +235,4 @@ tools_execute("nonexistent", arg="value")
 """
 
     with pytest.raises(ScriptExecutionError, match="Tool 'nonexistent' not found"):
-        await engine.evaluate_async(script, execution_context=context)
+        await engine.evaluate_async(script, execution_context=tool_context)
