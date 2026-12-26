@@ -7,7 +7,6 @@ import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
 import pytest
 from aiohttp import web
@@ -16,26 +15,14 @@ from homeassistant_api.models.states import State
 from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import ToolCallFunction, ToolCallItem
 from family_assistant.plugins.home_assistant.instance import HomeAssistantInstance
 from family_assistant.plugins.home_assistant.tools import detect_image_mime_type
 from family_assistant.plugins.runtime import ProfilePlugins
-from family_assistant.processing import (
-    ProcessingService,
-    ProcessingServiceConfig,
-)
 from family_assistant.storage.database import Database
-from family_assistant.tools.catalog import (
-    AVAILABLE_FUNCTIONS as local_tool_implementations,
+from tests.functional.home_assistant.helpers import (
+    create_home_assistant_processing_service,
 )
-from family_assistant.tools.catalog import TOOLS_DEFINITION as local_tools_definition
-from family_assistant.tools.infrastructure import (
-    CompositeToolsProvider,
-    LocalToolsProvider,
-)
-from family_assistant.tools.mcp import MCPToolsProvider
 from tests.mocks.home_assistant_client import (
     HA_TEST_TOKEN,
     SpeccedHomeAssistant,
@@ -56,7 +43,6 @@ if TYPE_CHECKING:
 
 TEST_CHAT_ID = "ha_camera_test_123"
 TEST_USER_NAME = "HACameraTestUser"
-TEST_TIMEZONE_STR = "UTC"
 
 
 def create_test_image(format_name: str, size: tuple[int, int] = (10, 10)) -> bytes:
@@ -138,54 +124,6 @@ def camera_state(entity_id: str, friendly_name: str | None) -> State:
     )
 
 
-async def create_processing_service_for_camera_tests(
-    llm_client: "LLMInterface", profile_id: str
-) -> ProcessingService:
-    """Helper function to create a ProcessingService for camera snapshot tests."""
-    dummy_prompts = {"system_prompt": "You are a helpful assistant."}
-
-    enabled_tools = ["get_camera_snapshot"]
-    filtered_definitions = [
-        tool
-        for tool in local_tools_definition
-        if tool.get("function", {}).get("name") in enabled_tools
-    ]
-    filtered_implementations = {
-        name: impl
-        for name, impl in local_tool_implementations.items()
-        if name in enabled_tools
-    }
-
-    local_provider = LocalToolsProvider(
-        definitions=filtered_definitions,
-        implementations=filtered_implementations,
-    )
-    mcp_provider = MCPToolsProvider(mcp_server_configs={})
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mcp_provider]
-    )
-    await composite_provider.get_tool_definitions()
-
-    service_config = ProcessingServiceConfig(
-        id=profile_id,
-        prompts=dummy_prompts,
-        timezone=ZoneInfo(TEST_TIMEZONE_STR),
-        history_compact_at_tokens=100_000,
-        history_max_age_hours=24,
-        tools_config=ToolsConfig(),
-        delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,
-    )
-
-    return ProcessingService(
-        llm_client=llm_client,
-        tools_provider=composite_provider,
-        context_providers=[],
-        service_config=service_config,
-        server_url=None,
-        app_config=AppConfig(),
-    )
-
-
 @pytest.mark.asyncio
 async def test_get_camera_snapshot_success(
     db_engine: AsyncEngine,
@@ -248,7 +186,7 @@ async def test_get_camera_snapshot_success(
         # CRITICAL: Check that the LLM receives the actual image attachment data
         # The tool message should have _attachments with the image content
         attachments = last_message.transient_attachments
-        if not attachments or len(attachments) == 0:
+        if not attachments:
             return False
 
         # Verify the first attachment has the expected structure and image data
@@ -271,8 +209,8 @@ async def test_get_camera_snapshot_success(
     )
 
     # --- Setup ProcessingService ---
-    processing_service = await create_processing_service_for_camera_tests(
-        llm_client, "test_ha_camera_profile"
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_camera_profile", "get_camera_snapshot"
     )
 
     # --- Simulate User Interaction ---
@@ -383,8 +321,8 @@ async def test_get_camera_snapshot_list_cameras(
     )
 
     # --- Setup ProcessingService ---
-    processing_service = await create_processing_service_for_camera_tests(
-        llm_client, "test_ha_list_cameras_profile"
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_list_cameras_profile", "get_camera_snapshot"
     )
 
     processing_service.plugins = ProfilePlugins((
@@ -407,7 +345,6 @@ async def test_get_camera_snapshot_list_cameras(
     error = result.error_traceback
 
     assert error is None, f"Error during interaction: {error}"
-    assert final_reply, "No reply received"
     assert "camera.front_door" in final_reply, "Front door camera not in reply"
     assert "camera.backyard" in final_reply, "Backyard camera not in reply"
     assert "camera.driveway" in final_reply, "Driveway camera not in reply"
@@ -470,8 +407,8 @@ async def test_get_camera_snapshot_no_client(
     )
 
     # --- Setup ProcessingService without HA client ---
-    processing_service = await create_processing_service_for_camera_tests(
-        llm_client, "test_ha_camera_no_client_profile"
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_camera_no_client_profile", "get_camera_snapshot"
     )
 
     # No plugins set, so no Home Assistant instance
@@ -553,8 +490,8 @@ async def test_get_camera_snapshot_api_error(
     )
 
     # --- Setup ProcessingService ---
-    processing_service = await create_processing_service_for_camera_tests(
-        llm_client, "test_ha_camera_api_error_profile"
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_camera_api_error_profile", "get_camera_snapshot"
     )
 
     # --- Simulate User Interaction ---
