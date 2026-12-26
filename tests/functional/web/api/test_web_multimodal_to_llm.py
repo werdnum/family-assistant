@@ -1,8 +1,8 @@
 """
 Functional tests verifying Web UI attachments are passed to LLM.
 
-Tests use real AttachmentRegistry and ProcessingService, mocking only
-the LLM responses via RuleBasedMockLLMClient.
+Tests use real AttachmentRegistry and ProcessingService, faking only the LLM,
+and check the message RuleBasedMockLLMClient recorded.
 
 These tests verify that video, audio, and document attachments sent via the
 web chat API are correctly passed to the LLM, not just images.
@@ -10,10 +10,8 @@ web chat API are correctly passed to the LLM, not just images.
 
 import base64
 import io
-import json
 import tempfile
 from collections.abc import AsyncGenerator, Generator
-from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -29,8 +27,6 @@ from family_assistant.context_providers import (
     NotesContextProvider,
 )
 from family_assistant.delegation_security import DelegationSecurityLevel
-from family_assistant.llm import LLMOutput
-from family_assistant.llm.messages import ImageUrlContentPart
 from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.services.attachment_registry import AttachmentRegistry
 from family_assistant.storage import init_db
@@ -53,123 +49,33 @@ from family_assistant.tools.policy import (
 from family_assistant.web.app_creator import app as actual_app
 from family_assistant.web.web_chat_interface import WebChatInterface
 from tests.functional.web.conftest import run_chat_turn_stream
-from tests.mocks.mock_llm import MatcherArgs, RuleBasedMockLLMClient
-
-if TYPE_CHECKING:
-    import httpx
-
-
-# ============================================================================
-# Helper: Content Part Matchers
-# ============================================================================
-
-
-def has_media_content_part(args: MatcherArgs, mime_prefix: str) -> bool:
-    """Check if LLM messages contain a media content part with given MIME prefix."""
-    messages = args.get("messages", [])
-    for msg in messages:
-        content = getattr(msg, "content", None)
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, ImageUrlContentPart):
-                    url = part.image_url.get("url", "")
-                    # Data URI format: data:video/mp4;base64,...
-                    if url.startswith(f"data:{mime_prefix}"):
-                        return True
-    return False
-
-
-def has_image_content(args: MatcherArgs) -> bool:
-    """Check if LLM messages contain image content."""
-    return has_media_content_part(args, "image/")
-
-
-def has_video_content(args: MatcherArgs) -> bool:
-    """Check if LLM messages contain video content."""
-    return has_media_content_part(args, "video/")
-
-
-def has_audio_content(args: MatcherArgs) -> bool:
-    """Check if LLM messages contain audio content."""
-    return has_media_content_part(args, "audio/")
-
-
-def has_pdf_content(args: MatcherArgs) -> bool:
-    """Check if LLM messages contain PDF content."""
-    return has_media_content_part(args, "application/pdf")
-
+from tests.mocks.mock_llm import (
+    RuleBasedMockLLMClient,
+    get_message_media,
+    get_message_role,
+)
 
 # ============================================================================
-# Helper: Create Test Files
+# Synthetic media
 # ============================================================================
 
 
-def create_test_image_base64(
-    width: int = 100, height: int = 100, color: str = "blue"
-) -> str:
-    """Create a test image and return as base64 data URL."""
-    img = Image.new("RGB", (width, height), color=color)
+def _png_bytes() -> bytes:
     buffer = io.BytesIO()
-    img.save(buffer, format="PNG")
-    image_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
-    return f"data:image/png;base64,{image_data}"
+    Image.new("RGB", (100, 100), color="blue").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
-def create_test_video_base64() -> str:
-    """Create minimal MP4 bytes and return as base64 data URL."""
-    # Minimal ftyp box for MP4
-    video_bytes = (
-        b"\x00\x00\x00\x1c"  # box size (28 bytes)
-        b"ftyp"  # box type
-        b"mp42"  # major brand
-        b"\x00\x00\x00\x00"  # minor version
-        b"mp42"  # compatible brand 1
-        b"isom"  # compatible brand 2
-        b"\x00" * 100  # padding
-    )
-    video_data = base64.b64encode(video_bytes).decode("utf-8")
-    return f"data:video/mp4;base64,{video_data}"
-
-
-def create_test_audio_base64() -> str:
-    """Create minimal audio bytes and return as base64 data URL."""
-    # Fake MP3 with ID3 header
-    audio_bytes = b"ID3" + b"\x00" * 100
-    audio_data = base64.b64encode(audio_bytes).decode("utf-8")
-    return f"data:audio/mpeg;base64,{audio_data}"
-
-
-def create_test_pdf_base64() -> str:
-    """Create minimal PDF and return as base64 data URL."""
-    pdf_bytes = b"%PDF-1.4\n%test PDF content\n%%EOF"
-    pdf_data = base64.b64encode(pdf_bytes).decode("utf-8")
-    return f"data:application/pdf;base64,{pdf_data}"
-
-
-async def parse_streaming_response(
-    response: "httpx.Response",
-) -> tuple[str, list[dict]]:
-    """Parse SSE streaming response and return (text_content, events)."""
-    text_content = ""
-    events = []
-    content = response.content.decode("utf-8")
-
-    current_event_type = None
-    for line in content.strip().split("\n"):
-        if line.startswith("event:"):
-            current_event_type = line.split(":", 1)[1].strip()
-        elif line.startswith("data:") and current_event_type:
-            data_str = line.split(":", 1)[1].strip()
-            if data_str:
-                try:
-                    data = json.loads(data_str)
-                    events.append({"type": current_event_type, "data": data})
-                    if "content" in data:
-                        text_content += data["content"]
-                except json.JSONDecodeError:
-                    pass
-
-    return text_content, events
+MP4_BYTES = (
+    b"\x00\x00\x00\x18"  # box size (24 bytes)
+    b"ftyp"  # box type
+    b"mp42"  # major brand
+    b"\x00\x00\x00\x00"  # minor version
+    b"mp42"  # compatible brand 1
+    b"isom"  # compatible brand 2
+) + b"\x00" * 100  # padding
+MP3_BYTES = b"ID3" + b"\x00" * 100  # fake MP3 with ID3 header
+PDF_BYTES = b"%PDF-1.4\n%test PDF content\n%%EOF"
 
 
 # ============================================================================
@@ -323,156 +229,44 @@ async def test_client(app_fixture: FastAPI) -> AsyncGenerator[AsyncClient]:
         yield client
 
 
-# ============================================================================
-# Test Classes
-# ============================================================================
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attachment_type", "mime_type", "filename", "media_bytes"),
+    [
+        pytest.param("image", "image/png", "test_image.png", _png_bytes(), id="image"),
+        pytest.param("video", "video/mp4", "test_video.mp4", MP4_BYTES, id="video"),
+        pytest.param("audio", "audio/mpeg", "song.mp3", MP3_BYTES, id="audio"),
+        pytest.param("document", "application/pdf", "report.pdf", PDF_BYTES, id="pdf"),
+    ],
+)
+async def test_upload_passed_to_llm(
+    test_client: AsyncClient,
+    mock_llm_client: RuleBasedMockLLMClient,
+    attachment_type: str,
+    mime_type: str,
+    filename: str,
+    media_bytes: bytes,
+) -> None:
+    """Media uploaded via the web chat API should be in the LLM's user message."""
+    encoded = base64.b64encode(media_bytes).decode("ascii")
 
+    response = await run_chat_turn_stream(
+        test_client,
+        {
+            "prompt": "What is in this file?",
+            "attachments": [
+                {
+                    "type": attachment_type,
+                    "content": f"data:{mime_type};base64,{encoded}",
+                    "name": filename,
+                }
+            ],
+        },
+    )
 
-class TestWebImageUpload:
-    """Test image uploads via web API."""
-
-    @pytest.mark.asyncio
-    async def test_image_upload_passed_to_llm(
-        self, test_client: AsyncClient, mock_llm_client: RuleBasedMockLLMClient
-    ) -> None:
-        """Image uploaded via /api/chat should be in LLM content."""
-        image_seen = {"value": False}
-
-        def image_matcher(args: MatcherArgs) -> bool:
-            if has_image_content(args):
-                image_seen["value"] = True
-                return True
-            return False
-
-        mock_llm_client.rules = [
-            (image_matcher, LLMOutput(content="I can see the image you uploaded!")),
-        ]
-        mock_llm_client.default_response = LLMOutput(content="No image found")
-
-        image_url = create_test_image_base64()
-
-        response = await run_chat_turn_stream(
-            test_client,
-            {
-                "prompt": "What do you see in this image?",
-                "attachments": [
-                    {"type": "image", "content": image_url, "name": "test_image.png"}
-                ],
-            },
-        )
-
-        assert response.status_code == 200
-        assert image_seen["value"], "LLM should have received image content part"
-
-
-class TestWebVideoUpload:
-    """Test video uploads via web API."""
-
-    @pytest.mark.asyncio
-    async def test_video_upload_passed_to_llm(
-        self, test_client: AsyncClient, mock_llm_client: RuleBasedMockLLMClient
-    ) -> None:
-        """Video uploaded via web should be in LLM content."""
-        video_seen = {"value": False}
-
-        def video_matcher(args: MatcherArgs) -> bool:
-            if has_video_content(args):
-                video_seen["value"] = True
-                return True
-            return False
-
-        mock_llm_client.rules = [
-            (video_matcher, LLMOutput(content="I can analyze your video!")),
-        ]
-        mock_llm_client.default_response = LLMOutput(content="No video found")
-
-        video_url = create_test_video_base64()
-
-        response = await run_chat_turn_stream(
-            test_client,
-            {
-                "prompt": "What's happening in this video?",
-                "attachments": [
-                    {"type": "video", "content": video_url, "name": "test_video.mp4"}
-                ],
-            },
-        )
-
-        assert response.status_code == 200
-        # This will FAIL initially - videos aren't processed
-        assert video_seen["value"], "LLM should have received video content part"
-
-
-class TestWebAudioUpload:
-    """Test audio uploads via web API."""
-
-    @pytest.mark.asyncio
-    async def test_audio_upload_passed_to_llm(
-        self, test_client: AsyncClient, mock_llm_client: RuleBasedMockLLMClient
-    ) -> None:
-        """Audio uploaded via web should be in LLM content."""
-        audio_seen = {"value": False}
-
-        def audio_matcher(args: MatcherArgs) -> bool:
-            if has_audio_content(args):
-                audio_seen["value"] = True
-                return True
-            return False
-
-        mock_llm_client.rules = [
-            (audio_matcher, LLMOutput(content="I can hear your audio!")),
-        ]
-        mock_llm_client.default_response = LLMOutput(content="No audio found")
-
-        audio_url = create_test_audio_base64()
-
-        response = await run_chat_turn_stream(
-            test_client,
-            {
-                "prompt": "What song is playing?",
-                "attachments": [
-                    {"type": "audio", "content": audio_url, "name": "song.mp3"}
-                ],
-            },
-        )
-
-        assert response.status_code == 200
-        # This will FAIL initially - audio isn't processed
-        assert audio_seen["value"], "LLM should have received audio content part"
-
-
-class TestWebDocumentUpload:
-    """Test document uploads via web API."""
-
-    @pytest.mark.asyncio
-    async def test_pdf_upload_passed_to_llm(
-        self, test_client: AsyncClient, mock_llm_client: RuleBasedMockLLMClient
-    ) -> None:
-        """PDF uploaded via web should be in LLM content."""
-        pdf_seen = {"value": False}
-
-        def pdf_matcher(args: MatcherArgs) -> bool:
-            if has_pdf_content(args):
-                pdf_seen["value"] = True
-                return True
-            return False
-
-        mock_llm_client.rules = [
-            (pdf_matcher, LLMOutput(content="I can read your PDF!")),
-        ]
-        mock_llm_client.default_response = LLMOutput(content="No PDF found")
-
-        pdf_url = create_test_pdf_base64()
-
-        response = await run_chat_turn_stream(
-            test_client,
-            {
-                "prompt": "Summarize this document",
-                "attachments": [
-                    {"type": "document", "content": pdf_url, "name": "report.pdf"}
-                ],
-            },
-        )
-
-        assert response.status_code == 200
-        assert pdf_seen["value"], "LLM should have received PDF content part"
+    assert response.status_code == 200
+    [call] = mock_llm_client.get_calls()
+    user_message = next(
+        msg for msg in call["kwargs"]["messages"] if get_message_role(msg) == "user"
+    )
+    assert get_message_media(user_message, mime_type) == [media_bytes]
