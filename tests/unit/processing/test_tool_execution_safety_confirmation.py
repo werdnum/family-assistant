@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -36,6 +36,7 @@ from family_assistant.utils.clock import SystemClock
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
 
+    from family_assistant.interfaces import ChatInterface
     from family_assistant.skills.registry import NoteRegistry
     from family_assistant.tools.types import ToolExecutionContext
 
@@ -43,6 +44,53 @@ if TYPE_CHECKING:
 @pytest.fixture
 def db_context(db_engine: AsyncEngine) -> Database:
     return Database(engine=db_engine)
+
+
+class ExecutionFields(TypedDict):
+    """The ``ToolExecutor.execute`` arguments no test here varies."""
+
+    interface_type: str
+    conversation_id: str
+    user_name: str
+    turn_id: str
+    db_context: Database
+    chat_interface: ChatInterface | None
+
+
+@pytest.fixture
+def execution_fields(db_context: Database) -> ExecutionFields:
+    return {
+        "interface_type": "test",
+        "conversation_id": "conv_123",
+        "user_name": "testuser",
+        "turn_id": "turn_1",
+        "db_context": db_context,
+        "chat_interface": None,
+    }
+
+
+def gated_click(
+    *,
+    explanation: str,
+    decision: str | None = "require_confirmation",
+    name: str = "click",
+    **arguments: int | str,
+) -> ToolCallItem:
+    """A click carrying a safety decision, with exactly the arguments given."""
+    return ToolCallItem(
+        id="call_123",
+        type="function",
+        function=ToolCallFunction(
+            name=name,
+            arguments={
+                **arguments,
+                "safety_decision": {
+                    "decision": decision,
+                    "explanation": explanation,
+                },
+            },
+        ),
+    )
 
 
 class MinimalToolsProvider:
@@ -154,7 +202,9 @@ class StubConfirmationCallback:
 
 
 @pytest.mark.asyncio
-async def test_safety_decision_stripped_before_execution(db_context: Database) -> None:
+async def test_safety_decision_stripped_before_execution(
+    execution_fields: ExecutionFields,
+) -> None:
     """Test that safety_decision is always popped from arguments."""
     provider = MinimalToolsProvider()
     executor = make_tool_executor(provider)
@@ -173,12 +223,7 @@ async def test_safety_decision_stripped_before_execution(db_context: Database) -
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=None,
     )
 
@@ -189,7 +234,7 @@ async def test_safety_decision_stripped_before_execution(db_context: Database) -
 
 @pytest.mark.asyncio
 async def test_safety_decision_require_confirmation_approved(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """Test tool execution when safety confirmation is approved."""
     provider = MinimalToolsProvider(result=ToolResult(data={"status": "done"}))
@@ -197,31 +242,16 @@ async def test_safety_decision_require_confirmation_approved(
 
     callback = StubConfirmationCallback(outcome=ConfirmationOutcome(kind="approved"))
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "y": 200,
-                "intent": "click button",
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "Clicking confirm payment button",
-                },
-            },
-        ),
+    tool_call = gated_click(
+        x=100,
+        y=200,
+        intent="click button",
+        explanation="Clicking confirm payment button",
     )
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -242,7 +272,7 @@ async def test_safety_decision_require_confirmation_approved(
 
 @pytest.mark.asyncio
 async def test_safety_decision_require_confirmation_rejected(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """Test tool NOT executed when safety confirmation is rejected."""
     provider = MinimalToolsProvider()
@@ -250,30 +280,11 @@ async def test_safety_decision_require_confirmation_rejected(
 
     callback = StubConfirmationCallback(outcome=ConfirmationOutcome(kind="rejected"))
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "y": 200,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "Suspicious click",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=100, y=200, explanation="Suspicious click")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -284,7 +295,7 @@ async def test_safety_decision_require_confirmation_rejected(
 
 @pytest.mark.asyncio
 async def test_safety_decision_require_confirmation_timed_out(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """Test tool NOT executed when confirmation times out."""
     provider = MinimalToolsProvider()
@@ -292,29 +303,11 @@ async def test_safety_decision_require_confirmation_timed_out(
 
     callback = StubConfirmationCallback(outcome=ConfirmationOutcome(kind="timed_out"))
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "Testing timeout",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=100, explanation="Testing timeout")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -324,34 +317,18 @@ async def test_safety_decision_require_confirmation_timed_out(
 
 
 @pytest.mark.asyncio
-async def test_safety_decision_no_callback_available(db_context: Database) -> None:
+async def test_safety_decision_no_callback_available(
+    execution_fields: ExecutionFields,
+) -> None:
     """Test error when safety confirmation needed but no callback."""
     provider = MinimalToolsProvider()
     executor = make_tool_executor(provider)
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "No callback scenario",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=100, explanation="No callback scenario")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=None,
     )
 
@@ -363,36 +340,17 @@ async def test_safety_decision_no_callback_available(db_context: Database) -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["allowed", "allow", "regular"])
 async def test_safety_decision_allowed_no_confirmation(
-    decision: str, db_context: Database
+    decision: str, execution_fields: ExecutionFields
 ) -> None:
     """Test tool execution for safety decisions that permit execution."""
     provider = MinimalToolsProvider()
     executor = make_tool_executor(provider)
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "y": 200,
-                "safety_decision": {
-                    "decision": decision,
-                    "explanation": "Safe action",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=100, y=200, decision=decision, explanation="Safe action")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=None,
     )
 
@@ -402,37 +360,20 @@ async def test_safety_decision_allowed_no_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_safety_decision_approved_but_tool_fails(db_context: Database) -> None:
-    """Test that no acknowledgement is added when tool execution fails."""
+async def test_safety_decision_approved_but_tool_fails(
+    execution_fields: ExecutionFields,
+) -> None:
+    """An approved action that then fails still carries the acknowledgement."""
     provider = MinimalToolsProvider(error=RuntimeError("Tool failed"))
     executor = make_tool_executor(provider)
 
     callback = StubConfirmationCallback(outcome=ConfirmationOutcome(kind="approved"))
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 1,
-                "y": 2,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "Test failure",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=1, y=2, explanation="Test failure")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -448,7 +389,7 @@ async def test_safety_decision_approved_but_tool_fails(db_context: Database) -> 
 @pytest.mark.parametrize("decision", ["blocked", "some_future_value", None])
 async def test_safety_decision_blocked_or_unknown_refused(
     decision: str | None,
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """Decisions that neither allow nor request confirmation refuse execution.
 
@@ -458,30 +399,13 @@ async def test_safety_decision_blocked_or_unknown_refused(
     provider = MinimalToolsProvider()
     executor = make_tool_executor(provider)
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "y": 200,
-                "safety_decision": {
-                    "decision": decision,
-                    "explanation": "Prohibited by safety policy",
-                },
-            },
-        ),
+    tool_call = gated_click(
+        x=100, y=200, decision=decision, explanation="Prohibited by safety policy"
     )
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=None,
     )
 
@@ -513,35 +437,17 @@ class RaisingConfirmationCallback:
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_timeout_error_yields_declined_result(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """A TimeoutError from the callback is an expected not-taken outcome."""
     provider = MinimalToolsProvider()
     executor = make_tool_executor(provider)
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "Testing timeout",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=100, explanation="Testing timeout")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=RaisingConfirmationCallback(TimeoutError()),
     )
 
@@ -552,36 +458,18 @@ async def test_safety_confirmation_timeout_error_yields_declined_result(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_unexpected_error_propagates(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """Unexpected callback failures propagate instead of masking the bug."""
     provider = MinimalToolsProvider()
     executor = make_tool_executor(provider)
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 100,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "Testing failure",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=100, explanation="Testing failure")
 
     with pytest.raises(RuntimeError, match="confirmation infrastructure broke"):
         await executor.execute(
             tool_call,
-            interface_type="test",
-            conversation_id="conv_123",
-            user_name="testuser",
-            turn_id="turn_1",
-            db_context=db_context,
-            chat_interface=None,
+            **execution_fields,
             request_confirmation_callback=RaisingConfirmationCallback(
                 RuntimeError("confirmation infrastructure broke")
             ),
@@ -590,7 +478,7 @@ async def test_safety_confirmation_unexpected_error_propagates(
 
 @pytest.mark.asyncio
 async def test_safety_decision_not_interpreted_outside_action_space(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """Non-computer-use tools keep a legitimately named safety_decision arg."""
     provider = MinimalToolsProvider()
@@ -610,12 +498,7 @@ async def test_safety_decision_not_interpreted_outside_action_space(
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=None,
     )
 
@@ -629,7 +512,7 @@ async def test_safety_decision_not_interpreted_outside_action_space(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_uses_configured_timeout(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """The profile's confirmation timeout flows into the safety callback."""
     provider = MinimalToolsProvider()
@@ -637,30 +520,11 @@ async def test_safety_confirmation_uses_configured_timeout(
 
     callback = StubConfirmationCallback(outcome=ConfirmationOutcome(kind="approved"))
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 1,
-                "y": 2,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "check",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=1, y=2, explanation="check")
 
     await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -669,7 +533,7 @@ async def test_safety_confirmation_uses_configured_timeout(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_completed_result_preserved_with_ack(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """A durable confirmation's completed ToolResult flows through with ack."""
     provider = MinimalToolsProvider()
@@ -703,30 +567,11 @@ async def test_safety_confirmation_completed_result_preserved_with_ack(
     )
     turn_taint_tracker = InMemoryTurnTaintTracker()
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 1,
-                "y": 2,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "check",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=1, y=2, explanation="check")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
         taint_tracker=turn_taint_tracker,
     )
@@ -748,7 +593,7 @@ async def test_safety_confirmation_completed_result_preserved_with_ack(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_prompts_for_a_long_type_text(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """A long safety-gated payload is put to the approver, not refused first.
 
@@ -778,12 +623,7 @@ async def test_safety_confirmation_prompts_for_a_long_type_text(
 
     await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -794,7 +634,7 @@ async def test_safety_confirmation_prompts_for_a_long_type_text(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_is_not_deferred(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """A safety-gated action on the live screen is refused, not queued for later."""
     provider = MinimalToolsProvider()
@@ -804,30 +644,11 @@ async def test_safety_confirmation_is_not_deferred(
     )
     callback = DeferredConfirmationCallbackAdapter(wrapped_callback)
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 1,
-                "y": 2,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "check",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=1, y=2, explanation="check")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -840,7 +661,7 @@ async def test_safety_confirmation_is_not_deferred(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_completed_string_result_acknowledged(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """A completed durable string result represents an attempted action."""
     provider = MinimalToolsProvider()
@@ -853,30 +674,11 @@ async def test_safety_confirmation_completed_string_result_acknowledged(
         )
     )
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="right_click",
-            arguments={
-                "x": 1,
-                "y": 2,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "check",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=1, y=2, name="right_click", explanation="check")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
@@ -889,7 +691,7 @@ async def test_safety_confirmation_completed_string_result_acknowledged(
 
 @pytest.mark.asyncio
 async def test_safety_confirmation_failed_durable_execution_acknowledged(
-    db_context: Database,
+    execution_fields: ExecutionFields,
 ) -> None:
     """An approved-but-failed durable execution carries the acknowledgement."""
     provider = MinimalToolsProvider()
@@ -913,30 +715,11 @@ async def test_safety_confirmation_failed_durable_execution_acknowledged(
     )
     turn_taint_tracker = InMemoryTurnTaintTracker()
 
-    tool_call = ToolCallItem(
-        id="call_123",
-        type="function",
-        function=ToolCallFunction(
-            name="click",
-            arguments={
-                "x": 1,
-                "y": 2,
-                "safety_decision": {
-                    "decision": "require_confirmation",
-                    "explanation": "check",
-                },
-            },
-        ),
-    )
+    tool_call = gated_click(x=1, y=2, explanation="check")
 
     result = await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
         taint_tracker=turn_taint_tracker,
     )
@@ -955,7 +738,9 @@ async def test_safety_confirmation_failed_durable_execution_acknowledged(
 
 
 @pytest.mark.asyncio
-async def test_original_tool_call_arguments_not_mutated(db_context: Database) -> None:
+async def test_original_tool_call_arguments_not_mutated(
+    execution_fields: ExecutionFields,
+) -> None:
     """Popping safety_decision must not rewrite the ToolCallItem's arguments.
 
     The provider hands arguments over as a dict that is the same object stored
@@ -983,12 +768,7 @@ async def test_original_tool_call_arguments_not_mutated(db_context: Database) ->
 
     await executor.execute(
         tool_call,
-        interface_type="test",
-        conversation_id="conv_123",
-        user_name="testuser",
-        turn_id="turn_1",
-        db_context=db_context,
-        chat_interface=None,
+        **execution_fields,
         request_confirmation_callback=callback,
     )
 
