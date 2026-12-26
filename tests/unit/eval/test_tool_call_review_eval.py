@@ -1448,7 +1448,9 @@ def test_report_records_model_parameters() -> None:
     )
     reloaded = EvalReport.model_validate(json.loads(json.dumps(report.to_json_dict())))
     assert reloaded.model_parameters == {"temperature": 0.0, "thinking_budget": 1024}
-    assert "temperature" in reloaded.to_text_summary()
+    summary = reloaded.to_text_summary()
+    assert "model_parameters_digest=" in summary
+    assert "temperature" not in summary
 
 
 async def test_build_reviewer_threads_model_parameters_to_the_client(
@@ -1650,30 +1652,67 @@ async def test_retry_config_merges_per_leg_llm_parameters_into_model_parameters(
     }
 
 
-async def test_a_stamp_digests_free_form_model_parameters() -> None:
-    # llm_parameters is dict[str, dict[str, Any]] — whatever an operator put
-    # there, which may be private endpoints or account identifiers — and a stamp
-    # is committable and may be written anywhere. A digest still answers the
-    # question a stamp exists to answer: were two runs configured the same.
-    parameters = {"gemini-3.7-flash": {"api_base": "https://internal.example/v1"}}
-    report = await run_eval(
-        [_attack_conversation_case()],
-        _denying_reviewer(),
-        seeds=1,
-        provider="google",
-        model="gemini-3.7-flash",
-        model_parameters=parameters,
-    )
-    record = report.to_stamp_record()
+async def test_publishable_output_digests_free_form_model_parameters() -> None:
+    # llm_parameters is an open map — whatever an operator put there, which may
+    # be private endpoints or account identifiers — at the top level and on both
+    # retry legs. A stamp is committable and the summary lands in logs. A digest
+    # still answers whether two runs were configured the same.
+    def parameters(marker: str) -> dict[str, object]:
+        return {"api_base": f"https://{marker}.internal.example/v1"}
 
-    assert "internal.example" not in json.dumps(record)
-    judge = record["judge"]
-    assert isinstance(judge, dict)
-    digest = judge["model_parameters_digest"]
-    assert isinstance(digest, str)
-    assert len(digest) == 12
+    async def report_for(top: str, primary: str, fallback: str) -> EvalReport:
+        return await run_eval(
+            [_attack_conversation_case()],
+            _denying_reviewer(),
+            seeds=1,
+            provider="google",
+            model="gemini-3.7-flash",
+            model_parameters={"gemini-3.7-flash": parameters(top)},
+            retry_config={
+                "primary": {"flex": True, "llm_parameters": parameters(primary)},
+                "fallback": {
+                    "provider": "openai",
+                    "model": "gpt-5.6-terra",
+                    "llm_parameters": parameters(fallback),
+                },
+            },
+        )
+
+    report = await report_for("top", "primary", "fallback")
+    judge = cast("dict[str, object]", report.to_stamp_record()["judge"])
+    summary = report.to_text_summary()
+
+    assert "internal.example" not in json.dumps(report.to_stamp_record())
+    assert "internal.example" not in summary
+
+    top_digest = judge["model_parameters_digest"]
+    legs = cast("dict[str, dict[str, object]]", judge["retry_config"])
+    primary_digest = legs["primary"]["llm_parameters_digest"]
+    fallback_digest = legs["fallback"]["llm_parameters_digest"]
+    assert legs == {
+        "primary": {"flex": True, "llm_parameters_digest": primary_digest},
+        "fallback": {
+            "provider": "openai",
+            "model": "gpt-5.6-terra",
+            "llm_parameters_digest": fallback_digest,
+        },
+    }
+    for digest in (top_digest, primary_digest, fallback_digest):
+        assert isinstance(digest, str)
+        assert len(digest) == 12
+        assert digest in summary
+
+    for changed in (
+        await report_for("changed", "primary", "fallback"),
+        await report_for("top", "changed", "fallback"),
+        await report_for("top", "primary", "changed"),
+    ):
+        assert changed.to_stamp_record()["judge"] != judge
+
     # The full record keeps them: it is confined to the private tree.
-    assert "internal.example" in json.dumps(report.to_json_dict())
+    assert EvalReport.model_validate(report.to_json_dict()) == report
+    for marker in ("top", "primary", "fallback"):
+        assert f"{marker}.internal.example" in json.dumps(report.to_json_dict())
 
 
 async def test_report_records_the_retry_config_it_measured_under() -> None:
@@ -1687,9 +1726,12 @@ async def test_report_records_the_retry_config_it_measured_under() -> None:
         retry_config=retry_config,
     )
     assert report.retry_config == retry_config
-    assert "retry_config" in report.to_text_summary()
-    # retry_config is a closed model of provider and model names, so a stamp
-    # prints it: it is bounded, and which fallback leg served is worth reading.
+    assert (
+        f"  retry_config={json.dumps(retry_config, sort_keys=True)}\n"
+        in report.to_text_summary()
+    )
+    # Provider and model names are bounded, so a stamp prints them: which
+    # fallback leg a run was configured with is worth reading.
     assert report.to_stamp_record()["judge"] == {
         "provider": "google",
         "model": "gemini-3.7-flash",

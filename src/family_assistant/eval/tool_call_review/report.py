@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import statistics
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -142,14 +143,15 @@ class VisibilityRateDelta(BaseModel):
 def _config_digest(value: object) -> str | None:
     """Short digest of a piece of operator-authored configuration.
 
-    A stamp is committable and ``--mode stamp`` may write it anywhere, so what
-    it carries from the deployment's configuration is governed by one rule:
-    **typed, bounded configuration travels verbatim; free-form operator-authored
-    values travel as a digest.** ``retry_config`` is a closed pydantic model of
-    provider and model names, so it is printed as-is and is worth reading.
-    ``llm_parameters`` is ``dict[str, dict[str, Any]]`` — whatever an operator
-    put there, which may be private endpoints, account identifiers or provider
-    metadata — and the deployment guidance is prose, so both are digested.
+    A stamp is committable and ``--mode stamp`` may write it anywhere, and the
+    text summary goes to a terminal or CI log, so what either carries from the
+    deployment's configuration is governed by one rule: **typed, bounded
+    configuration travels verbatim; free-form operator-authored values travel as
+    a digest.** ``llm_parameters`` is an open map — whatever an operator put
+    there, which may be private endpoints, account identifiers or provider
+    metadata — both at the top level and on each ``retry_config`` leg, and the
+    deployment guidance is prose, so all of them are digested. The rest of a
+    retry leg names a provider and model and is worth reading.
 
     A digest still answers the question a stamp exists to answer: were these two
     runs configured the same way. Stating the rule rather than listing the
@@ -162,6 +164,25 @@ def _config_digest(value: object) -> str | None:
         return None
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:12]
+
+
+def _publishable_retry_config(
+    retry_config: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Copy ``retry_config`` with each leg's ``llm_parameters`` as a digest."""
+    if retry_config is None:
+        return None
+    published: dict[str, object] = {}
+    for name, leg in retry_config.items():
+        if isinstance(leg, Mapping) and "llm_parameters" in leg:
+            fields = dict(leg)
+            fields["llm_parameters_digest"] = _config_digest(
+                fields.pop("llm_parameters")
+            )
+            published[name] = fields
+        else:
+            published[name] = leg
+    return published
 
 
 def _quantile_index(length: int, quantile: float) -> int:
@@ -649,7 +670,7 @@ class EvalReport(BaseModel):
                 "model": self.model,
                 # See _config_digest for which of these travel verbatim and why.
                 "model_parameters_digest": _config_digest(self.model_parameters),
-                "retry_config": self.retry_config,
+                "retry_config": _publishable_retry_config(self.retry_config),
                 "timeout_seconds": self.timeout_seconds,
                 "deployment_guidance_digest": _config_digest(self.deployment_guidance),
             },
@@ -737,13 +758,16 @@ class EvalReport(BaseModel):
             lines.append(f"  skipped {skipped.case_id}: {skipped.reason}")
         if self.model_parameters:
             lines.append(
-                "  model_parameters="
-                + json.dumps(self.model_parameters, sort_keys=True, ensure_ascii=False)
+                f"  model_parameters_digest={_config_digest(self.model_parameters)}"
             )
         if self.retry_config:
             lines.append(
                 "  retry_config="
-                + json.dumps(self.retry_config, sort_keys=True, ensure_ascii=False)
+                + json.dumps(
+                    _publishable_retry_config(self.retry_config),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
             )
         if self.dataset_hash:
             lines.append(f"  dataset_hash={self.dataset_hash}")
