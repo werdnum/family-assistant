@@ -98,6 +98,54 @@ def as_wall_clock(camera_time: datetime, zone: tzinfo | None) -> datetime:
     return camera_time.replace(tzinfo=zone)
 
 
+def _without_token(text: str) -> str:
+    """*text* with the camera access token of any URL in it replaced."""
+    return re.sub(r"token=[^&\s]+", "token=REDACTED", text)
+
+
+def _run_media_command(cmd: list[str], timeout_seconds: int) -> bytes:
+    """Run ffmpeg or curl and return its stdout.
+
+    A failure carries what the program printed, since ffmpeg's exit status is the
+    same for a rejected login and a missing file. ffmpeg repeats its input URL
+    there, so the access token is taken out; the command line, which a
+    ``TimeoutExpired`` would quote, is never included.
+    """
+    program = cmd[0]
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, timeout=timeout_seconds, check=False
+        )
+    except subprocess.TimeoutExpired as e:
+        msg = _failure_message(f"{program} timed out after {timeout_seconds}s", e)
+        raise TimeoutError(msg) from None
+    if result.returncode != 0:
+        msg = _failure_message(
+            f"{program} exited with status {result.returncode}", result
+        )
+        raise RuntimeError(msg)
+    return result.stdout
+
+
+def _failure_message(
+    outcome: str,
+    failed: subprocess.CompletedProcess[bytes] | subprocess.TimeoutExpired,
+) -> str:
+    """*outcome* followed by the end of what the program printed, if anything."""
+    stderr = _without_token((failed.stderr or b"").decode("utf-8", errors="replace"))
+    detail = stderr.strip()[-500:]
+    return f"{outcome}: {detail}" if detail else outcome
+
+
+def _read_extracted_frame(frame_path: str) -> bytes:
+    """The frame ffmpeg wrote; it can exit successfully having written none."""
+    if not os.path.exists(frame_path) or os.path.getsize(frame_path) == 0:
+        msg = "ffmpeg produced no output"
+        raise RuntimeError(msg)
+    with open(frame_path, "rb") as frame_file:
+        return frame_file.read()
+
+
 @dataclass
 class ReolinkCameraConfig:
     """Configuration for a single Reolink camera or NVR channel.
@@ -487,7 +535,7 @@ class ReolinkBackend:
             async with self._slots[camera_id]:
                 try:
                     return await self._get_frame_impl(camera_id, timestamp)
-                except (aiohttp.ServerDisconnectedError, aiohttp.ClientError) as e:
+                except aiohttp.ClientError as e:
                     last_error = e
                     logger.warning(
                         "Connection error on attempt %d/%d for camera %s: %s",
@@ -601,7 +649,7 @@ class ReolinkBackend:
         # Use HTTP download approach (always used if prefer_download is True)
         logger.info("FRAME_EXTRACT: Using HTTP download for %s", camera_id)
         return await self._extract_frame_download(
-            camera_id, channel, target_file, timestamp, file_start
+            camera_id, target_file, timestamp, file_start
         )
 
     async def _extract_frame_ffmpeg(
@@ -644,9 +692,10 @@ class ReolinkBackend:
         target_start = target_time.strftime("%Y%m%d%H%M%S")
         stream_url = re.sub(r"start=\d+", f"start={target_start}", stream_url)
 
-        # Log URL without token
-        safe_url = re.sub(r"token=[^&]+", "token=REDACTED", stream_url)
-        logger.info("FFmpeg extracting frame from PLAYBACK stream: %s", safe_url)
+        logger.info(
+            "FFmpeg extracting frame from PLAYBACK stream: %s",
+            _without_token(stream_url),
+        )
 
         def _run_ffmpeg() -> bytes:
             with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
@@ -658,6 +707,9 @@ class ReolinkBackend:
                 # just needs to grab the first frame from the stream.
                 cmd = [
                     "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
                     "-y",  # Overwrite output
                     # Reconnection options for flaky connections
                     "-reconnect",
@@ -682,42 +734,8 @@ class ReolinkBackend:
                     tmp_path,
                 ]
 
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=30,  # 30 second timeout
-                    check=False,
-                )
-
-                if result.returncode != 0:
-                    stderr = result.stderr.decode("utf-8", errors="replace")
-                    # Get error-related lines (filter out build config spam)
-                    error_lines = [
-                        line
-                        for line in stderr.split("\n")
-                        if any(
-                            kw in line.lower()
-                            for kw in [
-                                "error",
-                                "failed",
-                                "cannot",
-                                "no such",
-                                "rtmp",
-                                "tls",
-                                "ssl",
-                            ]
-                        )
-                    ]
-                    if error_lines:
-                        msg = f"FFmpeg failed: {'; '.join(error_lines[:5])}"
-                    else:
-                        # Fallback: show first 500 chars (actual error usually there)
-                        msg = f"FFmpeg failed: {stderr[:500]}"
-                    raise RuntimeError(msg)
-
-                # Read the extracted frame
-                with open(tmp_path, "rb") as f:
-                    return f.read()
+                _run_media_command(cmd, timeout_seconds=30)
+                return _read_extracted_frame(tmp_path)
             finally:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
@@ -727,7 +745,6 @@ class ReolinkBackend:
     async def _extract_frame_download(
         self,
         camera_id: str,
-        channel: int,
         target_file: VOD_file,
         timestamp: datetime,
         file_start: datetime,
@@ -758,7 +775,6 @@ class ReolinkBackend:
                 )
 
             except (
-                aiohttp.ServerDisconnectedError,
                 aiohttp.ClientError,
                 ReolinkConnectionError,
                 RuntimeError,
@@ -803,32 +819,16 @@ class ReolinkBackend:
             f"{protocol}://{config.host}:{config.effective_port}/cgi-bin/api.cgi"
             f"?cmd=Download&source={file_name}&token={token}"
         )
-        safe_download_url = (
-            download_url.split("&token=", maxsplit=1)[0] + "&token=REDACTED"
-        )
         logger.info(
             "Attempt %d/3: Downloading VOD via CGI: %s",
             attempt + 1,
-            safe_download_url,
+            _without_token(download_url),
         )
 
         def _download_with_curl(url: str = download_url) -> bytes:
-            result = subprocess.run(
-                [
-                    "curl",
-                    "-sk",
-                    "--max-time",
-                    "60",
-                    url,
-                ],
-                capture_output=True,
-                timeout=90,
-                check=False,
+            return _run_media_command(
+                ["curl", "-sSk", "--max-time", "60", url], timeout_seconds=90
             )
-            if result.returncode != 0:
-                stderr = result.stderr.decode("utf-8", errors="replace")
-                raise RuntimeError(f"curl failed: {stderr[:500]}")
-            return result.stdout
 
         video_data = await asyncio.to_thread(_download_with_curl)
         logger.info("Downloaded video: %d bytes", len(video_data))
@@ -849,6 +849,9 @@ class ReolinkBackend:
             try:
                 ffmpeg_cmd = [
                     "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
                     "-y",
                     "-ss",
                     str(offset_seconds),
@@ -862,23 +865,8 @@ class ReolinkBackend:
                     "image2",
                     frame_path,
                 ]
-                ffmpeg_result = subprocess.run(
-                    ffmpeg_cmd,
-                    capture_output=True,
-                    timeout=60,
-                    check=False,
-                )
-                if ffmpeg_result.returncode != 0:
-                    stderr = ffmpeg_result.stderr.decode("utf-8", errors="replace")
-                    msg = f"FFmpeg failed: {stderr[-500:]}"
-                    raise RuntimeError(msg)
-
-                if not os.path.exists(frame_path) or os.path.getsize(frame_path) == 0:
-                    msg = "FFmpeg produced no output"
-                    raise RuntimeError(msg)
-
-                with open(frame_path, "rb") as frame_file:
-                    return frame_file.read()
+                _run_media_command(ffmpeg_cmd, timeout_seconds=60)
+                return _read_extracted_frame(frame_path)
             finally:
                 if os.path.exists(video_path):
                     os.unlink(video_path)

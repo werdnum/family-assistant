@@ -2,15 +2,24 @@
 
 import json
 import logging
+import traceback
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import create_autospec
 from zoneinfo import ZoneInfo
 
 import pytest
+from reolink_aio.api import Host
 
 from family_assistant.config_loader import load_config
 from family_assistant.config_models import AppConfig
 from family_assistant.plugins.config import PluginsConfig
-from family_assistant.plugins.reolink.backend import ReolinkBackend
+from family_assistant.plugins.reolink import backend as reolink_backend
+from family_assistant.plugins.reolink.backend import (
+    ReolinkBackend,
+    ReolinkCameraConfig,
+)
 from family_assistant.plugins.reolink.config import (
     ReolinkCameraItemConfig,
     ReolinkConfig,
@@ -172,3 +181,73 @@ def test_camera_tools_keep_their_names_and_tags() -> None:
             "media",
             "output_trusted",
         }
+
+
+TOKEN = "synthetic-camera-token"
+STREAM_URL = f"https://camera.invalid/api?start=20260105120000&token={TOKEN}"
+
+
+@pytest.mark.parametrize(
+    ("ending", "error", "outcome"),
+    [
+        pytest.param("exit 8", RuntimeError, "sh exited with status 8", id="failed"),
+        pytest.param("exec sleep 30", TimeoutError, "sh timed out", id="timed-out"),
+    ],
+)
+def test_a_media_command_failure_gives_the_reason_without_the_token(
+    ending: str, error: type[Exception], outcome: str
+) -> None:
+    script = f'echo "cannot open $0: 401 Unauthorized" >&2; {ending}'
+
+    with pytest.raises(error, match=outcome) as raised:
+        reolink_backend._run_media_command(
+            ["sh", "-c", script, STREAM_URL], timeout_seconds=1
+        )
+
+    report = "".join(traceback.format_exception(raised.value))
+    assert "token=REDACTED" in report
+    assert "401 Unauthorized" in report
+    assert TOKEN not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("playback_output", "expected"),
+    [
+        pytest.param(b"playback", b"playback", id="frame"),
+        pytest.param(b"", b"downloaded", id="empty"),
+    ],
+)
+async def test_an_empty_playback_frame_falls_back_to_the_download(
+    monkeypatch: pytest.MonkeyPatch, playback_output: bytes, expected: bytes
+) -> None:
+    timestamp = datetime(2026, 1, 5, 12, 1, tzinfo=UTC)
+    recording = SimpleNamespace(
+        file_name="clip.mp4",
+        start_time=timestamp - timedelta(minutes=1),
+        end_time=timestamp + timedelta(minutes=1),
+    )
+    host = create_autospec(Host, instance=True, spec_set=True)
+    host.request_vod_files.return_value = ([], [recording])
+    host.get_vod_source.return_value = ("video/mp4", STREAM_URL)
+
+    async def connect(backend: ReolinkBackend, camera_id: str) -> Host:
+        return host
+
+    async def download(*args: object) -> bytes:
+        return b"downloaded"
+
+    def run_ffmpeg(cmd: list[str], timeout_seconds: int) -> bytes:
+        Path(cmd[-1]).write_bytes(playback_output)
+        return b""
+
+    monkeypatch.setattr(ReolinkBackend, "_connect", connect)
+    monkeypatch.setattr(ReolinkBackend, "_extract_frame_download", download)
+    monkeypatch.setattr(reolink_backend, "_run_media_command", run_ffmpeg)
+    backend = ReolinkBackend({
+        "coop": ReolinkCameraConfig(
+            host="camera.invalid", username="user", password="password"
+        )
+    })
+
+    assert await backend.get_frame("coop", timestamp) == expected
