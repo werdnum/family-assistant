@@ -121,6 +121,46 @@ final class EphemeralTokenTests: XCTestCase {
         XCTAssertNil(token.voiceReminderAfterSeconds)
     }
 
+    func testDecodeVoiceLiveConfigPreservesCarVADFallbackAndProactivityGating() throws {
+        let fallbackJSON = """
+        {
+          "vad": {"silence_duration_ms": 650},
+          "proactivity": {"enabled": false, "proactive_audio": true}
+        }
+        """
+        let fallback = try JSONDecoder().decode(VoiceLiveConfig.self, from: Data(fallbackJSON.utf8))
+        XCTAssertEqual(fallback.activityDetection, VoiceActivityDetectionConfig(silenceDurationMs: 650))
+        XCTAssertEqual(fallback.carAudioActivityDetection, fallback.activityDetection)
+        XCTAssertNil(fallback.proactiveAudio)
+
+        let enabledJSON = """
+        {
+          "proactivity": {"enabled": true}
+        }
+        """
+        let enabled = try JSONDecoder().decode(VoiceLiveConfig.self, from: Data(enabledJSON.utf8))
+        XCTAssertEqual(enabled.proactiveAudio, false)
+    }
+
+    func testDecodeVoiceLiveConfigThrowsOnMalformedFields() {
+        let malformedPayloads = [
+            #"{"voice":{"name":123}}"#,
+            #"{"session":{"max_duration_minutes":"ten"}}"#,
+            #"{"transcription":{"input_enabled":"yes"}}"#,
+            #"{"vad":{"automatic":"yes"}}"#,
+            #"{"affective_dialog":{"enabled":1}}"#,
+            #"{"proactivity":{"enabled":"yes"}}"#,
+            #"{"proactivity":{"enabled":true,"proactive_audio":"yes"}}"#,
+            #"{"thinking":{"include_thoughts":1}}"#
+        ]
+        for json in malformedPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(VoiceLiveConfig.self, from: Data(json.utf8)),
+                "Expected DecodingError for \(json)"
+            )
+        }
+    }
+
     func testFetchEphemeralTokenPostsProfileAndAuthorizes() async throws {
         var capturedBody: [String: Any] = [:]
         ChatMockBackendURLProtocol.respond { request in
