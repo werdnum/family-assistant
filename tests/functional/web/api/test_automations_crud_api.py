@@ -5,11 +5,17 @@ to verify create, read, update, and delete operations for both event and
 schedule automations.
 """
 
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.storage.database import Database
+
+if TYPE_CHECKING:
+    from family_assistant.storage.types import ActionConfig
 
 
 @pytest.mark.asyncio
@@ -117,7 +123,7 @@ class TestEventAutomationsAPI:
         listener_id = int(response.json()["id"])
         listener = await api_db_context.events.get_event_listener_by_id(listener_id)
         assert listener is not None
-        assert listener["processing_profile_id"] is not None
+        assert listener["processing_profile_id"] == "chat_api_test_profile"
         assert listener["created_by_user_id"] == "test_user"
 
     async def test_create_event_automation_validates_source_id(
@@ -694,3 +700,148 @@ class TestScheduleAutomationsAPI:
         assert converted.status_code == 200
         assert converted.json()["action_type"] == "script"
         assert converted.json()["action_config"]["script_code"] == "x = 1\n"
+
+
+@pytest.mark.asyncio
+class TestUpdateActionConfigProvenance:
+    """PATCH changes who a script runs as only when it changes what it runs."""
+
+    @staticmethod
+    async def _create_foreign_script(db: Database, automation_type: str) -> int:
+        """A script automation owned by a different profile and user than the API's."""
+        action_config: ActionConfig = {
+            "script_code": "x = 1\n",
+            "conversation": "source",
+        }
+        if automation_type == "event":
+            return await db.events.create_event_listener(
+                name="Foreign Script",
+                source_id="indexing",
+                match_conditions={"document_type": "pdf"},
+                conversation_id="test_api",
+                interface_type="web",
+                action_type="script",
+                action_config=action_config,
+                description="Original description",
+                condition_script="return True",
+                processing_profile_id="original_profile",
+                created_by_user_id="original_user",
+            )
+        return await db.schedule_automations.create(
+            name="Foreign Script",
+            recurrence_rule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+            conversation_id="test_api",
+            interface_type="web",
+            action_type="script",
+            action_config=action_config,
+            description="Original description",
+            timezone=ZoneInfo("UTC"),
+            processing_profile_id="original_profile",
+            created_by_user_id="original_user",
+        )
+
+    @staticmethod
+    async def _stored(
+        db: Database, automation_type: str, automation_id: int
+    ) -> tuple[object, object, object, object]:
+        row = (
+            await db.events.get_event_listener_by_id(automation_id)
+            if automation_type == "event"
+            else await db.schedule_automations.get_by_id(automation_id)
+        )
+        assert row is not None
+        return (
+            row["action_type"],
+            row["action_config"],
+            row["processing_profile_id"],
+            row["created_by_user_id"],
+        )
+
+    @pytest.mark.parametrize("automation_type", ["event", "schedule"])
+    @pytest.mark.parametrize(
+        ("body", "expected_status"),
+        [
+            pytest.param({"action_config": None}, 400, id="null"),
+            pytest.param({"action_config": ["script_code"]}, 400, id="list"),
+            pytest.param({"action_config": "x = 2"}, 400, id="string"),
+            pytest.param({"action_config": {}}, 400, id="empty"),
+            pytest.param(
+                {"action_config": {"script_code": "def broken(:\n"}},
+                400,
+                id="invalid-script",
+            ),
+            pytest.param({"action_type": None}, 400, id="null-action-type"),
+            pytest.param({"name": None}, 400, id="null-name"),
+            pytest.param({"enabled": None}, 400, id="null-enabled"),
+            pytest.param(
+                {"action_config": {"script_code": "x = 1\n"}}, 200, id="same-script"
+            ),
+            pytest.param({"action_type": "script"}, 200, id="same-action-type"),
+            pytest.param({"description": None}, 200, id="clear-description"),
+        ],
+    )
+    async def test_rejected_or_no_op_edit_keeps_code_and_owner(
+        self,
+        api_test_client: AsyncClient,
+        api_db_context: Database,
+        automation_type: str,
+        # ast-grep-ignore: no-dict-any - deliberately malformed request bodies
+        body: dict[str, Any],
+        expected_status: int,
+    ) -> None:
+        automation_id = await self._create_foreign_script(
+            api_db_context, automation_type
+        )
+
+        response = await api_test_client.patch(
+            f"/api/automations/{automation_type}/{automation_id}", json=body
+        )
+
+        assert response.status_code == expected_status, response.text
+        assert await self._stored(api_db_context, automation_type, automation_id) == (
+            "script",
+            {"script_code": "x = 1\n", "conversation": "source"},
+            "original_profile",
+            "original_user",
+        )
+        if expected_status == 200:
+            expected_description = (
+                None if "description" in body else "Original description"
+            )
+            assert response.json()["description"] == expected_description
+
+    @pytest.mark.parametrize("automation_type", ["event", "schedule"])
+    async def test_changed_script_runs_as_the_editor(
+        self,
+        api_test_client: AsyncClient,
+        api_db_context: Database,
+        automation_type: str,
+    ) -> None:
+        automation_id = await self._create_foreign_script(
+            api_db_context, automation_type
+        )
+
+        response = await api_test_client.patch(
+            f"/api/automations/{automation_type}/{automation_id}",
+            json={"action_config": {"script_code": "x = 2\n"}},
+        )
+
+        assert response.status_code == 200, response.text
+        assert await self._stored(api_db_context, automation_type, automation_id) == (
+            "script",
+            {"script_code": "x = 2\n", "conversation": "source"},
+            "chat_api_test_profile",
+            "test_user",
+        )
+
+    async def test_null_clears_condition_script(
+        self, api_test_client: AsyncClient, api_db_context: Database
+    ) -> None:
+        automation_id = await self._create_foreign_script(api_db_context, "event")
+
+        response = await api_test_client.patch(
+            f"/api/automations/event/{automation_id}", json={"condition_script": None}
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["condition_script"] is None
