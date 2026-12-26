@@ -267,41 +267,28 @@ struct VoiceLiveConfig: Equatable, Decodable {
             apiMode = .bidi
         }
         transport = (try? container.decodeIfPresent(VoiceTransport.self, forKey: .transport)) ?? .webrtc
-        if let voice = try? container.nestedContainer(keyedBy: VoiceKeys.self, forKey: .voice) {
-            voiceName = try voice.decodeIfPresent(String.self, forKey: .name) ?? Self.defaultVoiceName
-            voiceLanguageCode = try voice.decodeIfPresent(String.self, forKey: .languageCode)
-        } else {
-            voiceName = Self.defaultVoiceName
-            voiceLanguageCode = nil
-        }
+        let voice = try? container.nestedContainer(keyedBy: VoiceKeys.self, forKey: .voice)
+        voiceName = try voice?.decodeIfPresent(String.self, forKey: .name) ?? Self.defaultVoiceName
+        voiceLanguageCode = try voice?.decodeIfPresent(String.self, forKey: .languageCode)
 
-        if let session = try? container.nestedContainer(keyedBy: SessionKeys.self, forKey: .session) {
-            maxSessionMinutes = try session.decodeIfPresent(Int.self, forKey: .maxDurationMinutes)
-                ?? Self.defaultMaxSessionMinutes
-        } else {
-            maxSessionMinutes = Self.defaultMaxSessionMinutes
-        }
+        let session = try? container.nestedContainer(keyedBy: SessionKeys.self, forKey: .session)
+        maxSessionMinutes = try session?.decodeIfPresent(Int.self, forKey: .maxDurationMinutes)
+            ?? Self.defaultMaxSessionMinutes
 
-        if let transcription = try? container.nestedContainer(
+        let transcription = try? container.nestedContainer(
             keyedBy: TranscriptionKeys.self,
             forKey: .transcription
-        ) {
-            inputTranscriptionEnabled = try transcription.decodeIfPresent(Bool.self, forKey: .inputEnabled) ?? true
-            outputTranscriptionEnabled = try transcription.decodeIfPresent(Bool.self, forKey: .outputEnabled) ?? true
-            inputTranscriptionLanguageCodes = try transcription.decodeIfPresent(
-                [String].self,
-                forKey: .languageCodes
-            ) ?? []
-            inputTranscriptionCustomVocabulary = try transcription.decodeIfPresent(
-                [String].self,
-                forKey: .customVocabulary
-            ) ?? []
-        } else {
-            inputTranscriptionEnabled = true
-            outputTranscriptionEnabled = true
-            inputTranscriptionLanguageCodes = []
-            inputTranscriptionCustomVocabulary = []
-        }
+        )
+        inputTranscriptionEnabled = try transcription?.decodeIfPresent(Bool.self, forKey: .inputEnabled) ?? true
+        outputTranscriptionEnabled = try transcription?.decodeIfPresent(Bool.self, forKey: .outputEnabled) ?? true
+        inputTranscriptionLanguageCodes = try transcription?.decodeIfPresent(
+            [String].self,
+            forKey: .languageCodes
+        ) ?? []
+        inputTranscriptionCustomVocabulary = try transcription?.decodeIfPresent(
+            [String].self,
+            forKey: .customVocabulary
+        ) ?? []
 
         activityDetection = try container.decodeIfPresent(VoiceActivityDetectionConfig.self, forKey: .vad)
             ?? VoiceActivityDetectionConfig()
@@ -310,24 +297,19 @@ struct VoiceLiveConfig: Equatable, Decodable {
             forKey: .carAudioVAD
         ) ?? activityDetection
 
-        if let affective = try? container.nestedContainer(keyedBy: EnabledKeys.self, forKey: .affectiveDialog) {
-            affectiveDialogEnabled = try affective.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        } else {
-            affectiveDialogEnabled = false
-        }
+        let affective = try? container.nestedContainer(keyedBy: EnabledKeys.self, forKey: .affectiveDialog)
+        affectiveDialogEnabled = try affective?.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+
         if let proactivity = try? container.nestedContainer(keyedBy: ProactivityKeys.self, forKey: .proactivity),
            try proactivity.decodeIfPresent(Bool.self, forKey: .enabled) == true {
             proactiveAudio = try proactivity.decodeIfPresent(Bool.self, forKey: .proactiveAudio) ?? false
         } else {
             proactiveAudio = nil
         }
-        if let thinking = try? container.nestedContainer(keyedBy: ThinkingKeys.self, forKey: .thinking) {
-            includeThoughts = try thinking.decodeIfPresent(Bool.self, forKey: .includeThoughts) ?? false
-            thinkingLevel = try thinking.decodeIfPresent(String.self, forKey: .thinkingLevel)
-        } else {
-            includeThoughts = false
-            thinkingLevel = nil
-        }
+
+        let thinking = try? container.nestedContainer(keyedBy: ThinkingKeys.self, forKey: .thinking)
+        includeThoughts = try thinking?.decodeIfPresent(Bool.self, forKey: .includeThoughts) ?? false
+        thinkingLevel = try thinking?.decodeIfPresent(String.self, forKey: .thinkingLevel)
     }
 
     static let defaultVoiceName = "Puck"
@@ -338,27 +320,15 @@ struct VoiceLiveConfig: Equatable, Decodable {
 /// has started talking (interrupting the assistant) and when they have finished.
 /// Sensitivities are the backend's strings, validated when they are put on the
 /// wire so a value this client does not know is reported rather than dropped.
-struct VoiceActivityDetectionConfig: Equatable, Decodable {
+struct VoiceActivityDetectionConfig: Equatable {
     var automatic = true
     var startOfSpeechSensitivity = "DEFAULT"
     var endOfSpeechSensitivity = "DEFAULT"
     var prefixPaddingMs: Int?
     var silenceDurationMs: Int?
+}
 
-    init(
-        automatic: Bool = true,
-        startOfSpeechSensitivity: String = "DEFAULT",
-        endOfSpeechSensitivity: String = "DEFAULT",
-        prefixPaddingMs: Int? = nil,
-        silenceDurationMs: Int? = nil
-    ) {
-        self.automatic = automatic
-        self.startOfSpeechSensitivity = startOfSpeechSensitivity
-        self.endOfSpeechSensitivity = endOfSpeechSensitivity
-        self.prefixPaddingMs = prefixPaddingMs
-        self.silenceDurationMs = silenceDurationMs
-    }
-
+extension VoiceActivityDetectionConfig: Decodable {
     private enum CodingKeys: String, CodingKey {
         case automatic
         case startOfSpeechSensitivity = "start_of_speech_sensitivity"
@@ -368,12 +338,17 @@ struct VoiceActivityDetectionConfig: Equatable, Decodable {
     }
 
     init(from decoder: Decoder) throws {
+        let defaults = Self()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        automatic = try container.decodeIfPresent(Bool.self, forKey: .automatic) ?? true
-        startOfSpeechSensitivity = try container.decodeIfPresent(String.self, forKey: .startOfSpeechSensitivity)
-            ?? "DEFAULT"
-        endOfSpeechSensitivity = try container.decodeIfPresent(String.self, forKey: .endOfSpeechSensitivity)
-            ?? "DEFAULT"
+        automatic = try container.decodeIfPresent(Bool.self, forKey: .automatic) ?? defaults.automatic
+        startOfSpeechSensitivity = try container.decodeIfPresent(
+            String.self,
+            forKey: .startOfSpeechSensitivity
+        ) ?? defaults.startOfSpeechSensitivity
+        endOfSpeechSensitivity = try container.decodeIfPresent(
+            String.self,
+            forKey: .endOfSpeechSensitivity
+        ) ?? defaults.endOfSpeechSensitivity
         prefixPaddingMs = try container.decodeIfPresent(Int.self, forKey: .prefixPaddingMs)
         silenceDurationMs = try container.decodeIfPresent(Int.self, forKey: .silenceDurationMs)
     }
