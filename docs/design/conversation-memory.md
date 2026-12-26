@@ -151,13 +151,13 @@ memory note ever exceeds what one review can read; a review that would overfill 
 further one. Enforcing the singleton, the caps and the title-list exclusion together is what makes
 "capped" a statement about the rendered prompt rather than about a note, and the rendered memory
 contribution is measured as such. The core note's topic index is derived, not authored: the apply
-path regenerates it from the topic notes that exist, their titles and when each last changed, on
-every apply to any memory note, the core note included, so a pointer never outlives its topic or its
-title, the projection is current, and no writer has to remember to update it. A hand edit to the
-core note can change its entries but not its index: whatever the submitted markdown says in the
-index section, the apply path replaces it with the regenerated one. It is short by the same cap: it
-names the most recently changed topics up to a fixed share of the core, and a topic that has dropped
-off it is still reachable by title and by search.
+path regenerates it from the topic notes every core-note reader may open, their titles and when each
+last changed, on every apply to any memory note, the core note included, so a pointer never outlives
+its topic or its title, the projection is current, and no writer has to remember to update it. A
+hand edit to the core note can change its entries but not its index: whatever the submitted markdown
+says in the index section, the apply path replaces it with the regenerated one. It is short by the
+same cap: it names the most recently changed topics up to a fixed share of the core, and a topic
+that has dropped off it is still reachable by title and by search.
 
 Explicit requests ("remember that...", "forget that...") keep working in the foreground turn, and
 they go through the same apply path as the curator, described below; their evidence scope is the
@@ -481,12 +481,12 @@ Each of these is a chosen limitation of v1, with the reason it is acceptable.
 - **Skipped volume is counted, not gauged.** The skip measurement the taint refinement is gated on
   is a pair of counters (rows, and characters a person wrote) rather than gauges: the question is
   how much is lost over a period, and a gauge would keep only the last skip's numbers.
-- **The core note's topic index names every memory topic, including one a reader cannot open.** The
-  index is derived from the topic notes that exist, and a topic carrying an additional restricting
-  label beyond `memory` is listed by title in the core note of a reader whose grants do not admit
-  it. Titles only: the content stays confined, `get_note` refuses it, and the reader learns that a
-  topic by that name exists. Filtering the index per reader would make it a per-reader projection
-  rather than the derived section of one note, which is machinery for a case no shipped
+- **The core note's topic index leaves out a topic some core-note readers cannot open.** The index
+  is one text shared by everyone who can read the core note, so it lists only topics whose labels
+  the core note itself carries; a topic with a further restricting label beyond `memory` is not
+  named there. A reader who is granted that label loses the pointer too, and still reaches the topic
+  by title and by search. Listing it for that reader alone would make the index a per-reader
+  projection rather than the derived section of one note, which is machinery for a case no shipped
   configuration produces — every memory note carries exactly the `memory` label.
 - **The curator is in the delegation catalogue, and refuses every delegation.** Profiles that may
   delegate see it listed with the rest, because the catalogue is built from the registered profiles

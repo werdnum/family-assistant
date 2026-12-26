@@ -6,13 +6,15 @@ same shape, because the enforcement lives at the repository rather than in any
 one caller's policy.
 """
 
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from family_assistant.memory.index import TopicIndexEntry, regenerate_topic_index
 from family_assistant.memory.invariants import (
     MEMORY_LABEL,
     MemoryStoreRevisionConflict,
@@ -260,6 +262,102 @@ async def test_a_note_taking_the_renamed_core_title_is_a_topic_note(
         read_policy=NoteReadPolicy.UNRESTRICTED
     )
     assert [note.title for note in prompt_notes] == ["Our Household"]
+
+
+# ---------------------------------------------------------------------------
+# The shared topic index
+# ---------------------------------------------------------------------------
+
+MEMORY_ONLY_READER = NoteReadPolicy(grants=frozenset({MEMORY_LABEL}))
+
+
+async def _core_content(db: Database) -> str:
+    core = await db.notes.get_by_title(CORE_TITLE, read_policy=MEMORY_ONLY_READER)
+    assert core is not None
+    return core.content
+
+
+@pytest.mark.asyncio
+async def test_core_index_follows_a_topic_becoming_restricted_and_back(
+    db_engine: AsyncEngine,
+) -> None:
+    """The core note's readers are not told the titles of topics they cannot open."""
+    db = _db(db_engine)
+    restricted = [MEMORY_LABEL, "private"]
+    await _write_topic(db, CORE_TITLE, "- a standing fact", include_in_prompt=True)
+    await _write_topic(db, "Sam", "- likes trams")
+    await _write_topic(db, "Surprise party", "- on Saturday", labels=restricted)
+
+    content = await _core_content(db)
+    assert content.startswith("- a standing fact")
+    assert "- Sam (changed" in content
+    assert "Surprise party" not in content
+    assert (
+        await db.notes.get_by_title("Surprise party", read_policy=MEMORY_ONLY_READER)
+        is None
+    )
+    authorized = await db.notes.get_by_title(
+        "Surprise party", read_policy=NoteReadPolicy(grants=frozenset(restricted))
+    )
+    assert authorized is not None
+    assert authorized.content == "- on Saturday"
+
+    await _write_topic(db, "Surprise party", "- on Saturday")
+    assert "- Surprise party (changed" in await _core_content(db)
+
+    await _write_topic(db, "Surprise party", "- on Saturday", labels=restricted)
+    content = await _core_content(db)
+    assert "- Sam (changed" in content
+    assert "Surprise party" not in content
+
+
+@pytest.mark.asyncio
+async def test_core_index_lists_topics_within_the_core_notes_own_labels(
+    db_engine: AsyncEngine,
+) -> None:
+    """Restricting the core note itself narrows its readers, so the index widens."""
+    db = _db(db_engine)
+    restricted = [MEMORY_LABEL, "private"]
+    await _write_topic(db, "Surprise party", "- on Saturday", labels=restricted)
+
+    await _write_topic(
+        db, CORE_TITLE, "- a fact", include_in_prompt=True, labels=restricted
+    )
+
+    core = await db.notes.get_by_title(
+        CORE_TITLE, read_policy=NoteReadPolicy.UNRESTRICTED
+    )
+    assert core is not None
+    assert "- Surprise party (changed" in core.content
+
+
+@pytest.mark.asyncio
+async def test_next_memory_write_removes_a_restricted_title_already_in_the_index(
+    db_engine: AsyncEngine,
+) -> None:
+    db = _db(db_engine)
+    await _write_topic(
+        db, "Surprise party", "- on Saturday", labels=[MEMORY_LABEL, "private"]
+    )
+    await db.execute(
+        update(notes_table)
+        .where(notes_table.c.title == CORE_TITLE)
+        .values(
+            content=regenerate_topic_index(
+                "- a standing fact",
+                [TopicIndexEntry("Surprise party", datetime(2026, 12, 1, tzinfo=UTC))],
+                max_chars=TIGHT_LIMITS.topic_index_max_chars,
+            )
+        )
+    )
+    assert "Surprise party" in await _core_content(db)
+
+    await _write_topic(db, "Sam", "- likes trams")
+
+    content = await _core_content(db)
+    assert content.startswith("- a standing fact")
+    assert "- Sam (changed" in content
+    assert "Surprise party" not in content
 
 
 # ---------------------------------------------------------------------------

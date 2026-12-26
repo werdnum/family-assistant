@@ -1238,6 +1238,12 @@ class NotesRepository(BaseRepository):
         than through :meth:`add_or_update`, so it neither recurses nor bumps
         the store revision a second time for one logical change.
 
+        The index is one text shared by everyone who can read the core note, so
+        it names only topics whose labels the core note itself carries: grants
+        that admit the core note then admit every topic it lists. A topic with
+        a further label is left off, and stays reachable by title and search
+        for readers granted that label.
+
         Returns:
             Whether the core note's content changed.
 
@@ -1255,6 +1261,7 @@ class NotesRepository(BaseRepository):
             select(
                 notes_table.c.title,
                 notes_table.c.content,
+                notes_table.c.visibility_labels,
                 notes_table.c.provenance_metadata_json,
             ).where(notes_table.c.id == core_note_id)
         )
@@ -1270,6 +1277,11 @@ class NotesRepository(BaseRepository):
             )
             .where(notes_table.c.id != core_note_id)
             .where(self._labels_superset_condition([MEMORY_LABEL]))
+            .where(
+                self._labels_subset_condition(
+                    _parse_json_list(core_row["visibility_labels"])
+                )
+            )
         )
         topics = [
             TopicIndexEntry(title=row["title"], last_changed=row["updated_at"] or now)
@@ -1289,7 +1301,7 @@ class NotesRepository(BaseRepository):
             )
 
         # The refresh retains the author's part of the core note and copies
-        # every topic's title into it, so the stamp is the most external of
+        # every listed topic's title into it, so the stamp is the most external of
         # those: an index built from reviewed topics is reviewed material.
         stamp = merge_taint_states(
             TurnTaintState.empty().with_authorship_floor(),
