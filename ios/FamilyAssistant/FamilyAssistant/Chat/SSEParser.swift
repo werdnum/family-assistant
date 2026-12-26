@@ -182,41 +182,13 @@ final class SSEParser {
         let isNamedEvent = event.event != "message"
         let eventType = ChatStreamEventType(rawValue: camelCase(event.event)) ?? .message
         guard !event.data.isEmpty, event.data != "[DONE]" else {
-            return ChatStreamEvent(
-                type: eventType,
-                turnID: nil,
-                seq: nil,
-                text: nil,
-                toolCall: nil,
-                toolCallID: nil,
-                toolResult: nil,
-                attachments: [],
-                attachmentSource: .response,
-                confirmation: nil,
-                confirmationResult: nil,
-                errorMessage: nil,
-                status: nil
-            )
+            return baseEvent(type: eventType)
         }
 
         guard let data = event.data.data(using: .utf8),
               let payload = try? JSONDecoder.chatDecoder.decode([String: JSONValue].self, from: data)
         else {
-            return ChatStreamEvent(
-                type: .error,
-                turnID: nil,
-                seq: nil,
-                text: nil,
-                toolCall: nil,
-                toolCallID: nil,
-                toolResult: nil,
-                attachments: [],
-                attachmentSource: .response,
-                confirmation: nil,
-                confirmationResult: nil,
-                errorMessage: "Malformed stream event: \(event.data)",
-                status: nil
-            )
+            return baseEvent(type: .error, errorMessage: "Malformed stream event: \(event.data)")
         }
 
         currentTurnID = payload["turn_id"]?.stringValue
@@ -242,11 +214,6 @@ final class SSEParser {
                 var decoded = baseEvent(type: .userInput, text: payload["content"]?.stringValue)
                 decoded.inputID = payload["input_id"]?.stringValue
                 return decoded
-            case .browserFrame:
-                let frame = try? JSONDecoder.chatDecoder.decode(ChatBrowserViewFrame.self, from: data)
-                var decoded = baseEvent(type: .browserFrame)
-                decoded.browserFrame = frame
-                return decoded
             case .userQuestionRequest, .userQuestionAnswered:
                 let question = try? JSONDecoder.chatDecoder.decode(ChatUserQuestion.self, from: data)
                 var decoded = baseEvent(type: eventType)
@@ -266,7 +233,7 @@ final class SSEParser {
             }
         }
 
-        if payload["type"]?.stringValue == "browser_frame" {
+        if eventType == .browserFrame || payload["type"]?.stringValue == "browser_frame" {
             let frame = try? JSONDecoder.chatDecoder.decode(ChatBrowserViewFrame.self, from: data)
             var decoded = baseEvent(type: .browserFrame)
             decoded.browserFrame = frame
