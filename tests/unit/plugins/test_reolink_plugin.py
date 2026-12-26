@@ -2,7 +2,12 @@
 
 import json
 import logging
+import subprocess
+import traceback
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -10,7 +15,10 @@ import pytest
 from family_assistant.config_loader import load_config
 from family_assistant.config_models import AppConfig
 from family_assistant.plugins.config import PluginsConfig
-from family_assistant.plugins.reolink.backend import ReolinkBackend
+from family_assistant.plugins.reolink.backend import (
+    ReolinkBackend,
+    ReolinkCameraConfig,
+)
 from family_assistant.plugins.reolink.config import (
     ReolinkCameraItemConfig,
     ReolinkConfig,
@@ -172,3 +180,170 @@ def test_camera_tools_keep_their_names_and_tags() -> None:
             "media",
             "output_trusted",
         }
+
+
+MARKER = "synthetic-camera-token"
+FRAME_TIME = datetime(2026, 1, 5, 12, 1, tzinfo=UTC)
+
+type CommandResult = subprocess.CompletedProcess[bytes]
+type FakeCommand = Callable[[list[str], float], CommandResult]
+
+
+def _exits(returncode: int, *, frame: bytes = b"", stdout: bytes = b"") -> FakeCommand:
+    """A command that ends with *returncode*, repeating its input on stderr."""
+
+    def run(cmd: list[str], timeout: float) -> CommandResult:
+        if cmd[0] == "ffmpeg":
+            Path(cmd[-1]).write_bytes(frame)
+        stderr = f"error opening {MARKER}".encode()
+        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+    return run
+
+
+def _times_out(cmd: list[str], timeout: float) -> CommandResult:
+    raise subprocess.TimeoutExpired([*cmd, MARKER], timeout, stderr=MARKER.encode())
+
+
+class _FakeHost:
+    """A camera session holding one recording around FRAME_TIME."""
+
+    _token = MARKER
+
+    async def request_vod_files(
+        self,
+        channel: int,
+        start: datetime,
+        end: datetime,
+        *,
+        stream: str,
+        split_time: timedelta,
+    ) -> tuple[list[object], list[SimpleNamespace]]:
+        recording = SimpleNamespace(
+            file_name="clip.mp4",
+            start_time=FRAME_TIME - timedelta(minutes=1),
+            end_time=FRAME_TIME + timedelta(minutes=1),
+        )
+        return [], [recording]
+
+    async def get_vod_source(
+        self, channel: int, filename: str, stream: str, request_type: object
+    ) -> tuple[str, str]:
+        url = f"https://camera.invalid/api?start=20260105120000&token={self._token}"
+        return "video/mp4", url
+
+
+async def _connect_fake_host(backend: ReolinkBackend, camera_id: str) -> _FakeHost:
+    return _FakeHost()
+
+
+async def _no_wait(delay: float) -> None:
+    """Skip the pauses that give a real camera time to recover."""
+
+
+class TestFrameExtraction:
+    @pytest.fixture(autouse=True)
+    def _capture_every_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.DEBUG)
+
+    @staticmethod
+    def _backend(
+        monkeypatch: pytest.MonkeyPatch,
+        *commands: FakeCommand,
+        prefer_download: bool = False,
+    ) -> tuple[ReolinkBackend, list[str]]:
+        """A backend whose subprocesses are *commands* in order, and the programs run."""
+        remaining = iter(commands)
+        programs: list[str] = []
+
+        def run(
+            cmd: list[str], *, capture_output: bool, timeout: float, check: bool
+        ) -> CommandResult:
+            programs.append(cmd[0])
+            return next(remaining)(cmd, timeout)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        monkeypatch.setattr(ReolinkBackend, "_connect", _connect_fake_host)
+        monkeypatch.setattr("asyncio.sleep", _no_wait)
+        config = ReolinkCameraConfig(
+            host="camera.invalid",
+            username="user",
+            password="password",
+            prefer_download=prefer_download,
+        )
+        return ReolinkBackend({"coop": config}), programs
+
+    @pytest.mark.asyncio
+    async def test_a_playback_frame_is_returned_without_downloading(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, programs = self._backend(monkeypatch, _exits(0, frame=b"jpeg"))
+
+        assert await backend.get_frame("coop", FRAME_TIME) == b"jpeg"
+        assert programs == ["ffmpeg"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("playback", "reason"),
+        [
+            pytest.param(_exits(1), "ffmpeg exited with status 1", id="failed"),
+            pytest.param(_times_out, "ffmpeg timed out", id="timed-out"),
+            pytest.param(_exits(0), "ffmpeg produced no output", id="empty"),
+        ],
+    )
+    async def test_a_playback_without_a_frame_falls_back_to_the_download(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        playback: FakeCommand,
+        reason: str,
+    ) -> None:
+        backend, programs = self._backend(
+            monkeypatch,
+            playback,
+            _exits(0, stdout=b"video"),
+            _exits(0, frame=b"jpeg"),
+        )
+
+        assert await backend.get_frame("coop", FRAME_TIME) == b"jpeg"
+        assert programs == ["ffmpeg", "curl", "ffmpeg"]
+        assert reason in caplog.text
+        assert MARKER not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("commands", "programs_run", "reason"),
+        [
+            pytest.param(
+                [_exits(28)] * 3,
+                ["curl"] * 3,
+                "curl exited with status 28",
+                id="download-failed",
+            ),
+            pytest.param(
+                [_times_out], ["curl"], "curl timed out", id="download-timed-out"
+            ),
+            pytest.param(
+                [_exits(0, stdout=b"video"), _exits(1)] * 3,
+                ["curl", "ffmpeg"] * 3,
+                "ffmpeg exited with status 1",
+                id="extraction-failed",
+            ),
+        ],
+    )
+    async def test_a_failed_download_does_not_disclose_its_input(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        commands: list[FakeCommand],
+        programs_run: list[str],
+        reason: str,
+    ) -> None:
+        backend, programs = self._backend(monkeypatch, *commands, prefer_download=True)
+
+        with pytest.raises(RuntimeError, match=reason) as raised:
+            await backend.get_frame("coop", FRAME_TIME)
+
+        assert programs == programs_run
+        assert MARKER not in "".join(traceback.format_exception(raised.value))
+        assert MARKER not in caplog.text
