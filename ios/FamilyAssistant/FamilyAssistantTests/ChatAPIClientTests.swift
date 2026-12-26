@@ -320,6 +320,144 @@ final class ChatAPIClientTests: XCTestCase {
         }
     }
 
+    func testSharedConversationAttachmentScopeValidationFileCacheAndErrorReporting() async throws {
+        AttachmentFileCache.clear()
+        defer { AttachmentFileCache.clear() }
+
+        let authManager = AuthManager(websiteDataCleaner: {})
+        authManager.serverURL = "not a valid url"
+        let reporter = ErrorReporter(session: .shared, spoolDirectory: nil)
+        reporter.configure(baseURLProvider: { URL(string: self.serverURL) })
+        let viewModel = SharedConversationViewModel(
+            authManager: authManager,
+            apiClient: ChatAPIClient(authManager: authManager),
+            errorReporter: reporter
+        )
+
+        XCTAssertEqual(viewModel.attachmentCacheScope, "")
+        authManager.serverURL = "\(serverURL)/"
+        let initialScope = viewModel.attachmentCacheScope
+        XCTAssertEqual(initialScope, "\(serverURL)#\(authManager.authEpoch)")
+
+        let missingURLAttachment = ChatAttachment(
+            id: "shared-att-missing",
+            attachmentID: nil,
+            type: .image,
+            name: "missing.png",
+            contentURL: nil,
+            mimeType: "image/png",
+            size: nil,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        do {
+            _ = try await viewModel.authenticatedImageData(for: missingURLAttachment)
+            XCTFail("Expected missing image URL to fail validation")
+        } catch let ChatAPIError.validation(message) {
+            XCTAssertEqual(message, "Attachment does not have an image URL.")
+        }
+
+        let lock = NSLock()
+        var imageRequests = 0
+        var fileRequests = 0
+        var failFileDownload = false
+        var reportedComponents: [String] = []
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/shared-conversations/share-token/attachments/img-1" {
+                lock.withLock { imageRequests += 1 }
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(self.apiToken)")
+                return .json("shared-image-bytes", headers: ["Content-Type": "image/png"])
+            }
+            if path == "/api/v1/shared-conversations/share-token/attachments/doc-1" {
+                let shouldFail = lock.withLock {
+                    fileRequests += 1
+                    return failFileDownload
+                }
+                if shouldFail {
+                    return .json(#"{"detail":"forbidden"}"#, statusCode: 403)
+                }
+                return .json("shared-pdf-bytes", headers: ["Content-Type": "application/pdf"])
+            }
+            if path == "/api/errors/" {
+                if let payload = try? JSONSerialization.jsonObject(with: request.bodyData) as? [String: Any],
+                   let component = payload["component"] as? String {
+                    lock.withLock { reportedComponents.append(component) }
+                }
+                return .json("{}", statusCode: 201)
+            }
+            if path == "/api/auth/logout" {
+                return .json("{}")
+            }
+            return .json("{}", statusCode: 404)
+        }
+
+        let imageAttachment = ChatAttachment(
+            id: "shared-att-img",
+            attachmentID: "img-1",
+            type: .image,
+            name: "photo.png",
+            contentURL: "/api/v1/shared-conversations/share-token/attachments/img-1",
+            mimeType: "image/png",
+            size: nil,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        let imageData = try await viewModel.authenticatedImageData(for: imageAttachment)
+        XCTAssertEqual(String(decoding: imageData, as: UTF8.self), "shared-image-bytes")
+        XCTAssertEqual(lock.withLock { imageRequests }, 1)
+
+        let docAttachment = ChatAttachment(
+            id: "shared-att-doc",
+            attachmentID: "doc-1",
+            type: .document,
+            name: "notes.pdf",
+            contentURL: "/api/v1/shared-conversations/share-token/attachments/doc-1",
+            mimeType: "application/pdf",
+            size: nil,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        let firstURL = await viewModel.downloadAttachmentForSharing(docAttachment)
+        let secondURL = await viewModel.downloadAttachmentForSharing(docAttachment)
+        XCTAssertNotNil(firstURL)
+        XCTAssertEqual(firstURL, secondURL)
+        XCTAssertNil(viewModel.attachmentErrorMessage)
+        XCTAssertEqual(lock.withLock { fileRequests }, 1)
+
+        authManager.markAuthRequired()
+        let rotatedScope = viewModel.attachmentCacheScope
+        XCTAssertNotEqual(rotatedScope, initialScope)
+
+        await authManager.logout()
+        XCTAssertNotEqual(viewModel.attachmentCacheScope, rotatedScope)
+
+        KeychainHelper.save(key: "fa_api_token", string: apiToken)
+        UserDefaults.standard.set(
+            ISO8601DateFormatter().string(from: Date().addingTimeInterval(7200)),
+            forKey: "fa_token_expiry"
+        )
+        lock.withLock { failFileDownload = true }
+
+        let failedURL = await viewModel.downloadAttachmentForSharing(docAttachment)
+        XCTAssertNil(failedURL)
+        XCTAssertEqual(lock.withLock { fileRequests }, 2)
+        XCTAssertTrue(viewModel.attachmentErrorMessage?.contains("Could not download attachment.") == true)
+
+        let deadline = Date().addingTimeInterval(5.0)
+        while !lock.withLock({ reportedComponents.contains("SharedConversation.downloadAttachment") }) {
+            if Date() > deadline {
+                XCTFail("Timed out waiting for SharedConversation.downloadAttachment error report")
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     func testConversationShareControlsLoadRotateAndRevoke() async throws {
         var methods: [String] = []
         ChatMockBackendURLProtocol.respond { request in

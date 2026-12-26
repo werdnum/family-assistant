@@ -693,6 +693,140 @@ final class SubconversationPeekTests: XCTestCase {
         XCTAssertTrue(vm.messages.allSatisfy { !$0.isLoading && $0.status == .complete })
     }
 
+    func testAttachmentScopeValidationFileCacheAndErrorReporting() async throws {
+        AttachmentFileCache.clear()
+        defer { AttachmentFileCache.clear() }
+
+        let auth = AuthManager(websiteDataCleaner: {})
+        auth.serverURL = "not a valid url"
+        let reporter = ErrorReporter(session: .shared, spoolDirectory: nil)
+        reporter.configure(baseURLProvider: { URL(string: self.serverURL) })
+        let vm = makePeekViewModel(
+            conversationID: "conv-att",
+            subconversationID: "sub-att",
+            auth: auth,
+            client: ChatAPIClient(authManager: auth),
+            errorReporter: reporter
+        )
+
+        XCTAssertEqual(vm.attachmentCacheScope, "")
+        auth.serverURL = "\(serverURL)/"
+        let initialScope = vm.attachmentCacheScope
+        XCTAssertEqual(initialScope, "\(serverURL)#\(auth.authEpoch)")
+
+        let missingURLAttachment = ChatAttachment(
+            id: "att-missing",
+            attachmentID: nil,
+            type: .image,
+            name: "missing.png",
+            contentURL: nil,
+            mimeType: "image/png",
+            size: nil,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        do {
+            _ = try await vm.authenticatedImageData(for: missingURLAttachment)
+            XCTFail("Expected missing image URL to fail validation")
+        } catch let ChatAPIError.validation(message) {
+            XCTAssertEqual(message, "Attachment does not have an image URL.")
+        }
+
+        let lock = NSLock()
+        var imageRequests = 0
+        var fileRequests = 0
+        var failFileDownload = false
+        var reportedComponents: [String] = []
+
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/attachments/img-1" {
+                lock.withLock { imageRequests += 1 }
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(self.apiToken)")
+                return .json("image-bytes", headers: ["Content-Type": "image/png"])
+            }
+            if path == "/api/attachments/doc-1" {
+                let shouldFail = lock.withLock {
+                    fileRequests += 1
+                    return failFileDownload
+                }
+                if shouldFail {
+                    return .json(#"{"detail":"forbidden"}"#, statusCode: 403)
+                }
+                return .json("pdf-bytes", headers: ["Content-Type": "application/pdf"])
+            }
+            if path == "/api/errors/" {
+                if let payload = try? JSONSerialization.jsonObject(with: request.bodyData) as? [String: Any],
+                   let component = payload["component"] as? String {
+                    lock.withLock { reportedComponents.append(component) }
+                }
+                return .json("{}", statusCode: 201)
+            }
+            if path == "/api/auth/logout" {
+                return .json("{}")
+            }
+            return .json("{}", statusCode: 404)
+        }
+
+        let imageAttachment = ChatAttachment(
+            id: "att-img",
+            attachmentID: "img-1",
+            type: .image,
+            name: "photo.png",
+            contentURL: "/api/attachments/img-1",
+            mimeType: "image/png",
+            size: nil,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        let imageData = try await vm.authenticatedImageData(for: imageAttachment)
+        XCTAssertEqual(String(decoding: imageData, as: UTF8.self), "image-bytes")
+        XCTAssertEqual(lock.withLock { imageRequests }, 1)
+
+        let docAttachment = ChatAttachment(
+            id: "att-doc",
+            attachmentID: "doc-1",
+            type: .document,
+            name: "notes.pdf",
+            contentURL: "/api/attachments/doc-1",
+            mimeType: "application/pdf",
+            size: nil,
+            localFileURL: nil,
+            uploadState: .uploaded,
+            errorMessage: nil
+        )
+        let firstURL = await vm.downloadAttachmentForSharing(docAttachment)
+        let secondURL = await vm.downloadAttachmentForSharing(docAttachment)
+        XCTAssertNotNil(firstURL)
+        XCTAssertEqual(firstURL, secondURL)
+        XCTAssertNil(vm.attachmentErrorMessage)
+        XCTAssertEqual(lock.withLock { fileRequests }, 1)
+
+        auth.markAuthRequired()
+        let rotatedScope = vm.attachmentCacheScope
+        XCTAssertNotEqual(rotatedScope, initialScope)
+
+        await auth.logout()
+        XCTAssertNotEqual(vm.attachmentCacheScope, rotatedScope)
+
+        KeychainHelper.save(key: "fa_api_token", string: apiToken)
+        UserDefaults.standard.set(
+            ISO8601DateFormatter().string(from: Date().addingTimeInterval(7200)),
+            forKey: "fa_token_expiry"
+        )
+        lock.withLock { failFileDownload = true }
+
+        let failedURL = await vm.downloadAttachmentForSharing(docAttachment)
+        XCTAssertNil(failedURL)
+        XCTAssertEqual(lock.withLock { fileRequests }, 2)
+        XCTAssertTrue(vm.attachmentErrorMessage?.contains("Could not download attachment.") == true)
+        try await waitUntil {
+            lock.withLock { reportedComponents.contains("SubconversationPeek.downloadAttachment") }
+        }
+    }
+
     private func makePeekViewModel(
         conversationID: String,
         subconversationID: String,
@@ -701,6 +835,7 @@ final class SubconversationPeekTests: XCTestCase {
         auth: AuthManager? = nil,
         client: ChatAPIClient? = nil,
         reconnectBaseDelaySeconds: Double = 0.01,
+        errorReporter: ErrorReporter = .shared,
         snapshotFetcher: SubconversationPeekViewModel.SnapshotFetcher? = nil
     ) -> SubconversationPeekViewModel {
         let resolvedAuth = auth ?? makeAuthManager()
@@ -718,6 +853,7 @@ final class SubconversationPeekTests: XCTestCase {
             seedDelegation: seed,
             authManager: resolvedAuth,
             apiClient: client ?? ChatAPIClient(authManager: resolvedAuth),
+            errorReporter: errorReporter,
             reconnectBaseDelaySeconds: reconnectBaseDelaySeconds,
             snapshotFetcher: snapshotFetcher
         )

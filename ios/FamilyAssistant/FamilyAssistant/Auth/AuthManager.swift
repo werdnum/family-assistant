@@ -999,6 +999,18 @@ final class AuthManager {
         return URL(string: urlString)
     }
 
+    /// Identifies the authenticated session an attachment's bytes came from, so
+    /// cached attachments can never be served across servers or across a change
+    /// of credentials on one server. Empty when no valid server is configured,
+    /// which suppresses caching entirely.
+    @MainActor
+    var attachmentCacheScope: String {
+        guard let server = validatedServerURL()?.absoluteString else {
+            return ""
+        }
+        return "\(server)#\(authEpoch)"
+    }
+
     func saveServerURL() {
         UserDefaults.standard.set(serverURL, forKey: Keys.serverURL)
     }

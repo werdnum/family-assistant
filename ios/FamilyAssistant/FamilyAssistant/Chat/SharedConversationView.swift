@@ -304,27 +304,15 @@ final class SharedConversationViewModel {
 
 extension SharedConversationViewModel: ChatAttachmentLoading {
     var attachmentCacheScope: String {
-        guard let server = authManager.validatedServerURL()?.absoluteString else {
-            return ""
-        }
-        return "\(server)#\(authManager.authEpoch)"
+        authManager.attachmentCacheScope
     }
 
     func authenticatedImageData(for attachment: ChatAttachment) async throws -> Data {
-        guard let contentURL = attachment.contentURL else {
-            throw ChatAPIError.validation("Attachment does not have an image URL.")
-        }
-        return try await apiClient.downloadAttachment(path: contentURL).0
+        try await apiClient.authenticatedImageData(for: attachment)
     }
 
     func authenticatedAttachmentFileURL(for attachment: ChatAttachment) async throws -> URL {
-        try await AttachmentFileCache.loadOrDownload(
-            attachment: attachment,
-            scope: attachmentCacheScope,
-            download: { [apiClient] path in
-                try await apiClient.downloadAttachment(path: path)
-            }
-        )
+        try await apiClient.authenticatedAttachmentFileURL(for: attachment)
     }
 
     func downloadAttachmentForSharing(_ attachment: ChatAttachment) async -> URL? {

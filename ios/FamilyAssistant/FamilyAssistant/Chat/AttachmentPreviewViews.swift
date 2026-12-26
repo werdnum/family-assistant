@@ -134,6 +134,25 @@ enum AttachmentFileCache {
     }
 }
 
+extension ChatAPIClient {
+    func authenticatedImageData(for attachment: ChatAttachment) async throws -> Data {
+        guard let contentURL = attachment.contentURL else {
+            throw ChatAPIError.validation("Attachment does not have an image URL.")
+        }
+        return try await downloadAttachment(path: contentURL).0
+    }
+
+    func authenticatedAttachmentFileURL(for attachment: ChatAttachment) async throws -> URL {
+        try await AttachmentFileCache.loadOrDownload(
+            attachment: attachment,
+            scope: authManager.attachmentCacheScope,
+            download: { path in
+                try await downloadAttachment(path: path)
+            }
+        )
+    }
+}
+
 // MARK: - Inline Video Gallery
 
 /// Full-width playable poster cards for assistant video attachments.
