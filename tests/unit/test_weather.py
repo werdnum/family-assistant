@@ -23,7 +23,7 @@ from family_assistant.utils.clock import MockClock
 from family_assistant.weather import WeatherService
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping
     from pathlib import Path
 
     from family_assistant.config_models import AppConfig
@@ -275,12 +275,43 @@ async def test_forecast_is_cached_for_an_hour(
 
 @pytest.mark.asyncio
 async def test_upstream_failure_says_the_forecast_is_unavailable(
-    clock: MockClock,
+    service: WeatherService,
+    willyweather: FakeWillyWeather,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    willyweather = FakeWillyWeather(status_code=503)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(willyweather.handle)
-    ) as client:
+    willyweather.status_code = 503
+
+    fragments = await service.get_forecast_fragments(SYDNEY)
+
+    assert fragments == ["Weather data unavailable."]
+    assert "503" in caplog.text
+    assert API_KEY not in caplog.text
+    assert "upstream unavailable" not in caplog.text
+
+
+def _refuse_connection(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError(f"cannot reach {request.url}", request=request)
+
+
+def _echo_url_as_json(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"error": str(request.url)})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "logged_failure"),
+    [
+        (_refuse_connection, "ConnectError"),
+        (_echo_url_as_json, "Invalid data structure"),
+    ],
+)
+async def test_failure_logs_omit_the_request_url(
+    clock: MockClock,
+    caplog: pytest.LogCaptureFixture,
+    handler: Callable[[httpx.Request], httpx.Response],
+    logged_failure: str,
+) -> None:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         service = WeatherService(
             location_id=LOCATION_ID, api_key=API_KEY, httpx_client=client, clock=clock
         )
@@ -288,9 +319,10 @@ async def test_upstream_failure_says_the_forecast_is_unavailable(
         fragments = await service.get_forecast_fragments(SYDNEY)
 
     assert fragments == ["Weather data unavailable."]
+    assert logged_failure in caplog.text
+    assert API_KEY not in caplog.text
 
 
-@pytest.mark.asyncio
 def test_weather_tool_is_withheld_without_configuration(tmp_path: Path) -> None:
     config = _load_defaults(tmp_path)
 
