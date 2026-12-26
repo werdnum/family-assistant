@@ -20,19 +20,6 @@
   color: hsl(var(--foreground));
 }
 
-.uploadButton, .backButton {
-  padding: 0.5rem 1rem;
-  background-color: hsl(var(--primary));
-  color: white;
-  text-decoration: none;
-  border-radius: 4px;
-  transition: background-color 0.2s;
-}
-
-.uploadButton:hover, .backButton:hover {
-  background-color: hsl(var(--primary));
-}
-
 .loading {
   text-align: center;
   padding: 2rem;
@@ -56,12 +43,6 @@
   margin-bottom: 1rem;
 }
 
-.stats {
-  margin-bottom: 1rem;
-  font-size: 1.1rem;
-  color: hsl(var(--muted-foreground));
-}
-
 .empty {
   text-align: center;
   padding: 3rem;
@@ -69,62 +50,6 @@
   color: hsl(var(--muted-foreground));
   background-color: hsl(var(--muted));
   border-radius: 4px;
-}
-
-/* Documents Table */
-.documentsTable {
-  background-color: hsl(var(--card));
-  border-radius: 4px;
-  overflow: hidden;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-
-.tableHeader {
-  display: grid;
-  grid-template-columns: 2fr 1fr 1.5fr 1.5fr 1.5fr 1fr;
-  padding: 1rem;
-  background-color: hsl(var(--muted));
-  font-weight: bold;
-  border-bottom: 2px solid hsl(var(--border));
-}
-
-.headerCell {
-  padding: 0 0.5rem;
-}
-
-.tableRow {
-  display: grid;
-  grid-template-columns: 2fr 1fr 1.5fr 1.5fr 1.5fr 1fr;
-  padding: 1rem;
-  border-bottom: 1px solid hsl(var(--border));
-  transition: background-color 0.2s;
-}
-
-.tableRow:hover {
-  background-color: hsl(var(--muted));
-}
-
-.cell {
-  padding: 0 0.5rem;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-}
-
-.documentLink {
-  color: hsl(var(--primary));
-  text-decoration: none;
-  font-weight: 500;
-}
-
-.documentLink:hover {
-  text-decoration: underline;
-}
-
-.sourceUri {
-  margin-top: 0.25rem;
-  color: hsl(var(--muted-foreground));
-  word-break: break-all;
 }
 
 .sourceId {
@@ -136,80 +61,10 @@
   display: inline-block;
 }
 
-.reindexButton {
-  padding: 0.25rem 0.75rem;
-  background-color: hsl(var(--primary));
-  color: white;
-  border: none;
-  border-radius: 3px;
-  cursor: pointer;
-  font-size: 0.9rem;
-  transition: background-color 0.2s;
-}
-
-.reindexButton:hover:not(:disabled) {
-  background-color: hsl(var(--primary));
-}
-
-.reindexButton:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* Pagination */
-.pagination {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 1rem;
-  margin-top: 2rem;
-  padding: 1rem;
-}
-
-.pageButton {
-  padding: 0.5rem 1rem;
-  background-color: hsl(var(--primary));
-  color: white;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: background-color 0.2s;
-}
-
-.pageButton:hover:not(:disabled) {
-  background-color: hsl(var(--primary));
-}
-
-.pageButton:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-  background-color: hsl(var(--border));
-}
-
-.pageInfo {
-  font-size: 1rem;
-  color: hsl(var(--muted-foreground));
-}
-
 /* Upload Form */
 .uploadForm {
   max-width: 800px;
   margin: 0 auto;
-}
-
-.formSection {
-  background-color: hsl(var(--card));
-  border-radius: 4px;
-  padding: 1.5rem;
-  margin-bottom: 1.5rem;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-
-.formSection h2 {
-  margin-top: 0;
-  margin-bottom: 1rem;
-  font-size: 1.3rem;
-  color: hsl(var(--foreground));
 }
 
 .uploadTypeButtons {
@@ -218,112 +73,11 @@
   margin-bottom: 1rem;
 }
 
-.typeButton {
-  flex: 1;
-  padding: 0.75rem;
-  background-color: hsl(var(--muted));
-  border: 2px solid hsl(var(--border));
-  border-radius: 4px;
-  cursor: pointer;
-  transition: all 0.2s;
-  font-size: 1rem;
-}
-
-.typeButton:hover {
-  background-color: hsl(var(--border));
-}
-
-.typeButton.active {
-  background-color: hsl(var(--primary));
-  color: white;
-  border-color: hsl(var(--primary));
-}
-
-.formGroup {
-  margin-bottom: 1.5rem;
-}
-
-.formGroup label {
-  display: block;
-  margin-bottom: 0.5rem;
-  font-weight: 500;
-  color: hsl(var(--foreground));
-}
-
-.formGroup input[type="text"],
-.formGroup input[type="url"],
-.formGroup input[type="datetime-local"],
-.formGroup select,
-.formGroup textarea {
-  width: 100%;
-  padding: 0.5rem;
-  border: 1px solid hsl(var(--border));
-  border-radius: 4px;
-  font-size: 1rem;
-  background-color: hsl(var(--card));
-  color: hsl(var(--foreground));
-}
-
-.formGroup input[type="file"] {
-  width: 100%;
-  padding: 0.5rem;
-  border: 1px solid hsl(var(--border));
-  border-radius: 4px;
-  background-color: hsl(var(--card));
-}
-
-.formGroup textarea {
-  font-family: monospace;
-  resize: vertical;
-}
-
-.formGroup small {
-  display: block;
-  margin-top: 0.25rem;
-  color: hsl(var(--muted-foreground));
-  font-size: 0.9rem;
-}
-
 .formActions {
   display: flex;
   gap: 1rem;
   justify-content: center;
   margin-top: 2rem;
-}
-
-.submitButton {
-  padding: 0.75rem 2rem;
-  background-color: hsl(var(--primary));
-  color: white;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 1.1rem;
-  transition: background-color 0.2s;
-}
-
-.submitButton:hover:not(:disabled) {
-  background-color: hsl(var(--primary));
-}
-
-.submitButton:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.cancelButton {
-  padding: 0.75rem 2rem;
-  background-color: hsl(var(--border));
-  color: hsl(var(--foreground));
-  text-decoration: none;
-  border-radius: 4px;
-  font-size: 1.1rem;
-  transition: background-color 0.2s;
-  display: inline-block;
-}
-
-.cancelButton:hover {
-  background-color: hsl(var(--muted));
 }
 
 /* Document Detail View */
@@ -523,17 +277,6 @@
   font-style: italic;
 }
 
-.embeddingFooter {
-  padding-top: 0.5rem;
-  border-top: 1px solid hsl(var(--border));
-  margin-top: 0.75rem;
-}
-
-.embeddingDate {
-  font-size: 0.8rem;
-  color: hsl(var(--muted-foreground));
-}
-
 /* Responsive Design */
 @media (max-width: 768px) {
   .container {
@@ -548,39 +291,12 @@
     align-items: stretch;
   }
 
-  .uploadButton, .backButton {
-    text-align: center;
-  }
-
-  .tableHeader,
-  .tableRow {
-    grid-template-columns: 1fr;
-    gap: 0.5rem;
-  }
-
-  .headerCell {
-    display: none;
-  }
-
-  .cell::before {
-    content: attr(data-label);
-    font-weight: bold;
-    display: inline-block;
-    margin-right: 0.5rem;
-  }
-
   .uploadTypeButtons {
     flex-direction: column;
   }
 
   .formActions {
     flex-direction: column;
-  }
-
-  .submitButton,
-  .cancelButton {
-    width: 100%;
-    text-align: center;
   }
 
   /* Document Detail Responsive */

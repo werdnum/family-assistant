@@ -430,7 +430,7 @@ const VectorSearch = () => {
                     Source: {result.document.source_type} | Created:{' '}
                     {formatDate(result.document.created_at)}
                     <br />
-                    <Link to={`/documents/${result.document.id}`} className={styles.documentLink}>
+                    <Link to={`/documents/${result.document.id}`}>
                       View Full Document Details (ID: {result.document.id})
                     </Link>
                   </div>
