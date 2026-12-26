@@ -10,6 +10,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.config_models import AppConfig, KeychuteConfig
+from family_assistant.processing import ProcessingService
 from family_assistant.scripting.errors import ScriptTimeoutError
 from family_assistant.security.taint import TurnTaintState
 from family_assistant.services.attachment_registry import AttachmentRegistry
@@ -32,6 +33,29 @@ from family_assistant.tools.types import (
 from tests.mocks.idle_processing_service import make_idle_processing_service
 
 
+def _script_test_context(
+    db_engine: AsyncEngine,
+    *,
+    processing_service: ProcessingService | None = None,
+    attachment_registry: AttachmentRegistry | None = None,
+) -> ToolExecutionContext:
+    return ToolExecutionContext(
+        interface_type="test",
+        conversation_id="test-conv",
+        user_name="test",
+        turn_id=None,
+        db_context=Database(engine=db_engine),
+        clock=None,
+        plugins=None,
+        event_sources=None,
+        attachment_registry=attachment_registry,
+        processing_service=processing_service,
+        timezone=ZoneInfo("UTC"),
+        credential_resolvers=None,
+        api_backend=None,
+    )
+
+
 def test_execute_script_tool_description_points_to_scripting_guide() -> None:
     """Detailed scripting guidance is loaded on demand instead of sent every turn."""
     function = SCRIPT_TOOLS_DEFINITION[0]["function"]
@@ -47,23 +71,7 @@ def test_execute_script_tool_description_points_to_scripting_guide() -> None:
 @pytest.mark.asyncio
 async def test_execute_script_without_tools_provider(db_engine: AsyncEngine) -> None:
     """Test execute_script when no tools provider is available."""
-    db = Database(engine=db_engine)
-    # Create context without processing service
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     # Simple script should work
     result = await execute_script_tool(ctx, 'print("Hello")')
@@ -73,37 +81,19 @@ async def test_execute_script_without_tools_provider(db_engine: AsyncEngine) -> 
     # Script using tools should fail
     result = await execute_script_tool(ctx, "tools_list()")
     assert result.text is not None
-
     assert "Error:" in result.text
-    assert result.text is not None
-
     assert "not found" in result.text or "not defined" in result.text
 
 
 @pytest.mark.asyncio
 async def test_execute_script_with_empty_tools_provider(db_engine: AsyncEngine) -> None:
     """Test execute_script with an empty tools provider."""
-    db = Database(engine=db_engine)
     # Create empty tools provider
     tools_provider = CompositeToolsProvider([])
 
     processing_service = make_idle_processing_service(tools_provider=tools_provider)
 
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=processing_service,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine, processing_service=processing_service)
 
     # Should be able to list tools (empty list)
     result = await execute_script_tool(
@@ -114,7 +104,6 @@ len(tools)
 """,
     )
     assert result.text is not None
-
     assert "Script result: 0" in result.text
 
 
@@ -131,7 +120,6 @@ async def test_execute_script_exposes_configured_keychute(
         "family_assistant.scripting.apis.keychute.KeychuteScriptHttpClient.request",
         fake_request,
     )
-    db = Database(engine=db_engine)
     processing_service = make_idle_processing_service(
         tools_provider=CompositeToolsProvider([]),
         app_config=AppConfig(
@@ -142,21 +130,7 @@ async def test_execute_script_exposes_configured_keychute(
             )
         ),
     )
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=processing_service,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine, processing_service=processing_service)
 
     result = await execute_script_tool(
         ctx,
@@ -169,7 +143,6 @@ async def test_execute_script_exposes_configured_keychute(
 @pytest.mark.asyncio
 async def test_execute_script_with_tools(db_engine: AsyncEngine) -> None:
     """Test execute_script with actual tools available."""
-    db = Database(engine=db_engine)
     # Create a simple echo tool
 
     async def echo_tool(message: str) -> str:
@@ -199,21 +172,7 @@ async def test_execute_script_with_tools(db_engine: AsyncEngine) -> None:
 
     processing_service = make_idle_processing_service(tools_provider=tools_provider)
 
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=processing_service,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine, processing_service=processing_service)
 
     # Test listing tools
     result = await execute_script_tool(
@@ -224,7 +183,6 @@ tools = tools_list()
 """,
     )
     assert result.text is not None
-
     assert '"echo"' in result.text  # Just check that echo is in the result
 
     # Test executing tool
@@ -235,34 +193,17 @@ echo(message="Hello from script!")
 """,
     )
     assert result.text is not None
-
     assert "Echo: Hello from script!" in result.text
 
 
 @pytest.mark.asyncio
 async def test_execute_script_syntax_error(db_engine: AsyncEngine) -> None:
     """Test execute_script with syntax errors."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     # Invalid syntax
     result = await execute_script_tool(ctx, "if true")
     assert result.text is not None
-
     assert "Error:" in result.text
     assert "syntax" in result.text.lower() or "parse" in result.text.lower()
     assert isinstance(result.data, dict)
@@ -274,22 +215,7 @@ async def test_execute_script_syntax_error(db_engine: AsyncEngine) -> None:
 @pytest.mark.asyncio
 async def test_execute_script_with_globals(db_engine: AsyncEngine) -> None:
     """Test execute_script with global variables."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     # Pass globals
     result = await execute_script_tool(
@@ -298,29 +224,13 @@ async def test_execute_script_with_globals(db_engine: AsyncEngine) -> None:
         globals={"user_name": "Alice", "count": 42},
     )
     assert result.text is not None
-
     assert "Alice says 42" in result.text
 
 
 @pytest.mark.asyncio
 async def test_execute_script_with_wake_llm(db_engine: AsyncEngine) -> None:
     """Test execute_script with wake_llm calls."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     # Test single wake_llm call
     result = await execute_script_tool(
@@ -331,19 +241,10 @@ wake_llm({"message": "Hello from script!", "priority": "high"})
 """,
     )
     assert result.text is not None
-
     assert "Script result: Script completed" in result.text
-    assert result.text is not None
-
     assert "Wake LLM Contexts" in result.text
-    assert result.text is not None
-
     assert "Hello from script!" in result.text
-    assert result.text is not None
-
     assert "priority" in result.text
-    assert result.text is not None
-
     assert "high" in result.text
 
     # Test multiple wake_llm calls
@@ -356,25 +257,10 @@ wake_llm({"action": "second_call", "value": 2}, include_event=False)
 """,
     )
     assert result.text is not None
-
-    assert "Wake Context 1:" in result.text
-    assert result.text is not None
-
-    assert "Wake Context 2:" in result.text
-    assert result.text is not None
-
     assert '"action": "first_call"' in result.text
-    assert result.text is not None
-
     assert '"action": "second_call"' in result.text
-    assert result.text is not None
-
-    assert "Include Event: True" in result.text  # First call
-    assert result.text is not None
-
-    assert "Include Event: False" in result.text  # Second call
-    assert result.text is not None
-
+    assert "Wake Context 1:\nInclude Event: True\n" in result.text
+    assert "Wake Context 2:\nInclude Event: False\n" in result.text
     assert '"wake_count": 2' in result.text
 
     # Test script without wake_llm
@@ -387,10 +273,7 @@ result
 """,
     )
     assert result.text is not None
-
     assert "Script result: 30" in result.text
-    assert result.text is not None
-
     assert "Wake LLM Contexts" not in result.text  # Should not appear if no wake calls
 
     # Test wake_llm with string context
@@ -403,23 +286,12 @@ wake_llm("Please review the results", include_event=False)
 """,
     )
     assert result.text is not None
-
     assert "Script result: Done" in result.text
-    assert result.text is not None
-
     assert "Wake LLM Contexts" in result.text
-    assert result.text is not None
-
     assert '"message": "Task completed successfully!"' in result.text
-    assert result.text is not None
-
     assert '"message": "Please review the results"' in result.text
-    assert result.text is not None
-
-    assert "Include Event: True" in result.text  # First call
-    assert result.text is not None
-
-    assert "Include Event: False" in result.text  # Second call
+    assert "Wake Context 1:\nInclude Event: True\n" in result.text
+    assert "Wake Context 2:\nInclude Event: False\n" in result.text
 
 
 @pytest.mark.asyncio
@@ -433,7 +305,6 @@ async def test_script_attachment_composition_dict_format(
     (per design doc: scripts return dicts due to JSON constraint)
     but process_attachment_arguments doesn't handle them, causing AttributeError.
     """
-    db = Database(engine=db_engine)
     # Create attachment registry
     test_storage = tmp_path / "test_attachments"
     test_storage.mkdir(exist_ok=True)
@@ -511,20 +382,10 @@ async def test_script_attachment_composition_dict_format(
 
     processing_service = make_idle_processing_service(tools_provider=tools_provider)
 
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=attachment_registry,
+    ctx = _script_test_context(
+        db_engine,
         processing_service=processing_service,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
+        attachment_registry=attachment_registry,
     )
 
     # Pass the script-facing result of one tool to a second tool that reads its attachment.
@@ -549,22 +410,7 @@ chart
 @pytest.mark.asyncio
 async def test_execute_script_returns_print_output(db_engine: AsyncEngine) -> None:
     """print() output is surfaced to the LLM under a Script Output section."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     script = """
 print("step one")
@@ -590,22 +436,7 @@ async def test_execute_script_no_output_section_without_print(
     db_engine: AsyncEngine,
 ) -> None:
     """Scripts that print nothing do not get a Script Output section."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     result = await execute_script_tool(ctx, "1 + 1")
 
@@ -619,22 +450,7 @@ async def test_execute_script_includes_output_on_failure(
     db_engine: AsyncEngine,
 ) -> None:
     """Output printed before a runtime failure is included with the error."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     script = """
 print("printed before crash")
@@ -652,22 +468,7 @@ print("printed before crash")
 @pytest.mark.asyncio
 async def test_execute_script_truncates_huge_output(db_engine: AsyncEngine) -> None:
     """A script printing far too much has its output truncated, not unbounded."""
-    db = Database(engine=db_engine)
-    ctx = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=db,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    ctx = _script_test_context(db_engine)
 
     # Print well beyond the 16 KiB default cap.
     script = """
@@ -683,24 +484,6 @@ while i < 5000:
     assert "... [output truncated] ..." in result.text
     # The surfaced text stays bounded rather than echoing all 5000 lines.
     assert len(result.text) < 32 * 1024
-
-
-def _logging_test_context(db_engine: AsyncEngine) -> ToolExecutionContext:
-    return ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test-conv",
-        user_name="test",
-        turn_id=None,
-        db_context=Database(engine=db_engine),
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        processing_service=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
 
 
 def _error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -725,7 +508,7 @@ async def test_execute_script_runtime_error_logs_at_info(
     db_engine: AsyncEngine,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ctx = _logging_test_context(db_engine)
+    ctx = _script_test_context(db_engine)
 
     with caplog.at_level(logging.INFO):
         result = await execute_script_tool(ctx, "a + b", globals={"a": "hello", "b": 1})
@@ -746,7 +529,7 @@ async def test_execute_script_syntax_error_does_not_log_at_error(
     db_engine: AsyncEngine,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ctx = _logging_test_context(db_engine)
+    ctx = _script_test_context(db_engine)
 
     with caplog.at_level(logging.INFO):
         result = await execute_script_tool(ctx, "if True")
@@ -762,7 +545,7 @@ async def test_execute_script_host_function_failure_logs_at_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A host function failing on its own (a provider outage, say) stays visible."""
-    ctx = _logging_test_context(db_engine)
+    ctx = _script_test_context(db_engine)
 
     def flaky_backend() -> str:
         raise RuntimeError("provider unavailable")
@@ -786,7 +569,7 @@ async def test_execute_script_unexpected_engine_exception_logs_at_error(
     db_engine: AsyncEngine,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ctx = _logging_test_context(db_engine)
+    ctx = _script_test_context(db_engine)
 
     with (
         patch(
@@ -814,7 +597,7 @@ async def test_execute_script_timeout_downgraded_to_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Script timeouts log at WARNING with user_script category, not ERROR."""
-    ctx = _logging_test_context(db_engine)
+    ctx = _script_test_context(db_engine)
 
     with (
         patch(
@@ -832,11 +615,7 @@ async def test_execute_script_timeout_downgraded_to_warning(
         assert isinstance(result.data, dict)
         assert result.data["error_type"] == "timeout_error"
 
-    timeout_records = [
-        r
-        for r in caplog.records
-        if r.name == "family_assistant.tools.execute_script"
-        and getattr(r, "error_category", None) == "user_script"
-    ]
+    assert not _error_records(caplog)
+    timeout_records = _user_script_records(caplog)
     assert len(timeout_records) == 1
     assert timeout_records[0].levelno == logging.WARNING
