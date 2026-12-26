@@ -107,13 +107,13 @@ struct ChatAPIClient {
     }()
 
     func listConversations() async throws -> [ChatConversationSummary] {
-        try await listAllConversationPages(query: nil)
+        try await listAllConversationPages()
     }
 
     /// Every conversation that is neither a Home nor a thread, most recent first:
     /// what the thread switcher lists under "Earlier".
     func listOrdinaryConversations() async throws -> [ChatConversationSummary] {
-        try await listAllConversationPages(query: nil, ordinaryOnly: true)
+        try await listAllConversationPages(ordinaryOnly: true)
     }
 
     /// The caller's Home, designated by the server the first time it is asked
@@ -222,13 +222,11 @@ struct ChatAPIClient {
     }
 
     private func listAllConversationPages(
-        query: String?,
         ordinaryOnly: Bool = false
     ) async throws -> [ChatConversationSummary] {
         let firstPage = try await listConversationPage(
             limit: Self.conversationPageSize,
             offset: 0,
-            query: query,
             ordinaryOnly: ordinaryOnly
         )
         let firstConversations = firstPage.conversations
@@ -255,7 +253,6 @@ struct ChatAPIClient {
                     let page = try await listConversationPage(
                         limit: Self.conversationPageSize,
                         offset: offset,
-                        query: query,
                         ordinaryOnly: ordinaryOnly
                     )
                     return (offset, page.conversations)
@@ -270,7 +267,6 @@ struct ChatAPIClient {
                         let page = try await listConversationPage(
                             limit: Self.conversationPageSize,
                             offset: nextOffset,
-                            query: query,
                             ordinaryOnly: ordinaryOnly
                         )
                         return (nextOffset, page.conversations)
@@ -688,8 +684,6 @@ struct ChatAPIClient {
         voiceSessionID: String?,
         outcome: VoiceSessionOutcome
     ) async throws -> String {
-        let timestampFormatter = ISO8601DateFormatter()
-        timestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var request = try await authManager.authorizedRequest(
             url: apiURL("/api/v1/chat/voice-sessions"),
             method: "POST"
@@ -698,12 +692,12 @@ struct ChatAPIClient {
         request.httpBody = try JSONEncoder().encode(
             VoiceSessionBody(
                 conversationID: conversationID,
-                clientSavedAt: timestampFormatter.string(from: Date()),
+                clientSavedAt: Self.iso8601Formatter.string(from: Date()),
                 turns: turns.map {
                     VoiceSessionTurnBody(
                         role: $0.speaker.rawValue,
                         text: $0.text,
-                        timestamp: timestampFormatter.string(from: $0.timestamp),
+                        timestamp: Self.iso8601Formatter.string(from: $0.timestamp),
                         toolCallID: $0.toolCallID,
                         toolName: $0.toolName,
                         toolArguments: $0.toolArguments,
@@ -752,12 +746,11 @@ struct ChatAPIClient {
             )
         )
         let (data, response) = try await urlSession.dataExpectingJSON(for: request, authWallError: ChatAPIError.authWall)
-        guard let httpResponse = response as? HTTPURLResponse else {
+        guard response is HTTPURLResponse else {
             throw ChatAPIError.invalidResponse
         }
-        // JSON error bodies stay the runner's error channel (decoded below),
-        // while an edge auth wall is HTML regardless of the status it uses.
-        try rejectAuthWall(response: httpResponse, data: data)
+        // JSON error bodies stay the runner's error channel (decoded below);
+        // dataExpectingJSON already rejected any edge auth wall.
         return try JSONDecoder.chatDecoder.decode(JSONValue.self, from: data)
     }
 
@@ -1299,7 +1292,7 @@ struct ChatAPIClient {
         let (data, response) = try await urlSession.data(for: request)
         // An attachment body is the payload, not a JSON envelope: an HTML/XML/SVG
         // file is legitimate, so downloads keep status-only checking.
-        try validate(response: response, data: data, expectsJSON: false)
+        try validate(response: response, data: data)
         return (data, (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type"))
     }
 
@@ -1351,22 +1344,6 @@ struct ChatAPIClient {
         return url
     }
 
-    /// Perform an IDEMPOTENT GET, transparently refreshing-and-retrying exactly
-    /// once on a response-time 401.
-    ///
-    /// A token can pass the client's clock-based freshness check yet still be
-    /// rejected at request time (server-side rotation, revocation, clock skew). For
-    /// a GET that only reads — no turn is started, no state mutated — it is safe to
-    /// force a single coalesced refresh and replay the request with the new token.
-    /// The retry wraps the conversation list, the messages page, the profile list,
-    /// and the pending-confirmations poll. It must only ever wrap idempotent reads:
-    /// a POST/DELETE (startTurn, steer, stop, ack, confirm, attachment mutations) is
-    /// NEVER routed here, so this path cannot double-send a turn.
-    ///
-    /// Propagation: a rejection surfaces as ``AuthError/noCredentials`` and the
-    /// terminal ``AuthManager/authRequired`` state is latched (which drives the
-    /// coordinator's `.authRequired` presentation). The view model suppresses the
-    /// generic error modal for that error, so a persistent 401 never modals.
     private func timingDelegate(operation: String?) -> URLSessionTaskDelegate? {
         guard let operation, let requestTimingObserver else {
             return nil
@@ -1374,6 +1351,12 @@ struct ChatAPIClient {
         return ChatRequestTimingRecorder(operation: operation, report: requestTimingObserver)
     }
 
+    /// Perform an idempotent GET, refreshing and replaying once on a 401.
+    ///
+    /// Only safe read requests route here — POST/DELETE mutations must never be
+    /// replayed automatically. A rejected refresh latches ``AuthManager/authRequired``
+    /// and throws ``AuthError/noCredentials``; a second 401 after a successful
+    /// refresh throws ``AuthError/transient``.
     private func authorizedGETWithAuthRetry(
         url: URL,
         timeout: TimeInterval? = nil,
@@ -1392,7 +1375,6 @@ struct ChatAPIClient {
             authWallError: ChatAPIError.authWall,
             delegate: timingDelegate(operation: timedOperation)
         )
-        try rejectAuthWall(response: response, data: data)
         guard (response as? HTTPURLResponse)?.statusCode == 401 else {
             return (data, response)
         }
@@ -1419,7 +1401,6 @@ struct ChatAPIClient {
             authWallError: ChatAPIError.authWall,
             delegate: timingDelegate(operation: timedOperation)
         )
-        try rejectAuthWall(response: retryResponse, data: retryData)
         if (retryResponse as? HTTPURLResponse)?.statusCode == 401 {
             // The refresh endpoint just honoured these credentials, so the session
             // is not what was rejected (see `AuthManager.sessionEndedAfterRejection`).
@@ -1430,11 +1411,17 @@ struct ChatAPIClient {
         return (retryData, retryResponse)
     }
 
-    private func validate(response: URLResponse, data: Data, expectsJSON: Bool = true) throws {
+    private func validate(response: URLResponse, data: Data, checkAuthWall: Bool = false) throws {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ChatAPIError.invalidResponse
         }
-        try rejectAuthWall(response: httpResponse, data: data, expectsJSON: expectsJSON)
+        if checkAuthWall {
+            try AuthWallDetection.rejectIfLikely(
+                response: httpResponse,
+                data: data,
+                throwing: ChatAPIError.authWall
+            )
+        }
         guard (200 ..< 300).contains(httpResponse.statusCode) else {
             let detail = try? JSONDecoder.chatDecoder.decode(ChatServerError.self, from: data).detail
             throw ChatAPIError.server(
@@ -1443,19 +1430,6 @@ struct ChatAPIClient {
                 retryAfter: Self.parseRetryAfter(httpResponse)
             )
         }
-    }
-
-    private func rejectAuthWall(
-        response: URLResponse,
-        data: Data,
-        expectsJSON: Bool = true
-    ) throws {
-        guard expectsJSON else { return }
-        try AuthWallDetection.rejectIfLikely(
-            response: response,
-            data: data,
-            throwing: ChatAPIError.authWall
-        )
     }
 
     /// A rejected mutation must never be replayed automatically because the server
@@ -1468,7 +1442,6 @@ struct ChatAPIClient {
         capturedAuthEpoch: Int,
         rejectedAccessToken: String?
     ) async throws {
-        try rejectAuthWall(response: response, data: data)
         if let statusCode = (response as? HTTPURLResponse)?.statusCode,
            statusCode == 401 || statusCode == 403
         {
@@ -1602,7 +1575,7 @@ struct ChatAPIClient {
             // handling, so an edge wall cannot be mistaken for an API-token
             // rejection and clear otherwise-valid app credentials.
             do {
-                try validate(response: httpResponse, data: errorBody)
+                try validate(response: httpResponse, data: errorBody, checkAuthWall: true)
             } catch let ChatAPIError.server(statusCode, detail, _)
                 where statusCode == 401 || statusCode == 403
             {
@@ -1628,7 +1601,7 @@ struct ChatAPIClient {
         }
 
         let start = try await validatedStreamStart(bytes)
-        try validate(response: httpResponse, data: start.0)
+        try validate(response: httpResponse, data: start.0, checkAuthWall: true)
         return start
     }
 
