@@ -91,23 +91,22 @@ class WeatherService:
             response = await self._httpx_client.get(url, params=params)
             response.raise_for_status()
             data = response.json()
+        # The API key is part of the request URL, which exception messages and
+        # response bodies can repeat, so only the kind of failure is logged.
         except httpx.HTTPStatusError as e:
-            logger.exception(
-                f"{_LOG_PREFIX} HTTP error fetching weather data: {e.response.status_code} - {e.response.text}"
+            logger.error(
+                f"{_LOG_PREFIX} HTTP error fetching weather data: status {e.response.status_code}"
             )
             return None
-        except httpx.RequestError as e:
-            logger.exception(f"{_LOG_PREFIX} Request error fetching weather data: {e}")
-            return None
         except Exception as e:
-            logger.exception(
-                f"{_LOG_PREFIX} Unexpected error fetching or parsing weather data: {e}"
+            logger.error(
+                f"{_LOG_PREFIX} Error fetching or parsing weather data: {type(e).__name__}"
             )
             return None
 
         if not isinstance(data, dict) or "location" not in data:
             logger.error(
-                f"{_LOG_PREFIX} Invalid data structure received from WillyWeather API: {data}"
+                f"{_LOG_PREFIX} Invalid data structure received from WillyWeather API."
             )
             return None
 
