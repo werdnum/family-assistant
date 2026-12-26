@@ -3,12 +3,30 @@ import Testing
 import UIKit
 @testable import FamilyAssistant
 
+private enum BrowserLiveTestError: Error {
+    case fetchFailed
+}
+
 private func makeTinyPNGData() -> Data {
     let renderer = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4))
     return renderer.pngData { ctx in
         UIColor.systemBlue.setFill()
         ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
     }
+}
+
+private func makeBrowserFrame(
+    id: String,
+    url: String = "https://example.com/one",
+    toolName: String = "browser_open"
+) -> ChatBrowserViewFrame {
+    ChatBrowserViewFrame(
+        frameID: id,
+        url: url,
+        toolName: toolName,
+        backendKind: "local",
+        imageURL: "/api/v1/chat/conversations/c1/browser-view/frame?v=\(id)"
+    )
 }
 
 struct BrowserLiveViewTests {
@@ -125,35 +143,244 @@ struct BrowserLiveViewTests {
     func controllerLoadsDedupesAndResetsFrames() async throws {
         let pngData = makeTinyPNGData()
         var fetchedPaths: [String] = []
+        var onFetchSettled: CheckedContinuation<Void, Never>?
+
         let controller = BrowserLiveViewController { path in
             fetchedPaths.append(path)
+            defer {
+                onFetchSettled?.resume()
+                onFetchSettled = nil
+            }
             return pngData
         }
 
-        let frame1 = ChatBrowserViewFrame(
-            frameID: "1",
-            url: "https://example.com/one",
-            toolName: "browser_open",
-            backendKind: "local",
-            imageURL: "/api/v1/chat/conversations/c1/browser-view/frame?v=1"
-        )
-        controller.apply(frame: frame1)
-
-        // Wait for async image load task to complete.
-        for _ in 0..<50 where controller.currentImage == nil {
-            try await Task.sleep(for: .milliseconds(10))
+        let frame1 = makeBrowserFrame(id: "1")
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frame1)
         }
-        #expect(controller.currentImage != nil)
-        #expect(controller.latestFrame?.frameID == "1")
+
+        let image1 = try #require(controller.currentImage)
+        #expect(controller.latestFrame == frame1)
         #expect(fetchedPaths == [frame1.imageURL])
 
-        // Reapplying the same frame ID does not re-fetch once loaded.
-        controller.apply(frame: frame1)
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(fetchedPaths.count == 1)
+        // Reapplying the same frame ID updates metadata without re-fetching once decoded.
+        let updatedFrame1 = makeBrowserFrame(id: "1", url: "https://example.com/one?updated=1")
+        controller.apply(frame: updatedFrame1)
+        await Task.yield()
+        #expect(controller.latestFrame == updatedFrame1)
+        #expect(controller.currentImage === image1)
+        #expect(fetchedPaths == [frame1.imageURL])
 
-        // Reset clears both metadata and image.
+        // Reset clears both metadata and decoded image state so the next apply fetches again.
         controller.reset()
+        #expect(controller.latestFrame == nil)
+        #expect(controller.currentImage == nil)
+
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frame1)
+        }
+        #expect(controller.currentImage != nil)
+        #expect(controller.latestFrame == frame1)
+        #expect(fetchedPaths == [frame1.imageURL, frame1.imageURL])
+
+        // Applying nil clears both metadata and image.
+        controller.apply(frame: nil)
+        #expect(controller.latestFrame == nil)
+        #expect(controller.currentImage == nil)
+    }
+
+    @Test
+    @MainActor
+    func controllerRetriesRedeliveredFrameAfterErrorOrDecodeFailure() async throws {
+        let pngData = makeTinyPNGData()
+        var fetchedPaths: [String] = []
+        var nextResult: Result<Data, Error> = .success(pngData)
+        var onFetchSettled: CheckedContinuation<Void, Never>?
+
+        let controller = BrowserLiveViewController { path in
+            fetchedPaths.append(path)
+            defer {
+                onFetchSettled?.resume()
+                onFetchSettled = nil
+            }
+            return try nextResult.get()
+        }
+
+        let frameA = makeBrowserFrame(id: "A", url: "https://example.com/a")
+        let frameB = makeBrowserFrame(id: "B", url: "https://example.com/b")
+        let frameC = makeBrowserFrame(id: "C", url: "https://example.com/c")
+
+        // A succeeds and decodes.
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameA)
+        }
+        let imageA = try #require(controller.currentImage)
+        #expect(controller.latestFrame == frameA)
+        #expect(fetchedPaths == [frameA.imageURL])
+
+        // B fails with a fetch error; A's decoded image stays displayed.
+        nextResult = .failure(BrowserLiveTestError.fetchFailed)
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameB)
+        }
+        #expect(controller.latestFrame == frameB)
+        #expect(controller.currentImage === imageA)
+        #expect(fetchedPaths == [frameA.imageURL, frameB.imageURL])
+
+        // Redelivering B tries again instead of deduplicating against failed latestFrame.
+        nextResult = .success(pngData)
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameB)
+        }
+        let imageB = try #require(controller.currentImage)
+        #expect(imageB !== imageA)
+        #expect(controller.latestFrame == frameB)
+        #expect(fetchedPaths == [frameA.imageURL, frameB.imageURL, frameB.imageURL])
+
+        // Once B has decoded, another redelivery of B is deduplicated.
+        controller.apply(frame: frameB)
+        await Task.yield()
+        #expect(fetchedPaths == [frameA.imageURL, frameB.imageURL, frameB.imageURL])
+
+        // C returns undecodable bytes; B's decoded image stays displayed and C can retry.
+        nextResult = .success(Data("not-a-png".utf8))
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameC)
+        }
+        #expect(controller.latestFrame == frameC)
+        #expect(controller.currentImage === imageB)
+        #expect(fetchedPaths == [frameA.imageURL, frameB.imageURL, frameB.imageURL, frameC.imageURL])
+
+        nextResult = .success(pngData)
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameC)
+        }
+        let imageC = try #require(controller.currentImage)
+        #expect(imageC !== imageB)
+        #expect(controller.latestFrame == frameC)
+        #expect(
+            fetchedPaths == [
+                frameA.imageURL,
+                frameB.imageURL,
+                frameB.imageURL,
+                frameC.imageURL,
+                frameC.imageURL,
+            ]
+        )
+
+        // Reset clears both state and decoded frame tracking.
+        controller.reset()
+        #expect(controller.latestFrame == nil)
+        #expect(controller.currentImage == nil)
+
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameC)
+        }
+        #expect(controller.latestFrame == frameC)
+        #expect(controller.currentImage != nil)
+        #expect(fetchedPaths.count == 6)
+    }
+
+    @Test
+    @MainActor
+    func controllerPreservesLatestImageAcrossCancellationAndReset() async throws {
+        let pngData = makeTinyPNGData()
+        var bStarted: CheckedContinuation<Void, Never>?
+        var bResume: CheckedContinuation<Data, Error>?
+        var dStarted: CheckedContinuation<Void, Never>?
+        var dResume: CheckedContinuation<Data, Error>?
+        var onFetchSettled: CheckedContinuation<Void, Never>?
+
+        let frameA = makeBrowserFrame(id: "A", url: "https://example.com/a")
+        let frameB = makeBrowserFrame(id: "B", url: "https://example.com/b")
+        let frameC = makeBrowserFrame(id: "C", url: "https://example.com/c")
+        let frameD = makeBrowserFrame(id: "D", url: "https://example.com/d")
+
+        let controller = BrowserLiveViewController { path in
+            if path == frameB.imageURL {
+                bStarted?.resume()
+                bStarted = nil
+                defer {
+                    onFetchSettled?.resume()
+                    onFetchSettled = nil
+                }
+                return try await withCheckedThrowingContinuation { bResume = $0 }
+            }
+            if path == frameD.imageURL {
+                dStarted?.resume()
+                dStarted = nil
+                defer {
+                    onFetchSettled?.resume()
+                    onFetchSettled = nil
+                }
+                return try await withCheckedThrowingContinuation { dResume = $0 }
+            }
+            defer {
+                onFetchSettled?.resume()
+                onFetchSettled = nil
+            }
+            return pngData
+        }
+
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameA)
+        }
+        let imageA = try #require(controller.currentImage)
+        #expect(controller.latestFrame == frameA)
+
+        // Start B and pause inside its fetch closure.
+        await withCheckedContinuation { continuation in
+            bStarted = continuation
+            controller.apply(frame: frameB)
+        }
+        #expect(controller.latestFrame == frameB)
+        #expect(controller.currentImage === imageA)
+
+        // Supersede B with C (cancels B and increments generation).
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            controller.apply(frame: frameC)
+        }
+        let imageC = try #require(controller.currentImage)
+        #expect(imageC !== imageA)
+        #expect(controller.latestFrame == frameC)
+
+        // Resuming stale B must not overwrite C.
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            bResume?.resume(returning: pngData)
+            bResume = nil
+        }
+        #expect(controller.latestFrame == frameC)
+        #expect(controller.currentImage === imageC)
+
+        // Start D and reset while D is in-flight.
+        await withCheckedContinuation { continuation in
+            dStarted = continuation
+            controller.apply(frame: frameD)
+        }
+        #expect(controller.latestFrame == frameD)
+        #expect(controller.currentImage === imageC)
+
+        controller.reset()
+        #expect(controller.latestFrame == nil)
+        #expect(controller.currentImage == nil)
+
+        // Resuming stale D after reset must leave state cleared.
+        await withCheckedContinuation { continuation in
+            onFetchSettled = continuation
+            dResume?.resume(returning: pngData)
+            dResume = nil
+        }
         #expect(controller.latestFrame == nil)
         #expect(controller.currentImage == nil)
     }
