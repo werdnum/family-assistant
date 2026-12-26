@@ -3076,11 +3076,91 @@ final class ChatViewModelTests: XCTestCase {
             await model.selectConversation("web_conv_stop_pending_other")
         }
         try await waitUntil { model.conversationID == "web_conv_stop_pending_other" }
+        await switchTask.value
+        let targetAttachment = makeAttachment(uploadState: .uploaded)
+        model.draftText = "Draft in B"
+        model.draftAttachments = [targetAttachment]
         releaseStart.signal()
         try await waitUntil { cancelRequests.value == 1 }
-        await switchTask.value
 
         XCTAssertEqual(model.messages.map(\.text), ["Other thread"])
+        XCTAssertEqual(model.draftText, "Draft in B")
+        XCTAssertEqual(model.draftAttachments, [targetAttachment])
+        XCTAssertEqual(model.pendingSteers, [])
+        XCTAssertFalse(model.isStreaming)
+        XCTAssertNil(model.stopWarningMessage)
+    }
+
+    func testDelayedStopFailureAfterConversationSwitchDoesNotWriteWarningIntoNewConversation() async throws {
+        let startRequests = AtomicCounter()
+        let cancelRequests = AtomicCounter()
+        let heldStart = HangingStream()
+        let bStream = HangingStream()
+        defer {
+            heldStart.finish()
+            bStream.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let convID = payload["conversation_id"] as? String ?? ""
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                if convID == "web_conv_stop_fail_a" {
+                    startRequests.increment()
+                    return .hangingStream(
+                        #"{"turn_id":"\#(turnID)","conversation_id":"web_conv_stop_fail_a","first_seq":0}"#,
+                        controller: heldStart
+                    )
+                }
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(convID)","first_seq":0}"#)
+            case ("POST", _)
+                where path.hasPrefix("/api/v1/chat/turns/") && path.hasSuffix("/cancel"):
+                cancelRequests.increment()
+                throw URLError(.cannotParseResponse)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_stop_fail_b/messages"):
+                return .json(#"{"conversation_id":"web_conv_stop_fail_b","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_stop_fail_b/stream"):
+                return .hangingStream("", controller: bStream)
+            default:
+                if request.httpMethod == "GET", path.hasSuffix("/stream") {
+                    return .text("")
+                }
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_stop_fail_a")
+        model.draftText = "Start A"
+        await model.sendDraft()
+        let sendTaskA = try XCTUnwrap(model.sendTaskForTesting)
+        try await waitUntil { model.isStreaming && startRequests.value == 1 }
+
+        await model.stopTurn()
+        await model.selectConversation("web_conv_stop_fail_b")
+
+        let bAttachment = makeAttachment(uploadState: .uploaded)
+        model.draftText = "B active draft"
+        model.draftAttachments = [bAttachment]
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && model.activeTurnSessionForTesting?.conversationID == "web_conv_stop_fail_b" }
+        let bTurnID = try XCTUnwrap(model.activeTurnSessionForTesting?.turnID)
+        model.draftText = "Keep in B"
+        model.draftAttachments = [bAttachment]
+
+        heldStart.finish()
+        await sendTaskA.value
+        try await waitUntil { cancelRequests.value == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertNil(model.stopWarningMessage)
+        XCTAssertEqual(model.draftText, "Keep in B")
+        XCTAssertEqual(model.draftAttachments, [bAttachment])
+        XCTAssertEqual(model.activeTurnSessionForTesting?.turnID, bTurnID)
+        XCTAssertTrue(model.isStreaming)
     }
 
     func testStopTurnBeforeRegistrationCancelsWhenStartResponseFails() async throws {
@@ -16282,6 +16362,281 @@ final class ChatViewModelTests: XCTestCase {
 
         XCTAssertEqual(model.heldRoutedPrompts, [])
         XCTAssertEqual(convBPosted.value, 0, "A held routed prompt from conversation A must never be sent into conversation B.")
+    }
+
+    func testDelayedSteerAcceptanceAfterConversationSwitchLeavesTargetConversationUnchanged() async throws {
+        let streamA = HangingStream()
+        let streamB = HangingStream()
+        let heldSteerA = HangingStream()
+        let steerASent = AtomicFlag(false)
+        let turnAID = AtomicString()
+        let turnBID = AtomicString()
+        defer {
+            heldSteerA.finish()
+            streamA.finish()
+            streamB.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let convID = payload["conversation_id"] as? String ?? ""
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                if convID == "web_conv_steer_switch_a" {
+                    turnAID.set(turnID)
+                } else {
+                    turnBID.set(turnID)
+                }
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(convID)","first_seq":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_switch_a/stream"):
+                return .hangingStream(
+                    "event: turn_started\ndata: {\"turn_id\":\"\(turnAID.value ?? "ta")\",\"seq\":0}\n\n",
+                    controller: streamA
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_switch_b/stream"):
+                return .hangingStream(
+                    "event: turn_started\ndata: {\"turn_id\":\"\(turnBID.value ?? "tb")\",\"seq\":0}\n\n",
+                    controller: streamB
+                )
+            case ("POST", _) where path.hasPrefix("/api/v1/chat/turns/") && path.hasSuffix("/steer"):
+                if let aTurn = turnAID.value, path.contains(aTurn) {
+                    steerASent.value = true
+                    return .hangingStream(
+                        #"{"turn_id":"\#(aTurn)","conversation_id":"web_conv_steer_switch_a","accepted":true}"#,
+                        controller: heldSteerA
+                    )
+                }
+                let bTurn = turnBID.value ?? "tb"
+                return .json(#"{"turn_id":"\#(bTurn)","conversation_id":"web_conv_steer_switch_b","accepted":true}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_switch_a/messages"):
+                return .json(#"{"conversation_id":"web_conv_steer_switch_a","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_switch_b/messages"):
+                return .json(#"{"conversation_id":"web_conv_steer_switch_b","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_steer_switch_a")
+        model.draftText = "Start A"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && turnAID.value != nil }
+
+        model.draftText = "shared steer text"
+        let steerATask = Task { await model.sendSteerDraft() }
+        try await waitUntil { steerASent.value }
+
+        await model.selectConversation("web_conv_steer_switch_b")
+        let bAttachment = makeAttachment(uploadState: .uploaded)
+        model.draftText = "Start B"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && turnBID.value != nil }
+        let activeTurnB = try XCTUnwrap(model.activeTurnSessionForTesting?.turnID)
+        model.draftText = "shared steer text"
+        model.draftAttachments = [bAttachment]
+
+        heldSteerA.finish()
+        await steerATask.value
+
+        XCTAssertEqual(model.draftText, "shared steer text", "Delayed steer acceptance from A must not clear matching draft in B.")
+        XCTAssertEqual(model.draftAttachments, [bAttachment])
+        XCTAssertEqual(model.activeTurnSessionForTesting?.turnID, activeTurnB)
+        XCTAssertEqual(model.pendingSteers, [])
+        XCTAssertNil(model.steerErrorMessage)
+
+        await model.selectConversation("web_conv_steer_switch_a")
+        XCTAssertEqual(model.draftText, "", "Accepted steer in A should still clear A's saved draft.")
+    }
+
+    func testDelayedSteerFinishedAndErrorAfterConversationSwitchLeaveTargetUnchanged() async throws {
+        let streamA = HangingStream()
+        let streamB = HangingStream()
+        let heldFinishedSteerA = HangingStream()
+        let heldRetrySteerA = HangingStream()
+        let steerASent = AtomicCounter()
+        let turnAID = AtomicString()
+        let turnBID = AtomicString()
+        let returnError = AtomicFlag(false)
+        defer {
+            heldFinishedSteerA.finish()
+            heldRetrySteerA.finish()
+            streamA.finish()
+            streamB.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let convID = payload["conversation_id"] as? String ?? ""
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                if convID == "web_conv_steer_fin_a" {
+                    turnAID.set(turnID)
+                } else {
+                    turnBID.set(turnID)
+                }
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(convID)","first_seq":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_fin_a/stream"):
+                return .hangingStream(
+                    "event: turn_started\ndata: {\"turn_id\":\"\(turnAID.value ?? "ta")\",\"seq\":0}\n\n",
+                    controller: streamA
+                )
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_fin_b/stream"):
+                return .hangingStream(
+                    "event: turn_started\ndata: {\"turn_id\":\"\(turnBID.value ?? "tb")\",\"seq\":0}\n\n",
+                    controller: streamB
+                )
+            case ("POST", _) where path.hasPrefix("/api/v1/chat/turns/") && path.hasSuffix("/steer"):
+                if let aTurn = turnAID.value, path.contains(aTurn) {
+                    let count = steerASent.increment()
+                    if returnError.value {
+                        if count == 2 {
+                            return .hangingStream(#"{"detail":"transient"}"#, statusCode: 503, controller: heldRetrySteerA)
+                        }
+                        throw URLError(.badURL)
+                    }
+                    return ChatMockResponse(
+                        statusCode: 409,
+                        data: Data(#"{"detail":"Turn is not running"}"#.utf8),
+                        headers: [
+                            "Content-Type": "application/json",
+                            "X-Steer-Error-Code": "turn_not_running",
+                        ],
+                        hangingStream: heldFinishedSteerA
+                    )
+                }
+                let bTurn = turnBID.value ?? "tb"
+                return .json(#"{"turn_id":"\#(bTurn)","conversation_id":"web_conv_steer_fin_b","accepted":true}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_fin_a/messages"):
+                return .json(#"{"conversation_id":"web_conv_steer_fin_a","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            case ("GET", "/api/v1/chat/conversations/web_conv_steer_fin_b/messages"):
+                return .json(#"{"conversation_id":"web_conv_steer_fin_b","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_steer_fin_a")
+        model.draftText = "Start A"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && turnAID.value != nil }
+
+        model.draftText = "steer A"
+        let finishedSteerTask = Task { await model.sendSteerDraft() }
+        try await waitUntil { steerASent.value == 1 }
+
+        await model.selectConversation("web_conv_steer_fin_b")
+        let bAttachment = makeAttachment(uploadState: .uploaded)
+        model.draftText = "Start B"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && turnBID.value != nil }
+        let bTurnID = try XCTUnwrap(model.activeTurnSessionForTesting?.turnID)
+        model.draftText = "Draft B"
+        model.draftAttachments = [bAttachment]
+
+        heldFinishedSteerA.finish()
+        await finishedSteerTask.value
+
+        XCTAssertEqual(model.draftText, "Draft B")
+        XCTAssertEqual(model.draftAttachments, [bAttachment])
+        XCTAssertEqual(privateStringArray("queuedFollowUpSteers", in: model), [])
+        XCTAssertEqual(model.activeTurnSessionForTesting?.turnID, bTurnID)
+        XCTAssertNil(model.steerErrorMessage)
+
+        // Also check a thrown transport error from A's steer after switching to B.
+        await model.selectConversation("web_conv_steer_fin_a")
+        model.draftText = "Start A2"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && turnAID.value != nil }
+        returnError.value = true
+        model.draftText = "shared failing steer"
+        let failingSteerTask = Task { await model.sendSteerDraft() }
+        try await waitUntil { steerASent.value == 2 }
+
+        await model.selectConversation("web_conv_steer_fin_b")
+        model.draftText = "Keep B draft"
+        model.draftAttachments = [bAttachment]
+
+        heldRetrySteerA.finish()
+        await failingSteerTask.value
+
+        XCTAssertEqual(model.draftText, "Keep B draft")
+        XCTAssertEqual(model.draftAttachments, [bAttachment])
+        XCTAssertNil(model.steerErrorMessage)
+    }
+
+    func testDelayedConflictSteerFailureAfterConversationSwitchRestoresOriginalDraftOnly() async throws {
+        let heldSteerA = HangingStream()
+        let steerASent = AtomicFlag(false)
+        let streamB = HangingStream()
+        let turnBID = AtomicString()
+        defer {
+            heldSteerA.finish()
+            streamB.finish()
+        }
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/chat/turns"):
+                let payload = try XCTUnwrap(Self.jsonObject(from: request) as? [String: Any])
+                let convID = payload["conversation_id"] as? String ?? ""
+                let turnID = try XCTUnwrap(payload["turn_id"] as? String)
+                if convID == "web_conv_conflict_sw_a" {
+                    return .json(
+                        #"{"detail":{"message":"running","active_turn_id":"turn-a-running","steerable":true}}"#,
+                        statusCode: 409
+                    )
+                }
+                turnBID.set(turnID)
+                return .json(#"{"turn_id":"\#(turnID)","conversation_id":"\#(convID)","first_seq":0}"#)
+            case ("POST", "/api/v1/chat/turns/turn-a-running/steer"):
+                steerASent.value = true
+                return .hangingStream(#"{"detail":"steer rejected"}"#, statusCode: 400, controller: heldSteerA)
+            case ("GET", "/api/v1/chat/conversations/web_conv_conflict_sw_b/stream"):
+                return .hangingStream("", controller: streamB)
+            case ("GET", "/api/v1/chat/conversations/web_conv_conflict_sw_a/stream"):
+                return .hangingStream("", controller: HangingStream())
+            case ("GET", "/api/v1/chat/conversations/web_conv_conflict_sw_a/messages"),
+                 ("GET", "/api/v1/chat/conversations/web_conv_conflict_sw_b/messages"):
+                let convID = path.contains("_a/") ? "web_conv_conflict_sw_a" : "web_conv_conflict_sw_b"
+                return .json(#"{"conversation_id":"\#(convID)","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            case ("GET", "/api/v1/chat/conversations"):
+                return .json(#"{"conversations":[],"count":0}"#)
+            default:
+                return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+            }
+        }
+
+        let model = makeViewModel(conversationID: "web_conv_conflict_sw_a")
+        model.draftText = "Recover into A"
+        await model.sendDraft()
+        let sendTaskA = try XCTUnwrap(model.sendTaskForTesting)
+        try await waitUntil { steerASent.value }
+
+        await model.selectConversation("web_conv_conflict_sw_b")
+        let bAttachment = makeAttachment(uploadState: .uploaded)
+        model.draftText = "Start B"
+        await model.sendDraft()
+        try await waitUntil { model.isStreaming && turnBID.value != nil }
+        let bTurnID = try XCTUnwrap(model.activeTurnSessionForTesting?.turnID)
+        model.draftText = "Draft in B"
+        model.draftAttachments = [bAttachment]
+
+        heldSteerA.finish()
+        await sendTaskA.value
+
+        XCTAssertEqual(model.draftText, "Draft in B")
+        XCTAssertEqual(model.draftAttachments, [bAttachment])
+        XCTAssertEqual(model.activeTurnSessionForTesting?.turnID, bTurnID)
+        XCTAssertNil(model.steerErrorMessage)
+
+        await model.selectConversation("web_conv_conflict_sw_a")
+        XCTAssertEqual(model.draftText, "Recover into A")
     }
 
     func testRetryingFailedRoutedSendPreservesRoutingSemanticsOnConflict() async throws {

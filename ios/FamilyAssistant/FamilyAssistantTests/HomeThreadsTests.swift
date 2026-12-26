@@ -2337,6 +2337,42 @@ final class HomeThreadsTests: XCTestCase {
         XCTAssertTrue(model.draftText.contains("Failed message"))
     }
 
+    func testDelayedFailedHomeSendAfterConversationSwitchRestoresToOriginalConversation() async throws {
+        ChatMockBackendURLProtocol.respond { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path.hasSuffix("/messages") {
+                return .json(#"{"conversation_id":"other","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false}"#)
+            }
+            if request.httpMethod == "GET", path == "/api/v1/chat/conversations" {
+                return .json(#"{"conversations":[],"count":0}"#)
+            }
+            return .json(#"{"detail":"unexpected"}"#, statusCode: 404)
+        }
+        let model = try await makeHomeModelWithProfiles()
+        var target = thread("t-q", .waiting)
+        target.isOneShot = true
+        model.startHomeReply(to: target)
+        let attachmentA = uploadedAttachment(id: "local-a", attachmentID: "att-a", name: "a.png")
+        model.draftText = "Reply from Home"
+        model.draftAttachments = [attachmentA]
+
+        let attachmentB = uploadedAttachment(id: "local-b", attachmentID: "att-b", name: "b.png")
+        await model.sendDraftAsReply(to: target) { _ in
+            await model.selectConversation("other")
+            model.draftText = "Draft in B"
+            model.draftAttachments = [attachmentB]
+            return false
+        }
+
+        XCTAssertEqual(model.draftText, "Draft in B")
+        XCTAssertEqual(model.draftAttachments, [attachmentB])
+        XCTAssertNil(model.homeReplyTarget)
+
+        await model.selectConversation("home")
+        XCTAssertEqual(model.draftText, "Reply from Home")
+        XCTAssertEqual(model.draftAttachments, [attachmentA])
+    }
+
     func testStartThreadInHomeReturnsBeforeTrailingHistoryAndThreadRefreshComplete() async throws {
         let refreshEntered = expectation(description: "GET /home/threads entered")
         let releaseRefresh = DispatchSemaphore(value: 0)
@@ -2778,13 +2814,17 @@ final class HomeThreadsTests: XCTestCase {
         )
     }
 
-    private func uploadedAttachment() -> ChatAttachment {
+    private func uploadedAttachment(
+        id: String = "local-1",
+        attachmentID: String = "att-1",
+        name: String = "photo.jpg"
+    ) -> ChatAttachment {
         ChatAttachment(
-            id: "local-1",
-            attachmentID: "att-1",
+            id: id,
+            attachmentID: attachmentID,
             type: .image,
-            name: "photo.jpg",
-            contentURL: "/api/attachments/att-1",
+            name: name,
+            contentURL: "/api/attachments/\(attachmentID)",
             mimeType: "image/jpeg",
             size: 10,
             localFileURL: nil,
