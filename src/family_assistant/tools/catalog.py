@@ -1304,7 +1304,8 @@ _CORE_TOOL_METADATA_BY_NAME: dict[str, LocalToolMetadata] = {
         ToolTag.OUTPUT_TRUSTED,
     ),
     "workspace_export_notes": _metadata(
-        ToolTag.READ_ONLY,
+        ToolTag.STATE_CHANGING,
+        ToolTag.STATE_PERSISTING,
         ToolTag.SENSITIVE_DATA,
         ToolTag.FILE_SYSTEM,
         ToolTag.NOTES,
