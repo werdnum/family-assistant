@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
-import aiofiles
 import pytest
 from PIL import Image
 
@@ -65,6 +64,33 @@ def mock_attachment_metadata() -> MockAttachmentMetadata:
     )
 
 
+def _exec_context(
+    db_context: Database,
+    *,
+    attachment_registry: AttachmentRegistry | None,
+    interface_type: str = "telegram",
+    user_id: str | None = None,
+    chat_interface: RecordingChatInterface | None = None,
+) -> ToolExecutionContext:
+    return ToolExecutionContext(
+        conversation_id="test_conversation",
+        interface_type=interface_type,
+        turn_id="turn_123",
+        user_name="test_user",
+        user_id=user_id,
+        db_context=db_context,
+        processing_service=None,
+        clock=None,
+        plugins=None,
+        event_sources=None,
+        chat_interface=chat_interface,
+        attachment_registry=attachment_registry,
+        timezone=ZoneInfo("UTC"),
+        credential_resolvers=None,
+        api_backend=None,
+    )
+
+
 class TestAttachToResponseTool:
     """Test the attach_to_response tool functionality."""
 
@@ -75,7 +101,6 @@ class TestAttachToResponseTool:
     ) -> None:
         """A registered attachment ID is resolved and queued for the response."""
         db_context = Database(db_engine)
-        # Create attachment registry and register the attachment in the database
         attachment_registry = AttachmentRegistry(
             storage_path="/tmp/test_attachments", db_engine=db_engine, config=None
         )
@@ -91,22 +116,8 @@ class TestAttachToResponseTool:
             conversation_id=mock_attachment_metadata.conversation_id,
         )
 
-        # Create execution context
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="telegram",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
+        exec_context = _exec_context(
+            db_context, attachment_registry=attachment_registry
         )
 
         result = await LocalToolsProvider(
@@ -135,21 +146,8 @@ class TestAttachToResponseTool:
             storage_path="/tmp/test_attachments", db_engine=db_engine, config=None
         )
 
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="telegram",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
+        exec_context = _exec_context(
+            db_context, attachment_registry=attachment_registry
         )
         unknown_id = str(uuid.uuid4())
 
@@ -171,22 +169,7 @@ class TestAttachToResponseTool:
     ) -> None:
         """Without a registry the tool reports an error instead of queueing IDs."""
         db_context = Database(db_engine)
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="telegram",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=None,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
+        exec_context = _exec_context(db_context, attachment_registry=None)
 
         result = await attach_to_response_tool(
             exec_context=exec_context,
@@ -210,7 +193,6 @@ class TestSendMessageToUserWithAttachments:
         chat_interface = RecordingChatInterface()
 
         db_context = Database(db_engine)
-        # Create attachment registry and register the attachment in the database
         attachment_registry = AttachmentRegistry(
             storage_path="/tmp/test_attachments", db_engine=db_engine, config=None
         )
@@ -227,22 +209,11 @@ class TestSendMessageToUserWithAttachments:
         )
         await seed_known_conversation(db_engine, "456789")
 
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="telegram",
-            turn_id="turn_123",
-            user_name="test_user",
-            user_id="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=chat_interface,
+        exec_context = _exec_context(
+            db_context,
             attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
+            user_id="test_user",
+            chat_interface=chat_interface,
         )
 
         result = await send_message_to_user_tool(
@@ -277,21 +248,8 @@ class TestSendMessageToUserWithAttachments:
 
         db_context = Database(db_engine)
         await seed_known_conversation(db_engine, "456789")
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="telegram",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=chat_interface,
-            attachment_registry=None,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
+        exec_context = _exec_context(
+            db_context, attachment_registry=None, chat_interface=chat_interface
         )
 
         result = await send_message_to_user_tool(
@@ -300,7 +258,6 @@ class TestSendMessageToUserWithAttachments:
             message_content="Just a message",
         )
 
-        # Verify message was sent without attachments
         assert chat_interface.sent == [
             SentChatMessage(
                 conversation_id="456789",
@@ -334,6 +291,53 @@ def create_test_image(
     return buffer.getvalue()
 
 
+async def _registered_attachment(
+    db_engine: AsyncEngine,
+    tmp_path: Path,
+    content: bytes,
+    *,
+    mime_type: str,
+    suffix: str,
+) -> tuple[ToolExecutionContext, ScriptAttachment]:
+    """Store and register ``content``, returning it with a web tool context."""
+    db_context = Database(db_engine)
+    attachment_registry = AttachmentRegistry(
+        storage_path=str(tmp_path), db_engine=db_engine, config=None
+    )
+    attachment_id = str(uuid.uuid4())
+    # AttachmentRegistry uses hash-prefixed directories
+    storage_path = tmp_path / attachment_id[:2] / f"{attachment_id}{suffix}"
+    storage_path.parent.mkdir()
+    storage_path.write_bytes(content)
+
+    await attachment_registry.register_attachment(
+        db_context=db_context,
+        attachment_id=attachment_id,
+        source_type="user",
+        source_id="test_user",
+        mime_type=mime_type,
+        description="Test attachment",
+        size=len(content),
+        storage_path=str(storage_path),
+        conversation_id="test_conversation",
+    )
+    metadata = await attachment_registry.get_attachment(
+        db_context, attachment_id, acting_user_id=None
+    )
+    assert metadata is not None
+
+    return (
+        _exec_context(
+            db_context, attachment_registry=attachment_registry, interface_type="web"
+        ),
+        ScriptAttachment(
+            metadata=metadata,
+            registry=attachment_registry,
+            db_context_getter=lambda: db_context,
+        ),
+    )
+
+
 class TestHighlightImageTool:
     """Test the highlight_image tool functionality."""
 
@@ -343,66 +347,10 @@ class TestHighlightImageTool:
         tmp_path: Path,
     ) -> None:
         """Test successful image highlighting with bounding boxes."""
-        # Create test image
         test_image_bytes = create_test_image(800, 600, "white")
 
-        db_context = Database(db_engine)
-        # Create attachment registry
-        attachment_registry = AttachmentRegistry(
-            storage_path=str(tmp_path), db_engine=db_engine, config=None
-        )
-
-        # Register the test image
-        image_id = str(uuid.uuid4())
-        # AttachmentRegistry uses hash-prefixed directories
-        hash_prefix = image_id[:2]
-        storage_dir = tmp_path / hash_prefix
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        storage_path = str(storage_dir / f"{image_id}.png")
-        async with aiofiles.open(storage_path, "wb") as f:
-            await f.write(test_image_bytes)
-
-        await attachment_registry.register_attachment(
-            db_context=db_context,
-            attachment_id=image_id,
-            source_type="user",
-            source_id="test_user",
-            mime_type="image/png",
-            description="Test image",
-            size=len(test_image_bytes),
-            storage_path=storage_path,
-            conversation_id="test_conversation",
-        )
-
-        # Create execution context
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="web",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
-
-        # Get attachment metadata
-        attachment_metadata = await attachment_registry.get_attachment(
-            db_context, image_id, acting_user_id=None
-        )
-        assert attachment_metadata is not None
-
-        # Create ScriptAttachment
-        script_attachment = ScriptAttachment(
-            metadata=attachment_metadata,
-            registry=attachment_registry,
-            db_context_getter=lambda: db_context,
+        exec_context, script_attachment = await _registered_attachment(
+            db_engine, tmp_path, test_image_bytes, mime_type="image/png", suffix=".png"
         )
 
         # Define regions with bounding box format (normalized [0, 1000] coordinates)
@@ -421,30 +369,24 @@ class TestHighlightImageTool:
             },
         ]
 
-        # Execute tool
         result = await highlight_image_tool(
             exec_context=exec_context,
             image_attachment_id=script_attachment,
             regions=regions,
         )
 
-        # Verify result
         assert result.text is not None
         assert "Successfully highlighted" in result.text
         assert "2 regions" in result.text
         assert "test_region_1" in result.text
         assert "test_region_2" in result.text
 
-        # Verify attachment was created
-        assert result.attachments and len(result.attachments) > 0
+        assert result.attachments
         assert result.attachments[0].mime_type == "image/png"
         assert result.attachments[0].content is not None
-        assert len(result.attachments[0].content) > 0
 
-        # Verify the highlighted image is different from the original
         assert result.attachments[0].content != test_image_bytes
 
-        # Verify we can load the highlighted image
         highlighted_img = Image.open(io.BytesIO(result.attachments[0].content))
         assert highlighted_img.size == (800, 600)
 
@@ -454,62 +396,10 @@ class TestHighlightImageTool:
         tmp_path: Path,
     ) -> None:
         """Test highlight_image with non-image attachment."""
-        # Create a text file instead of an image
         test_text = b"This is not an image"
 
-        db_context = Database(db_engine)
-        attachment_registry = AttachmentRegistry(
-            storage_path=str(tmp_path), db_engine=db_engine, config=None
-        )
-
-        # Register a text file
-        file_id = str(uuid.uuid4())
-        # AttachmentRegistry uses hash-prefixed directories
-        hash_prefix = file_id[:2]
-        storage_dir = tmp_path / hash_prefix
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        storage_path = str(storage_dir / f"{file_id}.txt")
-        async with aiofiles.open(storage_path, "wb") as f:
-            await f.write(test_text)
-
-        await attachment_registry.register_attachment(
-            db_context=db_context,
-            attachment_id=file_id,
-            source_type="user",
-            source_id="test_user",
-            mime_type="text/plain",
-            description="Test text file",
-            size=len(test_text),
-            storage_path=storage_path,
-            conversation_id="test_conversation",
-        )
-
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="web",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
-
-        attachment_metadata = await attachment_registry.get_attachment(
-            db_context, file_id, acting_user_id=None
-        )
-        assert attachment_metadata is not None
-
-        script_attachment = ScriptAttachment(
-            metadata=attachment_metadata,
-            registry=attachment_registry,
-            db_context_getter=lambda: db_context,
+        exec_context, script_attachment = await _registered_attachment(
+            db_engine, tmp_path, test_text, mime_type="text/plain", suffix=".txt"
         )
 
         regions = [
@@ -519,18 +409,16 @@ class TestHighlightImageTool:
             },
         ]
 
-        # Execute tool - should fail gracefully
         result = await highlight_image_tool(
             exec_context=exec_context,
             image_attachment_id=script_attachment,
             regions=regions,
         )
 
-        # Verify error result
         assert result.text is not None
         assert "Error" in result.text
         assert "not an image" in result.text
-        assert not result.attachments or len(result.attachments) == 0
+        assert not result.attachments
 
     async def test_highlight_image_invalid_regions(
         self,
@@ -540,58 +428,8 @@ class TestHighlightImageTool:
         """Test highlight_image with invalid region data."""
         test_image_bytes = create_test_image(800, 600, "white")
 
-        db_context = Database(db_engine)
-        attachment_registry = AttachmentRegistry(
-            storage_path=str(tmp_path), db_engine=db_engine, config=None
-        )
-
-        image_id = str(uuid.uuid4())
-        # AttachmentRegistry uses hash-prefixed directories
-        hash_prefix = image_id[:2]
-        storage_dir = tmp_path / hash_prefix
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        storage_path = str(storage_dir / f"{image_id}.png")
-        async with aiofiles.open(storage_path, "wb") as f:
-            await f.write(test_image_bytes)
-
-        await attachment_registry.register_attachment(
-            db_context=db_context,
-            attachment_id=image_id,
-            source_type="user",
-            source_id="test_user",
-            mime_type="image/png",
-            description="Test image",
-            size=len(test_image_bytes),
-            storage_path=storage_path,
-            conversation_id="test_conversation",
-        )
-
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="web",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
-
-        attachment_metadata = await attachment_registry.get_attachment(
-            db_context, image_id, acting_user_id=None
-        )
-        assert attachment_metadata is not None
-
-        script_attachment = ScriptAttachment(
-            metadata=attachment_metadata,
-            registry=attachment_registry,
-            db_context_getter=lambda: db_context,
+        exec_context, script_attachment = await _registered_attachment(
+            db_engine, tmp_path, test_image_bytes, mime_type="image/png", suffix=".png"
         )
 
         # Region with missing required field (box)
@@ -606,19 +444,17 @@ class TestHighlightImageTool:
             },
         ]
 
-        # Execute tool - should fail fast on invalid region
         result = await highlight_image_tool(
             exec_context=exec_context,
             image_attachment_id=script_attachment,
             regions=regions,
         )
 
-        # Should return error for invalid region
         assert result.text is not None
         assert result.text.startswith("Error:")
         assert "Invalid region 1" in result.text
         assert "missing required field" in result.text
-        assert not result.attachments or len(result.attachments) == 0
+        assert not result.attachments
 
     async def test_highlight_image_invalid_shape(
         self,
@@ -628,82 +464,29 @@ class TestHighlightImageTool:
         """Test highlight_image with invalid shape."""
         test_image_bytes = create_test_image(800, 600, "white")
 
-        db_context = Database(db_engine)
-        attachment_registry = AttachmentRegistry(
-            storage_path=str(tmp_path), db_engine=db_engine, config=None
+        exec_context, script_attachment = await _registered_attachment(
+            db_engine, tmp_path, test_image_bytes, mime_type="image/png", suffix=".png"
         )
 
-        image_id = str(uuid.uuid4())
-        # AttachmentRegistry uses hash-prefixed directories
-        hash_prefix = image_id[:2]
-        storage_dir = tmp_path / hash_prefix
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        storage_path = str(storage_dir / f"{image_id}.png")
-        async with aiofiles.open(storage_path, "wb") as f:
-            await f.write(test_image_bytes)
-
-        await attachment_registry.register_attachment(
-            db_context=db_context,
-            attachment_id=image_id,
-            source_type="user",
-            source_id="test_user",
-            mime_type="image/png",
-            description="Test image",
-            size=len(test_image_bytes),
-            storage_path=storage_path,
-            conversation_id="test_conversation",
-        )
-
-        exec_context = ToolExecutionContext(
-            conversation_id="test_conversation",
-            interface_type="web",
-            turn_id="turn_123",
-            user_name="test_user",
-            db_context=db_context,
-            processing_service=None,
-            clock=None,
-            plugins=None,
-            event_sources=None,
-            chat_interface=None,
-            attachment_registry=attachment_registry,
-            timezone=ZoneInfo("UTC"),
-            credential_resolvers=None,
-            api_backend=None,
-        )
-
-        attachment_metadata = await attachment_registry.get_attachment(
-            db_context, image_id, acting_user_id=None
-        )
-        assert attachment_metadata is not None
-
-        script_attachment = ScriptAttachment(
-            metadata=attachment_metadata,
-            registry=attachment_registry,
-            db_context_getter=lambda: db_context,
-        )
-
-        # Region with invalid shape
         regions = [
             {
                 "box": [100, 100, 200, 200],
                 "label": "test",
-                "shape": "triangle",  # Invalid shape
+                "shape": "triangle",
             },
         ]
 
-        # Execute tool - should fail fast on invalid shape
         result = await highlight_image_tool(
             exec_context=exec_context,
             image_attachment_id=script_attachment,
             regions=regions,
         )
 
-        # Should return error for invalid shape
         assert result.text is not None
         assert result.text.startswith("Error:")
         assert "Invalid shape 'triangle'" in result.text
         assert "Must be 'rectangle' or 'circle'" in result.text
-        assert not result.attachments or len(result.attachments) == 0
+        assert not result.attachments
 
 
 class TestScriptAttachmentSyncContent:
