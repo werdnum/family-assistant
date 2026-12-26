@@ -833,7 +833,10 @@ class ReolinkBackend:
         video_data = await asyncio.to_thread(_download_with_curl)
         logger.info("Downloaded video: %d bytes", len(video_data))
         if len(video_data) < 1000:
-            logger.warning("Downloaded data seems too small to be a recording")
+            logger.warning(
+                "Downloaded data seems too small, first 200 bytes: %s",
+                video_data[:200],
+            )
 
         def _extract_frame(data: bytes = video_data) -> bytes:
             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as video_tmp:
