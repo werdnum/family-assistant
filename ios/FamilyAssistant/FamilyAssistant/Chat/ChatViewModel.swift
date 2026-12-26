@@ -1948,6 +1948,9 @@ final class ChatViewModel {
                 snapshotStartEpoch: snapshotStartEpoch,
                 conversationID: id
             )
+            guard self.conversationID == id else {
+                return false
+            }
             errorMessage = nil
             // A prior failed load of THIS thread may have left a stale inline banner
             // (e.g. an access-changed 403 or a load error). The thread just reloaded
@@ -2198,14 +2201,26 @@ final class ChatViewModel {
             return
         }
         for prompt in pendingSteers {
+            guard self.conversationID == conversationID else {
+                recoverSteerAsDraft(prompt, inConversation: conversationID)
+                continue
+            }
             do {
                 let result = try await requestSteerWithRetry(activeTurn, prompt: prompt)
                 await handleSteerSubmissionResult(result, prompt: prompt, activeTurn: activeTurn)
             } catch {
+                errorReporter.report(error, component: "Chat.steerTurn")
+                guard activeTurnIdentity == activeTurn
+                    || (self.conversationID == conversationID && activeTurnIdentity == nil)
+                else {
+                    if self.conversationID != conversationID {
+                        recoverSteerAsDraft(prompt, inConversation: conversationID)
+                    }
+                    continue
+                }
                 removeInFlightSteer(prompt)
                 removeAwaitingEchoSteer(prompt)
                 steerErrorMessage = error.localizedDescription
-                errorReporter.report(error, component: "Chat.steerTurn")
             }
         }
     }
@@ -2635,6 +2650,9 @@ final class ChatViewModel {
             return true
         } catch {
             guard !Self.isCancellation(error) else {
+                return false
+            }
+            guard conversationID == id else {
                 return false
             }
             if userInitiated {
@@ -3073,8 +3091,8 @@ final class ChatViewModel {
             homeReplyTarget = nil
         }
         guard await sendReply(reply) else {
-            restoreDraftAfterFailedHomeSend(draft)
-            if homeReplyTarget == nil {
+            restoreDraftAfterFailedHomeSend(draft, forConversationID: id)
+            if conversationID == id, homeReplyTarget == nil {
                 homeReplyTarget = target
             }
             return
@@ -3082,7 +3100,7 @@ final class ChatViewModel {
         pendingReply = nil
         cleanupTemporaryImports(for: draft.attachments)
         // Home's choice was for the message just sent.
-        if modelTierChoice == submittedTierChoice {
+        if conversationID == id, modelTierChoice == submittedTierChoice {
             modelTierChoice = nil
         }
     }
@@ -3160,35 +3178,52 @@ final class ChatViewModel {
         draftText = ""
         draftAttachments = []
         guard await startThread(start) else {
-            restoreDraftAfterFailedHomeSend(draft)
+            restoreDraftAfterFailedHomeSend(draft, forConversationID: id)
             return
         }
         pendingThreadSend = nil
         cleanupTemporaryImports(for: draft.attachments)
         // Home's choice was for the message just sent. One made since is for
         // the next message, and stays.
-        if modelTierChoice == submittedTierChoice {
+        if conversationID == id, modelTierChoice == submittedTierChoice {
             modelTierChoice = nil
         }
     }
 
-    private func restoreDraftAfterFailedHomeSend(_ draft: ChatDraft) {
-        if draftText.isEmpty && draftAttachments.isEmpty {
-            draftText = draft.text
-            draftAttachments = draft.attachments
+    private func restoreDraftAfterFailedHomeSend(
+        _ draft: ChatDraft,
+        forConversationID targetConversationID: String
+    ) {
+        if conversationID == targetConversationID {
+            restoreDraft(draft, text: &draftText, attachments: &draftAttachments)
+            return
+        }
+        var saved = savedDrafts[targetConversationID] ?? ConversationDraft(text: "", attachments: [])
+        restoreDraft(draft, text: &saved.text, attachments: &saved.attachments)
+        savedDrafts[targetConversationID] = (saved.text.isEmpty && saved.attachments.isEmpty) ? nil : saved
+    }
+
+    private func restoreDraft(
+        _ draft: ChatDraft,
+        text: inout String,
+        attachments: inout [ChatAttachment]
+    ) {
+        if text.isEmpty && attachments.isEmpty {
+            text = draft.text
+            attachments = draft.attachments
             return
         }
         if !draft.text.isEmpty {
-            if draftText.isEmpty {
-                draftText = draft.text
+            if text.isEmpty {
+                text = draft.text
             } else {
-                appendPromptToDraft(draft.text)
+                text = Self.appendingPrompt(draft.text, to: text)
             }
         }
         if !draft.attachments.isEmpty {
-            let existingIDs = Set(draftAttachments.map(\.id))
+            let existingIDs = Set(attachments.map(\.id))
             let missing = draft.attachments.filter { !existingIDs.contains($0.id) }
-            draftAttachments = missing + draftAttachments
+            attachments = missing + attachments
         }
     }
 
@@ -3673,10 +3708,12 @@ final class ChatViewModel {
                         do {
                             _ = try await self.requestStopWithRetry(turnToCancel)
                         } catch {
-                            // Surface inline on the stop-warning line, not a modal.
-                            let message = "Could not stop the assistant. \(error.localizedDescription)"
-                            self.stopWarningMessage = message
-                            self.recordInlineActionFailure(message, operation: .stopTurn)
+                            if self.shouldSurfaceStopWarning(for: turnToCancel) {
+                                // Surface inline on the stop-warning line, not a modal.
+                                let message = "Could not stop the assistant. \(error.localizedDescription)"
+                                self.stopWarningMessage = message
+                                self.recordInlineActionFailure(message, operation: .stopTurn)
+                            }
                             self.errorReporter.report(error, component: "Chat.stopTurn")
                         }
                     }
@@ -3725,13 +3762,16 @@ final class ChatViewModel {
                 do {
                     secured = try await requestStopWithRetry(ActiveChatTurn(turnID: turnID, conversationID: id))
                 } catch {
+                    errorReporter.report(error, component: "Chat.stopTurn")
+                    guard !Task.isCancelled, currentStreamToken == streamToken, conversationID == id else {
+                        return
+                    }
                     // The stop's retried cancel threw: surface inline on the
                     // stop-warning line, never a modal (§4.5). The turn keeps
                     // running, so leave the bubble as-is rather than marking failed.
                     let message = "Could not stop the assistant. \(error.localizedDescription)"
                     stopWarningMessage = message
                     recordInlineActionFailure(message, operation: .stopTurn)
-                    errorReporter.report(error, component: "Chat.stopTurn")
                     finishStreaming(streamToken)
                     return
                 }
@@ -3749,13 +3789,23 @@ final class ChatViewModel {
                     do {
                         result = try await requestSteerWithRetry(activeTurn, prompt: prompt)
                     } catch {
+                        errorReporter.report(error, component: "Chat.steerTurn")
+                        guard !Task.isCancelled, currentStreamToken == streamToken, conversationID == id else {
+                            return
+                        }
                         removeInFlightSteer(prompt)
                         removeAwaitingEchoSteer(prompt)
                         steerErrorMessage = error.localizedDescription
-                        errorReporter.report(error, component: "Chat.steerTurn")
                         continue
                     }
-                    guard !Task.isCancelled, currentStreamToken == streamToken else {
+                    guard !Task.isCancelled, currentStreamToken == streamToken, conversationID == id else {
+                        if conversationID != id {
+                            await handleSteerSubmissionResult(
+                                result,
+                                prompt: prompt,
+                                activeTurn: activeTurn
+                            )
+                        }
                         return
                     }
                     await handleSteerSubmissionResult(
@@ -3880,7 +3930,7 @@ final class ChatViewModel {
 
             // A superseded send (newer send or conversation switch) must not apply
             // the tail work below — that belongs to the turn that replaced us.
-            guard !Task.isCancelled, currentStreamToken == streamToken else {
+            guard !Task.isCancelled, currentStreamToken == streamToken, conversationID == id else {
                 return
             }
 
@@ -3904,6 +3954,9 @@ final class ChatViewModel {
                     userInitiated: false,
                     allowingStreamToken: streamToken
                 )
+                guard !Task.isCancelled, currentStreamToken == streamToken, conversationID == id else {
+                    return
+                }
                 if status == "cancelled" || status == "failed" || stopRequestedTurnIDs.contains(turnID) {
                     clearRecoverableSteers()
                 } else {
@@ -4048,19 +4101,26 @@ final class ChatViewModel {
                 rollbackOptimisticSummaryIfUnowned(
                     conversationID: id, turnID: turnID, to: previousSummary
                 )
-                // `.notSteerable` already restored the prompt in `handleSteerSubmissionResult`;
-                // only restore here for non-steerable-independent steer failures (e.g. 400/500).
-                if !nonSteerableTurnIDs.contains(activeTurnID) {
-                    recoverSteerAsDraft(prompt)
+                if conversationID == id {
+                    // `.notSteerable` already restored the prompt in `handleSteerSubmissionResult`;
+                    // only restore here for non-steerable-independent steer failures (e.g. 400/500).
+                    if !nonSteerableTurnIDs.contains(activeTurnID) {
+                        recoverSteerAsDraft(prompt)
+                    }
+                } else {
+                    recoverSteerAsDraft(prompt, inConversation: id)
                 }
             }
             for pendingSteer in pendingSteers {
+                guard conversationID == id else {
+                    recoverSteerAsDraft(pendingSteer, inConversation: id)
+                    continue
+                }
                 // Each submission yields: history reconciliation or a turn-ended
                 // event can retire the adopted turn before the next prompt.
                 // No send task remains to drain a pre-registration queue for it.
                 guard activeTurnIdentity == activeTurn else {
-                    if conversationID == id,
-                       canRecoverSteerAfterTurnEnded(activeTurnID, defaultWhenUnknown: true) {
+                    if canRecoverSteerAfterTurnEnded(activeTurnID, defaultWhenUnknown: true) {
                         recoverSteerAsDraft(pendingSteer)
                     }
                     continue
@@ -4096,7 +4156,9 @@ final class ChatViewModel {
                     conversationID: id, turnID: turnID, to: previousSummary
                 )
             }
-            markStreamStopped(assistantMessageID: assistantMessageID)
+            if conversationID == id {
+                markStreamStopped(assistantMessageID: assistantMessageID)
+            }
         } catch {
             // A suspend-cancel (real background) whose in-flight turn POST was torn
             // down surfaces as a transport cancellation (URLError.cancelled), NOT a
@@ -4111,7 +4173,7 @@ final class ChatViewModel {
                 return
             }
             let stopRequested = await cancelStopQueuedBeforeRegistration(for: turnID)
-            if !stopRequested {
+            if !stopRequested, conversationID == id {
                 recoverPendingSteersAsDraft(for: turnID)
             }
             // Reaching here means starting the turn failed even after asking again.
@@ -4130,12 +4192,16 @@ final class ChatViewModel {
             // Without a connection the message waits in the outbox under the same
             // turn id instead of failing, unless the user has since stopped it.
             if !startSucceeded, !stopRequested, !Task.isCancelled, currentStreamToken == streamToken,
+               conversationID == id,
                let outbox, SendOutbox.isConnectivityFailure(error)
             {
                 removeLocalAssistantPlaceholder(assistantMessageID)
                 messages.removeAll { $0.id.hasPrefix("local_user_") && $0.turnID == turnID }
                 outbox.enqueue(.turn(session.queuedTurn))
                 finishStreaming(streamToken)
+                return
+            }
+            guard !Task.isCancelled, currentStreamToken == streamToken, conversationID == id else {
                 return
             }
             // A terminal auth failure on turn-start has already latched
@@ -4513,6 +4579,9 @@ final class ChatViewModel {
         activeTurn: ActiveChatTurn,
         conflictSteerHopsUsed: Int = 0
     ) async -> Bool {
+        guard conversationID == activeTurn.conversationID else {
+            return false
+        }
         if nonSteerableTurnIDs.contains(activeTurn.turnID) {
             recoverSteerAsDraft(prompt)
             steerErrorMessage = Self.nonSteerableTurnMessage
@@ -4541,10 +4610,15 @@ final class ChatViewModel {
                 return true
             }
         } catch {
+            errorReporter.report(error, component: "Chat.steerTurn")
+            guard activeTurnIdentity == activeTurn
+                || (conversationID == activeTurn.conversationID && activeTurnIdentity == nil)
+            else {
+                return false
+            }
             removeInFlightSteer(prompt)
             removeAwaitingEchoSteer(prompt)
             steerErrorMessage = error.localizedDescription
-            errorReporter.report(error, component: "Chat.steerTurn")
             return false
         }
     }
@@ -4600,8 +4674,19 @@ final class ChatViewModel {
         activeTurn: ActiveChatTurn,
         conflictSteerHopsUsed: Int = 0
     ) async {
-        let isCurrentTurn = activeTurnIdentity == activeTurn
         let isSameConversation = conversationID == activeTurn.conversationID
+        guard isSameConversation else {
+            switch result {
+            case .accepted:
+                clearComposerIfMatching(prompt, inConversation: activeTurn.conversationID)
+            case .finished, .notSteerable:
+                recoverSteerAsDraft(prompt, inConversation: activeTurn.conversationID)
+            case .error:
+                break
+            }
+            return
+        }
+        let isCurrentTurn = activeTurnIdentity == activeTurn
         let originalTurnEnded = endedTurnIDs.contains(activeTurn.turnID)
         let originalTurnEndedCleanly = canRecoverSteerAfterTurnEnded(activeTurn.turnID)
         // A newer turn may hold identical prompt text, so a superseded result
@@ -4735,7 +4820,10 @@ final class ChatViewModel {
         guard let conversationID = stopAfterRegistrationByTurnID.removeValue(forKey: turnID) else {
             return false
         }
-        detachPendingSteers(pendingSteersByTurnID.removeValue(forKey: turnID) ?? [], requeue: false)
+        let pendingSteers = pendingSteersByTurnID.removeValue(forKey: turnID) ?? []
+        if self.conversationID == conversationID {
+            detachPendingSteers(pendingSteers, requeue: false)
+        }
         let turnToCancel = ActiveChatTurn(turnID: turnID, conversationID: conversationID)
         let cancellationTask = Task { [weak self] in
             guard let self else {
@@ -4744,10 +4832,12 @@ final class ChatViewModel {
             do {
                 return try await self.requestStopWithRetry(turnToCancel)
             } catch {
-                // Surface inline on the stop-warning line, not a modal (§4.5).
-                let message = "Could not stop the assistant. \(error.localizedDescription)"
-                self.stopWarningMessage = message
-                self.recordInlineActionFailure(message, operation: .stopTurn)
+                if self.shouldSurfaceStopWarning(for: turnToCancel) {
+                    // Surface inline on the stop-warning line, not a modal (§4.5).
+                    let message = "Could not stop the assistant. \(error.localizedDescription)"
+                    self.stopWarningMessage = message
+                    self.recordInlineActionFailure(message, operation: .stopTurn)
+                }
                 self.errorReporter.report(error, component: "Chat.stopTurn")
                 return false
             }
@@ -4915,16 +5005,27 @@ final class ChatViewModel {
     /// resend it. The main composer doubles as the steer input, so "recovering a
     /// steer as a draft" just means making sure its text is in `draftText`;
     /// `appendPromptToDraft` is a no-op when the prompt is already there.
-    private func recoverSteerAsDraft(_ prompt: String) {
-        appendPromptToDraft(prompt)
+    private func recoverSteerAsDraft(_ prompt: String, inConversation targetConversationID: String? = nil) {
+        appendPromptToDraft(prompt, inConversation: targetConversationID)
     }
 
     /// Clear the composer if it still holds exactly this (consumed) steer text.
     /// The match guard is what stops a fresh edit the user typed while a steer
     /// was in flight from being clobbered.
-    private func clearComposerIfMatching(_ prompt: String) {
-        if draftText.trimmingCharacters(in: .whitespacesAndNewlines) == prompt {
-            draftText = ""
+    private func clearComposerIfMatching(_ prompt: String, inConversation targetConversationID: String? = nil) {
+        let targetID = targetConversationID ?? conversationID
+        if targetID == conversationID {
+            if draftText.trimmingCharacters(in: .whitespacesAndNewlines) == prompt {
+                draftText = ""
+            }
+            return
+        }
+        guard let targetID, var saved = savedDrafts[targetID] else {
+            return
+        }
+        if saved.text.trimmingCharacters(in: .whitespacesAndNewlines) == prompt {
+            saved.text = ""
+            savedDrafts[targetID] = saved.attachments.isEmpty ? nil : saved
         }
     }
 
@@ -4940,18 +5041,33 @@ final class ChatViewModel {
         }
     }
 
-    private func appendPromptToDraft(_ prompt: String) {
+    private func appendPromptToDraft(_ prompt: String, inConversation targetConversationID: String? = nil) {
+        let targetID = targetConversationID ?? conversationID
+        if targetID == conversationID {
+            draftText = Self.appendingPrompt(prompt, to: draftText)
+            return
+        }
+        guard let targetID else {
+            return
+        }
+        var saved = savedDrafts[targetID] ?? ConversationDraft(text: "", attachments: [])
+        saved.text = Self.appendingPrompt(prompt, to: saved.text)
+        if !saved.text.isEmpty || !saved.attachments.isEmpty {
+            savedDrafts[targetID] = saved
+        }
+    }
+
+    private nonisolated static func appendingPrompt(_ prompt: String, to existing: String) -> String {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
-            return
+            return existing
         }
-        let existingDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingDraft = existing.trimmingCharacters(in: .whitespacesAndNewlines)
         if existingDraft.isEmpty {
-            draftText = prompt
-            return
+            return prompt
         }
         if existingDraft == prompt {
-            return
+            return existing
         }
         let existingLines = existingDraft
             .components(separatedBy: .newlines)
@@ -4959,13 +5075,13 @@ final class ChatViewModel {
         let promptLines = prompt
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard !Self.containsLineSubsequence(promptLines, in: existingLines) else {
-            return
+        guard !containsLineSubsequence(promptLines, in: existingLines) else {
+            return existing
         }
-        draftText += draftText.hasSuffix("\n") ? prompt : "\n\(prompt)"
+        return existing + (existing.hasSuffix("\n") ? prompt : "\n\(prompt)")
     }
 
-    private static func containsLineSubsequence(_ needle: [String], in haystack: [String]) -> Bool {
+    private nonisolated static func containsLineSubsequence(_ needle: [String], in haystack: [String]) -> Bool {
         guard !needle.isEmpty, needle.count <= haystack.count else {
             return false
         }
@@ -5086,6 +5202,7 @@ final class ChatViewModel {
         guard !isStreaming, !isLoadingMessages, !queuedFollowUpSteers.isEmpty else {
             return
         }
+        let sourceConversationID = conversationID
         let followUp = queuedFollowUpSteers.removeFirst()
         let conflictHops = followUpConflictHopsByPrompt.removeValue(forKey: followUp) ?? 0
         let remainingQueuedFollowUps = queuedFollowUpSteers
@@ -5099,6 +5216,18 @@ final class ChatViewModel {
             fallbackFromSteer: false,
             conflictSteerHopsUsed: conflictHops
         )
+        guard sourceConversationID == nil || conversationID == sourceConversationID else {
+            if let sourceConversationID {
+                restoreSavedDraftAfterFollowUpSwitch(
+                    preservedText: preservedDraftText,
+                    preservedAttachments: preservedDraftAttachments,
+                    followUp: followUp,
+                    submitted: submitted,
+                    inConversation: sourceConversationID
+                )
+            }
+            return
+        }
         if submitted, draftText.isEmpty, draftAttachments.isEmpty {
             draftText = preservedDraftText
             draftAttachments = preservedDraftAttachments
@@ -5115,6 +5244,28 @@ final class ChatViewModel {
         }
         let unsentFollowUps = submitted ? remainingQueuedFollowUps : [followUp] + remainingQueuedFollowUps
         queuedFollowUpSteers = unsentFollowUps + queuedFollowUpSteers
+    }
+
+    private func restoreSavedDraftAfterFollowUpSwitch(
+        preservedText: String,
+        preservedAttachments: [ChatAttachment],
+        followUp: String,
+        submitted: Bool,
+        inConversation targetConversationID: String
+    ) {
+        var saved = savedDrafts[targetConversationID] ?? ConversationDraft(text: "", attachments: [])
+        if submitted, saved.text.trimmingCharacters(in: .whitespacesAndNewlines) == followUp {
+            saved.text = ""
+        }
+        restoreDraft(
+            ChatDraft(text: preservedText, attachments: preservedAttachments),
+            text: &saved.text,
+            attachments: &saved.attachments
+        )
+        if !submitted {
+            saved.text = Self.appendingPrompt(followUp, to: saved.text)
+        }
+        savedDrafts[targetConversationID] = (saved.text.isEmpty && saved.attachments.isEmpty) ? nil : saved
     }
 
     private func prependMissingDraftAttachments(_ attachments: [ChatAttachment]) {
