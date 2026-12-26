@@ -677,16 +677,6 @@ final class VoiceSessionViewModelTests: XCTestCase {
         XCTAssertFalse(model.isAssistantSpeaking)
     }
 
-    func testInterruptedFlushesPlayback() async throws {
-        let model = makeModel()
-        await model.start()
-        session.emit(.audio(Data([0x01])))
-        try await waitUntil { model.isAssistantSpeaking }
-        session.emit(.interrupted)
-        try await waitUntil { self.audio.flushCount == 1 }
-        XCTAssertFalse(model.isAssistantSpeaking)
-    }
-
     func testCarAudioRouteConnectsWithCarAudioActivityDetection() async throws {
         let recorder = VoiceDiagnosticRecorder()
         tokenProvider.carAudioActivityDetection = VoiceActivityDetectionConfig(
@@ -832,6 +822,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { model.isAssistantSpeaking }
         session.emit(.interrupted)
         try await waitUntil { self.audio.flushCount == 1 }
+        XCTAssertFalse(model.isAssistantSpeaking)
 
         let interrupted = try XCTUnwrap(recorder.records.first { $0.0 == "interrupted" })
         XCTAssertEqual(interrupted.1["interruption_index"], "1")
@@ -954,17 +945,6 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try assertSingleNonemptyAttemptID(in: recorder)
     }
 
-    func testWaitingForInputEndsWorking() async throws {
-        toolExecutor.handler = { _, _ in .object(["result": .string("ok")]) }
-        let model = makeModel()
-        await model.start()
-        session.emit(.toolCall([GeminiFunctionCall(id: "c1", name: "noop", args: .object([:]))]))
-        try await waitUntil { model.isWorking && model.pendingToolCallIDs.isEmpty }
-
-        session.emit(.waitingForInput)
-        try await waitUntil { model.isWorking == false }
-    }
-
     func testStandaloneWaitingForInputRetiresTheTurn() async throws {
         let recorder = VoiceDiagnosticRecorder()
         toolExecutor.handler = { _, _ in .object(["result": .string("ok")]) }
@@ -974,6 +954,7 @@ final class VoiceSessionViewModelTests: XCTestCase {
         try await waitUntil { model.isWorking && model.pendingToolCallIDs.isEmpty }
 
         session.emit(.waitingForInput)
+        try await waitUntil { model.isWorking == false }
         session.emit(.turnComplete(reason: nil, waitingForInput: false, interactionStatus: nil))
         try await waitUntil { recorder.records.contains { $0.0 == "turn_complete" } }
         let waiting = try XCTUnwrap(recorder.records.last { $0.0 == "waiting_for_input" })
