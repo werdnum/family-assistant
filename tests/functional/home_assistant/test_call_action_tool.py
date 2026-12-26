@@ -9,8 +9,6 @@ import pytest
 from homeassistant_api.errors import HomeassistantAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import LLMInterface, ToolCallFunction, ToolCallItem
 from family_assistant.plugins.home_assistant.client import HomeAssistantClientWrapper
 from family_assistant.plugins.home_assistant.instance import HomeAssistantInstance
@@ -20,18 +18,11 @@ from family_assistant.plugins.home_assistant.tools import (
     list_home_assistant_actions_tool,
 )
 from family_assistant.plugins.runtime import ProfilePlugins
-from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.storage.database import Database
-from family_assistant.tools.catalog import (
-    AVAILABLE_FUNCTIONS as local_tool_implementations,
-)
-from family_assistant.tools.catalog import TOOLS_DEFINITION as local_tools_definition
-from family_assistant.tools.infrastructure import (
-    CompositeToolsProvider,
-    LocalToolsProvider,
-)
-from family_assistant.tools.mcp import MCPToolsProvider
 from family_assistant.tools.types import ToolExecutionContext, ToolResult
+from tests.functional.home_assistant.helpers import (
+    create_home_assistant_processing_service,
+)
 from tests.mocks.home_assistant_client import make_home_assistant_client
 from tests.mocks.mock_llm import (
     LLMOutput as MockLLMOutput,
@@ -465,7 +456,7 @@ async def test_call_home_assistant_action_via_llm_flow(
         return (
             last_message.role == "tool"
             and last_message.tool_call_id == tool_call_id
-            and "light.kitchen" in content
+            and "light.kitchen=on" in content
         )
 
     final_llm_response = MockLLMOutput(
@@ -480,47 +471,8 @@ async def test_call_home_assistant_action_via_llm_flow(
         ]
     )
 
-    dummy_prompts = {"system_prompt": "You are a helpful assistant."}
-
-    enabled_tools = ["call_home_assistant_action"]
-    filtered_definitions = [
-        tool
-        for tool in local_tools_definition
-        if tool.get("function", {}).get("name") in enabled_tools
-    ]
-    filtered_implementations = {
-        name: impl
-        for name, impl in local_tool_implementations.items()
-        if name in enabled_tools
-    }
-
-    local_provider = LocalToolsProvider(
-        definitions=filtered_definitions,
-        implementations=filtered_implementations,
-    )
-    mcp_provider = MCPToolsProvider(mcp_server_configs={})
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mcp_provider]
-    )
-    await composite_provider.get_tool_definitions()
-
-    service_config = ProcessingServiceConfig(
-        id="test_ha_call_action_profile",
-        prompts=dummy_prompts,
-        timezone=ZoneInfo(TEST_TIMEZONE_STR),
-        history_compact_at_tokens=100_000,
-        history_max_age_hours=24,
-        tools_config=ToolsConfig(),
-        delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,
-    )
-
-    processing_service = ProcessingService(
-        llm_client=llm_client,
-        tools_provider=composite_provider,
-        context_providers=[],
-        service_config=service_config,
-        server_url=None,
-        app_config=AppConfig(),
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_call_action_profile", "call_home_assistant_action"
     )
 
     processing_service.plugins = ProfilePlugins((

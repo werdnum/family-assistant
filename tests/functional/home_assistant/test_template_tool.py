@@ -3,28 +3,18 @@
 import json
 import logging
 import uuid
-from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant_api.errors import HomeassistantAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import LLMInterface, ToolCallFunction, ToolCallItem
 from family_assistant.plugins.home_assistant.instance import HomeAssistantInstance
 from family_assistant.plugins.runtime import ProfilePlugins
-from family_assistant.processing import ProcessingService, ProcessingServiceConfig
 from family_assistant.storage.database import Database
-from family_assistant.tools.catalog import (
-    AVAILABLE_FUNCTIONS as local_tool_implementations,
+from tests.functional.home_assistant.helpers import (
+    create_home_assistant_processing_service,
 )
-from family_assistant.tools.catalog import TOOLS_DEFINITION as local_tools_definition
-from family_assistant.tools.infrastructure import (
-    CompositeToolsProvider,
-    LocalToolsProvider,
-)
-from family_assistant.tools.mcp import MCPToolsProvider
 from tests.mocks.home_assistant_client import make_home_assistant_client
 from tests.mocks.mock_llm import (
     LLMOutput as MockLLMOutput,
@@ -40,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 TEST_CHAT_ID = "ha_template_test_123"
 TEST_USER_NAME = "HATemplateTestUser"
-TEST_TIMEZONE_STR = "UTC"
 
 
 @pytest.mark.asyncio
@@ -115,48 +104,8 @@ async def test_render_home_assistant_template_success(
     )
 
     # --- Setup ProcessingService ---
-    dummy_prompts = {"system_prompt": "You are a helpful assistant."}
-
-    # Filter tools to only include our HA template tool
-    enabled_tools = ["render_home_assistant_template"]
-    filtered_definitions = [
-        tool
-        for tool in local_tools_definition
-        if tool.get("function", {}).get("name") in enabled_tools
-    ]
-    filtered_implementations = {
-        name: impl
-        for name, impl in local_tool_implementations.items()
-        if name in enabled_tools
-    }
-
-    local_provider = LocalToolsProvider(
-        definitions=filtered_definitions,
-        implementations=filtered_implementations,
-    )
-    mcp_provider = MCPToolsProvider(mcp_server_configs={})
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mcp_provider]
-    )
-    await composite_provider.get_tool_definitions()
-
-    service_config = ProcessingServiceConfig(
-        id="test_ha_template_profile",
-        prompts=dummy_prompts,
-        timezone=ZoneInfo(TEST_TIMEZONE_STR),
-        history_compact_at_tokens=100_000,
-        history_max_age_hours=24,
-        tools_config=ToolsConfig(),
-        delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,
-    )
-
-    processing_service = ProcessingService(
-        llm_client=llm_client,
-        tools_provider=composite_provider,
-        context_providers=[],
-        service_config=service_config,
-        server_url=None,
-        app_config=AppConfig(),
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_template_profile", "render_home_assistant_template"
     )
 
     processing_service.plugins = ProfilePlugins((
@@ -250,47 +199,8 @@ async def test_render_home_assistant_template_no_client(
     )
 
     # --- Setup ProcessingService without HA client ---
-    dummy_prompts = {"system_prompt": "You are a helpful assistant."}
-
-    enabled_tools = ["render_home_assistant_template"]
-    filtered_definitions = [
-        tool
-        for tool in local_tools_definition
-        if tool.get("function", {}).get("name") in enabled_tools
-    ]
-    filtered_implementations = {
-        name: impl
-        for name, impl in local_tool_implementations.items()
-        if name in enabled_tools
-    }
-
-    local_provider = LocalToolsProvider(
-        definitions=filtered_definitions,
-        implementations=filtered_implementations,
-    )
-    mcp_provider = MCPToolsProvider(mcp_server_configs={})
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mcp_provider]
-    )
-    await composite_provider.get_tool_definitions()
-
-    service_config = ProcessingServiceConfig(
-        id="test_ha_no_client_profile",
-        prompts=dummy_prompts,
-        timezone=ZoneInfo(TEST_TIMEZONE_STR),
-        history_compact_at_tokens=100_000,
-        history_max_age_hours=24,
-        tools_config=ToolsConfig(),
-        delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,
-    )
-
-    processing_service = ProcessingService(
-        llm_client=llm_client,
-        tools_provider=composite_provider,
-        context_providers=[],
-        service_config=service_config,
-        server_url=None,
-        app_config=AppConfig(),
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_no_client_profile", "render_home_assistant_template"
     )
 
     # No plugins set, so no Home Assistant instance
@@ -384,47 +294,8 @@ async def test_render_home_assistant_template_api_error(
     )
 
     # --- Setup ProcessingService ---
-    dummy_prompts = {"system_prompt": "You are a helpful assistant."}
-
-    enabled_tools = ["render_home_assistant_template"]
-    filtered_definitions = [
-        tool
-        for tool in local_tools_definition
-        if tool.get("function", {}).get("name") in enabled_tools
-    ]
-    filtered_implementations = {
-        name: impl
-        for name, impl in local_tool_implementations.items()
-        if name in enabled_tools
-    }
-
-    local_provider = LocalToolsProvider(
-        definitions=filtered_definitions,
-        implementations=filtered_implementations,
-    )
-    mcp_provider = MCPToolsProvider(mcp_server_configs={})
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mcp_provider]
-    )
-    await composite_provider.get_tool_definitions()
-
-    service_config = ProcessingServiceConfig(
-        id="test_ha_api_error_profile",
-        prompts=dummy_prompts,
-        timezone=ZoneInfo(TEST_TIMEZONE_STR),
-        history_compact_at_tokens=100_000,
-        history_max_age_hours=24,
-        tools_config=ToolsConfig(),
-        delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,
-    )
-
-    processing_service = ProcessingService(
-        llm_client=llm_client,
-        tools_provider=composite_provider,
-        context_providers=[],
-        service_config=service_config,
-        server_url=None,
-        app_config=AppConfig(),
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_api_error_profile", "render_home_assistant_template"
     )
 
     processing_service.plugins = ProfilePlugins((

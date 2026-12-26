@@ -14,27 +14,16 @@ import pytest
 from homeassistant_api.models.history import History
 from homeassistant_api.models.states import State
 
-from family_assistant.config_models import AppConfig, ToolsConfig
-from family_assistant.delegation_security import DelegationSecurityLevel
 from family_assistant.llm import ToolCallFunction, ToolCallItem
+from family_assistant.plugins.home_assistant.client import HomeAssistantClientWrapper
 from family_assistant.plugins.home_assistant.instance import HomeAssistantInstance
 from family_assistant.plugins.home_assistant.tools import download_state_history_tool
 from family_assistant.plugins.runtime import ProfilePlugins
-from family_assistant.processing import (
-    ProcessingService,
-    ProcessingServiceConfig,
-)
 from family_assistant.storage.database import Database
-from family_assistant.tools.catalog import (
-    AVAILABLE_FUNCTIONS as local_tool_implementations,
-)
-from family_assistant.tools.catalog import TOOLS_DEFINITION as local_tools_definition
-from family_assistant.tools.infrastructure import (
-    CompositeToolsProvider,
-    LocalToolsProvider,
-)
-from family_assistant.tools.mcp import MCPToolsProvider
 from family_assistant.tools.types import ToolExecutionContext
+from tests.functional.home_assistant.helpers import (
+    create_home_assistant_processing_service,
+)
 from tests.mocks.home_assistant_client import make_home_assistant_client
 from tests.mocks.mock_llm import (
     LLMOutput as MockLLMOutput,
@@ -56,54 +45,29 @@ if TYPE_CHECKING:
 
 TEST_CHAT_ID = "ha_history_test_chat"
 TEST_USER_NAME = "ha_history_test_user"
-TEST_TIMEZONE_STR = "UTC"
 
 
-async def create_processing_service_for_history_tests(
-    llm_client: LLMInterface, profile_id: str
-) -> ProcessingService:
-    """Helper function to create a ProcessingService for history tests."""
-    dummy_prompts = {"system_prompt": "You are a helpful assistant."}
-
-    enabled_tools = ["download_state_history"]
-    filtered_definitions = [
-        tool
-        for tool in local_tools_definition
-        if tool.get("function", {}).get("name") in enabled_tools
-    ]
-    filtered_implementations = {
-        name: impl
-        for name, impl in local_tool_implementations.items()
-        if name in enabled_tools
-    }
-
-    local_provider = LocalToolsProvider(
-        definitions=filtered_definitions,
-        implementations=filtered_implementations,
-    )
-    mcp_provider = MCPToolsProvider(mcp_server_configs={})
-    composite_provider = CompositeToolsProvider(
-        providers=[local_provider, mcp_provider]
-    )
-    await composite_provider.get_tool_definitions()
-
-    service_config = ProcessingServiceConfig(
-        id=profile_id,
-        prompts=dummy_prompts,
-        timezone=ZoneInfo(TEST_TIMEZONE_STR),
-        history_compact_at_tokens=100_000,
-        history_max_age_hours=24,
-        tools_config=ToolsConfig(),
-        delegation_security_level=DelegationSecurityLevel.UNRESTRICTED,
-    )
-
-    return ProcessingService(
-        llm_client=llm_client,
-        tools_provider=composite_provider,
-        context_providers=[],
-        service_config=service_config,
-        server_url=None,
-        app_config=AppConfig(),
+def _exec_context(
+    db_engine: AsyncEngine, ha_client: HomeAssistantClientWrapper | None
+) -> ToolExecutionContext:
+    return ToolExecutionContext(
+        interface_type="test",
+        conversation_id="test_conv",
+        user_name="test_user",
+        turn_id=None,
+        db_context=Database(engine=db_engine),
+        processing_service=None,
+        clock=None,
+        plugins=(
+            None
+            if ha_client is None
+            else ProfilePlugins((HomeAssistantInstance(ha_client),))
+        ),
+        event_sources=None,
+        attachment_registry=None,
+        timezone=ZoneInfo("UTC"),
+        credential_resolvers=None,
+        api_backend=None,
     )
 
 
@@ -234,25 +198,24 @@ async def test_download_state_history_success(
 
         # Check that the LLM receives the JSON attachment
         attachments = last_message.transient_attachments
-        if not attachments or len(attachments) == 0:
+        if not attachments:
             return False
 
-        # Verify the attachment is JSON with expected structure
         attachment = attachments[0]
-        if attachment.mime_type != "application/json":
+        if attachment.mime_type != "application/json" or attachment.content is None:
             return False
 
-        # Parse and verify JSON structure
-        try:
-            data = json.loads(attachment.content.decode("utf-8"))
-            return (
-                "entities" in data
-                and len(data["entities"]) == 2
-                and "start_time" in data
-                and "end_time" in data
-            )
-        except json.JSONDecodeError, AttributeError:
-            return False
+        data = json.loads(attachment.content)
+        states_by_entity = {
+            entity["entity_id"]: [state["state"] for state in entity["states"]]
+            for entity in data["entities"]
+        }
+        return (
+            states_by_entity
+            == {"sensor.temperature": ["22.5", "23.0"], "sensor.humidity": ["65"]}
+            and data["start_time"] == start_time
+            and data["end_time"] == end_time
+        )
 
     final_llm_response = MockLLMOutput(
         content="I've downloaded the state history data for you.",
@@ -267,8 +230,8 @@ async def test_download_state_history_success(
     )
 
     # --- Setup ProcessingService ---
-    processing_service = await create_processing_service_for_history_tests(
-        llm_client, "test_ha_history_profile"
+    processing_service = await create_home_assistant_processing_service(
+        llm_client, "test_ha_history_profile", "download_state_history"
     )
 
     # Inject the mock HA client
@@ -292,9 +255,13 @@ async def test_download_state_history_success(
     error = result.error_traceback
 
     assert error is None, f"Error during interaction: {error}"
-    assert final_reply and "history" in final_reply.lower(), (
-        f"Expected 'history' not in reply: '{final_reply}'"
+    assert final_reply == final_llm_response.content, (
+        f"Tool result did not carry the expected history; reply was: '{final_reply}'"
     )
+    history_call = home_assistant.api.get_entity_histories.call_args
+    assert [state.entity_id for state in history_call.kwargs["entities"]] == entity_ids
+    assert history_call.kwargs["start_timestamp"].isoformat() == start_time
+    assert history_call.kwargs["end_timestamp"].isoformat() == end_time
 
 
 @pytest.mark.asyncio
@@ -337,22 +304,7 @@ async def test_download_state_history_direct_call(
 
     home_assistant.api.get_states.side_effect = mock_get_states
 
-    # Create tool execution context
-    exec_context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id=None,
-        db_context=Database(engine=db_engine),
-        processing_service=None,
-        clock=None,
-        plugins=ProfilePlugins((HomeAssistantInstance(home_assistant.wrapper),)),
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_engine, home_assistant.wrapper)
 
     # Call the tool with a specific entity_id (common case)
     result = await download_state_history_tool(
@@ -388,22 +340,7 @@ async def test_download_state_history_no_client(
     """
     Test download_state_history_tool when no HA client is available.
     """
-    # Create tool execution context without HA client
-    exec_context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id=None,
-        db_context=Database(engine=db_engine),
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_engine, None)
 
     # Call the tool
     result = await download_state_history_tool(
@@ -447,22 +384,7 @@ async def test_download_state_history_empty(
 
     home_assistant.api.get_states.side_effect = mock_get_states
 
-    # Create tool execution context
-    exec_context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id=None,
-        db_context=Database(engine=db_engine),
-        processing_service=None,
-        clock=None,
-        plugins=ProfilePlugins((HomeAssistantInstance(home_assistant.wrapper),)),
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_engine, home_assistant.wrapper)
 
     # Call the tool
     result = await download_state_history_tool(
@@ -499,22 +421,7 @@ async def test_download_state_history_missing_entity(
 
     home_assistant.api.get_states.side_effect = mock_get_states
 
-    # Create tool execution context
-    exec_context = ToolExecutionContext(
-        interface_type="test",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id=None,
-        db_context=Database(engine=db_engine),
-        processing_service=None,
-        clock=None,
-        plugins=ProfilePlugins((HomeAssistantInstance(home_assistant.wrapper),)),
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_engine, home_assistant.wrapper)
 
     # Call the tool with a mix of existing and non-existent entity_ids
     result = await download_state_history_tool(
