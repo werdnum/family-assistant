@@ -18,6 +18,12 @@ final class GeminiLiveCodecTests: XCTestCase {
         voiceLanguageCode: String? = nil,
         inputTranscription: Bool = true,
         outputTranscription: Bool = true,
+        inputTranscriptionLanguageCodes: [String] = [],
+        inputTranscriptionCustomVocabulary: [String] = [],
+        affectiveDialogEnabled: Bool = false,
+        proactiveAudio: Bool? = nil,
+        includeThoughts: Bool = false,
+        thinkingLevel: String? = nil,
         tools: [JSONValue] = []
     ) -> EphemeralToken {
         EphemeralToken(
@@ -31,7 +37,13 @@ final class GeminiLiveCodecTests: XCTestCase {
                 voiceLanguageCode: voiceLanguageCode,
                 maxSessionMinutes: 15,
                 inputTranscriptionEnabled: inputTranscription,
-                outputTranscriptionEnabled: outputTranscription
+                outputTranscriptionEnabled: outputTranscription,
+                inputTranscriptionLanguageCodes: inputTranscriptionLanguageCodes,
+                inputTranscriptionCustomVocabulary: inputTranscriptionCustomVocabulary,
+                affectiveDialogEnabled: affectiveDialogEnabled,
+                proactiveAudio: proactiveAudio,
+                includeThoughts: includeThoughts,
+                thinkingLevel: thinkingLevel
             )
         )
     }
@@ -72,22 +84,11 @@ final class GeminiLiveCodecTests: XCTestCase {
     }
 
     func testSetupMessageCarriesConfiguredLiveFeatures() throws {
-        let token = EphemeralToken(
-            token: "auth_tokens/abc",
-            expiresAt: nil,
-            model: "gemini-live-1",
-            systemInstruction: "You are helpful.",
-            tools: [],
-            config: VoiceLiveConfig(
-                voiceName: "Puck",
-                maxSessionMinutes: 15,
-                inputTranscriptionEnabled: true,
-                outputTranscriptionEnabled: true,
-                affectiveDialogEnabled: true,
-                proactiveAudio: true,
-                includeThoughts: true,
-                thinkingLevel: "low"
-            )
+        let token = makeToken(
+            affectiveDialogEnabled: true,
+            proactiveAudio: true,
+            includeThoughts: true,
+            thinkingLevel: "low"
         )
         let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
         let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
@@ -100,20 +101,7 @@ final class GeminiLiveCodecTests: XCTestCase {
     }
 
     func testSetupMessageCarriesThinkingLevelWithoutIncludeThoughts() throws {
-        let token = EphemeralToken(
-            token: "auth_tokens/abc",
-            expiresAt: nil,
-            model: "gemini-live-1",
-            systemInstruction: "You are helpful.",
-            tools: [],
-            config: VoiceLiveConfig(
-                voiceName: "Puck",
-                maxSessionMinutes: 15,
-                inputTranscriptionEnabled: true,
-                outputTranscriptionEnabled: true,
-                thinkingLevel: "MEDIUM"
-            )
-        )
+        let token = makeToken(thinkingLevel: "MEDIUM")
         let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
         let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
         let generationConfig = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
@@ -144,20 +132,9 @@ final class GeminiLiveCodecTests: XCTestCase {
     }
 
     func testSetupMessageCarriesTranscriptionLanguageCodes() throws {
-        let token = EphemeralToken(
-            token: "auth_tokens/abc",
-            expiresAt: nil,
-            model: "gemini-live-1",
-            systemInstruction: "You are helpful.",
-            tools: [],
-            config: VoiceLiveConfig(
-                voiceName: "Puck",
-                maxSessionMinutes: 15,
-                inputTranscriptionEnabled: true,
-                outputTranscriptionEnabled: true,
-                inputTranscriptionLanguageCodes: ["en-AU"],
-                inputTranscriptionCustomVocabulary: ["Teija", "Parramatta"]
-            )
+        let token = makeToken(
+            inputTranscriptionLanguageCodes: ["en-AU"],
+            inputTranscriptionCustomVocabulary: ["Teija", "Parramatta"]
         )
         let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
         let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
@@ -167,20 +144,7 @@ final class GeminiLiveCodecTests: XCTestCase {
     }
 
     func testSetupMessageCarriesCustomVocabularyWithoutLanguageCodes() throws {
-        let token = EphemeralToken(
-            token: "auth_tokens/abc",
-            expiresAt: nil,
-            model: "gemini-live-1",
-            systemInstruction: "You are helpful.",
-            tools: [],
-            config: VoiceLiveConfig(
-                voiceName: "Puck",
-                maxSessionMinutes: 15,
-                inputTranscriptionEnabled: true,
-                outputTranscriptionEnabled: true,
-                inputTranscriptionCustomVocabulary: ["Teija"]
-            )
-        )
+        let token = makeToken(inputTranscriptionCustomVocabulary: ["Teija"])
         let message = try GeminiLiveCodec.setupMessage(for: token, activityDetection: VoiceActivityDetectionConfig())
         let setup = try XCTUnwrap(try jsonObject(message)["setup"] as? [String: Any])
         let transcription = try XCTUnwrap(setup["inputAudioTranscription"] as? [String: Any])
@@ -265,23 +229,23 @@ final class GeminiLiveCodecTests: XCTestCase {
         XCTAssertFalse(ducking.isDucked)
     }
 
-    func testDuckingReleaseIsCancelledByNewPlayback() {
+    func testDuckingReleaseIsCancelledByNewPlayback() throws {
         var ducking = VoiceMicDucking()
         let generation = ducking.bufferScheduled()
-        let token = ducking.bufferFinished(generation: generation)
+        let token = try XCTUnwrap(ducking.bufferFinished(generation: generation))
         _ = ducking.bufferScheduled()
-        ducking.release(token: token ?? -1)
+        XCTAssertFalse(ducking.release(token: token))
         XCTAssertTrue(ducking.isDucked)
     }
 
-    func testFlushReleasesAfterTailAndIgnoresDiscardedBuffers() {
+    func testFlushReleasesAfterTailAndIgnoresDiscardedBuffers() throws {
         var ducking = VoiceMicDucking()
         let generation = ducking.bufferScheduled()
         _ = ducking.bufferScheduled()
-        let token = ducking.flushed()
+        let token = try XCTUnwrap(ducking.flushed())
         XCTAssertNil(ducking.bufferFinished(generation: generation))
         XCTAssertTrue(ducking.isDucked)
-        ducking.release(token: token ?? -1)
+        XCTAssertTrue(ducking.release(token: token))
         XCTAssertFalse(ducking.isDucked)
     }
 
@@ -445,7 +409,12 @@ final class GeminiLiveCodecTests: XCTestCase {
         ])
         let toolResponse = try XCTUnwrap(try jsonObject(message)["toolResponse"] as? [String: Any])
         let responses = try XCTUnwrap(toolResponse["functionResponses"] as? [[String: Any]])
-        XCTAssertNil(responses.first?["id"])
+        XCTAssertEqual(responses.count, 1)
+        let response = try XCTUnwrap(responses.first)
+        XCTAssertEqual(response["name"] as? String, "noop")
+        let payload = try XCTUnwrap(response["response"] as? [String: Any])
+        XCTAssertTrue(payload.isEmpty)
+        XCTAssertNil(response["id"])
     }
 
     // MARK: - Decoding server frames
