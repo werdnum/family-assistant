@@ -25,20 +25,23 @@ from family_assistant.tools.automations import (
     update_automation_tool,
 )
 from family_assistant.tools.infrastructure import CompositeToolsProvider
-from family_assistant.tools.types import ToolExecutionContext
+from family_assistant.tools.types import ToolExecutionContext, ToolResult
 from tests.mocks.idle_processing_service import IdleLLMClient
 
 if TYPE_CHECKING:
     from family_assistant.storage.types import ActionConfig
 
 
-@pytest.mark.asyncio
-async def test_create_event_automation_basic(db_engine: AsyncEngine) -> None:
-    """Test creating a basic event automation with wake_llm action."""
-    db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
+def _exec_context(
+    db_ctx: Database,
+    *,
+    conversation_id: str,
+    processing_profile_id: str | None = None,
+    user_id: str | None = None,
+) -> ToolExecutionContext:
+    return ToolExecutionContext(
         interface_type="web",
-        conversation_id="test_conv",
+        conversation_id=conversation_id,
         user_name="test_user",
         turn_id="test_turn",
         db_context=db_ctx,
@@ -48,9 +51,25 @@ async def test_create_event_automation_basic(db_engine: AsyncEngine) -> None:
         event_sources=None,
         attachment_registry=None,
         timezone=ZoneInfo("UTC"),
+        processing_profile_id=processing_profile_id,
+        user_id=user_id,
         credential_resolvers=None,
         api_backend=None,
     )
+
+
+def _created_id(result: ToolResult) -> int:
+    data = result.get_data()
+    assert isinstance(data, dict), "Expected structured data"
+    assert "id" in data, "Missing id in result data"
+    return int(data["id"])
+
+
+@pytest.mark.asyncio
+async def test_create_event_automation_basic(db_engine: AsyncEngine) -> None:
+    """Test creating a basic event automation with wake_llm action."""
+    db_ctx = Database(engine=db_engine)
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     # Act
     result = await create_automation_tool(
@@ -78,21 +97,7 @@ async def test_create_event_automation_basic(db_engine: AsyncEngine) -> None:
 async def test_create_schedule_automation_basic(db_engine: AsyncEngine) -> None:
     """Test creating a basic schedule automation."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     # Act - create daily 7am reminder
     result = await create_automation_tool(
@@ -113,39 +118,13 @@ async def test_create_schedule_automation_basic(db_engine: AsyncEngine) -> None:
     assert "Next run:" in result.get_text()
 
 
-def _exec_context_with_profile(
-    db_ctx: Database,
-    *,
-    conversation_id: str,
-    processing_profile_id: str | None,
-    user_id: str | None,
-) -> ToolExecutionContext:
-    return ToolExecutionContext(
-        interface_type="web",
-        conversation_id=conversation_id,
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        processing_profile_id=processing_profile_id,
-        user_id=user_id,
-        credential_resolvers=None,
-        api_backend=None,
-    )
-
-
 @pytest.mark.asyncio
 async def test_create_event_automation_records_creator_provenance(
     db_engine: AsyncEngine,
 ) -> None:
     """Creating an event automation records the creating profile and user."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="prov_event_conv",
         processing_profile_id="complex_tasks",
@@ -159,9 +138,7 @@ async def test_create_event_automation_records_creator_provenance(
         action_type="script",
         action_config={"script_code": "x = 1\n"},
     )
-    created_data = result.get_data()
-    assert isinstance(created_data, dict)
-    listener_id = int(created_data["id"])
+    listener_id = _created_id(result)
 
     listener = await db_ctx.events.get_event_listener_by_id(listener_id)
     assert listener is not None
@@ -175,7 +152,7 @@ async def test_create_schedule_automation_records_creator_provenance(
 ) -> None:
     """Creating a schedule automation records the creating profile and user."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="prov_sched_conv",
         processing_profile_id="complex_tasks",
@@ -189,9 +166,7 @@ async def test_create_schedule_automation_records_creator_provenance(
         action_type="script",
         action_config={"script_code": "x = 1\n"},
     )
-    created_data = result.get_data()
-    assert isinstance(created_data, dict)
-    automation_id = int(created_data["id"])
+    automation_id = _created_id(result)
 
     automation = await db_ctx.schedule_automations.get_by_id(automation_id)
     assert automation is not None
@@ -203,7 +178,7 @@ async def test_create_schedule_automation_records_creator_provenance(
 async def test_update_automation_revalidates_script(db_engine: AsyncEngine) -> None:
     """Updating an automation re-validates the new inline script."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="revalidate_conv",
         processing_profile_id="complex_tasks",
@@ -217,9 +192,7 @@ async def test_update_automation_revalidates_script(db_engine: AsyncEngine) -> N
         action_type="script",
         action_config={"script_code": "x = 1\n"},
     )
-    created_data = created.get_data()
-    assert isinstance(created_data, dict)
-    automation_id = int(created_data["id"])
+    automation_id = _created_id(created)
 
     # Updating with a syntactically invalid script is rejected by validation.
     result = await update_automation_tool(
@@ -242,7 +215,7 @@ async def test_update_automation_rejects_missing_stored_script(
     """Updating a script automation to reference a nonexistent stored script is
     rejected at the boundary instead of failing later at execution time."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="stored_script_conv",
         processing_profile_id="complex_tasks",
@@ -256,9 +229,7 @@ async def test_update_automation_rejects_missing_stored_script(
         action_type="script",
         action_config={"script_code": "x = 1\n"},
     )
-    created_data = created.get_data()
-    assert isinstance(created_data, dict)
-    automation_id = int(created_data["id"])
+    automation_id = _created_id(created)
 
     result = await update_automation_tool(
         exec_context=exec_context,
@@ -279,21 +250,7 @@ async def test_create_automation_cross_type_name_uniqueness(
 ) -> None:
     """Test that automation names must be unique across both event and schedule types."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     # Create event automation
     await create_automation_tool(
@@ -310,21 +267,7 @@ async def test_create_automation_cross_type_name_uniqueness(
 
     # Try to create schedule automation with same name in new context
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -344,21 +287,7 @@ async def test_create_automation_cross_type_name_uniqueness(
 async def test_create_automation_with_script_action(db_engine: AsyncEngine) -> None:
     """Test creating an automation with script action type."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     script_code = """
 def log_event():
@@ -395,21 +324,7 @@ async def test_create_automation_with_stored_script_name(
         script_code='print("event")',
     )
 
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -491,21 +406,7 @@ async def test_create_automation_accepts_configured_keychute_api(
 async def test_create_automation_invalid_type(db_engine: AsyncEngine) -> None:
     """Test that creating automation with invalid type fails."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -524,21 +425,7 @@ async def test_create_automation_invalid_type(db_engine: AsyncEngine) -> None:
 async def test_create_automation_missing_trigger_config(db_engine: AsyncEngine) -> None:
     """Test that missing required trigger config fields fails gracefully."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     # Event automation missing event_source
     result = await create_automation_tool(
@@ -560,21 +447,7 @@ async def test_create_automation_missing_recurrence_rule(
 ) -> None:
     """Test that schedule automation without recurrence_rule fails."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="test_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -593,21 +466,7 @@ async def test_create_automation_missing_recurrence_rule(
 async def test_list_automations_empty(db_engine: AsyncEngine) -> None:
     """Test listing automations when none exist."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="empty_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="empty_conv")
 
     result = await list_automations_tool(exec_context=exec_context)
 
@@ -618,21 +477,7 @@ async def test_list_automations_empty(db_engine: AsyncEngine) -> None:
 async def test_list_automations_with_both_types(db_engine: AsyncEngine) -> None:
     """Test listing automations shows both event and schedule types."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="list_test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="list_test_conv")
 
     # Create event automation
     await create_automation_tool(
@@ -673,21 +518,7 @@ async def test_list_automations_with_both_types(db_engine: AsyncEngine) -> None:
 async def test_list_automations_filter_by_type(db_engine: AsyncEngine) -> None:
     """Test filtering automations by type."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="filter_test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="filter_test_conv")
 
     # Create multiple automations
     await create_automation_tool(
@@ -735,21 +566,7 @@ async def test_list_automations_filter_by_type(db_engine: AsyncEngine) -> None:
 async def test_list_automations_filter_enabled_only(db_engine: AsyncEngine) -> None:
     """Test filtering automations by enabled status."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="enabled_filter_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="enabled_filter_conv")
 
     # Create automations
     await create_automation_tool(
@@ -771,10 +588,7 @@ async def test_list_automations_filter_enabled_only(db_engine: AsyncEngine) -> N
     )
 
     # Extract ID from result
-    data = result2.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result2)
 
     # Disable one automation
     await disable_automation_tool(
@@ -797,21 +611,7 @@ async def test_list_automations_filter_enabled_only(db_engine: AsyncEngine) -> N
 async def test_get_automation_event_type(db_engine: AsyncEngine) -> None:
     """Test getting details of an event automation."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="get_test_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="get_test_conv")
 
     # Create automation
     result = await create_automation_tool(
@@ -828,10 +628,7 @@ async def test_get_automation_event_type(db_engine: AsyncEngine) -> None:
     )
 
     # Extract ID
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     # Get automation details
     db_ctx = Database(engine=db_engine)
@@ -854,21 +651,7 @@ async def test_get_automation_event_type(db_engine: AsyncEngine) -> None:
 async def test_get_automation_schedule_type(db_engine: AsyncEngine) -> None:
     """Test getting details of a schedule automation."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="get_sched_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="get_sched_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -880,10 +663,7 @@ async def test_get_automation_schedule_type(db_engine: AsyncEngine) -> None:
         description="Daily morning automation",
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     db_ctx = Database(engine=db_engine)
     exec_context.db_context = db_ctx
@@ -903,21 +683,7 @@ async def test_get_automation_schedule_type(db_engine: AsyncEngine) -> None:
 async def test_get_automation_not_found(db_engine: AsyncEngine) -> None:
     """Test getting a non-existent automation returns error."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="get_fail_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="get_fail_conv")
 
     result = await get_automation_tool(
         exec_context=exec_context,
@@ -936,7 +702,7 @@ async def test_update_automation_action_config(db_engine: AsyncEngine) -> None:
     wake_llm configs are not routed through the script validator, which would
     reject them for having no script fields."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="update_test_conv",
         processing_profile_id="complex_tasks",
@@ -953,10 +719,7 @@ async def test_update_automation_action_config(db_engine: AsyncEngine) -> None:
         action_config={"context": "Original context"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     # Update action config
     result = await update_automation_tool(
@@ -989,21 +752,7 @@ async def test_update_automation_action_config(db_engine: AsyncEngine) -> None:
 async def test_update_automation_description(db_engine: AsyncEngine) -> None:
     """Test updating an automation's description."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="update_desc_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="update_desc_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -1015,10 +764,7 @@ async def test_update_automation_description(db_engine: AsyncEngine) -> None:
         description="Original description",
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     result = await update_automation_tool(
         exec_context=exec_context,
@@ -1048,21 +794,7 @@ async def test_update_automation_trigger_config_schedule(
 ) -> None:
     """Test updating a schedule automation's recurrence rule."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="update_rrule_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="update_rrule_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -1073,10 +805,7 @@ async def test_update_automation_trigger_config_schedule(
         action_config={"context": "Test"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     result = await update_automation_tool(
         exec_context=exec_context,
@@ -1104,21 +833,7 @@ async def test_update_automation_trigger_config_schedule(
 async def test_update_automation_not_found(db_engine: AsyncEngine) -> None:
     """Test updating a non-existent automation returns error."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="update_fail_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="update_fail_conv")
 
     result = await update_automation_tool(
         exec_context=exec_context,
@@ -1135,21 +850,7 @@ async def test_update_automation_not_found(db_engine: AsyncEngine) -> None:
 async def test_enable_disable_automation(db_engine: AsyncEngine) -> None:
     """Test enabling and disabling an automation."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="toggle_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="toggle_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -1160,10 +861,7 @@ async def test_enable_disable_automation(db_engine: AsyncEngine) -> None:
         action_config={"context": "Test"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     # Disable
     result = await disable_automation_tool(
@@ -1216,21 +914,7 @@ async def test_enable_disable_automation(db_engine: AsyncEngine) -> None:
 async def test_delete_automation(db_engine: AsyncEngine) -> None:
     """Test deleting an automation."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="delete_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="delete_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -1241,10 +925,7 @@ async def test_delete_automation(db_engine: AsyncEngine) -> None:
         action_config={"context": "Test"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict), "Expected structured data"
-    assert "id" in data, "Missing id in result data"
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     # Delete
     result = await delete_automation_tool(
@@ -1274,21 +955,7 @@ async def test_delete_automation(db_engine: AsyncEngine) -> None:
 async def test_delete_automation_not_found(db_engine: AsyncEngine) -> None:
     """Test deleting a non-existent automation returns error."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="delete_fail_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="delete_fail_conv")
 
     result = await delete_automation_tool(
         exec_context=exec_context,
@@ -1306,21 +973,7 @@ async def test_create_event_automation_with_condition_script(
 ) -> None:
     """Test creating an event automation with a condition_script in trigger_config."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="cond_script_create_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="cond_script_create_conv")
 
     result = await create_automation_tool(
         exec_context=exec_context,
@@ -1335,9 +988,7 @@ async def test_create_event_automation_with_condition_script(
         action_config={"context": "Person arrived home"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict)
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     db_ctx = Database(engine=db_engine)
     exec_context.db_context = db_ctx
@@ -1361,21 +1012,7 @@ async def test_update_event_automation_condition_script(
 ) -> None:
     """Test updating an event automation to add a condition_script via trigger_config."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="cond_script_update_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="cond_script_update_conv")
 
     # Create without condition_script
     result = await create_automation_tool(
@@ -1390,9 +1027,7 @@ async def test_update_event_automation_condition_script(
         action_config={"context": "Test"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict)
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     # Update to add condition_script
     result = await update_automation_tool(
@@ -1431,21 +1066,7 @@ async def test_update_event_automation_preserves_condition_script(
 ) -> None:
     """Test that updating other fields preserves an existing condition_script."""
     db_ctx = Database(engine=db_engine)
-    exec_context = ToolExecutionContext(
-        interface_type="web",
-        conversation_id="cond_script_preserve_conv",
-        user_name="test_user",
-        turn_id="test_turn",
-        db_context=db_ctx,
-        processing_service=None,
-        clock=None,
-        plugins=None,
-        event_sources=None,
-        attachment_registry=None,
-        timezone=ZoneInfo("UTC"),
-        credential_resolvers=None,
-        api_backend=None,
-    )
+    exec_context = _exec_context(db_ctx, conversation_id="cond_script_preserve_conv")
 
     # Create with condition_script
     result = await create_automation_tool(
@@ -1461,9 +1082,7 @@ async def test_update_event_automation_preserves_condition_script(
         action_config={"context": "Test"},
     )
 
-    data = result.get_data()
-    assert isinstance(data, dict)
-    auto_id = int(data["id"])
+    auto_id = _created_id(result)
 
     # Update description only (no trigger_config)
     result = await update_automation_tool(
@@ -1543,7 +1162,7 @@ async def test_schedule_provenance_change_rebuilds_pending_task(
 async def test_get_automation_script_inline_code(db_engine: AsyncEngine) -> None:
     """get_automation displays Action: script and inline script_code."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="get_script_inline_conv",
         processing_profile_id="default_assistant",
@@ -1557,9 +1176,7 @@ async def test_get_automation_script_inline_code(db_engine: AsyncEngine) -> None
         action_type="script",
         action_config={"script_code": "print('hello')\n"},
     )
-    created_data = created.get_data()
-    assert isinstance(created_data, dict)
-    auto_id = int(created_data["id"])
+    auto_id = _created_id(created)
 
     exec_context.db_context = Database(engine=db_engine)
     result = await get_automation_tool(
@@ -1592,7 +1209,7 @@ async def test_get_automation_script_stored_name_and_parameters(
             "properties": {"who": {"type": "string"}},
         },
     )
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="get_script_stored_conv",
         processing_profile_id="default_assistant",
@@ -1609,9 +1226,7 @@ async def test_get_automation_script_stored_name_and_parameters(
             "parameters": {"who": "world"},
         },
     )
-    created_data = created.get_data()
-    assert isinstance(created_data, dict)
-    auto_id = int(created_data["id"])
+    auto_id = _created_id(created)
 
     exec_context.db_context = Database(engine=db_engine)
     result = await get_automation_tool(
@@ -1656,7 +1271,7 @@ async def test_get_automation_reports_nested_action_type_script_and_script_code(
         .returning(event_listeners_table.c.id)
     )
     listener_id = (await db_ctx.execute(stmt)).scalar_one()
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="nested_action_type_conv",
         processing_profile_id="default_assistant",
@@ -1709,7 +1324,7 @@ async def test_get_automation_reports_nested_action_type_script_name_and_paramet
         .returning(event_listeners_table.c.id)
     )
     listener_id = (await db_ctx.execute(stmt)).scalar_one()
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="nested_stored_script_conv",
         processing_profile_id="default_assistant",
@@ -1754,7 +1369,7 @@ async def test_get_automation_displays_script_code_without_nested_action_type(
         .returning(event_listeners_table.c.id)
     )
     listener_id = (await db_ctx.execute(stmt)).scalar_one()
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="script_code_no_nested_conv",
         processing_profile_id="default_assistant",
@@ -1779,7 +1394,7 @@ async def test_create_and_update_reject_action_type_inside_action_config(
 ) -> None:
     """Creating or updating an automation with action_type inside action_config is rejected."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="reject_nested_type_conv",
         processing_profile_id="default_assistant",
@@ -1816,9 +1431,7 @@ async def test_create_and_update_reject_action_type_inside_action_config(
         action_type="wake_llm",
         action_config={"context": "Check door"},
     )
-    created_data = created.get_data()
-    assert isinstance(created_data, dict)
-    auto_id = int(created_data["id"])
+    auto_id = _created_id(created)
 
     update_bad = await update_automation_tool(
         exec_context=exec_context,
@@ -1845,7 +1458,7 @@ async def test_update_automation_converts_action_type_with_validation(
 ) -> None:
     """update_automation supports top-level action_type changes for event and schedule automations."""
     db_ctx = Database(engine=db_engine)
-    exec_context = _exec_context_with_profile(
+    exec_context = _exec_context(
         db_ctx,
         conversation_id="convert_action_type_conv",
         processing_profile_id="default_assistant",
@@ -1860,9 +1473,7 @@ async def test_update_automation_converts_action_type_with_validation(
         action_type="wake_llm",
         action_config={"context": "Door opened"},
     )
-    event_data = created_event.get_data()
-    assert isinstance(event_data, dict)
-    event_id = int(event_data["id"])
+    event_id = _created_id(created_event)
 
     # Converting wake_llm -> script rejects invalid script syntax
     bad_script = await update_automation_tool(
@@ -1904,9 +1515,7 @@ async def test_update_automation_converts_action_type_with_validation(
         action_type="wake_llm",
         action_config={"context": "Morning check"},
     )
-    sched_data = created_sched.get_data()
-    assert isinstance(sched_data, dict)
-    sched_id = int(sched_data["id"])
+    sched_id = _created_id(created_sched)
 
     converted_sched = await update_automation_tool(
         exec_context=exec_context,
