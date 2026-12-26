@@ -153,6 +153,15 @@ def _create_image_backend(
         return MockImageBackend()
 
 
+def _image_attachment(content: bytes, description: str) -> ToolAttachment:
+    """Attach backend output under its real type, raising if it isn't an image."""
+    with Image.open(io.BytesIO(content)) as image:
+        mime_type = image.get_format_mimetype()
+    if mime_type is None:
+        raise ValueError("Image backend returned an image of unknown type")
+    return ToolAttachment(content=content, mime_type=mime_type, description=description)
+
+
 async def _generate_image(
     exec_context: "ToolExecutionContext", prompt: str, style: str
 ) -> ToolResult:
@@ -160,17 +169,8 @@ async def _generate_image(
     image_bytes = await backend.generate_image(prompt, style)
     logger.info(f"Backend returned {len(image_bytes)} bytes")
 
-    try:
-        img = Image.open(io.BytesIO(image_bytes))
-        logger.info(
-            f"Tool validated image: format={img.format}, size={img.size}, mode={img.mode}"
-        )
-    except Exception as e:
-        logger.error(f"Tool received invalid image data from backend: {e}")
-
-    attachment = ToolAttachment(
-        content=image_bytes,
-        mime_type="image/png",
+    attachment = _image_attachment(
+        image_bytes,
         description=f"Generated image: {prompt[:50]}{'...' if len(prompt) > 50 else ''}",
     )
     return ToolResult(text=f"Generated image for: {prompt}", attachments=[attachment])
@@ -251,9 +251,8 @@ async def _transform_image(
 
     backend = _create_image_backend(exec_context)
     transformed_bytes = await backend.transform_image(image_contents, instruction)
-    attachment = ToolAttachment(
-        content=transformed_bytes,
-        mime_type="image/png",
+    attachment = _image_attachment(
+        transformed_bytes,
         description=f"Transformed: {instruction[:50]}{'...' if len(instruction) > 50 else ''}",
     )
     return ToolResult(

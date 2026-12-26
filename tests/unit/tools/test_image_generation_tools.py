@@ -2,6 +2,7 @@
 
 import base64
 import io
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -176,6 +177,24 @@ def _images_response(
     data: list[OpenAIImage] | None, usage: Usage | None = None
 ) -> ImagesResponse:
     return ImagesResponse(created=0, data=data, usage=usage)
+
+
+def _gemini_image_response(data: bytes) -> genai_types.GenerateContentResponse:
+    return genai_types.GenerateContentResponse(
+        candidates=[
+            genai_types.Candidate(
+                content=genai_types.Content(
+                    parts=[
+                        genai_types.Part(
+                            inline_data=genai_types.Blob(
+                                data=data, mime_type="image/png"
+                            )
+                        )
+                    ]
+                )
+            )
+        ]
+    )
 
 
 def _uploaded_files(call: dict[str, object]) -> list[io.BytesIO]:
@@ -778,23 +797,7 @@ class TestGeminiImageBackend:
     ) -> None:
         """Test Gemini transformation forwards multiple reference images."""
         png_bytes = _make_png_bytes()
-        generate_content = _FakeGenerateContent(
-            genai_types.GenerateContentResponse(
-                candidates=[
-                    genai_types.Candidate(
-                        content=genai_types.Content(
-                            parts=[
-                                genai_types.Part(
-                                    inline_data=genai_types.Blob(
-                                        data=png_bytes, mime_type="image/png"
-                                    )
-                                )
-                            ]
-                        )
-                    )
-                ]
-            )
-        )
+        generate_content = _FakeGenerateContent(_gemini_image_response(png_bytes))
         monkeypatch.setattr(
             gemini_backend.client.aio.models, "generate_content", generate_content
         )
@@ -841,6 +844,91 @@ class TestGeminiImageBackend:
 
         with pytest.raises(ValueError, match="No image data"):
             await gemini_backend.transform_image(_make_png_bytes(), "make it red")
+
+
+class TestToolOutputType:
+    """Test how provider output becomes a tool attachment."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["generate", "edit"])
+    @pytest.mark.parametrize(
+        ("output_format", "mime_type"),
+        [("png", "image/png"), ("jpeg", "image/jpeg"), ("webp", "image/webp")],
+    )
+    async def test_openai_output_keeps_bytes_and_reports_actual_type(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        operation: Literal["generate", "edit"],
+        output_format: Literal["png", "jpeg", "webp"],
+        mime_type: str,
+    ) -> None:
+        buffer = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(buffer, format=output_format)
+        image_bytes = buffer.getvalue()
+        request_config = OpenAIImageRequestConfig(output_format=output_format)
+        backend = OpenAIImageBackend(
+            api_key="test-key",
+            generate_config=request_config,
+            edit_config=request_config,
+        )
+        endpoint = _FakeImagesEndpoint(
+            _images_response([
+                OpenAIImage(b64_json=base64.b64encode(image_bytes).decode())
+            ])
+        )
+        monkeypatch.setattr(backend.client.images, operation, endpoint)
+        exec_context = _exec_context(backend=backend)
+
+        if operation == "generate":
+            result = await generate_image_tool(exec_context, prompt="a red square")
+        else:
+            source = _script_attachment(
+                _FakeAttachmentRegistry(), "source", _make_png_bytes()
+            )
+            result = await transform_image_tool(
+                exec_context, image=source, instruction="make it red"
+            )
+
+        assert endpoint.calls[0]["output_format"] == output_format
+        assert result.attachments
+        (attachment,) = result.attachments
+        assert attachment.content == image_bytes
+        assert attachment.mime_type == mime_type
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["generate", "transform"])
+    async def test_unreadable_gemini_output_is_an_error_without_disclosure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        operation: Literal["generate", "transform"],
+    ) -> None:
+        payload = b"synthetic-unreadable-payload"
+        backend = GeminiImageBackend(api_key="test-key")
+        monkeypatch.setattr(
+            backend.client.aio.models,
+            "generate_content",
+            _FakeGenerateContent(_gemini_image_response(payload)),
+        )
+        exec_context = _exec_context(backend=backend)
+
+        with caplog.at_level(logging.DEBUG):
+            if operation == "generate":
+                result = await generate_image_tool(exec_context, prompt="a red square")
+            else:
+                source = _script_attachment(
+                    _FakeAttachmentRegistry(), "source", _make_png_bytes()
+                )
+                result = await transform_image_tool(
+                    exec_context, image=source, instruction="make it red"
+                )
+
+        text = result.get_text()
+        assert text.startswith("Error ")
+        assert not result.attachments
+        for output in (text, caplog.text):
+            assert payload.decode() not in output
+            assert payload.hex() not in output
 
 
 def test_openai_image_config_applied_to_backend_selection() -> None:

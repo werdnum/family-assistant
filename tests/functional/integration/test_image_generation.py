@@ -135,9 +135,9 @@ async def test_generate_image_with_real_api() -> None:
     assert text == "Generated image for: a simple red circle on a white background"
     assert result.attachments
     attachment = result.attachments[0]
-    assert attachment.mime_type == "image/png"
     assert attachment.content is not None
     with Image.open(io.BytesIO(attachment.content)) as img:
+        assert attachment.mime_type == img.get_format_mimetype()
         assert img.width > 0
         assert img.height > 0
 
