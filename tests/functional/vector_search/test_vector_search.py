@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.embeddings import MockEmbeddingGenerator
+from family_assistant.indexing.ingestion import IngestedDocument
 from family_assistant.storage.database import Database
 from family_assistant.web.app_creator import app as fastapi_app
 from family_assistant.web.dependencies import get_db
@@ -26,68 +27,6 @@ FIXTURE_SOURCE_IDS = [
     "tech_report",
 ]
 TECHNOLOGY_EMBEDDING = [0.0, 1.0] + [0.0] * 1534
-
-
-class TestDocument:
-    """Test document class that implements the Document protocol."""
-
-    def __init__(
-        self,
-        source_type: str,
-        source_id: str,
-        id: int | None = None,
-        source_uri: str | None = None,
-        title: str | None = None,
-        created_at: datetime | None = None,
-        # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-        metadata: dict[str, Any] | None = None,
-        file_path: str | None = None,
-    ) -> None:
-        self._id = id
-        self._source_type = source_type
-        self._source_id = source_id
-        self._source_uri = source_uri
-        self._title = title
-        self._created_at = created_at
-        self._metadata = metadata
-        self._file_path = file_path
-
-    @property
-    def id(self) -> int | None:
-        return self._id
-
-    @property
-    def source_type(self) -> str:
-        return self._source_type
-
-    @property
-    def source_id(self) -> str:
-        return self._source_id
-
-    @property
-    def source_uri(self) -> str | None:
-        return self._source_uri
-
-    @property
-    def title(self) -> str | None:
-        return self._title
-
-    @property
-    def created_at(self) -> datetime | None:
-        return self._created_at
-
-    @property
-    # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-    def metadata(self) -> dict[str, Any] | None:
-        return self._metadata
-
-    @property
-    def file_path(self) -> str | None:
-        return self._file_path
-
-    @property
-    def visibility_labels(self) -> list[str] | None:
-        return None
 
 
 @pytest.fixture
@@ -112,7 +51,6 @@ async def comprehensive_vector_client(
             "health": [0.0, 0.0, 1.0] + [0.0] * 1533,
             "education": [0.0, 0.0, 0.0, 1.0] + [0.0] * 1532,
             "business": [0.0, 0.0, 0.0, 0.0, 1.0] + [0.0] * 1531,
-            "mixed topic": [0.5, 0.5] + [0.0] * 1534,  # Between finance and tech
         },
     )
     fastapi_app.state.embedding_generator = embedder
@@ -178,15 +116,13 @@ async def _setup_comprehensive_test_data(
 
     for doc_data in test_docs:
         # Create document
-        doc = TestDocument(
+        doc = IngestedDocument(
             source_type=doc_data["source_type"],
             source_id=doc_data["source_id"],
-            id=None,
             source_uri=f"test://{doc_data['source_id']}",
             title=doc_data["title"],
             created_at=datetime.now(UTC),
             metadata=doc_data["metadata"],
-            file_path=None,
         )
         doc_id = await db.vector.add_document(doc)
 
@@ -210,11 +146,13 @@ async def _add_embedded_document(
     embedding: list[float],
 ) -> None:
     doc_id = await db.vector.add_document(
-        TestDocument(
+        IngestedDocument(
             source_type=source_type,
             source_id=source_id,
+            source_uri=None,
             title=source_id,
             created_at=created_at,
+            metadata=None,
         )
     )
     await db.vector.add_embedding(
@@ -477,15 +415,13 @@ async def test_vector_search_document_with_no_embeddings(
     """Test document detail for document without embeddings."""
     db = Database(engine=pg_vector_db_engine)
     # Create document without embeddings
-    doc = TestDocument(
+    doc = IngestedDocument(
         source_type="orphan",
         source_id="no_embeddings",
-        id=None,
         source_uri=None,
         title="Document Without Embeddings",
         created_at=datetime.now(UTC),
         metadata={"orphan": True},
-        file_path=None,
     )
     doc_id = await db.vector.add_document(doc)
 
