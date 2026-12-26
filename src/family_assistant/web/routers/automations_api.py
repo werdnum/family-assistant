@@ -2,10 +2,10 @@
 
 import logging
 from datetime import datetime
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from family_assistant.actions import (
     WakeDestinationError,
@@ -38,8 +38,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Sentinel value to distinguish "not provided" from "explicitly null"
-_UNSET = object()
+# Default of every PATCH field, marking it as absent from the request body. Typed
+# ``Any`` so each field can declare only the values a client may send.
+_UNSET: Any = object()
 
 automations_api_router = APIRouter(tags=["Automations"])
 
@@ -124,31 +125,34 @@ class CreateScheduleAutomationRequest(BaseModel):
     conversation_id: str = Field(..., description="Conversation ID for the automation")
 
 
-class UpdateEventAutomationRequest(BaseModel):
+class UpdateAutomationRequest(BaseModel):
+    """Fields either automation type can update.
+
+    An omitted field keeps its stored value. Null is accepted only where it
+    clears a nullable field.
+    """
+
+    name: str = _UNSET
+    action_type: Literal["wake_llm", "script"] = _UNSET
+    # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
+    action_config: dict[str, Any] = _UNSET
+    description: str | None = _UNSET
+    enabled: bool = _UNSET
+
+
+class UpdateEventAutomationRequest(UpdateAutomationRequest):
     """Request model for updating an event automation."""
 
-    name: str | None | object = _UNSET
     # ast-grep-ignore: no-dict-any - User-defined event matching criteria with arbitrary field/value pairs
-    match_conditions: dict[str, Any] | None | object = _UNSET
-    action_type: str | None | object = _UNSET
-    # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
-    action_config: dict[str, Any] | None | object = _UNSET
-    description: str | None | object = _UNSET
-    enabled: bool | None | object = _UNSET
-    one_time: bool | None | object = _UNSET
-    condition_script: str | None | object = _UNSET
+    match_conditions: dict[str, Any] = _UNSET
+    one_time: bool = _UNSET
+    condition_script: str | None = _UNSET
 
 
-class UpdateScheduleAutomationRequest(BaseModel):
+class UpdateScheduleAutomationRequest(UpdateAutomationRequest):
     """Request model for updating a schedule automation."""
 
-    name: str | None | object = _UNSET
-    recurrence_rule: str | None | object = _UNSET
-    action_type: str | None | object = _UNSET
-    # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
-    action_config: dict[str, Any] | None | object = _UNSET
-    description: str | None | object = _UNSET
-    enabled: bool | None | object = _UNSET
+    recurrence_rule: str = _UNSET
 
 
 def _format_automation_response(automation: Automation) -> AutomationResponse:
@@ -198,7 +202,6 @@ def _check_wake_destination(
 
 
 async def _update_automation_record(
-    automation_type: str,
     automation_id: int,
     request: UpdateEventAutomationRequest | UpdateScheduleAutomationRequest,
     existing: Automation,
@@ -206,93 +209,68 @@ async def _update_automation_record(
     processing_service: ProcessingService,
     current_user: dict,
     *,
-    target_action_type: str,
-    action_type_changing: bool,
+    new_action_type: str | None,
+    # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
+    new_action_config: dict[str, Any] | None,
 ) -> None:
-    restamp = request.action_config is not _UNSET or action_type_changing
-    if automation_type == "event":
-        if not isinstance(request, UpdateEventAutomationRequest):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid request body for event automation update",
-            )
+    """Write the update; a None action type or config keeps the stored one.
 
+    The automation runs as whoever last changed its action, so the profile and
+    user are re-stamped only when the action type or config changes.
+    """
+    restamp = new_action_type is not None or new_action_config is not None
+    processing_profile_id = processing_service.service_config.id if restamp else None
+    created_by_user_id = str(current_user["user_identifier"]) if restamp else None
+    if isinstance(request, UpdateEventAutomationRequest):
         success = await db.events.update_event_listener(
             listener_id=automation_id,
             conversation_id=existing.conversation_id,
-            name=cast(
-                "str",
-                request.name if request.name is not _UNSET else existing.name,
-            ),
-            description=cast(
-                "str | None",
+            name=request.name if request.name is not _UNSET else existing.name,
+            description=(
                 request.description
                 if request.description is not _UNSET
-                else existing.description,
+                else existing.description
             ),
-            match_conditions=cast(
-                "dict[str, Any]",
+            match_conditions=(
                 request.match_conditions
                 if request.match_conditions is not _UNSET
-                else existing.match_conditions,
+                else existing.match_conditions or {}
             ),
-            action_config=cast(
-                "ActionConfig | None",
-                request.action_config
-                if request.action_config is not _UNSET
-                else existing.action_config,
-            ),
-            one_time=cast(
-                "bool",
+            action_config=cast("ActionConfig | None", new_action_config),
+            one_time=(
                 request.one_time
                 if request.one_time is not _UNSET
-                else existing.one_time,
+                else bool(existing.one_time)
             ),
-            enabled=cast(
-                "bool",
-                request.enabled if request.enabled is not _UNSET else existing.enabled,
+            enabled=(
+                request.enabled if request.enabled is not _UNSET else existing.enabled
             ),
-            condition_script=cast(
-                "str | None",
+            condition_script=(
                 request.condition_script
                 if request.condition_script is not _UNSET
-                else existing.condition_script,
+                else existing.condition_script
             ),
-            processing_profile_id=(
-                processing_service.service_config.id if restamp else None
-            ),
-            created_by_user_id=(
-                str(current_user["user_identifier"]) if restamp else None
-            ),
-            action_type=target_action_type if action_type_changing else None,
+            processing_profile_id=processing_profile_id,
+            created_by_user_id=created_by_user_id,
+            action_type=new_action_type,
             # Edited through the authenticated web UI: human-direct, and the
             # repository hashes the complete post-mutation definition.
             definition_taint_state=TurnTaintState.empty(),
             definition_human_direct=True,
         )
     else:
-        if not isinstance(request, UpdateScheduleAutomationRequest):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid request body for schedule automation update",
-            )
-
         success = await db.schedule_automations.update(
             automation_id=automation_id,
             conversation_id=existing.conversation_id,
             name=request.name,
             description=request.description,
             recurrence_rule=request.recurrence_rule,
-            action_config=request.action_config,
+            action_config=cast("ActionConfig | None", new_action_config),
             enabled=request.enabled,
             timezone=processing_service.service_config.timezone,
-            processing_profile_id=(
-                processing_service.service_config.id if restamp else _UNSET
-            ),
-            created_by_user_id=(
-                str(current_user["user_identifier"]) if restamp else _UNSET
-            ),
-            action_type=target_action_type if action_type_changing else None,
+            processing_profile_id=processing_profile_id,
+            created_by_user_id=created_by_user_id,
+            action_type=new_action_type,
             # Edited through the authenticated web UI: human-direct, and the
             # repository hashes the complete post-mutation definition.
             definition_taint_state=TurnTaintState.empty(),
@@ -624,10 +602,10 @@ async def update_automation(
     # Parse request body into appropriate model based on automation_type
     try:
         if automation_type == "event":
-            request = UpdateEventAutomationRequest(**request_body)
+            request = UpdateEventAutomationRequest.model_validate(request_body)
         else:
-            request = UpdateScheduleAutomationRequest(**request_body)
-    except Exception as e:
+            request = UpdateScheduleAutomationRequest.model_validate(request_body)
+    except ValidationError as e:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid request body: {e!s}",
@@ -642,25 +620,28 @@ async def update_automation(
     if not existing:
         raise HTTPException(status_code=404, detail="Automation not found")
 
-    if request.action_type is not _UNSET:
-        if not isinstance(request.action_type, str) or request.action_type not in {
-            "wake_llm",
-            "script",
-        }:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid action_type. Must be one of: wake_llm, script",
-            )
-        target_action_type = request.action_type
-    else:
-        target_action_type = existing.action_type
-    action_type_changing = target_action_type != existing.action_type
+    new_action_type: str | None = None
+    if (
+        request.action_type is not _UNSET
+        and request.action_type != existing.action_type
+    ):
+        new_action_type = request.action_type
 
-    if request.action_config is not _UNSET or action_type_changing:
+    # ast-grep-ignore: no-dict-any - Action config varies by action_type (wake_llm vs script) with different fields
+    new_action_config: dict[str, Any] | None = None
+    if request.action_config is not _UNSET:
+        updated_config = carry_wake_destination(
+            request.action_config, existing.action_config
+        )
+        if updated_config != existing.action_config:
+            new_action_config = updated_config
+
+    if new_action_type is not None or new_action_config is not None:
+        target_action_type = new_action_type or existing.action_type
         candidate_config = (
-            cast("dict[str, Any]", request.action_config)
-            if request.action_config is not _UNSET and request.action_config is not None
-            else dict(existing.action_config or {})
+            request.action_config
+            if new_action_config is not None
+            else existing.action_config
         )
         try:
             validate_automation_action_config(target_action_type, candidate_config)
@@ -673,11 +654,6 @@ async def update_automation(
             current_user=current_user,
             processing_service=processing_service,
         )
-        if request.action_config is not _UNSET and request.action_config is not None:
-            request.action_config = carry_wake_destination(
-                cast("dict[str, Any]", request.action_config),
-                existing.action_config,
-            )
         if target_action_type == "script":
             script_error = await validate_script_action_config(db, candidate_config)
             if script_error:
@@ -692,13 +668,9 @@ async def update_automation(
                 raise HTTPException(status_code=400, detail=validation_error)
 
     # Check name uniqueness if name is being changed
-    if (
-        request.name is not _UNSET
-        and request.name is not None
-        and request.name != existing.name
-    ):
+    if request.name is not _UNSET and request.name != existing.name:
         is_available, error_msg = await db.automations.check_name_available(
-            name=cast("str", request.name),
+            name=request.name,
             conversation_id=existing.conversation_id,  # Use existing conversation_id
             exclude_id=automation_id,
             exclude_type=automation_type,  # type: ignore[arg-type]
@@ -708,15 +680,14 @@ async def update_automation(
 
     try:
         await _update_automation_record(
-            automation_type,
             automation_id,
             request,
             existing,
             db,
             processing_service,
             current_user,
-            target_action_type=target_action_type,
-            action_type_changing=action_type_changing,
+            new_action_type=new_action_type,
+            new_action_config=new_action_config,
         )
     except HTTPException:
         raise
