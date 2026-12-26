@@ -3,24 +3,9 @@ import WebKit
 
 @Observable
 final class WebViewState {
-    var canGoBack = false
-    var canGoForward = false
     var title: String = ""
-    var isLoading = true
 
     fileprivate var webView: WKWebView?
-    fileprivate var pendingURL: URL?
-
-    func goBack() { webView?.goBack() }
-    func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
-    func load(_ url: URL) {
-        if let webView {
-            webView.load(URLRequest(url: url))
-        } else {
-            pendingURL = url
-        }
-    }
 }
 
 struct WebViewContainer: UIViewRepresentable {
@@ -50,9 +35,7 @@ struct WebViewContainer: UIViewRepresentable {
         webView.scrollView.refreshControl = refreshControl
 
         webViewState.webView = webView
-        let requestURL = webViewState.pendingURL ?? url
-        webViewState.pendingURL = nil
-        webView.load(URLRequest(url: requestURL))
+        webView.load(URLRequest(url: url))
 
         return webView
     }
@@ -124,18 +107,18 @@ struct WebViewContainer: UIViewRepresentable {
         let state: WebViewState
         var serverBaseURL: URL
         var onInternalNavigation: (URL) -> Bool
-        private var observation: NSKeyValueObservation?
-        private var titleObservation: NSKeyValueObservation?
-        private var loadingObservation: NSKeyValueObservation?
+        private let openExternalURL: (URL) -> Void
 
         init(
             state: WebViewState,
             serverBaseURL: URL,
-            onInternalNavigation: @escaping (URL) -> Bool
+            onInternalNavigation: @escaping (URL) -> Bool,
+            openExternalURL: @escaping (URL) -> Void = { UIApplication.shared.open($0) }
         ) {
             self.state = state
             self.serverBaseURL = serverBaseURL
             self.onInternalNavigation = onInternalNavigation
+            self.openExternalURL = openExternalURL
         }
 
         @objc func handleRefresh(_ refreshControl: UIRefreshControl) {
@@ -160,37 +143,42 @@ struct WebViewContainer: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            if navigationAction.navigationType == .linkActivated,
-               let url = navigationAction.request.url
-            {
-                guard url.scheme == "http" || url.scheme == "https" else {
-                    UIApplication.shared.open(url)
-                    decisionHandler(.cancel)
-                    return
-                }
+            decisionHandler(
+                navigationPolicy(
+                    for: navigationAction.request.url,
+                    navigationType: navigationAction.navigationType,
+                    isMainFrame: navigationAction.targetFrame?.isMainFrame == true,
+                    loadURL: { webView.load(URLRequest(url: $0)) }
+                )
+            )
+        }
 
-                if !url.matchesOrigin(of: serverBaseURL) {
-                    UIApplication.shared.open(url)
-                    decisionHandler(.cancel)
-                    return
+        func navigationPolicy(
+            for url: URL?,
+            navigationType: WKNavigationType,
+            isMainFrame: Bool,
+            loadURL: (URL) -> Void
+        ) -> WKNavigationActionPolicy {
+            if navigationType == .linkActivated, let url {
+                let isHTTP = url.scheme == "http" || url.scheme == "https"
+                guard isHTTP, url.matchesOrigin(of: serverBaseURL) else {
+                    openExternalURL(url)
+                    return .cancel
                 }
 
                 let appURL = EmbeddedWebRoute.appURL(url, relativeTo: serverBaseURL)
                 if onInternalNavigation(appURL) {
-                    decisionHandler(.cancel)
-                    return
+                    return .cancel
                 }
             }
-            if let url = navigationAction.request.url,
-               navigationAction.targetFrame?.isMainFrame == true {
+            if let url, isMainFrame {
                 let embeddedURL = EmbeddedWebRoute.pageURL(url, relativeTo: serverBaseURL)
                 if embeddedURL != url {
-                    webView.load(URLRequest(url: embeddedURL))
-                    decisionHandler(.cancel)
-                    return
+                    loadURL(embeddedURL)
+                    return .cancel
                 }
             }
-            decisionHandler(.allow)
+            return .allow
         }
 
         func userContentController(
@@ -219,10 +207,7 @@ struct WebViewContainer: UIViewRepresentable {
         }
 
         private func updateState(_ webView: WKWebView) {
-            state.canGoBack = webView.canGoBack
-            state.canGoForward = webView.canGoForward
             state.title = webView.title ?? ""
-            state.isLoading = webView.isLoading
         }
 
         private func handleInternalNavigation(_ url: URL) -> Bool {
