@@ -756,12 +756,12 @@ final class SubconversationPeekTests: XCTestCase {
                 }
                 return .json("pdf-bytes", headers: ["Content-Type": "application/pdf"])
             }
-            if path == "/api/errors/" {
+            if path == "/api/errors" {
                 if let payload = try? JSONDecoder().decode(ErrorReportPayload.self, from: request.bodyData),
                    let component = payload.componentName {
                     lock.withLock { reportedComponents.append(component) }
                 }
-                return .json("{}", statusCode: 201)
+                return .json(#"{"status":"reported"}"#, statusCode: 200)
             }
             if path == "/api/auth/logout" {
                 return .json("{}")
