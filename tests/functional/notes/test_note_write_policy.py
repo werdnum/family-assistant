@@ -5,16 +5,21 @@ visibility confinement is enforced in the repository so every write path is
 covered, not just the add_or_update_note tool.
 """
 
+from collections.abc import Awaitable, Callable
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import Select, delete
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from family_assistant.memory.invariants import MEMORY_LABEL
 from family_assistant.security.note_provenance import NoteProvenanceStamp
-from family_assistant.storage.database import Database
+from family_assistant.storage.database import (
+    Database,
+    DatabaseTransaction,
+    ExecuteResult,
+)
 from family_assistant.storage.notes import notes_table
 from family_assistant.storage.repositories.notes import (
     NoteModel,
@@ -42,6 +47,33 @@ def _confined_policy() -> NoteWritePolicy:
         required_labels=["ops_diagnostics"],
         allowed_labels=["ops_diagnostics"],
     )
+
+
+def _deny_only_policy() -> NoteWritePolicy:
+    """What an unconfined profile without memory read gets: a denial, no lists."""
+    return NoteWritePolicy(
+        visibility_grants=None,
+        default_labels=None,
+        required_labels=None,
+        allowed_labels=None,
+        denied_labels=frozenset({MEMORY_LABEL}),
+    )
+
+
+_POLICY_AND_FORBIDDEN_LABEL = pytest.mark.parametrize(
+    ("write_policy", "forbidden_label"),
+    [
+        pytest.param(_confined_policy(), "family", id="confined"),
+        pytest.param(_deny_only_policy(), MEMORY_LABEL, id="deny-only"),
+    ],
+)
+_POLICY_AND_ALLOWED_LABEL = pytest.mark.parametrize(
+    ("write_policy", "allowed_label"),
+    [
+        pytest.param(_confined_policy(), "ops_diagnostics", id="confined"),
+        pytest.param(_deny_only_policy(), "family", id="deny-only"),
+    ],
+)
 
 
 def _make_tool_context(
@@ -436,8 +468,11 @@ async def _preflight_sees_nothing(
     return None
 
 
+@_POLICY_AND_FORBIDDEN_LABEL
 @pytest.mark.asyncio
-async def test_policy_enforced_atomically_on_title_race(db_engine: AsyncEngine) -> None:
+async def test_policy_enforced_atomically_on_title_race(
+    db_engine: AsyncEngine, write_policy: NoteWritePolicy, forbidden_label: str
+) -> None:
     """A same-title note created after the preflight cannot be overwritten.
 
     Simulates the race deterministically: the note exists in the database, but
@@ -449,8 +484,9 @@ async def test_policy_enforced_atomically_on_title_race(db_engine: AsyncEngine) 
     db = Database(engine=db_engine)
     await db.notes.add_or_update(
         title="Raced Note",
-        content="hidden family content",
-        visibility_labels=["family"],
+        content="hidden content",
+        include_in_prompt=False,
+        visibility_labels=[forbidden_label],
         write_policy=NoteWritePolicy.UNCONSTRAINED,
         provenance=NoteProvenanceStamp.internal(),
     )
@@ -462,7 +498,7 @@ async def test_policy_enforced_atomically_on_title_race(db_engine: AsyncEngine) 
         await db.notes.add_or_update(
             title="Raced Note",
             content="ops findings",
-            write_policy=_confined_policy(),
+            write_policy=write_policy,
             provenance=NoteProvenanceStamp.internal(),
         )
     db = Database(engine=db_engine)
@@ -470,13 +506,14 @@ async def test_policy_enforced_atomically_on_title_race(db_engine: AsyncEngine) 
         "Raced Note", read_policy=NoteReadPolicy.UNRESTRICTED
     )
     assert note is not None
-    assert note.content == "hidden family content"
-    assert note.visibility_labels == ["family"]
+    assert note.content == "hidden content"
+    assert note.visibility_labels == [forbidden_label]
 
 
+@_POLICY_AND_ALLOWED_LABEL
 @pytest.mark.asyncio
 async def test_atomic_policy_allows_racing_in_confinement_note(
-    db_engine: AsyncEngine,
+    db_engine: AsyncEngine, write_policy: NoteWritePolicy, allowed_label: str
 ) -> None:
     """The conflict-update WHERE permits overwriting a raced note that is
     already inside the writer's confinement."""
@@ -485,7 +522,7 @@ async def test_atomic_policy_allows_racing_in_confinement_note(
     await db.notes.add_or_update(
         title="Raced Ops Note",
         content="previous findings",
-        visibility_labels=["ops_diagnostics"],
+        visibility_labels=[allowed_label],
         write_policy=NoteWritePolicy.UNCONSTRAINED,
         provenance=NoteProvenanceStamp.internal(),
     )
@@ -496,7 +533,8 @@ async def test_atomic_policy_allows_racing_in_confinement_note(
         await db.notes.add_or_update(
             title="Raced Ops Note",
             content="new findings",
-            write_policy=_confined_policy(),
+            visibility_labels=[allowed_label],
+            write_policy=write_policy,
             provenance=NoteProvenanceStamp.internal(),
         )
     db = Database(engine=db_engine)
@@ -505,4 +543,101 @@ async def test_atomic_policy_allows_racing_in_confinement_note(
     )
     assert note is not None
     assert note.content == "new findings"
-    assert note.visibility_labels == ["ops_diagnostics"]
+    assert note.visibility_labels == [allowed_label]
+
+
+@_POLICY_AND_FORBIDDEN_LABEL
+@pytest.mark.asyncio
+async def test_rename_refuses_note_replaced_before_its_transaction(
+    db_engine: AsyncEngine, write_policy: NoteWritePolicy, forbidden_label: str
+) -> None:
+    """A rename judges the row it updates, not one read before its transaction.
+
+    The note is replaced by a restricted one of the same title just before the
+    rename's transaction opens, so anything read earlier describes the old row.
+    """
+    await cleanup_notes(db_engine)
+    db = Database(engine=db_engine)
+    await db.notes.add_or_update(
+        title="Raced Note",
+        content="writable content",
+        visibility_labels=write_policy.required_labels,
+        write_policy=NoteWritePolicy.UNCONSTRAINED,
+        provenance=NoteProvenanceStamp.internal(),
+    )
+    original_atomic = Database.atomic
+
+    async def _execute_alone(
+        self: Database, query: Select, params: None = None
+    ) -> ExecuteResult:
+        """A single statement, which is not the transaction being raced."""
+        return await original_atomic(self, lambda txn: txn.execute(query, params))
+
+    async def _replace_note_then_run(
+        self: Database, body: Callable[[DatabaseTransaction], Awaitable[str]]
+    ) -> str:
+        with mock.patch.object(Database, "atomic", new=original_atomic):
+            await self.notes.delete("Raced Note")
+            await self.notes.add_or_update(
+                title="Raced Note",
+                content="hidden content",
+                include_in_prompt=False,
+                visibility_labels=[forbidden_label],
+                write_policy=NoteWritePolicy.UNCONSTRAINED,
+                provenance=NoteProvenanceStamp.internal(),
+            )
+        return await original_atomic(self, body)
+
+    with (
+        mock.patch.object(Database, "execute", new=_execute_alone),
+        mock.patch.object(Database, "atomic", new=_replace_note_then_run),
+        pytest.raises(NoteWritePolicyError),
+    ):
+        await db.notes.rename_and_update(
+            "Raced Note",
+            "Renamed Note",
+            "ops findings",
+            False,
+            write_policy=write_policy,
+            provenance=NoteProvenanceStamp.internal(),
+        )
+    note = await db.notes.get_by_title(
+        "Raced Note", read_policy=NoteReadPolicy.UNRESTRICTED
+    )
+    assert note is not None
+    assert note.content == "hidden content"
+    assert note.visibility_labels == [forbidden_label]
+
+
+@_POLICY_AND_ALLOWED_LABEL
+@pytest.mark.asyncio
+async def test_rename_allows_writable_note(
+    db_engine: AsyncEngine, write_policy: NoteWritePolicy, allowed_label: str
+) -> None:
+    """A rename inside the writer's confinement keeps the row and its labels."""
+    await cleanup_notes(db_engine)
+    db = Database(engine=db_engine)
+    await db.notes.add_or_update(
+        title="Old Title",
+        content="previous findings",
+        visibility_labels=[allowed_label],
+        write_policy=NoteWritePolicy.UNCONSTRAINED,
+        provenance=NoteProvenanceStamp.internal(),
+    )
+    note_id = await db.notes.get_id_by_title("Old Title")
+    await db.notes.rename_and_update(
+        "Old Title",
+        "New Title",
+        "new findings",
+        True,
+        write_policy=write_policy,
+        provenance=NoteProvenanceStamp.internal(),
+    )
+    assert await db.notes.get_id_by_title("New Title") == note_id
+    assert await db.notes.get_id_by_title("Old Title") is None
+    note = await db.notes.get_by_title(
+        "New Title", read_policy=NoteReadPolicy.UNRESTRICTED
+    )
+    assert note is not None
+    assert note.content == "new findings"
+    assert note.visibility_labels == [allowed_label]

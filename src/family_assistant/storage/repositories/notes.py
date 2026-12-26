@@ -461,9 +461,7 @@ class NotesRepository(BaseRepository):
             stmt = stmt.where(
                 self._labels_superset_condition(sorted(read_policy.required_labels))
             )
-        for label in sorted(read_policy.denied_labels):
-            stmt = stmt.where(sa.not_(self._labels_superset_condition([label])))
-        return stmt
+        return stmt.where(*self._labels_denied_conditions(read_policy.denied_labels))
 
     def _labels_subset_condition(
         self, target_labels: list[str]
@@ -507,6 +505,15 @@ class NotesRepository(BaseRepository):
             for label in required_labels
         ])
 
+    def _labels_denied_conditions(
+        self, denied_labels: frozenset[str]
+    ) -> list[sa.ColumnElement[bool]]:
+        """SQL conditions: the row carries none of ``denied_labels``."""
+        return [
+            sa.not_(self._labels_superset_condition([label]))
+            for label in sorted(denied_labels)
+        ]
+
     def _writable_under_policy_condition(
         self, write_policy: NoteWritePolicy
     ) -> sa.ColumnElement[bool] | None:
@@ -533,6 +540,7 @@ class NotesRepository(BaseRepository):
             conditions.append(
                 self._labels_subset_condition(sorted(write_policy.allowed_labels))
             )
+        conditions.extend(self._labels_denied_conditions(write_policy.denied_labels))
         if not conditions:
             return None
         return sa.and_(*conditions)
@@ -1535,64 +1543,68 @@ class NotesRepository(BaseRepository):
         write_policy: NoteWritePolicy,
         provenance: NoteProvenanceStamp,
     ) -> str:
-        existing_note = await self.get_by_title(
-            original_title, read_policy=NoteReadPolicy.UNRESTRICTED
-        )
-        if not existing_note:
-            raise NoteNotFoundError(
-                f"Cannot rename because note '{original_title}' was not found"
+        async def _rename(txn: DatabaseTransaction) -> str:
+            """Judge, update and enqueue indexing for one row as one unit."""
+            # Hold the row until commit, so the labels and provenance judged below
+            # belong to the row the update writes.
+            row = await txn.fetch_one(
+                select(notes_table.c.id, *_NOTE_COLUMNS)
+                .where(notes_table.c.title == original_title)
+                .with_for_update()
             )
+            if row is None:
+                raise NoteNotFoundError(
+                    f"Cannot rename because note '{original_title}' was not found"
+                )
+            existing_note = _row_to_note_model(row)
 
-        if write_policy.visibility_grants is not None:
-            visible_existing = await self.get_by_title(
-                original_title,
-                read_policy=write_policy.see_before_overwrite_read_policy(),
-            )
-            if visible_existing is None:
+            if not write_policy.see_before_overwrite_read_policy().admits_labels(
+                existing_note.visibility_labels
+            ):
                 raise NoteWritePolicyError(
                     f"Cannot modify note '{original_title}' - insufficient "
                     "visibility permissions."
                 )
 
-        if new_title != original_title:
-            conflicting_note = await self.get_by_title(
-                new_title, read_policy=NoteReadPolicy.UNRESTRICTED
-            )
-            if conflicting_note:
-                raise DuplicateNoteError(
-                    f"A note with title '{new_title}' already exists"
+            if new_title != original_title:
+                conflicting_note = await txn.notes.get_by_title(
+                    new_title, read_policy=NoteReadPolicy.UNRESTRICTED
                 )
-
-        attachment_ids_to_use = (
-            existing_note.attachment_ids if attachment_ids is None else attachment_ids
-        )
-        visibility_labels_to_use = write_policy.resolve_labels(
-            is_new_note=False,
-            requested_labels=visibility_labels,
-            existing_labels=existing_note.visibility_labels,
-        )
-        provenance_metadata_to_use = note_provenance_metadata(
-            resolve_note_stamp(
-                provenance,
-                retained=(
-                    stored_note_state(
-                        existing_note.provenance_metadata, title=original_title
+                if conflicting_note:
+                    raise DuplicateNoteError(
+                        f"A note with title '{new_title}' already exists"
                     )
-                    if provenance.writer is NoteWriter.MACHINE
-                    else None
-                ),
+
+            attachment_ids_to_use = (
+                existing_note.attachment_ids
+                if attachment_ids is None
+                else attachment_ids
             )
-        )
-        attachment_ids_json = json.dumps(attachment_ids_to_use)
-        visibility_labels_json = json.dumps(visibility_labels_to_use)
-        is_skill, skill_name, skill_description = detect_skill_metadata(content)
+            visibility_labels_to_use = write_policy.resolve_labels(
+                is_new_note=False,
+                requested_labels=visibility_labels,
+                existing_labels=existing_note.visibility_labels,
+            )
+            provenance_metadata_to_use = note_provenance_metadata(
+                resolve_note_stamp(
+                    provenance,
+                    retained=(
+                        stored_note_state(
+                            existing_note.provenance_metadata, title=original_title
+                        )
+                        if provenance.writer is NoteWriter.MACHINE
+                        else None
+                    ),
+                )
+            )
+            attachment_ids_json = json.dumps(attachment_ids_to_use)
+            visibility_labels_json = json.dumps(visibility_labels_to_use)
+            is_skill, skill_name, skill_description = detect_skill_metadata(content)
 
-        memory_write = is_memory_write(
-            visibility_labels_to_use, existing_note.visibility_labels
-        )
+            memory_write = is_memory_write(
+                visibility_labels_to_use, existing_note.visibility_labels
+            )
 
-        async def _rename(txn: DatabaseTransaction) -> str:
-            """Update the note and enqueue its indexing task as one unit."""
             if memory_write:
                 await self._enforce_memory_write(
                     txn,
@@ -1607,7 +1619,7 @@ class NotesRepository(BaseRepository):
                 )
             stmt = (
                 update(notes_table)
-                .where(notes_table.c.title == original_title)
+                .where(notes_table.c.id == row["id"])
                 .values(
                     title=new_title,
                     content=content,

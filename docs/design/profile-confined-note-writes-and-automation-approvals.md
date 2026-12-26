@@ -191,7 +191,9 @@ Steps 1 and 3 are also re-asserted **atomically with the write** (as the WHERE o
 `ON CONFLICT DO UPDATE` on PostgreSQL, and of the conflict-recovery UPDATE on SQLite): the preflight
 reads cannot see a same-title row inserted by another transaction in the meantime, so without this a
 title race would overwrite a row the preflight would have rejected. A conflict update excluded by
-the policy WHERE (rowcount 0) raises instead of writing.
+the policy WHERE (rowcount 0) raises instead of writing. A label the writer is denied outright is
+part of that WHERE too. A rename has no conflict update to attach a WHERE to, so it locks the row it
+reads, applies the same checks to it, and updates it by id in one transaction.
 
 Examples:
 
