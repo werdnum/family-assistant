@@ -5,23 +5,6 @@ import Observation
 import UIKit
 import XCTest
 
-private final class RecordingCarPlayTelemetry: CarPlayTelemetryRecording, @unchecked Sendable {
-    private let lock = NSLock()
-    private var records: [(event: String, component: String, extraData: [String: String])] = []
-
-    func record(_ event: String, component: String, extraData: [String: String]) {
-        lock.withLock { records.append((event, component, extraData)) }
-    }
-
-    func components() -> [String] {
-        lock.withLock { records.map(\.component) }
-    }
-
-    func extraData(for component: String) -> [[String: String]] {
-        lock.withLock { records.filter { $0.component == component }.map(\.extraData) }
-    }
-}
-
 @MainActor
 private final class FakeCarPlaySurface: CarPlayVoiceSurface {
     enum Event: Equatable {
@@ -209,7 +192,7 @@ final class CarPlayVoiceCoordinatorTests: XCTestCase {
 
     func testConnectWhileSignedInStartsVoiceSessionImmediatelyAndYieldsVoiceTab() async {
         let surface = FakeCarPlaySurface()
-        let telemetry = RecordingCarPlayTelemetry()
+        let telemetry = RecordingVoiceCallTelemetry()
         var builtSessions: [FakeCarPlayVoiceSession] = []
         var tabYieldCount = 0
 
@@ -516,7 +499,7 @@ final class CarPlayVoiceCoordinatorTests: XCTestCase {
     /// without CarPlay Mute/End controls.
     func testVoiceTemplatePresentationFailureTearsDownSessionAndShowsError() async {
         let surface = FakeCarPlaySurface()
-        let telemetry = RecordingCarPlayTelemetry()
+        let telemetry = RecordingVoiceCallTelemetry()
         let session = FakeCarPlayVoiceSession()
         let coordinator = CarPlayVoiceCoordinator(
             isAuthenticated: { true },

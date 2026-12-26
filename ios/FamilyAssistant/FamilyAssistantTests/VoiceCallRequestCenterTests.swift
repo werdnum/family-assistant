@@ -5,26 +5,6 @@ import Intents
 import UIKit
 import XCTest
 
-/// Collects what the call path records, so a test can assert the breadcrumb a
-/// step leaves as well as the work it does. The path records from whichever
-/// thread delivered the activity, so this locks.
-private final class RecordingVoiceCallTelemetry: VoiceCallTelemetryRecording {
-    private let lock = NSLock()
-    private var records: [(event: String, component: String, extraData: [String: String])] = []
-
-    func record(_ event: String, component: String, extraData: [String: String]) {
-        lock.withLock { records.append((event, component, extraData)) }
-    }
-
-    func components() -> [String] {
-        lock.withLock { records.map(\.component) }
-    }
-
-    func extraData(for component: String) -> [[String: String]] {
-        lock.withLock { records.filter { $0.component == component }.map(\.extraData) }
-    }
-}
-
 @MainActor
 private final class RecordingCallController: CallRequesting {
     private(set) var startRequests: [UUID] = []

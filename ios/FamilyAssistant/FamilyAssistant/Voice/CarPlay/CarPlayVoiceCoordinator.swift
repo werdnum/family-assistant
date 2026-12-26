@@ -51,7 +51,7 @@ final class CarPlayVoiceCoordinator {
     private let isCallActive: @MainActor () -> Bool
     private let endCall: @MainActor () async -> Void
     private let makeSession: @MainActor () -> any CarPlayVoiceSession
-    private let telemetry: CarPlayTelemetryRecording
+    private let telemetry: VoiceCallTelemetryRecording
     private let stageRateLimitInterval: Duration
     private let now: @MainActor () -> ContinuousClock.Instant
     private let logger = Logger(subsystem: "com.familyassistant.app", category: "carplay-voice")
@@ -70,7 +70,7 @@ final class CarPlayVoiceCoordinator {
         isAuthenticated: @escaping @MainActor () -> Bool,
         isCallActive: @escaping @MainActor () -> Bool,
         endCall: @escaping @MainActor () async -> Void,
-        telemetry: CarPlayTelemetryRecording = CarPlayVoiceTelemetry.shared,
+        telemetry: VoiceCallTelemetryRecording = VoiceCallTelemetry.shared,
         stageRateLimitInterval: Duration = .milliseconds(300),
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
         makeSession: @escaping @MainActor () -> any CarPlayVoiceSession

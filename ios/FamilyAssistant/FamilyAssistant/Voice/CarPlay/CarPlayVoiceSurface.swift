@@ -25,7 +25,7 @@ final class SystemCarPlayVoiceSurface: NSObject, CarPlayVoiceSurface {
     var onVoicePresentationFailed: ((String) -> Void)?
 
     private let interfaceController: CPInterfaceController
-    private let telemetry: CarPlayTelemetryRecording
+    private let telemetry: VoiceCallTelemetryRecording
     private let logger = Logger(subsystem: "com.familyassistant.app", category: "carplay-voice")
 
     private var voiceTemplate: CPVoiceControlTemplate?
@@ -37,7 +37,7 @@ final class SystemCarPlayVoiceSurface: NSObject, CarPlayVoiceSurface {
 
     init(
         interfaceController: CPInterfaceController,
-        telemetry: CarPlayTelemetryRecording = CarPlayVoiceTelemetry.shared
+        telemetry: VoiceCallTelemetryRecording = VoiceCallTelemetry.shared
     ) {
         self.interfaceController = interfaceController
         self.telemetry = telemetry
