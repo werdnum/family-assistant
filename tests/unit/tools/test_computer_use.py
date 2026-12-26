@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -386,8 +387,12 @@ class TestKeyboardActions:
 
     @pytest.mark.asyncio
     async def test_type_replaces_field_contents(
-        self, exec_context: ToolExecutionContext, fake_backend: FakeBrowserBackend
+        self,
+        exec_context: ToolExecutionContext,
+        fake_backend: FakeBrowserBackend,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
+        caplog.set_level(logging.INFO, logger="family_assistant")
         # The docs' handler for the native type action clears the focused
         # field (select-all + delete) before typing so corrected values
         # replace instead of concatenating.
@@ -402,6 +407,7 @@ class TestKeyboardActions:
             ("keyboard_press", {"keys": "Backspace"}),
             ("keyboard_type", {"text": "hello"}),
         ]
+        assert "hello" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_type_with_enter(

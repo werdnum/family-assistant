@@ -310,7 +310,6 @@ async def computer_use_type(
         A screenshot of the screen after typing.
     """
     backend = await get_browser_backend(exec_context)
-    logger.info(f"Typing '{text}'")
     await backend.keyboard_press("Control+A")
     await backend.keyboard_press("Backspace")
     await backend.keyboard_type(text)

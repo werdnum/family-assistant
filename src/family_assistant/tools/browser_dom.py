@@ -829,7 +829,6 @@ async def browser_fill_tool(
     """Fill a text input identified by ``ref``. Optionally press Enter."""
     backend = await get_browser_backend(exec_context)
     _validate_ref(ref)
-    logger.info("browser_fill: %s <- %r (submit=%s)", ref, text, submit)
     try:
         await backend.fill(ref, text, submit)
     except StaleRefError as exc:
