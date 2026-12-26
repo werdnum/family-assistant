@@ -257,12 +257,7 @@ final class ErrorReporter: @unchecked Sendable {
         }
         request.httpBody = try JSONEncoder().encode(payload)
 
-        let (data, response) = try await session.dataExpectingJSON(for: request, authWallError: ReporterError.authWall)
-        try AuthWallDetection.rejectIfLikely(
-            response: response,
-            data: data,
-            throwing: ReporterError.authWall
-        )
+        let (_, response) = try await session.dataExpectingJSON(for: request, authWallError: ReporterError.authWall)
         guard let httpResponse = response as? HTTPURLResponse,
               200..<300 ~= httpResponse.statusCode
         else {
