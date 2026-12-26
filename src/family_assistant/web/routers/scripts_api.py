@@ -4,7 +4,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import Field
-from sqlalchemy import select
 
 from family_assistant.processing import ProcessingService
 from family_assistant.security.definition_records import (
@@ -14,7 +13,6 @@ from family_assistant.security.definition_records import (
 from family_assistant.security.taint import TurnTaintState
 from family_assistant.storage.database import Database, DatabaseTransaction
 from family_assistant.storage.repositories.scripts import ScriptModel, ScriptRow
-from family_assistant.storage.scripts import scripts_table
 from family_assistant.tools.stored_scripts import validate_stored_script
 from family_assistant.web.dependencies import get_db, get_processing_service
 
@@ -52,32 +50,36 @@ async def save_script(
     if error:
         raise HTTPException(status_code=400, detail=error)
 
-    async def body(txn: DatabaseTransaction) -> ScriptRow:
-        row = await txn.fetch_one(
-            select(scripts_table)
-            .where(scripts_table.c.name == request.name)
-            .with_for_update()
+    expected_content_hash = request.expected_content_hash
+    if expected_content_hash is None:
+        created = await db.scripts.create(
+            request.name,
+            request.description,
+            request.script_code,
+            request.parameters_schema,
+            definition_taint_state=TurnTaintState.empty(),
+            definition_human_direct=True,
         )
-        existing = (
-            await txn.scripts.get_by_name(request.name) if row is not None else None
-        )
-        if existing is not None:
-            if request.expected_content_hash is None:
-                raise HTTPException(
-                    status_code=409, detail="A script with this name already exists."
-                )
-            content = script_definition_content(
-                name=existing.name,
-                description=existing.description,
-                script_code=existing.script_code,
-                parameters_schema=existing.parameters_schema,
+        if created is None:
+            raise HTTPException(
+                status_code=409, detail="A script with this name already exists."
             )
-            if definition_content_hash(content) != request.expected_content_hash:
-                raise HTTPException(
-                    status_code=409, detail="Script changed. Reload before saving."
-                )
-        elif request.expected_content_hash is not None:
+        return created
+
+    async def edit(txn: DatabaseTransaction) -> ScriptRow:
+        existing = await txn.scripts.get_by_name(request.name, for_update=True)
+        if existing is None:
             raise HTTPException(status_code=404, detail="Script not found")
+        content = script_definition_content(
+            name=existing.name,
+            description=existing.description,
+            script_code=existing.script_code,
+            parameters_schema=existing.parameters_schema,
+        )
+        if definition_content_hash(content) != expected_content_hash:
+            raise HTTPException(
+                status_code=409, detail="Script changed. Reload before saving."
+            )
         return await txn.scripts.save(
             request.name,
             request.description,
@@ -87,4 +89,4 @@ async def save_script(
             definition_human_direct=True,
         )
 
-    return await db.atomic(body)
+    return await db.atomic(edit)

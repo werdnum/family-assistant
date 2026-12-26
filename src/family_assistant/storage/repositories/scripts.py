@@ -7,9 +7,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
-from sqlalchemy import delete, insert, null, select, update
+from sqlalchemy import delete, null, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from family_assistant.security.definition_records import (
     CreationDisposition,
@@ -29,6 +30,9 @@ from family_assistant.storage.repositories.base import BaseRepository
 from family_assistant.storage.scripts import scripts_table
 
 if TYPE_CHECKING:
+    from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
+    from sqlalchemy.dialects.sqlite import Insert as SqliteInsert
+
     from family_assistant.security.taint import TurnTaintState
     from family_assistant.storage.database import DatabaseTransaction
 
@@ -82,6 +86,75 @@ class ScriptsRepository(BaseRepository):
         Raises:
             SQLAlchemyError: If database operation fails
         """
+        stmt = self._stamped_insert(
+            name,
+            description,
+            script_code,
+            parameters_schema,
+            definition_taint_state=definition_taint_state,
+            definition_gate=definition_gate,
+            definition_human_direct=definition_human_direct,
+        )
+        result = await self._db.execute(
+            stmt.on_conflict_do_update(
+                index_elements=["name"],
+                set_={
+                    "description": stmt.excluded.description,
+                    "script_code": stmt.excluded.script_code,
+                    "parameters_schema": stmt.excluded.parameters_schema,
+                    "updated_at": stmt.excluded.updated_at,
+                    "definition_record": stmt.excluded.definition_record,
+                },
+            ).returning(scripts_table)
+        )
+        return _row_to_script_row(result.rows[0])
+
+    async def create(
+        self,
+        name: str,
+        description: str,
+        script_code: str,
+        # ast-grep-ignore: no-dict-any - JSON Schema parameter is genuinely arbitrary
+        parameters_schema: dict[str, Any] | None = None,
+        *,
+        definition_taint_state: TurnTaintState | None = None,
+        definition_human_direct: bool = False,
+    ) -> ScriptRow | None:
+        """Insert a new script, leaving any existing script of that name untouched.
+
+        The unique index decides, so of two concurrent creates exactly one wins.
+
+        Returns:
+            The created script, or None if the name is already taken
+        """
+        stmt = self._stamped_insert(
+            name,
+            description,
+            script_code,
+            parameters_schema,
+            definition_taint_state=definition_taint_state,
+            definition_human_direct=definition_human_direct,
+        )
+        result = await self._db.execute(
+            stmt.on_conflict_do_nothing(index_elements=["name"]).returning(
+                scripts_table
+            )
+        )
+        return _row_to_script_row(result.rows[0]) if result.rows else None
+
+    def _stamped_insert(
+        self,
+        name: str,
+        description: str,
+        script_code: str,
+        # ast-grep-ignore: no-dict-any - JSON Schema parameter is genuinely arbitrary
+        parameters_schema: dict[str, Any] | None,
+        *,
+        definition_taint_state: TurnTaintState | None,
+        definition_gate: DefinitionGateOutcome | None = None,
+        definition_human_direct: bool,
+    ) -> PostgresInsert | SqliteInsert:
+        """Build the insert of a complete, stamped definition."""
         now = datetime.now(UTC)
         schema_json = (
             json.dumps(parameters_schema) if parameters_schema is not None else None
@@ -108,56 +181,18 @@ class ScriptsRepository(BaseRepository):
             artifact_id=name,
         )
 
-        if self._db.dialect_name == "postgresql":
-            stmt = pg_insert(scripts_table).values(
-                name=name,
-                description=description,
-                script_code=script_code,
-                parameters_schema=schema_json,
-                created_at=now,
-                updated_at=now,
-                definition_record=definition_record,
-            )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["name"],
-                set_={
-                    "description": stmt.excluded.description,
-                    "script_code": stmt.excluded.script_code,
-                    "parameters_schema": stmt.excluded.parameters_schema,
-                    "updated_at": stmt.excluded.updated_at,
-                    "definition_record": stmt.excluded.definition_record,
-                },
-            )
-            await self._db.execute(stmt)
-        else:
-            # SQLite: try insert, then update on conflict
-            try:
-                stmt = insert(scripts_table).values(
-                    name=name,
-                    description=description,
-                    script_code=script_code,
-                    parameters_schema=schema_json,
-                    created_at=now,
-                    updated_at=now,
-                    definition_record=definition_record,
-                )
-                await self._db.execute(stmt)
-            except IntegrityError:
-                stmt = (
-                    update(scripts_table)
-                    .where(scripts_table.c.name == name)
-                    .values(
-                        description=description,
-                        script_code=script_code,
-                        parameters_schema=schema_json,
-                        updated_at=now,
-                        definition_record=definition_record,
-                    )
-                )
-                await self._db.execute(stmt)
-
-        # Fetch and return the saved script
-        return await self.get_by_name(name)  # type: ignore[return-value] # After save, script always exists
+        insert_ctor = (
+            pg_insert if self._db.dialect_name == "postgresql" else sqlite_insert
+        )
+        return insert_ctor(scripts_table).values(
+            name=name,
+            description=description,
+            script_code=script_code,
+            parameters_schema=schema_json,
+            created_at=now,
+            updated_at=now,
+            definition_record=definition_record,
+        )
 
     async def attach_definition_verdict(
         self,
@@ -341,11 +376,14 @@ class ScriptsRepository(BaseRepository):
 
         return await self._db.atomic(body)
 
-    async def get_by_name(self, name: str) -> ScriptRow | None:
+    async def get_by_name(
+        self, name: str, *, for_update: bool = False
+    ) -> ScriptRow | None:
         """Get a script by name.
 
         Args:
             name: The script name to retrieve
+            for_update: Lock the row until the surrounding transaction ends
 
         Returns:
             ScriptRow if found, None otherwise
@@ -355,6 +393,8 @@ class ScriptsRepository(BaseRepository):
         """
         try:
             stmt = select(scripts_table).where(scripts_table.c.name == name)
+            if for_update:
+                stmt = stmt.with_for_update()
             row = await self._db.fetch_one(stmt)
             if row is None:
                 return None
