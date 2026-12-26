@@ -16,7 +16,6 @@ import random
 from abc import abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import openai
@@ -598,49 +597,6 @@ class GeminiImageBackend:
                             self.logger.info(
                                 f"Returning image data, size: {len(final_image_data)} bytes"
                             )
-
-                            # Debug: inspect first 100 bytes to understand format
-                            data_preview = final_image_data[:100]
-                            self.logger.info(
-                                f"First 100 bytes (hex): {data_preview.hex()}"
-                            )
-                            self.logger.info(
-                                f"First 20 bytes (ascii): {data_preview[:20]!r}"
-                            )
-
-                            # Check for common image file signatures
-                            if final_image_data.startswith(b"\x89PNG"):
-                                self.logger.info("Data starts with PNG signature")
-                            elif final_image_data.startswith(b"\xff\xd8\xff"):
-                                self.logger.info("Data starts with JPEG signature")
-                            elif final_image_data.startswith(b"GIF"):
-                                self.logger.info("Data starts with GIF signature")
-                            else:
-                                self.logger.warning(
-                                    "Data does not start with known image signature"
-                                )
-
-                            # Validate with PIL
-                            try:
-                                img = Image.open(io.BytesIO(final_image_data))
-                                self.logger.info(
-                                    f"Valid image: format={img.format}, size={img.size}, mode={img.mode}"
-                                )
-                            except Exception as e:
-                                self.logger.error(f"Invalid image data: {e}")
-                                # Try to save raw data for analysis
-                                try:
-                                    await asyncio.to_thread(
-                                        Path("/tmp/debug_image_data.bin").write_bytes,
-                                        final_image_data,
-                                    )
-                                    self.logger.info(
-                                        "Saved raw data to /tmp/debug_image_data.bin for analysis"
-                                    )
-                                except Exception as save_error:
-                                    self.logger.error(
-                                        f"Could not save debug data: {save_error}"
-                                    )
 
                             return final_image_data
 
