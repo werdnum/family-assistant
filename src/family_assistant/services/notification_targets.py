@@ -17,7 +17,6 @@ async def resolve_conversation_user(
     *,
     interface_type: str,
     conversation_id: str,
-    limit: int = 20,
 ) -> str | None:
     """Resolve the owning user id for a conversation.
 
@@ -28,16 +27,11 @@ async def resolve_conversation_user(
     Returns:
         The user identifier, or ``None`` if it cannot be determined.
     """
-    recent = await db_context.message_history.get_recent_with_metadata(
+    return await db_context.message_history.get_latest_user_id(
         interface_type=interface_type,
         conversation_id=conversation_id,
-        limit=limit,
         max_age=_CONVERSATION_LOOKBACK,
     )
-    for message in recent:
-        if message.get("role") == "user" and message.get("user_id"):
-            return message["user_id"]
-    return None
 
 
 async def notify_conversation(
