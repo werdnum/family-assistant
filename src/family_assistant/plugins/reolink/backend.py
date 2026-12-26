@@ -98,25 +98,43 @@ def as_wall_clock(camera_time: datetime, zone: tzinfo | None) -> datetime:
     return camera_time.replace(tzinfo=zone)
 
 
+def _without_token(text: str) -> str:
+    """*text* with the camera access token of any URL in it replaced."""
+    return re.sub(r"token=[^&\s]+", "token=REDACTED", text)
+
+
 def _run_media_command(cmd: list[str], timeout_seconds: int) -> bytes:
     """Run ffmpeg or curl and return its stdout.
 
-    The command line carries the camera's access token, and both programs repeat
-    their input URL on stderr, so a failure reports only the program and how it
-    ended.
+    A failure carries what the program printed, since ffmpeg's exit status is the
+    same for a rejected login and a missing file. ffmpeg repeats its input URL
+    there, so the access token is taken out; the command line, which a
+    ``TimeoutExpired`` would quote, is never included.
     """
     program = cmd[0]
     try:
         result = subprocess.run(
             cmd, capture_output=True, timeout=timeout_seconds, check=False
         )
-    except subprocess.TimeoutExpired:
-        msg = f"{program} timed out after {timeout_seconds} seconds"
+    except subprocess.TimeoutExpired as e:
+        msg = _failure_message(f"{program} timed out after {timeout_seconds}s", e)
         raise TimeoutError(msg) from None
     if result.returncode != 0:
-        msg = f"{program} exited with status {result.returncode}"
+        msg = _failure_message(
+            f"{program} exited with status {result.returncode}", result
+        )
         raise RuntimeError(msg)
     return result.stdout
+
+
+def _failure_message(
+    outcome: str,
+    failed: subprocess.CompletedProcess[bytes] | subprocess.TimeoutExpired,
+) -> str:
+    """*outcome* followed by the end of what the program printed, if anything."""
+    stderr = _without_token((failed.stderr or b"").decode("utf-8", errors="replace"))
+    detail = stderr.strip()[-500:]
+    return f"{outcome}: {detail}" if detail else outcome
 
 
 def _read_extracted_frame(frame_path: str) -> bytes:
@@ -674,9 +692,10 @@ class ReolinkBackend:
         target_start = target_time.strftime("%Y%m%d%H%M%S")
         stream_url = re.sub(r"start=\d+", f"start={target_start}", stream_url)
 
-        # Log URL without token
-        safe_url = re.sub(r"token=[^&]+", "token=REDACTED", stream_url)
-        logger.info("FFmpeg extracting frame from PLAYBACK stream: %s", safe_url)
+        logger.info(
+            "FFmpeg extracting frame from PLAYBACK stream: %s",
+            _without_token(stream_url),
+        )
 
         def _run_ffmpeg() -> bytes:
             with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
@@ -688,6 +707,9 @@ class ReolinkBackend:
                 # just needs to grab the first frame from the stream.
                 cmd = [
                     "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
                     "-y",  # Overwrite output
                     # Reconnection options for flaky connections
                     "-reconnect",
@@ -797,18 +819,15 @@ class ReolinkBackend:
             f"{protocol}://{config.host}:{config.effective_port}/cgi-bin/api.cgi"
             f"?cmd=Download&source={file_name}&token={token}"
         )
-        safe_download_url = (
-            download_url.split("&token=", maxsplit=1)[0] + "&token=REDACTED"
-        )
         logger.info(
             "Attempt %d/3: Downloading VOD via CGI: %s",
             attempt + 1,
-            safe_download_url,
+            _without_token(download_url),
         )
 
         def _download_with_curl(url: str = download_url) -> bytes:
             return _run_media_command(
-                ["curl", "-sk", "--max-time", "60", url], timeout_seconds=90
+                ["curl", "-sSk", "--max-time", "60", url], timeout_seconds=90
             )
 
         video_data = await asyncio.to_thread(_download_with_curl)
@@ -827,6 +846,9 @@ class ReolinkBackend:
             try:
                 ffmpeg_cmd = [
                     "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
                     "-y",
                     "-ss",
                     str(offset_seconds),

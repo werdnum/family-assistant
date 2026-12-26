@@ -183,7 +183,13 @@ def test_camera_tools_keep_their_names_and_tags() -> None:
 
 
 MARKER = "synthetic-camera-token"
+STDERR = (
+    f"Error opening input file https://camera.invalid/api?a=1&token={MARKER}.\n"
+    "Error opening input files: 401 Unauthorized\n"
+).encode()
 FRAME_TIME = datetime(2026, 1, 5, 12, 1, tzinfo=UTC)
+
+NO_OUTPUT = "ffmpeg produced no output"
 
 type CommandResult = subprocess.CompletedProcess[bytes]
 type FakeCommand = Callable[[list[str], float], CommandResult]
@@ -195,14 +201,13 @@ def _exits(returncode: int, *, frame: bytes = b"", stdout: bytes = b"") -> FakeC
     def run(cmd: list[str], timeout: float) -> CommandResult:
         if cmd[0] == "ffmpeg":
             Path(cmd[-1]).write_bytes(frame)
-        stderr = f"error opening {MARKER}".encode()
-        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+        return subprocess.CompletedProcess(cmd, returncode, stdout, STDERR)
 
     return run
 
 
 def _times_out(cmd: list[str], timeout: float) -> CommandResult:
-    raise subprocess.TimeoutExpired([*cmd, MARKER], timeout, stderr=MARKER.encode())
+    raise subprocess.TimeoutExpired([*cmd, MARKER], timeout, stderr=STDERR)
 
 
 class _FakeHost:
@@ -288,7 +293,7 @@ class TestFrameExtraction:
         [
             pytest.param(_exits(1), "ffmpeg exited with status 1", id="failed"),
             pytest.param(_times_out, "ffmpeg timed out", id="timed-out"),
-            pytest.param(_exits(0), "ffmpeg produced no output", id="empty"),
+            pytest.param(_exits(0), NO_OUTPUT, id="empty"),
         ],
     )
     async def test_a_playback_without_a_frame_falls_back_to_the_download(
@@ -308,6 +313,7 @@ class TestFrameExtraction:
         assert await backend.get_frame("coop", FRAME_TIME) == b"jpeg"
         assert programs == ["ffmpeg", "curl", "ffmpeg"]
         assert reason in caplog.text
+        assert ("401 Unauthorized" in caplog.text) == (reason != NO_OUTPUT)
         assert MARKER not in caplog.text
 
     @pytest.mark.asyncio
@@ -345,5 +351,6 @@ class TestFrameExtraction:
             await backend.get_frame("coop", FRAME_TIME)
 
         assert programs == programs_run
+        assert "401 Unauthorized" in str(raised.value)
         assert MARKER not in "".join(traceback.format_exception(raised.value))
         assert MARKER not in caplog.text
