@@ -551,7 +551,9 @@ class MontyEngine:
                             kwargs[required[i]] = arg
 
             logger.info(
-                f"Executing tool '{tool_name}' from Monty (async) with args: {kwargs}"
+                "Executing tool '%s' from Monty (async) with argument keys: %s",
+                tool_name,
+                sorted(kwargs),
             )
 
             tool_definition = _find_raw_definition(tool_name)

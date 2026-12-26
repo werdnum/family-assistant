@@ -76,7 +76,9 @@ class GreetingMockToolsProvider(MockToolsProvider):
 
 
 @pytest.mark.asyncio
-async def test_direct_tool_callable(tool_context: ToolExecutionContext) -> None:
+async def test_direct_tool_callable(
+    tool_context: ToolExecutionContext, caplog: pytest.LogCaptureFixture
+) -> None:
     """Test calling tools directly as functions."""
     tools_provider = GreetingMockToolsProvider()
 
@@ -100,7 +102,8 @@ results = [result1, result2, result3]
 results  # Return the results
 """
 
-    result = await engine.evaluate_async(script, execution_context=tool_context)
+    with caplog.at_level("INFO", logger="family_assistant.scripting.monty_engine"):
+        result = await engine.evaluate_async(script, execution_context=tool_context)
 
     # Verify results
     assert result == [
@@ -108,6 +111,8 @@ results  # Return the results
         "Result: 8",
         "Good day, Alice!",
     ]
+    assert "'greet_user' from Monty (async) with argument keys" in caplog.text
+    assert "Alice" not in caplog.text
 
 
 @pytest.mark.asyncio

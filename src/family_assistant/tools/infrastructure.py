@@ -996,7 +996,9 @@ class LocalToolsProvider:
             raise ToolNotFoundError(f"Local tool '{name}' not found.")
 
         callable_func = self._implementations[name]
-        logger.info(f"Executing local tool '{name}' with args: {arguments}")
+        logger.info(
+            "Executing local tool '%s' with argument keys: %s", name, sorted(arguments)
+        )
 
         async def _execute() -> str | ToolResult:
             # Prepare arguments, potentially injecting context or generator
