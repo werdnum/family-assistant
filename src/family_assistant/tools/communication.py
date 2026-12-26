@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
@@ -383,18 +384,16 @@ async def get_message_history_tool(
             embedding_generator=effective_embedding_generator,
             history_query=history_query,
         )
-        returned_rows = await _collect_returned_history_rows(
-            exec_context=exec_context,
-            rows=rows,
-            include_context=include_context,
-            history_query=history_query,
+        contexts = await exec_context.db_context.message_history.get_context_windows(
+            rows, include_context=include_context, access_query=history_query
         )
-        _merge_message_history_taint(exec_context, returned_rows)
+        _merge_message_history_taint(exec_context, rows, contexts)
         return ToolResult(
-            data=await _history_response(
+            data=_history_response(
                 exec_context,
                 history_query,
                 rows,
+                contexts,
                 content_offset=content_offset,
                 max_content_chars=max_content_chars,
             )
@@ -426,10 +425,11 @@ async def get_message_history_tool(
         )
 
 
-async def _history_response(
+def _history_response(
     exec_context: ToolExecutionContext,
     history_query: MessageHistoryQuery,
     rows: list[MessageHistoryRow],
+    contexts: dict[int, list[MessageHistoryRow]],
     *,
     content_offset: int,
     max_content_chars: int | None,
@@ -446,10 +446,8 @@ async def _history_response(
         "query": history_query.query,
         "result_count": len(rows),
         "results": _bound_history_content(
-            await exec_context.db_context.message_history.hydrate_history_results(
-                rows,
-                include_context=history_query.include_context,
-                access_query=history_query,
+            exec_context.db_context.message_history.summarize_history_results(
+                rows, contexts
             ),
             offset=max(content_offset, 0),
             limit=min(max(max_content_chars, 1), MAX_HISTORY_CONTENT_CHARS),
@@ -519,42 +517,15 @@ async def _execute_message_history_query(
     return list(rows_by_id.values())[: max(min(history_query.limit, 100), 1)]
 
 
-async def _collect_returned_history_rows(
-    *,
-    exec_context: ToolExecutionContext,
-    rows: list[MessageHistoryRow],
-    include_context: int,
-    history_query: MessageHistoryQuery,
-) -> list[MessageHistoryRow]:
-    bounded_context = min(max(include_context, 0), 3)
-    if not bounded_context:
-        return rows
-    returned: list[MessageHistoryRow] = []
-    seen_internal_ids: set[int] = set()
-    for row in rows:
-        context_rows = (
-            await exec_context.db_context.message_history.get_context_around_message(
-                row,
-                per_side=bounded_context,
-                access_query=history_query,
-            )
-        )
-        for context_row in context_rows:
-            internal_id = context_row["internal_id"]
-            if internal_id in seen_internal_ids:
-                continue
-            seen_internal_ids.add(internal_id)
-            returned.append(context_row)
-    return returned
-
-
 def _merge_message_history_taint(
     exec_context: ToolExecutionContext,
     rows: list[MessageHistoryRow],
+    contexts: dict[int, list[MessageHistoryRow]],
 ) -> None:
     if exec_context.taint_tracker is None:
         return
-    for row in rows:
+    returned_rows = {row["internal_id"]: row for row in chain(rows, *contexts.values())}
+    for row in returned_rows.values():
         taint_metadata = row.get("taint_metadata")
         if taint_metadata is None:
             continue
