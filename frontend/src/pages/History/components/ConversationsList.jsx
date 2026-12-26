@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
+import Pagination from '@/shared/Pagination';
 import styles from './ConversationsList.module.css';
 import HistoryFilters from './HistoryFilters';
-import HistoryPagination from './HistoryPagination';
 
 const ConversationsList = ({ onLoaded }) => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -278,10 +278,11 @@ const ConversationsList = ({ onLoaded }) => {
           </div>
 
           {/* Pagination */}
-          <HistoryPagination
+          <Pagination
             currentPage={currentPage}
             totalPages={totalPages}
             totalItems={totalCount}
+            itemLabel="items"
             pageSize={pageSize}
             onPageChange={handlePageChange}
             loading={loading}

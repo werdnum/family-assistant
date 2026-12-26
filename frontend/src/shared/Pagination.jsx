@@ -1,11 +1,12 @@
 import React from 'react';
 import { Button } from '@/components/ui/button';
-import styles from './EventsPagination.module.css';
+import styles from './Pagination.module.css';
 
-const EventsPagination = ({
+const Pagination = ({
   currentPage,
   totalPages,
   totalItems,
+  itemLabel,
   pageSize,
   onPageChange,
   loading = false,
@@ -30,7 +31,7 @@ const EventsPagination = ({
     <nav className={styles.pagination} aria-label="Pagination">
       <div className={styles.paginationInfo}>
         Showing {Math.min((currentPage - 1) * pageSize + 1, totalItems)} -{' '}
-        {Math.min(currentPage * pageSize, totalItems)} of {totalItems} events
+        {Math.min(currentPage * pageSize, totalItems)} of {totalItems} {itemLabel}
       </div>
 
       <div className={styles.paginationControls}>
@@ -62,4 +63,4 @@ const EventsPagination = ({
   );
 };
 
-export default EventsPagination;
+export default Pagination;
