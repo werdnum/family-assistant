@@ -499,6 +499,85 @@ async def test_stream_on_multi_owner_conversation_returns_404(
     assert response.status_code == 404, response.text
 
 
+async def test_retained_turn_does_not_outrank_persisted_owners(
+    test_client: AsyncClient,
+    app_fixture: FastAPI,
+    mock_llm_client: RuleBasedMockLLMClient,
+    db_engine: AsyncEngine,
+) -> None:
+    """A caller whose turn the hub still retains is refused reads and creates
+    once the conversation has a second owner, exactly as the stream refuses it."""
+    user_prompt = "Retained turn"
+    _add_simple_llm_rule(mock_llm_client, prompt_marker=user_prompt, reply="ok")
+
+    turn_id = str(uuid.uuid4())
+    conversation_id = f"conv_retained_{uuid.uuid4().hex[:8]}"
+    turn_body = {
+        "turn_id": turn_id,
+        "conversation_id": conversation_id,
+        "prompt": user_prompt,
+        "interface_type": "web",
+    }
+    conversation_url = f"/api/v1/chat/conversations/{conversation_id}"
+
+    created = await test_client.post("/api/v1/chat/turns", json=turn_body)
+    assert created.status_code == 200, created.text
+    await asyncio.wait_for(
+        collect_sse_stream(
+            test_client, f"{conversation_url}/stream", params={"from_seq": 0}
+        ),
+        timeout=10.0,
+    )
+
+    hub: ConversationStreamHub = app_fixture.state.conversation_stream_hub
+    retained = hub.get_turn(conversation_id, turn_id)
+    assert retained is not None
+    assert retained.user_id == "test_user"
+    sole_owner_read = await test_client.get(f"{conversation_url}/messages")
+    assert sole_owner_read.status_code == 200, sole_owner_read.text
+
+    ctx = Database(engine=db_engine)
+    await ctx.message_history.add_message(
+        UserMessage.from_trusted_user(content="from another member"),
+        interface_type="web",
+        conversation_id=conversation_id,
+        timestamp=datetime.now(UTC),
+        user_id="someone_else",
+    )
+
+    responses = {
+        "messages": await test_client.get(f"{conversation_url}/messages"),
+        "pending delegations": await test_client.get(
+            f"{conversation_url}/pending-delegations"
+        ),
+        "stream": await test_client.get(
+            f"{conversation_url}/stream", params={"from_seq": 0}
+        ),
+        "turns": await test_client.post(
+            "/api/v1/chat/turns", json={**turn_body, "turn_id": str(uuid.uuid4())}
+        ),
+        "send_message": await test_client.post(
+            "/api/v1/chat/send_message",
+            json={
+                "conversation_id": conversation_id,
+                "prompt": user_prompt,
+                "interface_type": "web",
+            },
+        ),
+    }
+    assert {name: r.status_code for name, r in responses.items()} == dict.fromkeys(
+        responses, 404
+    )
+
+    rows = await ctx.message_history.get_recent_with_metadata(
+        interface_type="web", conversation_id=conversation_id, limit=20
+    )
+    assert [r["user_id"] for r in rows if r["role"] == "user"] == [
+        "test_user",
+        "someone_else",
+    ]
+
+
 async def test_post_turn_is_idempotent_on_turn_id_retry(
     test_client: AsyncClient,
     mock_llm_client: RuleBasedMockLLMClient,
@@ -665,7 +744,7 @@ async def test_post_turn_rejects_turn_id_from_another_conversation(
         user_id="test_user",
     )
 
-    # Reusing it in a brand-new conversation passes the (allow_new) ownership
+    # Reusing it in a brand-new conversation passes the ownership
     # gate but must be rejected by the conversation-scoped idempotency check.
     response = await test_client.post(
         "/api/v1/chat/turns",
