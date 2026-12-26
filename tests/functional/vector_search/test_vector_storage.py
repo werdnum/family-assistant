@@ -6,31 +6,24 @@ import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np  # Using numpy for easy random vector generation
 import pytest
-from sqlalchemy import text  # Add this import
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from family_assistant.embeddings import MockEmbeddingGenerator  # For mocking embeddings
-from family_assistant.storage.database import (
-    Database,
-)  # Add Database
-
-# Import the functions and classes we want to test
+from family_assistant.embeddings import MockEmbeddingGenerator
+from family_assistant.indexing.ingestion import IngestedDocument
+from family_assistant.storage.database import Database
 from family_assistant.storage.repositories.notes import NoteReadPolicy
 from family_assistant.storage.vector import (
-    Document,  # Import the protocol
-    DocumentRecord,  # Import the ORM model for type hints if needed
+    DocumentRecord,
     add_document,
     add_embedding,
     delete_documents_by_source,
     get_document_by_id,
 )
-
-# Import the new query function and schema
 from family_assistant.storage.vector_search import (
     VectorSearchQuery,
     query_vector_store,
@@ -51,77 +44,12 @@ TEST_EMBEDDING_MODEL = "gemini-exp-03-07"
 TEST_EMBEDDING_DIMENSION = 1536
 
 
-# --- Helper Class for Test Data (Renamed to avoid PytestCollectionWarning) ---
-class MockDocumentImpl(Document):
-    """Simple implementation of the Document protocol for test data."""
-
-    def __init__(
-        self,
-        source_type: str,
-        source_id: str,
-        title: str | None = None,
-        created_at: datetime | None = None,
-        # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-        metadata: dict[str, Any] | None = None,
-        source_uri: str | None = None,
-    ) -> None:
-        self._source_type = source_type
-        self._source_id = source_id
-        self._title = title
-        # Ensure datetime is timezone-aware if provided
-        self._created_at = (
-            created_at.astimezone(UTC)
-            if created_at and created_at.tzinfo is None
-            else created_at
-        )
-        self._metadata = metadata
-        self._source_uri = source_uri
-        self._id: int | None = None  # Add an internal attribute for ID
-
-    @property
-    def id(self) -> int | None:
-        return self._id
-
-    @property
-    def source_type(self) -> str:
-        return self._source_type
-
-    @property
-    def source_id(self) -> str:
-        return self._source_id
-
-    @property
-    def source_uri(self) -> str | None:
-        return self._source_uri
-
-    @property
-    def title(self) -> str | None:
-        return self._title
-
-    @property
-    def created_at(self) -> datetime | None:
-        return self._created_at
-
-    @property
-    # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-    def metadata(self) -> dict[str, Any] | None:
-        return self._metadata
-
-    @property
-    def file_path(self) -> str | None:
-        return None  # Mock documents don't have file paths by default
-
-    @property
-    def visibility_labels(self) -> list[str] | None:
-        return None
-
-
 @pytest.mark.asyncio
 @pytest.mark.postgres
 async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> None:
     """
     Basic test to verify core vector storage functionality using PostgreSQL:
-    1. Add a document using the Document protocol.
+    1. Add a document from an ingestion record.
     2. Add an embedding for that document.
     3. Query using the exact embedding vector.
     4. Verify the document is returned with near-zero distance.
@@ -143,10 +71,10 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     test_embedding_type = "content_chunk"
     test_content = "This is the text content that was embedded."
 
-    # Create a document instance using the protocol implementation
-    test_doc = MockDocumentImpl(
+    test_doc = IngestedDocument(
         source_type=test_source_type,
         source_id=test_source_id,
+        source_uri=None,
         title=test_title,
         created_at=test_created_at,
         metadata=test_metadata,
@@ -157,8 +85,6 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     logger.info(
         f"Using Embedding Model: {TEST_EMBEDDING_MODEL} (Dim: {TEST_EMBEDDING_DIMENSION})"
     )
-
-    doc_id = None  # To store the document ID
 
     # --- Act & Assert: Add Document and Embedding ---
     db = Database(engine=pg_vector_db_engine)
@@ -179,8 +105,7 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     )
     logger.info("Embedding added.")
 
-    # --- Act & Assert: Query Vectors using new function ---
-    db = Database(engine=pg_vector_db_engine)
+    # --- Act & Assert: Query Vectors ---
     logger.info("Querying vectors with exact match using query_vector_store...")
 
     # Create the query object
@@ -200,17 +125,15 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     )
 
     assert query_results is not None, "query_vector_store returned None"
-    assert len(query_results) > 0, (
-        "No results returned from vector store query"
-    )  # Updated assertion message
+    assert len(query_results) > 0, "No results returned from vector store query"
     logger.info(f"Query returned {len(query_results)} result(s).")
 
     # Find the result corresponding to our document
     # query_vector_store returns list of dicts
     found_result = None
-    for result_dict in query_results:  # Renamed loop variable
+    for result_dict in query_results:
         if result_dict.get("document_id") == doc_id:
-            found_result = result_dict  # Assign the dict directly
+            found_result = result_dict
             break
 
     assert found_result is not None, (
@@ -236,7 +159,6 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     assert found_result.get("chunk_index") == 0  # Based on test setup
 
     # --- Act & Assert: Retrieve Document by ID ---
-    db = Database(engine=pg_vector_db_engine)
     logger.info(f"Retrieving document by ID: {doc_id}...")
     retrieved_doc: DocumentRecord | None = await get_document_by_id(db, doc_id)
 
@@ -254,7 +176,6 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     assert retrieved_doc.doc_metadata == test_metadata
 
     # --- Act & Assert: Delete Document ---
-    db = Database(engine=pg_vector_db_engine)
     logger.info(f"Deleting document with source_id: {test_source_id}...")
     deleted_count = await delete_documents_by_source(
         db, test_source_type, test_source_id
@@ -265,7 +186,6 @@ async def test_vector_storage_basic_flow(pg_vector_db_engine: AsyncEngine) -> No
     logger.info("Document deleted.")
 
     # --- Assert: Verify Deletion ---
-    db = Database(engine=pg_vector_db_engine)
     logger.info(f"Verifying document deletion by ID: {doc_id}...")
     retrieved_doc_after_delete = await get_document_by_id(db, doc_id)
     assert retrieved_doc_after_delete is None, (
@@ -311,10 +231,12 @@ async def test_search_documents_tool(pg_vector_db_engine: AsyncEngine) -> None:
     )
     mock_query_embedding = mock_doc_embedding  # Use same for direct hit
 
-    test_doc = MockDocumentImpl(
+    test_doc = IngestedDocument(
         source_type=test_source_type,
         source_id=test_source_id,
+        source_uri=None,
         title=test_title,
+        created_at=None,
         metadata={"purpose": "tool_testing"},
     )
 
@@ -325,7 +247,6 @@ async def test_search_documents_tool(pg_vector_db_engine: AsyncEngine) -> None:
     )
 
     # --- Arrange: Add Document and Embedding to DB ---
-    doc_id = None
     db = Database(engine=pg_vector_db_engine)
     logger.info("Adding test document for tool test...")
     doc_id = await add_document(db, doc=test_doc)
@@ -363,21 +284,18 @@ async def test_search_documents_tool(pg_vector_db_engine: AsyncEngine) -> None:
         embedding_generator=mock_generator,  # Inject the mock
     )
 
-    # Tool Execution Context (needs a Database)
-    # Create a new context for the execution phase
-    exec_db_context = Database(engine=pg_vector_db_engine)
     tool_context = ToolExecutionContext(
         interface_type="test",  # Dummy interface
         conversation_id="vector_test_123",  # Dummy conversation ID
-        user_name="VectorStorageTestUser",  # Added
-        turn_id=str(uuid.uuid4()),  # ADDED turn_id
-        db_context=exec_db_context,
+        user_name="VectorStorageTestUser",
+        turn_id=str(uuid.uuid4()),
+        db_context=db,
         processing_service=None,
         clock=None,
         plugins=None,
         event_sources=None,
         attachment_registry=None,
-        chat_interface=None,  # Add chat_interface (None for this tool context)
+        chat_interface=None,
         embedding_generator=mock_generator,
         timezone=ZoneInfo("UTC"),
         credential_resolvers=None,
@@ -408,20 +326,6 @@ async def test_search_documents_tool(pg_vector_db_engine: AsyncEngine) -> None:
     # Check for part of the snippet (tool truncates)
     assert test_content[:50] in tool_result, "Document snippet not found in tool result"
 
-    # --- Cleanup: Verify document deletion (optional, relies on fixture) ---
-    # Add verification if fixture doesn't guarantee cleanup or if explicit check is desired
-    db = Database(engine=pg_vector_db_engine)
-    logger.info(f"Verifying test document (ID: {doc_id}) is deleted after test...")
-    # Use direct query as get_document_by_source_id might be cached or slow
-    stmt = text("SELECT COUNT(*) FROM documents WHERE id = :doc_id")
-    result = await db.execute(stmt, {"doc_id": doc_id})
-    result.scalar_one()
-    # NOTE: This assertion depends on the fixture cleaning up *after* the test runs.
-    # If the fixture cleans *before*, this check is invalid.
-    # Assuming cleanup happens after.
-    # If cleanup happens before, we can't reliably check here.
-    # For now, assume fixture handles cleanup.
-
     logger.info("--- Search Documents Tool Test Passed ---")
 
 
@@ -441,53 +345,21 @@ async def test_get_full_document_content_with_raw_content(
     test_title = f"Full Content Test Doc {uuid.uuid4()}"
     full_text = "This is the complete document text. " * 100  # ~3.5K chars
 
-    # Create test document
-    class TestFullDoc:
-        @property
-        def id(self) -> int | None:
-            return None
-
-        @property
-        def source_type(self) -> str:
-            return "test_doc"
-
-        @property
-        def source_id(self) -> str:
-            return test_title
-
-        @property
-        def source_uri(self) -> str | None:
-            return None
-
-        @property
-        def title(self) -> str | None:
-            return test_title
-
-        @property
-        def created_at(self) -> datetime | None:
-            return datetime.now(UTC)
-
-        @property
-        # ast-grep-ignore: no-dict-any - mock document metadata has dynamic third-party fields
-        def metadata(self) -> dict[str, Any] | None:
-            return {"test": True}
-
-        @property
-        def file_path(self) -> str | None:
-            return None  # Test document doesn't have a file path
-
-        @property
-        def visibility_labels(self) -> list[str] | None:
-            return None
-
-    doc_id = None
+    db = Database(engine=pg_vector_db_engine)
+    doc_id = await add_document(
+        db,
+        IngestedDocument(
+            source_type="test_doc",
+            source_id=test_title,
+            source_uri=None,
+            title=test_title,
+            created_at=datetime.now(UTC),
+            metadata={"test": True},
+        ),
+    )
+    logger.info(f"Created test document with ID: {doc_id}")
 
     try:
-        # Add document
-        db = Database(engine=pg_vector_db_engine)
-        doc_id = await add_document(db, TestFullDoc())
-        logger.info(f"Created test document with ID: {doc_id}")
-
         # Add raw content (should be stored, may or may not be embedded)
         await add_embedding(
             db_context=db,
@@ -513,8 +385,6 @@ async def test_get_full_document_content_with_raw_content(
                 content=chunk_text,
             )
 
-        # Create execution context
-        db = Database(engine=pg_vector_db_engine)
         exec_context = ToolExecutionContext(
             interface_type="test",
             conversation_id="test_conv",
@@ -569,11 +439,8 @@ async def test_get_full_document_content_with_raw_content(
         logger.info("Successfully fell back to chunk reconstruction")
 
     finally:
-        # Cleanup
-        if doc_id:
-            db = Database(engine=pg_vector_db_engine)
-            await delete_documents_by_source(db, "test_doc", test_title)
-            logger.info(f"Cleaned up test document {doc_id}")
+        await delete_documents_by_source(db, "test_doc", test_title)
+        logger.info(f"Cleaned up test document {doc_id}")
 
     logger.info("--- Get Full Document Content Test Passed ---")
 
@@ -595,11 +462,13 @@ async def test_concurrent_add_document_same_source_id(db_engine: AsyncEngine) ->
         db = Database(engine=db_engine)
         return await add_document(
             db,
-            MockDocumentImpl(
+            IngestedDocument(
                 source_type="message_history",
                 source_id=source_id,
+                source_uri=None,
                 title=title,
                 created_at=datetime.now(UTC),
+                metadata=None,
             ),
         )
 
