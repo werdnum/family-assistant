@@ -49,10 +49,11 @@ async def test_reschedule_for_retry_uses_correct_error_column(
 
 
 @pytest.mark.asyncio
-async def test_manually_retry_clears_error_column(db_engine: AsyncEngine) -> None:
-    """Test that manually_retry clears the 'error' column correctly."""
+async def test_manually_retry_requeues_only_failed_task(
+    db_engine: AsyncEngine,
+) -> None:
+    """manually_retry requeues a failed task once and leaves other statuses alone."""
     db = Database(engine=db_engine)
-    # Create a failed task with an error
     task_id = "test_manual_retry_error"
     await db.tasks.enqueue(
         task_id=task_id,
@@ -62,16 +63,21 @@ async def test_manually_retry_clears_error_column(db_engine: AsyncEngine) -> Non
         priority=TaskPriority.INTERACTIVE,
     )
 
+    internal_id = (await db.tasks.get_all(limit=1))[0]["id"]
+
+    # A task a worker is running must not be handed out again
+    await db.tasks.update_status(task_id=task_id, status="processing")
+    assert await db.tasks.manually_retry(internal_id) is False
+    task = (await db.tasks.get_all(limit=1))[0]
+    assert task["status"] == "processing"
+    assert task["max_retries"] == 0
+
     # Mark it as failed with an error
     await db.tasks.update_status(
         task_id=task_id,
         status="failed",
         error="Original error message",
     )
-
-    # Get the internal task ID
-    tasks = await db.tasks.get_all(limit=1)
-    internal_id = tasks[0]["id"]
 
     # Manually retry the task
     success = await db.tasks.manually_retry(internal_id)
@@ -84,3 +90,9 @@ async def test_manually_retry_clears_error_column(db_engine: AsyncEngine) -> Non
     assert task["error"] is None  # Error should be cleared
     assert task["status"] == "pending"
     assert task["max_retries"] == 1  # Should be incremented
+
+    # Repeating the request does not raise the retry budget again
+    assert await db.tasks.manually_retry(internal_id) is False
+    task = (await db.tasks.get_all(limit=1))[0]
+    assert task["status"] == "pending"
+    assert task["max_retries"] == 1

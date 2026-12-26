@@ -848,7 +848,7 @@ class TasksRepository(BaseRepository):
 
     async def manually_retry(self, internal_task_id: int) -> bool:
         """
-        Manually retries a task that has failed or exhausted its retries.
+        Manually retries a failed task; a task in any other status is left alone.
         Increments max_retries, sets status to pending, and schedules for immediate run.
 
         Args:
@@ -883,6 +883,7 @@ class TasksRepository(BaseRepository):
         update_stmt = (
             update(tasks_table)
             .where(tasks_table.c.id == internal_task_id)
+            .where(tasks_table.c.status == "failed")
             .values(
                 status="pending",
                 max_retries=new_max_retries,
@@ -900,7 +901,10 @@ class TasksRepository(BaseRepository):
             )
             return True
         else:
-            logger.error(f"Failed to update task {task['task_id']} for manual retry.")
+            logger.warning(
+                f"Task {task['task_id']} was not queued for manual retry: "
+                f"only failed tasks can be retried."
+            )
             return False
 
     async def cancel_task(self, internal_task_id: int) -> bool:
