@@ -507,6 +507,26 @@ async def test_same_user_scope_keeps_null_user_rows_to_the_current_interface(
 
     assert [row["interface_type"] for row in rows] == ["test"]
 
+    for interface_type, expected_context in (
+        ("test", ["Parcel note via test", "Signed-in note via test"]),
+        ("email", ["Signed-in note via email"]),
+    ):
+        await _store_user_message(
+            db,
+            conversation_id="current",
+            user_id="user-a",
+            content=f"Signed-in note via {interface_type}",
+            timestamp=now + timedelta(seconds=1),
+            interface_type=interface_type,
+        )
+        result = await get_message_history_tool(
+            exec_context=_build_exec_context(db),
+            query=f"signed-in note via {interface_type}",
+            include_context=1,
+        )
+        [match] = cast("dict[str, Any]", result.data)["results"]
+        assert [row["content"] for row in match["context"]] == expected_context
+
 
 @pytest.mark.asyncio
 async def test_get_message_history_tool_from_a_voice_call_finds_web_rows(
@@ -935,6 +955,7 @@ async def test_get_message_history_tool_merges_returned_row_taint(
     )
     taint_metadata = InMemoryTurnTaintTracker().add_source(taint_source).to_metadata()
     db = Database(engine=db_engine)
+    timestamp = datetime.now(UTC)
     await db.message_history.add_message(
         AssistantMessage(
             content="External email said the pickup code is 1234.",
@@ -942,7 +963,7 @@ async def test_get_message_history_tool_merges_returned_row_taint(
         ),
         interface_type="test",
         conversation_id="current",
-        timestamp=datetime.now(UTC),
+        timestamp=timestamp,
         turn_id="turn-email",
         user_id="user-a",
         processing_profile_id="default",
@@ -957,6 +978,33 @@ async def test_get_message_history_tool_merges_returned_row_taint(
     data = cast("dict[str, Any]", result.data)
     assert data["result_count"] == 1
     assert tracker.snapshot().max_tier is SourceTrustTier.UNKNOWN_EXTERNAL
+
+    # The same row as the fourth neighbor of a clean match, which three
+    # intervening rows keep out of a smaller window.
+    for offset in range(1, 5):
+        await _store_user_message(
+            db,
+            conversation_id="current",
+            user_id="user-a",
+            content="Dentist booking" if offset == 4 else f"Clean note {offset}",
+            timestamp=timestamp + timedelta(seconds=offset),
+        )
+    for include_context, expected_tier in (
+        (0, SourceTrustTier.TRUSTED_USER),
+        (3, SourceTrustTier.TRUSTED_USER),
+        (4, SourceTrustTier.UNKNOWN_EXTERNAL),
+    ):
+        neighbor_tracker = InMemoryTurnTaintTracker()
+        result = await get_message_history_tool(
+            exec_context=_build_exec_context(db, taint_tracker=neighbor_tracker),
+            query="dentist",
+            include_context=include_context,
+        )
+        [match] = cast("dict[str, Any]", result.data)["results"]
+        assert len(match.get("context", ())) == (
+            include_context + 1 if include_context else 0
+        )
+        assert neighbor_tracker.snapshot().max_tier is expected_tier
 
 
 @pytest.mark.asyncio

@@ -406,6 +406,26 @@ class MessageHistoryQuery:
         return self.interface_type
 
 
+def _same_user_access_condition(query: MessageHistoryQuery) -> ColumnElement[bool]:
+    """Rows a signed-in same-user query may read.
+
+    The user's own rows on any interface, plus userless rows of the current
+    conversation, whose id is only unique within its interface.
+    """
+    own_rows = message_history_table.c.user_id == query.current_user_id
+    if not query.current_conversation_id:
+        return own_rows
+    userless_conditions = [
+        message_history_table.c.user_id.is_(None),
+        message_history_table.c.conversation_id == query.current_conversation_id,
+    ]
+    if query.interface_type:
+        userless_conditions.append(
+            message_history_table.c.interface_type == query.interface_type
+        )
+    return or_(own_rows, and_(*userless_conditions))
+
+
 class MessageHistoryAccessDeniedError(ValueError):
     """Raised when a message-history query requests a disallowed scope."""
 
@@ -770,22 +790,51 @@ class MessageHistoryRepository(BaseRepository):
         access_query: MessageHistoryQuery | None = None,
     ) -> list[MessageHistorySummary]:
         """Return compact result objects with optional neighboring context."""
-        bounded_context = min(max(include_context, 0), _MAX_CONTEXT_MESSAGES_PER_SIDE)
-        hydrated: list[MessageHistorySummary] = []
+        contexts = await self.get_context_windows(
+            rows, include_context=include_context, access_query=access_query
+        )
+        return self.summarize_history_results(rows, contexts)
+
+    async def get_context_windows(
+        self,
+        rows: list[MessageHistoryRow],
+        *,
+        include_context: int,
+        access_query: MessageHistoryQuery | None = None,
+    ) -> dict[int, list[MessageHistoryRow]]:
+        """Each row's neighbors and the row itself, in order, keyed by its id.
+
+        Empty when no context is requested. A caller that needs the full rows as
+        well as their summaries reads them once here and passes them to
+        ``summarize_history_results``, so both cover the same messages.
+        """
+        per_side = min(max(include_context, 0), _MAX_CONTEXT_MESSAGES_PER_SIDE)
+        if not per_side:
+            return {}
+        return {
+            row["internal_id"]: await self.get_context_around_message(
+                row, per_side=per_side, access_query=access_query
+            )
+            for row in rows
+        }
+
+    def summarize_history_results(
+        self,
+        rows: list[MessageHistoryRow],
+        contexts: dict[int, list[MessageHistoryRow]],
+    ) -> list[MessageHistorySummary]:
+        """Compact result objects for rows and their already-read context."""
+        results: list[MessageHistorySummary] = []
         for row in rows:
             result = self.summarize_message_row(row)
-            if bounded_context:
-                context_rows = await self.get_context_around_message(
-                    row,
-                    per_side=bounded_context,
-                    access_query=access_query,
-                )
+            context_rows = contexts.get(row["internal_id"])
+            if context_rows is not None:
                 result["context"] = [
                     self.summarize_message_row(context_row)
                     for context_row in context_rows
                 ]
-            hydrated.append(result)
-        return hydrated
+            results.append(result)
+        return results
 
     async def get_context_around_message(
         self,
@@ -823,18 +872,7 @@ class MessageHistoryRepository(BaseRepository):
             )
         if access_query is not None and access_query.scope == "same_user":
             if access_query.current_user_id:
-                user_access_conditions: list[ColumnElement[bool]] = [
-                    message_history_table.c.user_id == access_query.current_user_id
-                ]
-                if access_query.current_conversation_id == row["conversation_id"]:
-                    user_access_conditions.append(
-                        and_(
-                            message_history_table.c.user_id.is_(None),
-                            message_history_table.c.conversation_id
-                            == access_query.current_conversation_id,
-                        )
-                    )
-                base_conditions.append(or_(*user_access_conditions))
+                base_conditions.append(_same_user_access_condition(access_query))
             elif (
                 access_query.current_conversation_id is None
                 or row["conversation_id"] != access_query.current_conversation_id
@@ -1115,27 +1153,7 @@ class MessageHistoryRepository(BaseRepository):
                 )
         elif query.scope == "same_user":
             if query.current_user_id:
-                user_access_conditions = [
-                    message_history_table.c.user_id == query.current_user_id
-                ]
-                if query.current_conversation_id and (
-                    query.conversation_id is None
-                    or query.conversation_id == query.current_conversation_id
-                ):
-                    current_conversation_conditions = [
-                        message_history_table.c.user_id.is_(None),
-                        message_history_table.c.conversation_id
-                        == query.current_conversation_id,
-                    ]
-                    if query.interface_type:
-                        current_conversation_conditions.append(
-                            message_history_table.c.interface_type
-                            == query.interface_type
-                        )
-                    user_access_conditions.append(
-                        and_(*current_conversation_conditions)
-                    )
-                conditions.append(or_(*user_access_conditions))
+                conditions.append(_same_user_access_condition(query))
                 if query.conversation_id:
                     conditions.append(
                         message_history_table.c.conversation_id == query.conversation_id
