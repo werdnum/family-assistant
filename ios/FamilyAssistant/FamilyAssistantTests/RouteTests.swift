@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 
 @testable import FamilyAssistant
@@ -585,6 +586,91 @@ final class RouteTests: XCTestCase {
     func testMoreCatalogPathsAreUnique() {
         let paths = MoreCatalog.sections.flatMap { $0.destinations.map(\.path) }
         XCTAssertEqual(Set(paths).count, paths.count)
+    }
+
+    // MARK: - WebViewContainer navigation policy
+
+    @MainActor
+    func testWebViewCoordinatorOpensAndCancelsExternalLinksOnce() throws {
+        let externalCases = [
+            "mailto:family@example.test",
+            "https://external.example.test/docs",
+            "https://assistant.example.test:444/docs",
+        ]
+        for value in externalCases {
+            let url = try XCTUnwrap(URL(string: value))
+            let result = evaluateWebViewNavigationPolicy(for: url)
+            XCTAssertEqual(result.policy, .cancel, value)
+            XCTAssertEqual(result.openedURLs, [url], value)
+            XCTAssertTrue(result.internalURLs.isEmpty, value)
+            XCTAssertTrue(result.loadedURLs.isEmpty, value)
+        }
+    }
+
+    @MainActor
+    func testWebViewCoordinatorRoutesSameOriginLinkThroughInternalNavigation() throws {
+        let embeddedChatURL = try XCTUnwrap(URL(string: "https://assistant.example.test/app/chat?conversation_id=abc"))
+        let expectedAppURL = try XCTUnwrap(URL(string: "https://assistant.example.test/chat?conversation_id=abc"))
+        let result = evaluateWebViewNavigationPolicy(
+            for: embeddedChatURL,
+            internalNavigationResult: true
+        )
+
+        XCTAssertEqual(result.policy, .cancel)
+        XCTAssertTrue(result.openedURLs.isEmpty)
+        XCTAssertEqual(result.internalURLs, [expectedAppURL])
+        XCTAssertTrue(result.loadedURLs.isEmpty)
+    }
+
+    @MainActor
+    func testWebViewCoordinatorRewritesSameTabUnembeddedMainFrameLinkAndAllowsEmbeddedLink() throws {
+        let embeddedDocURL = try XCTUnwrap(URL(string: "https://assistant.example.test/app/documents/42"))
+        let unembeddedDocURL = try XCTUnwrap(URL(string: "https://assistant.example.test/documents/42"))
+
+        let rewriteResult = evaluateWebViewNavigationPolicy(for: unembeddedDocURL)
+        XCTAssertEqual(rewriteResult.policy, .cancel)
+        XCTAssertTrue(rewriteResult.openedURLs.isEmpty)
+        XCTAssertEqual(rewriteResult.internalURLs, [unembeddedDocURL])
+        XCTAssertEqual(rewriteResult.loadedURLs, [embeddedDocURL])
+
+        let allowResult = evaluateWebViewNavigationPolicy(for: embeddedDocURL)
+        XCTAssertEqual(allowResult.policy, .allow)
+        XCTAssertTrue(allowResult.openedURLs.isEmpty)
+        XCTAssertEqual(allowResult.internalURLs, [unembeddedDocURL])
+        XCTAssertTrue(allowResult.loadedURLs.isEmpty)
+    }
+
+    @MainActor
+    private func evaluateWebViewNavigationPolicy(
+        for url: URL,
+        navigationType: WKNavigationType = .linkActivated,
+        isMainFrame: Bool = true,
+        internalNavigationResult: Bool = false
+    ) -> (
+        policy: WKNavigationActionPolicy,
+        openedURLs: [URL],
+        internalURLs: [URL],
+        loadedURLs: [URL]
+    ) {
+        var openedURLs: [URL] = []
+        var internalURLs: [URL] = []
+        var loadedURLs: [URL] = []
+        let coordinator = WebViewContainer.Coordinator(
+            state: WebViewState(),
+            serverBaseURL: baseURL,
+            onInternalNavigation: { candidate in
+                internalURLs.append(candidate)
+                return internalNavigationResult
+            },
+            openExternalURL: { openedURLs.append($0) }
+        )
+        let policy = coordinator.navigationPolicy(
+            for: url,
+            navigationType: navigationType,
+            isMainFrame: isMainFrame,
+            loadURL: { loadedURLs.append($0) }
+        )
+        return (policy, openedURLs, internalURLs, loadedURLs)
     }
 
     private func waitUntil(
