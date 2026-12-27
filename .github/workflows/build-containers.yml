@@ -310,7 +310,20 @@ jobs:
             git commit -m "chore(family-assistant): update image to ${IMAGE_DIGEST:0:12}
 
           Source: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
-            git push
-            echo "Updated kube-config with new image"
+            # Other updaters push to kube-config too, so its main can move between the clone and
+            # this push ("rejected ... (fetch first)"), and a push can fail on a server error:
+            # rebase onto the new main and push again.
+            for attempt in 1 2 3 4 5; do
+              if git push; then
+                echo "Updated kube-config with new image"
+                break
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "Pushing to kube-config failed after ${attempt} attempts." >&2
+                exit 1
+              fi
+              sleep $((attempt * 10))
+              git pull --rebase
+            done
           fi
 
