@@ -3040,8 +3040,10 @@ final class HomeThreadsTests: XCTestCase {
             let index = calls.values.count
             if index == 1 {
                 firstEntered.fulfill()
-                _ = releaseFirst.wait(timeout: .now() + 5)
-                return .json(#"{"conversations":[{"conversation_id":"stale","last_message":"Stale","last_timestamp":"2026-06-08T11:00:00Z","message_count":1}],"count":1}"#)
+                return .deferred {
+                    _ = releaseFirst.wait(timeout: .now() + 5)
+                    return .json(#"{"conversations":[{"conversation_id":"stale","last_message":"Stale","last_timestamp":"2026-06-08T11:00:00Z","message_count":1}],"count":1}"#)
+                }
             }
             return .json(#"{"conversations":[{"conversation_id":"fresh","last_message":"Fresh","last_timestamp":"2026-06-08T12:00:00Z","message_count":2}],"count":1}"#)
         }
@@ -3089,20 +3091,24 @@ final class HomeThreadsTests: XCTestCase {
                 }
                 if call == 2 {
                     staleEntered.fulfill()
-                    _ = releaseStale.wait(timeout: .now() + 5)
+                    return .deferred {
+                        _ = releaseStale.wait(timeout: .now() + 5)
+                        return .json("""
+                        {"home_conversation_id":"web_conv_home","threads":[
+                          \(self.threadJSON(id: "t1", state: "waiting"))
+                        ]}
+                        """)
+                    }
+                }
+                trailingEntered.fulfill()
+                return .deferred {
+                    _ = releaseTrailing.wait(timeout: .now() + 5)
                     return .json("""
                     {"home_conversation_id":"web_conv_home","threads":[
-                      \(self.threadJSON(id: "t1", state: "waiting"))
+                      \(self.threadJSON(id: "t1", state: "done"))
                     ]}
                     """)
                 }
-                trailingEntered.fulfill()
-                _ = releaseTrailing.wait(timeout: .now() + 5)
-                return .json("""
-                {"home_conversation_id":"web_conv_home","threads":[
-                  \(self.threadJSON(id: "t1", state: "done"))
-                ]}
-                """)
             }
             if path == "/api/v1/chat/home/threads/t1/done" {
                 return .json(self.threadJSON(id: "t1", state: "done"))
