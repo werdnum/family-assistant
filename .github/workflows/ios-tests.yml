@@ -23,14 +23,14 @@ jobs:
         working-directory: ios/FamilyAssistant
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Merge main into stacked PR checkout
         if: github.event_name == 'pull_request' && github.base_ref != 'main'
         uses: ./.github/actions/merge-main-for-stacked-pr
         with:
           main-sha: ${{ inputs.main-sha }}
       - name: Restore SwiftPM package cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/SourcePackages
           key: ios-spm-${{ hashFiles('ios/FamilyAssistant/FamilyAssistant.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
@@ -68,7 +68,7 @@ jobs:
         working-directory: ios/FamilyAssistant
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Merge main into stacked PR checkout
         if: github.event_name == 'pull_request' && github.base_ref != 'main'
         uses: ./.github/actions/merge-main-for-stacked-pr
@@ -97,7 +97,7 @@ jobs:
           xcodebuild -version
           xcrun simctl list devices available
       - name: Cache SwiftPM packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/SourcePackages
           key: ios-spm-${{ hashFiles('ios/FamilyAssistant/FamilyAssistant.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
@@ -159,7 +159,7 @@ jobs:
         id: artifact
         run: echo "name=ios-test-products-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - name: Upload test products
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.artifact.outputs.name }}
           path: ${{ runner.temp }}/ios-test-products.tar.gz
@@ -198,14 +198,14 @@ jobs:
       - name: Checkout code
         # Source-inspection unit tests (e.g. ChatAPIClientTests reading #filePath)
         # inspect the checked-out Swift sources at runtime.
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Merge main into stacked PR checkout
         if: github.event_name == 'pull_request' && github.base_ref != 'main'
         uses: ./.github/actions/merge-main-for-stacked-pr
         with:
           main-sha: ${{ inputs.main-sha }}
       - name: Download test products
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build-for-testing.outputs.artifact-name }}
           path: ${{ runner.temp }}
@@ -224,7 +224,7 @@ jobs:
             -only-testing:FamilyAssistantTests \
             -resultBundlePath "${RUNNER_TEMP}/TestResults-unit.xcresult"
       - name: Upload unit test results
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ios-unit-test-results-${{ github.run_id }}-${{ github.run_attempt }}
@@ -271,7 +271,7 @@ jobs:
           # download and extraction below.
           xcrun simctl boot "$UDID" || true
       - name: Download test products
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build-for-testing.outputs.artifact-name }}
           path: ${{ runner.temp }}
@@ -339,7 +339,7 @@ jobs:
             -test-iterations 3 \
             -resultBundlePath "${RUNNER_TEMP}/TestResults-ui-shard-${SHARD_INDEX}.xcresult"
       - name: Upload UI test shard results
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ios-ui-test-results-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}

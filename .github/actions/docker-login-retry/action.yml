@@ -20,15 +20,20 @@ runs:
   steps:
     - name: Log in with retry
       shell: bash
+      env:
+        LOGIN_REGISTRY: ${{ inputs.registry }}
+        LOGIN_USERNAME: ${{ inputs.username }}
+        LOGIN_PASSWORD: ${{ inputs.password }}
+        LOGIN_ATTEMPTS: ${{ inputs.attempts }}
       run: |
         set -euo pipefail
 
-        attempts="${{ inputs.attempts }}"
+        attempts="$LOGIN_ATTEMPTS"
         for attempt in $(seq 1 "$attempts"); do
-          echo "Logging into ${{ inputs.registry }} (attempt ${attempt}/${attempts})..."
-          if printf '%s' "${{ inputs.password }}" | docker login \
-            "${{ inputs.registry }}" \
-            --username "${{ inputs.username }}" \
+          echo "Logging into ${LOGIN_REGISTRY} (attempt ${attempt}/${attempts})..."
+          if printf '%s' "$LOGIN_PASSWORD" | docker login \
+            "$LOGIN_REGISTRY" \
+            --username "$LOGIN_USERNAME" \
             --password-stdin; then
             exit 0
           fi
