@@ -106,6 +106,15 @@ final class AuthManager {
 
     @ObservationIgnored private let websiteDataCleaner: @MainActor () async -> Void
 
+    #if os(iOS)
+    /// Where ``establishSession(apiToken:)`` puts the session cookies: WebKit's
+    /// default store, which the embedded web views read. `var` so tests can use
+    /// an in-memory jar, as every call on WebKit's goes to its networking process.
+    @ObservationIgnored var webCookieStore: @MainActor () -> any WebCookieStoring = {
+        WKWebsiteDataStore.default().httpCookieStore
+    }
+    #endif
+
     var codeVerifier: String?
     private var authSession: ASWebAuthenticationSession?
     #if os(iOS)
@@ -804,7 +813,7 @@ final class AuthManager {
            let responseURL = httpResponse.url
         {
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: responseURL)
-            let cookieStore = await WKWebsiteDataStore.default().httpCookieStore
+            let cookieStore = await webCookieStore()
             for cookie in cookies {
                 await cookieStore.setCookie(cookie)
             }
@@ -1089,6 +1098,21 @@ enum AuthError: LocalizedError {
         }
     }
 }
+
+// MARK: - Embedded Browser Cookies
+
+#if os(iOS)
+/// The embedded browser's cookie jar, as much of `WKHTTPCookieStore` as the
+/// session bridge uses.
+@MainActor
+protocol WebCookieStoring: AnyObject {
+    func setCookie(_ cookie: HTTPCookie) async
+    func allCookies() async -> [HTTPCookie]
+    func deleteCookie(_ cookie: HTTPCookie) async
+}
+
+extension WKHTTPCookieStore: WebCookieStoring {}
+#endif
 
 // MARK: - ASWebAuthenticationSession Presentation
 
