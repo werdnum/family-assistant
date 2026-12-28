@@ -153,7 +153,10 @@ against our formatting rather than the provider's.
 Providers are mirrored independently: one provider's moved page or outage leaves the others
 refreshed, and the run exits non-zero naming the one that failed. The scheduled workflow runs the
 refresh with `continue-on-error` so that a partial failure still publishes the mirrors that did
-refresh, then fails the job in a final step.
+refresh, then fails the refresh job in a final step. A follow-up `merge` job in the `main`-only
+`dependabot-automerge` environment runs `scripts/merge_provider_model_refresh.py` to wait for
+required checks on the exact commit the workflow pushed and merge the PR automatically once green
+(leaving it open if CI fails, the head changes, or a hold label is added).
 
 ### `restamp_legacy_definitions.py`
 

@@ -18,9 +18,21 @@ jobs:
               const reviewers = ['werdnum'];
               const { owner, repo, number } = context.issue;
 
+              const pr = context.payload.pull_request;
+
               // Check if werdnum is the author
-              if (context.payload.pull_request.user.login === 'werdnum') {
+              if (pr.user.login === 'werdnum') {
                 console.log('User werdnum is the author, skipping review request.');
+                return;
+              }
+
+              // Automated provider model documentation refreshes merge themselves once CI passes.
+              if (
+                pr.head.repo?.full_name === `${owner}/${repo}` &&
+                pr.base.ref === 'main' &&
+                pr.head.ref === 'automation/provider-model-skills'
+              ) {
+                console.log('Automated provider model refresh PR, skipping review request.');
                 return;
               }
 
