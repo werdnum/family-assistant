@@ -9,12 +9,18 @@ concurrency:
   group: refresh-provider-model-skills
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   refresh:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      pr_number: ${{ steps.pr.outputs.number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -56,6 +62,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Open refresh pull request
+        id: pr
         if: steps.changes.outputs.changed == 'true'
         env:
           GH_TOKEN: '${{ steps.agent.outputs.token }}'
@@ -68,6 +75,7 @@ jobs:
           git switch -c "${branch}"
           git add .agents/skills/*/references/current-models.md
           git commit -m 'Refresh provider model documentation mirrors'
+          head_sha=$(git rev-parse HEAD)
 
           remote_sha=$(git ls-remote --heads origin "refs/heads/${branch}" | cut -f1)
           if [[ -n "${remote_sha}" ]]; then
@@ -78,20 +86,95 @@ jobs:
             git push origin "HEAD:${branch}"
           fi
 
-          if [[ $(gh pr list --repo "${REPOSITORY}" --head "${branch}" --json number --jq length) -gt 0 ]]; then
-            echo 'Updated the existing provider model refresh pull request.'
-            exit 0
+          pr_number=$(gh pr list --repo "${REPOSITORY}" --head "${branch}" --base main --state open --json number --jq '.[0].number // empty')
+          if [[ -n "${pr_number}" ]]; then
+            echo "Updated existing provider model refresh pull request #${pr_number}."
+          else
+            pr_url=$(gh pr create \
+              --repo "${REPOSITORY}" \
+              --base main \
+              --head "${branch}" \
+              --title 'Refresh provider model documentation mirrors' \
+              --body 'Automated refresh of the verbatim mirrors of the official Gemini, OpenAI, and Anthropic model documentation.')
+            pr_number=$(printf '%s\n' "${pr_url}" | tail -n1)
+            pr_number="${pr_number##*/}"
+            echo "Created provider model refresh pull request #${pr_number}."
           fi
 
-          gh pr create \
-            --repo "${REPOSITORY}" \
-            --base main \
-            --head "${branch}" \
-            --title 'Refresh provider model documentation mirrors' \
-            --body 'Automated refresh of the verbatim mirrors of the official Gemini, OpenAI, and Anthropic model documentation.'
+          if [[ ! "${pr_number}" =~ ^[0-9]+$ ]]; then
+            echo "Failed to resolve pull request number: ${pr_number}" >&2
+            exit 1
+          fi
+
+          echo "number=${pr_number}" >> "${GITHUB_OUTPUT}"
+          echo "head_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
 
       - name: Fail if a provider could not be mirrored
         if: steps.refresh.outcome == 'failure'
         run: |-
           echo 'At least one provider mirror failed to refresh; see the refresh step log.' >&2
           exit 1
+
+  merge:
+    needs: refresh
+    # Runs even if one provider failed to mirror, so the mirrors that did
+    # refresh still land while the workflow overall fails to flag the outage.
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.refresh.outputs.pr_number != '' && needs.refresh.outputs.head_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Holds the AUTOMERGE_MERGE_* secrets; its deployment-branch policy allows
+    # only main.
+    environment: dependabot-automerge
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Wait for required checks
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PR_NUMBER: '${{ needs.refresh.outputs.pr_number }}'
+          HEAD_SHA: '${{ needs.refresh.outputs.head_sha }}'
+        run: |-
+          python3 scripts/merge_provider_model_refresh.py \
+            --wait \
+            --repository "${REPOSITORY}" \
+            --pr "${PR_NUMBER}" \
+            --head "${HEAD_SHA}"
+
+      # Mint lazily only after required checks have passed on the exact commit
+      # this run produced.
+      - name: Mint merge token
+        id: merger
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          app-id: ${{ secrets.AUTOMERGE_MERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_MERGE_PRIVATE_KEY }}
+          owner: werdnum
+          repositories: family-assistant
+          permission-contents: write
+
+      - name: Re-verify and merge at the expected head
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          MERGE_TOKEN: '${{ steps.merger.outputs.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PR_NUMBER: '${{ needs.refresh.outputs.pr_number }}'
+          HEAD_SHA: '${{ needs.refresh.outputs.head_sha }}'
+        run: |-
+          python3 scripts/merge_provider_model_refresh.py \
+            --merge \
+            --repository "${REPOSITORY}" \
+            --pr "${PR_NUMBER}" \
+            --head "${HEAD_SHA}"

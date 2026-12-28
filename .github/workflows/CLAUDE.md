@@ -27,14 +27,17 @@ This file provides guidance for working with GitHub Actions workflows.
   and parses them with `ast`.
 - **`build-containers.yml`**: builds and pushes the application and devcontainer images.
 - **`ios-tests.yml`**: iOS app tests (`workflow_call` / `workflow_dispatch`).
-- **`auto-request-review.yml`**: requests reviewers when a PR is opened or marked ready.
+- **`auto-request-review.yml`**: requests reviewers when a PR is opened or marked ready (skipping
+  the automated `automation/provider-model-skills` mirror refresh branch).
 - **`dependabot-automerge.yml`**: scheduled, review-gated merging of routine Dependabot PRs, driven
   by `scripts/dependabot_automerge.py` and `.github/dependabot-automerge-policy.json`. See
   [docs/design/dependabot-automerge.md](../../docs/design/dependabot-automerge.md).
-- **`refresh-provider-model-skills.yml`**: scheduled weekly (and `workflow_dispatch`) refresh of
-  `.agents/skills/*/references/current-models.md` via `scripts/refresh-provider-model-skills.py`.
-  Mints an App token (`AUTOMERGE_REVIEW_APP_ID`) to push `automation/provider-model-skills` and open
-  a PR so CI triggers and GitHub Actions' PR-creation restriction is respected.
+- **`refresh-provider-model-skills.yml`**: scheduled weekly (and `workflow_dispatch` on `main`)
+  refresh of `.agents/skills/*/references/current-models.md` via
+  `scripts/refresh-provider-model-skills.py`. Mints an App token (`AUTOMERGE_REVIEW_APP_ID`) to push
+  `automation/provider-model-skills` and open a PR so CI triggers, then runs a `merge` job in the
+  `main`-only `dependabot-automerge` environment (`scripts/merge_provider_model_refresh.py`) that
+  waits for required checks on that exact commit and merges it with `AUTOMERGE_MERGE_APP_ID`.
 
 ## When Working on CI Workflows
 
