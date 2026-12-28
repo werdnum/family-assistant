@@ -754,18 +754,20 @@ final class ChatViewModelTests: XCTestCase {
             let path = request.url?.path ?? ""
             switch (request.httpMethod ?? "GET", path) {
             case ("POST", "/api/attachments/upload"):
-                _ = releaseUpload.wait(timeout: .now() + 5)
-                return .json(
-                    """
-                    {
-                      "attachment_id": "33333333-3333-3333-3333-333333333333",
-                      "filename": "vm-switch-upload.txt",
-                      "content_type": "text/plain",
-                      "size": 4,
-                      "url": "/api/attachments/33333333-3333-3333-3333-333333333333"
-                    }
-                    """
-                )
+                return .deferred {
+                    _ = releaseUpload.wait(timeout: .now() + 5)
+                    return .json(
+                        """
+                        {
+                          "attachment_id": "33333333-3333-3333-3333-333333333333",
+                          "filename": "vm-switch-upload.txt",
+                          "content_type": "text/plain",
+                          "size": 4,
+                          "url": "/api/attachments/33333333-3333-3333-3333-333333333333"
+                        }
+                        """
+                    )
+                }
             case ("GET", "/api/v1/chat/conversations"):
                 return .json(#"{"conversations":[],"count":0}"#)
             case ("GET", _) where path.hasSuffix("/messages"):
@@ -801,8 +803,10 @@ final class ChatViewModelTests: XCTestCase {
             switch (request.httpMethod ?? "GET", path) {
             case ("DELETE", "/api/attachments/uploaded-id"):
                 deleteRequests.increment()
-                _ = releaseDelete.wait(timeout: .now() + 5)
-                return .json(#"{"message":"deleted"}"#)
+                return .deferred {
+                    _ = releaseDelete.wait(timeout: .now() + 5)
+                    return .json(#"{"message":"deleted"}"#)
+                }
             case ("GET", "/api/v1/chat/conversations"):
                 return .json(#"{"conversations":[],"count":0}"#)
             case ("GET", _) where path.hasSuffix("/messages"):
@@ -8439,8 +8443,10 @@ final class ChatViewModelTests: XCTestCase {
             case ("GET", "/api/v1/chat/conversations/web_conv_fast/stream"):
                 streamOpens.increment()
                 if stallNextStream.value && !streamDone.value {
-                    _ = streamRelease.wait(timeout: .now() + 5)
-                    throw URLError(.cancelled)
+                    return .deferred {
+                        _ = streamRelease.wait(timeout: .now() + 5)
+                        throw URLError(.cancelled)
+                    }
                 }
                 if streamDone.value {
                     throw URLError(.cancelled)
@@ -15020,22 +15026,24 @@ final class ChatViewModelTests: XCTestCase {
                     // This is the delayed snapshot started BEFORE `turn_ended`: hold it
                     // open and return a stale `active_turns: [running]` payload.
                     staleSnapshotEntered.fulfill()
-                    _ = releaseStaleSnapshot.wait(timeout: .now() + 5)
-                    return .json(
-                        """
-                        {
-                          "conversation_id": "web_conv_stale_turn",
-                          "messages": [],
-                          "count": 0,
-                          "total_messages": 1,
-                          "has_more_before": false,
-                          "has_more_after": false,
-                          "active_turns": [
-                            {"turn_id": "turn-race", "status": "running", "pending_steers": []}
-                          ]
-                        }
-                        """
-                    )
+                    return .deferred {
+                        _ = releaseStaleSnapshot.wait(timeout: .now() + 5)
+                        return .json(
+                            """
+                            {
+                              "conversation_id": "web_conv_stale_turn",
+                              "messages": [],
+                              "count": 0,
+                              "total_messages": 1,
+                              "has_more_before": false,
+                              "has_more_after": false,
+                              "active_turns": [
+                                {"turn_id": "turn-race", "status": "running", "pending_steers": []}
+                              ]
+                            }
+                            """
+                        )
+                    }
                 }
                 // Follow-stream `turn_ended` merge returns the persisted completed reply.
                 return .json(
@@ -15234,10 +15242,12 @@ final class ChatViewModelTests: XCTestCase {
                     // Delayed resync snapshot (falls back to full loadMessages because no
                     // persisted timestamp exists yet): hold open until after turn_ended merges.
                     staleLoadEntered.fulfill()
-                    _ = releaseStaleLoad.wait(timeout: .now() + 5)
-                    return .json(
-                        #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[{"turn_id":"turn-empty","status":"running","pending_steers":[]}]}"#
-                    )
+                    return .deferred {
+                        _ = releaseStaleLoad.wait(timeout: .now() + 5)
+                        return .json(
+                            #"{"conversation_id":"web_conv_empty_stale","messages":[],"count":0,"total_messages":0,"has_more_before":false,"has_more_after":false,"active_turns":[{"turn_id":"turn-empty","status":"running","pending_steers":[]}]}"#
+                        )
+                    }
                 }
                 // Follow-stream `turn_ended` merge loads the completed reply.
                 return .json(

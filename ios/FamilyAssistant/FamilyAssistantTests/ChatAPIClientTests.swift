@@ -2465,56 +2465,75 @@ final class ChatMockBackendURLProtocol: URLProtocol {
 
         do {
             let response = try handler(request)
-            client?.urlProtocol(self, didReceive: response.urlResponse(for: request), cacheStoragePolicy: .notAllowed)
-            if let controller = response.hangingStream {
-                // Hold the request open after the initial chunk so a turn can be
-                // observed mid-flight. Completion is callback-driven so held SSE
-                // requests do not occupy worker threads while they are idle.
-                let initial = framedSSE(response.data, for: response)
-                if !initial.isEmpty {
-                    client?.urlProtocol(self, didLoad: initial)
-                }
-                let observationID = controller.observeCompletion { [weak self] result in
-                    guard let self else { return }
-                    if self.stopLock.withLock({ self.stopped }) {
-                        return
-                    }
-                    if result.finished {
-                        let tail = self.framedSSE(result.data, for: response)
-                        if !tail.isEmpty {
-                            self.client?.urlProtocol(self, didLoad: tail)
-                        }
-                        self.client?.urlProtocolDidFinishLoading(self)
-                    } else {
-                        self.client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-                    }
-                }
-                let wasAlreadyStopped = stopLock.withLock {
-                    if stopped {
-                        return true
-                    }
-                    activeHangingStream = HangingStreamObservation(
-                        controller: controller,
-                        id: observationID
-                    )
-                    return false
-                }
-                if wasAlreadyStopped {
-                    controller.cancelObservation(observationID)
-                }
+            guard let deferred = response.deferred else {
+                send(response)
                 return
             }
-            client?.urlProtocol(self, didLoad: framedSSE(response.data, for: response))
-            if response.dropsConnectionAfterData {
-                // Simulate a connection that streamed some bytes and then dropped
-                // mid-turn (backgrounding, network change, proxy idle timeout).
-                // URLSession.bytes yields the delivered bytes, then throws.
-                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-            } else {
-                client?.urlProtocolDidFinishLoading(self)
+            // CFNetwork starts every custom protocol on one thread, so a response
+            // held there would hold up every other request in flight.
+            DispatchQueue.global().async { [self] in
+                let held = Result { try deferred() }
+                guard !stopLock.withLock({ stopped }) else { return }
+                switch held {
+                case let .success(response):
+                    send(response)
+                case let .failure(error):
+                    client?.urlProtocol(self, didFailWithError: error)
+                }
             }
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    private func send(_ response: ChatMockResponse) {
+        client?.urlProtocol(self, didReceive: response.urlResponse(for: request), cacheStoragePolicy: .notAllowed)
+        if let controller = response.hangingStream {
+            // Hold the request open after the initial chunk so a turn can be
+            // observed mid-flight. Completion is callback-driven so held SSE
+            // requests do not occupy worker threads while they are idle.
+            let initial = framedSSE(response.data, for: response)
+            if !initial.isEmpty {
+                client?.urlProtocol(self, didLoad: initial)
+            }
+            let observationID = controller.observeCompletion { [weak self] result in
+                guard let self else { return }
+                if self.stopLock.withLock({ self.stopped }) {
+                    return
+                }
+                if result.finished {
+                    let tail = self.framedSSE(result.data, for: response)
+                    if !tail.isEmpty {
+                        self.client?.urlProtocol(self, didLoad: tail)
+                    }
+                    self.client?.urlProtocolDidFinishLoading(self)
+                } else {
+                    self.client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                }
+            }
+            let wasAlreadyStopped = stopLock.withLock {
+                if stopped {
+                    return true
+                }
+                activeHangingStream = HangingStreamObservation(
+                    controller: controller,
+                    id: observationID
+                )
+                return false
+            }
+            if wasAlreadyStopped {
+                controller.cancelObservation(observationID)
+            }
+            return
+        }
+        client?.urlProtocol(self, didLoad: framedSSE(response.data, for: response))
+        if response.dropsConnectionAfterData {
+            // Simulate a connection that streamed some bytes and then dropped
+            // mid-turn (backgrounding, network change, proxy idle timeout).
+            // URLSession.bytes yields the delivered bytes, then throws.
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+        } else {
+            client?.urlProtocolDidFinishLoading(self)
         }
     }
 
@@ -2596,6 +2615,10 @@ struct ChatMockResponse {
     /// the controller is finished (or the request is cancelled) — letting a test
     /// observe and drive a turn while it is still in flight.
     var hangingStream: HangingStream?
+    /// When set, the loader answers with what this returns instead, calling it
+    /// on another thread, so a test can hold the response back (say, until it
+    /// signals a semaphore) while the loader answers other requests.
+    var deferred: (() throws -> ChatMockResponse)?
 
     static func json(
         _ json: String,
@@ -2636,6 +2659,13 @@ struct ChatMockResponse {
             headers: ["Content-Type": "text/event-stream"],
             hangingStream: controller
         )
+    }
+
+    /// The response `make` returns, sent once it returns. `make` runs off the
+    /// thread the loader answers requests on, so it can wait for the test
+    /// without holding up other requests.
+    static func deferred(_ make: @escaping () throws -> ChatMockResponse) -> ChatMockResponse {
+        ChatMockResponse(statusCode: 200, data: Data(), headers: [:], deferred: make)
     }
 
     func urlResponse(for request: URLRequest) -> HTTPURLResponse {
