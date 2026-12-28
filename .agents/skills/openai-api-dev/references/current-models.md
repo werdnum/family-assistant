@@ -1,4 +1,4 @@
-<!-- Mirrored from https://developers.openai.com/api/docs/models.md on 2026-12-19.
+<!-- Mirrored from https://developers.openai.com/api/docs/models.md on 2026-12-28.
      Fetch that URL directly if this looks out of date. -->
 
 # Models
@@ -45,6 +45,7 @@ See [how OpenAI uses your data](/api/docs/guides/your-data.md) and review [depre
 - [GPT-6.1 Sol](/api/docs/models/gpt-6.1-sol.md): Near-Astra performance for complex work at a lower cost.
 - [GPT-6.1 Terra](/api/docs/models/gpt-6.1-terra.md): A fast, efficient model for visual reasoning, precise computer use, and clear, natural writing.
 - [GPT-6.2 Astra](/api/docs/models/gpt-6.2-astra.md): A reasoning model for coding, computer use, and document editing.
+- [GPT-6.2 Cyber](/api/docs/models/gpt-6.2-cyber.md): Investigate vulnerabilities in code and binaries, then verify fixes.
 - [GPT-6.2 Sol](/api/docs/models/gpt-6.2-sol.md): Our go-to model for everyday work, from coding to powering agents at scale.
 - [GPT-6.3 Astra](/api/docs/models/gpt-6.3-astra.md): Our flagship model for your hardest projects
 - [GPT-Audio-1.5](/api/docs/models/gpt-audio-1.5.md): The best voice model for audio in, audio out with Chat Completions.
