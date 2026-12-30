@@ -765,6 +765,78 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    #if os(iOS)
+    func testLoginSignsInWhenWebKitNeverTakesTheSessionCookies() async throws {
+        let authManager = makeAuthManager(websiteDataCleaner: {})
+        authManager.bootstrapWatchdogSeconds = 0.5
+        webCookies.stallsWrites = true
+        AuthBackendURLProtocol.respond { request in
+            if request.url?.path == "/api/auth/exchange" {
+                return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
+            }
+            XCTAssertEqual(request.url?.path, "/api/auth/token-session")
+            return .json("{}", headers: ["Set-Cookie": "session=login-cookie; Path=/; HttpOnly"])
+        }
+        authManager.codeVerifier = "pkce-verifier"
+        authManager.isLoading = true
+        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
+        let callbackTask = Task { await authManager.handleCallback(url: callbackURL) }
+
+        try await waitUntil(timeout: 5) { !authManager.isLoading }
+
+        XCTAssertTrue(webCookies.hasStalledWrite, "the bridge must still be waiting on the cookie store")
+        XCTAssertTrue(authManager.isAuthenticated)
+        XCTAssertFalse(authManager.authRequired)
+        XCTAssertNil(authManager.errorMessage)
+        XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "login-token")
+        webCookies.answerStalledWrites()
+        await callbackTask.value
+    }
+    #endif
+
+    func testLoginFailsWhenTheSessionBridgeIsRejected() async throws {
+        let authManager = makeAuthManager(websiteDataCleaner: {})
+        AuthBackendURLProtocol.respond { request in
+            if request.url?.path == "/api/auth/exchange" {
+                return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
+            }
+            return .json("{}", statusCode: 401)
+        }
+        authManager.codeVerifier = "pkce-verifier"
+        authManager.isLoading = true
+        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
+
+        await authManager.handleCallback(url: callbackURL)
+
+        XCTAssertFalse(authManager.isAuthenticated)
+        XCTAssertFalse(authManager.isLoading)
+        XCTAssertEqual(authManager.errorMessage, "Authentication failed: \(AuthError.authRejected.localizedDescription)")
+    }
+
+    func testLogoutSignsOutWhenWebKitNeverFinishesClearingWebsiteData() async throws {
+        seedStoredAuth(apiToken: "stored", refreshToken: "stored-refresh", expiresIn: 7200)
+        AuthBackendURLProtocol.respond { _ in .json("{}") }
+        var stalledCleanup: CheckedContinuation<Void, Never>?
+        let authManager = makeAuthManager(websiteDataCleaner: {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                stalledCleanup = continuation
+            }
+        })
+        authManager.bootstrapWatchdogSeconds = 0.5
+        XCTAssertTrue(authManager.isAuthenticated)
+        let logoutTask = Task { await authManager.logout() }
+
+        try await waitUntil(timeout: 5) { !authManager.isAuthenticated }
+
+        XCTAssertNotNil(stalledCleanup, "the cleanup must still be waiting on WebKit")
+        XCTAssertFalse(authManager.isLoggingOut)
+        XCTAssertFalse(authManager.authRequired)
+        XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
+        XCTAssertNil(KeychainHelper.readString(key: "fa_refresh_token"))
+        stalledCleanup?.resume()
+        await logoutTask.value
+    }
+
     func testStaleCookieSelectionDeletesOnlyOurOwnUnreplacedWrites() {
         let session = "session"
         let domain = "assistant.example.test"
@@ -1172,10 +1244,32 @@ final class AuthManagerTests: XCTestCase {
 @MainActor
 private final class FakeWebCookieStore: WebCookieStoring {
     private(set) var cookies: [HTTPCookie] = []
+    /// While set, writes wait for ``answerStalledWrites()`` and ignore task
+    /// cancellation, as WebKit's do when its networking process does not answer.
+    var stallsWrites = false
+    private var stalledWrites: [CheckedContinuation<Void, Never>] = []
+
+    var hasStalledWrite: Bool {
+        !stalledWrites.isEmpty
+    }
 
     func setCookie(_ cookie: HTTPCookie) async {
+        if stallsWrites {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                stalledWrites.append(continuation)
+            }
+        }
         cookies.removeAll { Self.sameSlot($0, cookie) }
         cookies.append(cookie)
+    }
+
+    func answerStalledWrites() {
+        stallsWrites = false
+        let writes = stalledWrites
+        stalledWrites = []
+        for write in writes {
+            write.resume()
+        }
     }
 
     func allCookies() async -> [HTTPCookie] {

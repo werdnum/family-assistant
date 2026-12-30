@@ -24,11 +24,13 @@ final class AuthManager {
         isAuthenticated && !authRequired && !isBootstrapping && !isLoggingOut ? companionSessionID : ""
     }
 
-    /// Wall-clock budget for ``bootstrapSession()``. If the refresh + session-bridge
-    /// work (notably the `WKWebsiteDataStore` cookie hand-off, whose first access
-    /// can stall on WebKit-process spin-up) exceeds this, the watchdog abandons it
-    /// and lets the app proceed with the stored token rather than pinning the
-    /// "Signing in…" screen indefinitely. `var` so tests can shorten it.
+    /// Wall-clock budget for each sign-in and sign-out step that waits on WebKit:
+    /// ``bootstrapSession()``, the session bridge after a login, the embedded web
+    /// views' bridge and ``logout()``'s website-data cleanup. WebKit's stores can
+    /// stall (first access spins up its networking process) and their calls
+    /// cannot be cancelled, so the watchdog abandons a step that exceeds this and
+    /// the app carries on rather than pinning a spinner indefinitely. `var` so
+    /// tests can shorten it.
     var bootstrapWatchdogSeconds: Double = 15
 
     /// Per-request timeout for the bootstrap auth calls, kept below the watchdog so
@@ -262,7 +264,19 @@ final class AuthManager {
             bumpAuthEpoch()
             let currentLoginEpoch = authEpoch
             loginEpoch = currentLoginEpoch
-            try await establishSession(apiToken: tokens.apiToken)
+            var bridgeError: Error?
+            let bridged = await runWithWatchdog(seconds: bootstrapWatchdogSeconds) { [weak self] in
+                do {
+                    try await self?.establishSession(apiToken: tokens.apiToken)
+                } catch {
+                    bridgeError = error
+                }
+            }
+            if !bridged {
+                reportWatchdogTrip("Sign-in session bridge", outcome: "signed in without it", component: "Auth.callback")
+            } else if let bridgeError {
+                throw bridgeError
+            }
             guard isCurrentAuthEpoch(currentLoginEpoch), !isLoggingOut else { return }
             isAuthenticated = true
             setAuthRequired(false)
@@ -313,16 +327,7 @@ final class AuthManager {
         }
 
         if !completed {
-            logger.error(
-                "Sign-in bootstrap exceeded \(self.bootstrapWatchdogSeconds, privacy: .public)s watchdog; proceeding with stored credentials"
-            )
-            ErrorReporter.shared.report(
-                message: "Sign-in bootstrap exceeded "
-                    + "\(Int(bootstrapWatchdogSeconds))s watchdog; proceeded with stored credentials",
-                component: "Auth.bootstrap",
-                errorType: .component,
-                extraData: ["watchdog_seconds": String(Int(bootstrapWatchdogSeconds))]
-            )
+            reportWatchdogTrip("Sign-in bootstrap", outcome: "proceeded with stored credentials", component: "Auth.bootstrap")
         }
     }
 
@@ -399,6 +404,21 @@ final class AuthManager {
                 }
             }
         }
+    }
+
+    /// Logs a ``runWithWatchdog(seconds:operation:)`` trip and reports it on the
+    /// telemetry lane, so a stalled WebKit call shows up in diagnostics.
+    @MainActor
+    private func reportWatchdogTrip(_ step: String, outcome: String, component: String) {
+        let seconds = Int(bootstrapWatchdogSeconds)
+        let message = "\(step) exceeded \(seconds)s watchdog; \(outcome)"
+        logger.error("\(message, privacy: .public)")
+        ErrorReporter.shared.report(
+            message: message,
+            component: component,
+            errorType: .component,
+            extraData: ["watchdog_seconds": String(seconds)]
+        )
     }
 
     @MainActor
@@ -873,8 +893,16 @@ final class AuthManager {
         }
 
         // Clear WKWebView data before flipping the auth state, so a fast
-        // re-login's fresh session cookie cannot be wiped by this cleanup.
-        await websiteDataCleaner()
+        // re-login's fresh session cookie cannot be wiped by this cleanup. The
+        // wait is bounded because WebKit can stop answering; a cleanup abandoned
+        // that way can still finish after a re-login, and the web views' next
+        // session bridge then restores the cookies it removed.
+        let cleaned = await runWithWatchdog(seconds: bootstrapWatchdogSeconds) { [weak self] in
+            await self?.websiteDataCleaner()
+        }
+        if !cleaned {
+            reportWatchdogTrip("Sign-out website data cleanup", outcome: "signed out without it", component: "Auth.logout")
+        }
 
         guard isCurrentAuthEpoch(logoutEpoch) else { return }
         isAuthenticated = false
