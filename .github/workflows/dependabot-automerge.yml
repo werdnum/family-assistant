@@ -42,7 +42,7 @@ jobs:
       nudge: ${{ steps.report.outputs.nudge }}
     steps:
       - name: Checkout trusted default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -74,7 +74,7 @@ jobs:
 
       - name: Retain evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependabot-automerge-report
           path: |
@@ -92,7 +92,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout trusted default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -100,7 +100,7 @@ jobs:
       # comes from an App identity it does answer.
       - name: Mint agent token
         id: agent
-        uses: actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           app-id: ${{ secrets.AUTOMERGE_REVIEW_APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_REVIEW_PRIVATE_KEY }}
@@ -137,13 +137,13 @@ jobs:
       issues: read
     steps:
       - name: Checkout trusted default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Mint merge token
         id: merger
-        uses: actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           app-id: ${{ secrets.AUTOMERGE_MERGE_APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_MERGE_PRIVATE_KEY }}
