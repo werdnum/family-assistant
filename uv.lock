@@ -5079,11 +5079,11 @@ wheels = [
 
 [[package]]
 name = "types-vobject"
-version = "0.9.9.20260518"
+version = "0.9.13.20261223"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b1/2e/29d7ee09324db065b84db867a2a6d16661b63f4a12bd33a5feba190afbfb/types_vobject-0.9.9.20260518.tar.gz", hash = "sha256:1931e0978b8cb9169d9e0032185b8ab256e9d29a3555209dcde5d5ceb93dcf92", size = 12630, upload-time = "2026-05-18T06:05:51.955Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/cf/248cb45effee235db3fcf6e381b82e75edca217ef41b46102e5999f28c0e/types_vobject-0.9.13.20261223.tar.gz", hash = "sha256:e2c8f4a06e1fc29b3b9e057246b6865c58a866853952b7380bd25a9cda6cecda", size = 13442, upload-time = "2026-12-23T07:58:53.465Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/6b/86185057809bf8cdaca7f589e103b241fbeeddb93ba2bcc1aee207a6f231/types_vobject-0.9.9.20260518-py3-none-any.whl", hash = "sha256:27a567157683fb64511cbc744a1a0d8dd638da6bdb22ceedd31a44ea94a11ebd", size = 14269, upload-time = "2026-05-18T06:05:51.13Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/f4/01dfe62ce7f2fa95d7579dca82ce5b885f88b6cca40326fa9f8518b0d8c6/types_vobject-0.9.13.20261223-py3-none-any.whl", hash = "sha256:7831a643e8ecdcdd00fc4f0d4601cfeeeb69703cac5c9239bd3b037d095f7ebd", size = 15366, upload-time = "2026-12-23T07:58:52.733Z" },
 ]
 
 [[package]]
