@@ -1,5 +1,5 @@
 # Use the official UV image as the base
-FROM ghcr.io/astral-sh/uv:0.13.12-debian-slim@sha256:1c5124a3f7e5ed7726c64bf64e498ce8ae070d73e8c26f4867eed4449882739b AS base
+FROM ghcr.io/astral-sh/uv:0.14.0-debian-slim@sha256:0b87012c8205662b20c0bd21ac93d06455e7b1d44a2c9a07ff41c02c397ce7c8 AS base
 
 # Create non-root user and group early in the build with specific UID/GID
 RUN groupadd -r -g 1001 appuser && useradd -r -u 1001 -g appuser -m -d /home/appuser -s /bin/bash appuser
