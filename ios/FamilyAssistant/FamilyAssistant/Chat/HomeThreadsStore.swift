@@ -423,6 +423,9 @@ final class HomeThreadsStore {
         turnWatches.count
     }
 
+    /// Main-actor isolated like the store: a nested type does not inherit `@MainActor`, and a
+    /// `wait()` running off the main actor could append its continuation after `finish()` ran.
+    @MainActor
     private final class AnswerMarkReadSlot {
         private var finished = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
