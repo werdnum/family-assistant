@@ -1,16 +1,19 @@
 @testable import FamilyAssistant
 import Foundation
 import XCTest
-#if os(iOS)
-import WebKit
-#endif
 
 @MainActor
 final class AuthManagerTests: XCTestCase {
     private let serverURL = "https://assistant.example.test"
+    #if os(iOS)
+    private var webCookies: FakeWebCookieStore!
+    #endif
 
     override func setUp() {
         super.setUp()
+        #if os(iOS)
+        webCookies = FakeWebCookieStore()
+        #endif
         resetStoredAuth()
         URLProtocol.registerClass(AuthBackendURLProtocol.self)
         AuthBackendURLProtocol.reset()
@@ -103,12 +106,10 @@ final class AuthManagerTests: XCTestCase {
                 "fa_access_token=signed-jwt; Path=/api; HttpOnly; Secure; SameSite=Lax, fa_access_token=signed-jwt; Path=/app; HttpOnly; Secure; SameSite=Lax, session=embedded-session; Path=/; HttpOnly; Secure; SameSite=Lax"])
         }
         try await auth.establishSession(apiToken: "signed-jwt")
-        let store = WKWebsiteDataStore.default().httpCookieStore
-        let cookies = await store.allCookies().filter { $0.domain == "assistant.example.test" }
+        let cookies = webCookies.cookies.filter { $0.domain == "assistant.example.test" }
         XCTAssertTrue(cookies.contains { $0.name == "fa_access_token" && $0.value == "signed-jwt" && $0.path == "/api" && $0.isSecure && $0.isHTTPOnly })
         XCTAssertTrue(cookies.contains { $0.name == "fa_access_token" && $0.value == "signed-jwt" && $0.path == "/app" && $0.isSecure && $0.isHTTPOnly })
         XCTAssertTrue(cookies.contains { $0.name == "session" && $0.value == "embedded-session" && $0.path == "/" })
-        for cookie in cookies { await store.deleteCookie(cookie) }
     }
     #endif
 
@@ -764,6 +765,78 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    #if os(iOS)
+    func testLoginSignsInWhenWebKitNeverTakesTheSessionCookies() async throws {
+        let authManager = makeAuthManager(websiteDataCleaner: {})
+        authManager.bootstrapWatchdogSeconds = 0.5
+        webCookies.stallsWrites = true
+        AuthBackendURLProtocol.respond { request in
+            if request.url?.path == "/api/auth/exchange" {
+                return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
+            }
+            XCTAssertEqual(request.url?.path, "/api/auth/token-session")
+            return .json("{}", headers: ["Set-Cookie": "session=login-cookie; Path=/; HttpOnly"])
+        }
+        authManager.codeVerifier = "pkce-verifier"
+        authManager.isLoading = true
+        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
+        let callbackTask = Task { await authManager.handleCallback(url: callbackURL) }
+
+        try await waitUntil(timeout: 5) { !authManager.isLoading }
+
+        XCTAssertTrue(webCookies.hasStalledWrite, "the bridge must still be waiting on the cookie store")
+        XCTAssertTrue(authManager.isAuthenticated)
+        XCTAssertFalse(authManager.authRequired)
+        XCTAssertNil(authManager.errorMessage)
+        XCTAssertEqual(KeychainHelper.readString(key: "fa_api_token"), "login-token")
+        webCookies.answerStalledWrites()
+        await callbackTask.value
+    }
+    #endif
+
+    func testLoginFailsWhenTheSessionBridgeIsRejected() async throws {
+        let authManager = makeAuthManager(websiteDataCleaner: {})
+        AuthBackendURLProtocol.respond { request in
+            if request.url?.path == "/api/auth/exchange" {
+                return .json(#"{"api_token":"login-token","refresh_token":"login-refresh","expires_in":3600}"#)
+            }
+            return .json("{}", statusCode: 401)
+        }
+        authManager.codeVerifier = "pkce-verifier"
+        authManager.isLoading = true
+        let callbackURL = try XCTUnwrap(URL(string: "familyassistant://callback?code=login-code"))
+
+        await authManager.handleCallback(url: callbackURL)
+
+        XCTAssertFalse(authManager.isAuthenticated)
+        XCTAssertFalse(authManager.isLoading)
+        XCTAssertEqual(authManager.errorMessage, "Authentication failed: \(AuthError.authRejected.localizedDescription)")
+    }
+
+    func testLogoutSignsOutWhenWebKitNeverFinishesClearingWebsiteData() async throws {
+        seedStoredAuth(apiToken: "stored", refreshToken: "stored-refresh", expiresIn: 7200)
+        AuthBackendURLProtocol.respond { _ in .json("{}") }
+        var stalledCleanup: CheckedContinuation<Void, Never>?
+        let authManager = makeAuthManager(websiteDataCleaner: {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                stalledCleanup = continuation
+            }
+        })
+        authManager.bootstrapWatchdogSeconds = 0.5
+        XCTAssertTrue(authManager.isAuthenticated)
+        let logoutTask = Task { await authManager.logout() }
+
+        try await waitUntil(timeout: 5) { !authManager.isAuthenticated }
+
+        XCTAssertNotNil(stalledCleanup, "the cleanup must still be waiting on WebKit")
+        XCTAssertFalse(authManager.isLoggingOut)
+        XCTAssertFalse(authManager.authRequired)
+        XCTAssertNil(KeychainHelper.readString(key: "fa_api_token"))
+        XCTAssertNil(KeychainHelper.readString(key: "fa_refresh_token"))
+        stalledCleanup?.resume()
+        await logoutTask.value
+    }
+
     func testStaleCookieSelectionDeletesOnlyOurOwnUnreplacedWrites() {
         let session = "session"
         let domain = "assistant.example.test"
@@ -1050,8 +1123,7 @@ final class AuthManagerTests: XCTestCase {
         }
 
         #if os(iOS)
-        let store = WKWebsiteDataStore.default().httpCookieStore
-        let staleCookies = await store.allCookies().filter {
+        let staleCookies = webCookies.cookies.filter {
             $0.domain == "assistant.example.test" && $0.value == "stale-login-cookie"
         }
         XCTAssertTrue(staleCookies.isEmpty, "superseded login bridge must not persist session cookies")
@@ -1134,6 +1206,10 @@ final class AuthManagerTests: XCTestCase {
     ) -> AuthManager {
         let authManager = AuthManager(websiteDataCleaner: websiteDataCleaner)
         authManager.serverURL = serverURL
+        #if os(iOS)
+        let cookieStore: FakeWebCookieStore = webCookies
+        authManager.webCookieStore = { cookieStore }
+        #endif
         return authManager
     }
 
@@ -1161,6 +1237,54 @@ final class AuthManagerTests: XCTestCase {
         return try JSONSerialization.jsonObject(with: bodyData)
     }
 }
+
+#if os(iOS)
+/// An in-memory stand-in for WebKit's cookie store. Like WebKit's, it keeps one
+/// cookie per name, domain and path.
+@MainActor
+private final class FakeWebCookieStore: WebCookieStoring {
+    private(set) var cookies: [HTTPCookie] = []
+    /// While set, writes wait for ``answerStalledWrites()`` and ignore task
+    /// cancellation, as WebKit's do when its networking process does not answer.
+    var stallsWrites = false
+    private var stalledWrites: [CheckedContinuation<Void, Never>] = []
+
+    var hasStalledWrite: Bool {
+        !stalledWrites.isEmpty
+    }
+
+    func setCookie(_ cookie: HTTPCookie) async {
+        if stallsWrites {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                stalledWrites.append(continuation)
+            }
+        }
+        cookies.removeAll { Self.sameSlot($0, cookie) }
+        cookies.append(cookie)
+    }
+
+    func answerStalledWrites() {
+        stallsWrites = false
+        let writes = stalledWrites
+        stalledWrites = []
+        for write in writes {
+            write.resume()
+        }
+    }
+
+    func allCookies() async -> [HTTPCookie] {
+        cookies
+    }
+
+    func deleteCookie(_ cookie: HTTPCookie) async {
+        cookies.removeAll { Self.sameSlot($0, cookie) }
+    }
+
+    private static func sameSlot(_ lhs: HTTPCookie, _ rhs: HTTPCookie) -> Bool {
+        lhs.name == rhs.name && lhs.domain == rhs.domain && lhs.path == rhs.path
+    }
+}
+#endif
 
 private final class BoundedResponseGate: @unchecked Sendable {
     private let lock = NSLock()
